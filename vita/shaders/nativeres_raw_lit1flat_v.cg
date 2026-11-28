@@ -504,8 +504,8 @@ void main(
 	// No per-vertex jumps: once a vertex program has run a jump whose
 	// condition comes from the vertex (an attribute, or anything worked out
 	// from one), the GPU runs everything after it about 1.46 times slower,
-	// whichever way the jump went (measured 2026-11-26, DESIGN
-	// "seventy-fifth session": 80 rounds of a multiply-add and a frac for a
+	// whichever way the jump went (measured 2026-11-26:
+	// 80 rounds of a multiply-add and a frac for a
 	// million vertices 50.4 ms, 69.4 ms behind such a jump, 51.9 ms with a
 	// select instead). So per-vertex choices here are selects of values
 	// worked out either way. (Free, same lab: a jump on a uniform read from

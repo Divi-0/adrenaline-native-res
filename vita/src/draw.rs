@@ -194,7 +194,7 @@ pub static FLAT_SHADING: AtomicI32 = AtomicI32::new(1);
 /// filter (core `ge_filter_read`) filter as the GE does, through the
 /// GE_FILTER programs (four point samples, 1/16 fractions, truncated lerps):
 /// 1 = on (default), 0 = the GPU's filter, which rounds (God of War's bloom
-/// ~1.6 levels brighter than the PSP's; DESIGN, fifty-fourth session),
+/// ~1.6 levels brighter than the PSP's),
 /// 2 = measuring: also the draws onto the screen (GoW +18..71 ms GPU).
 pub static GE_FILTER: AtomicI32 = AtomicI32::new(1);
 
@@ -814,8 +814,7 @@ fn separate_specular(frame: &Frame, draw: &Draw) -> bool {
 /// 0 and the GE's term floor(0 x 255 + 0.5) = 0 adds nothing. Draws without
 /// it take the textured program without the specular part
 /// (`Kind::TexturedNoSpec`, the PSP-depth set) or, unfogged, the flat one
-/// (God of War: every lit draw has LIGHTMODE 1 but no light with specular;
-/// DESIGN "eighty-first session").
+/// (God of War: every lit draw has LIGHTMODE 1 but no light with specular).
 fn specular_part(frame: &Frame, draw: &Draw) -> bool {
     let lights = if draw.flags & draw_flags::RAW_VERTICES != 0 {
         frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform))
@@ -922,7 +921,7 @@ pub static WIDE_PROGRAMS: AtomicU32 = AtomicU32::new(1);
 /// is not a wide copy take the GE_GATHER twin of their program: the four
 /// texels from one gather of the texture as it is (any format; power-of-two
 /// sizes without mip levels; never a view of one of our targets) instead of
-/// four point samples, the same pixels (DESIGN "seventy-fourth session").
+/// four point samples, the same pixels.
 /// 1 is the default; 0: the four point samples.
 pub static GE_GATHER: AtomicU32 = AtomicU32::new(1);
 
@@ -2615,7 +2614,7 @@ impl Draws {
         // Wide textures (core `GpuFormat::Wide16`: God of War's palette and
         // 8888 textures as U16x4): the GE filter by the program's GE_WIDE
         // sibling, two LINEAR reads instead of four point samples, the same
-        // pixels (DESIGN "sixty-fifth session"). Without a sibling the
+        // pixels. Without a sibling the
         // program's point samples of the wide texture give them too.
         // Safe: a texture description of ours.
         let wide_texture = unsafe { gxm::sceGxmTextureGetFormat(&texture.gxm) } == gxm::TEXTURE_FORMAT_U16U16U16U16_ABGR;
@@ -2633,8 +2632,8 @@ impl Draws {
         // Any other texture of a power-of-two size without mip levels: the
         // GE filter by the program's GE_GATHER sibling, one gather (the
         // texture LINEAR-filtered below, so the texture unit takes the four
-        // texels) instead of four point samples, the same pixels (DESIGN
-        // "seventy-fourth session"). The twin's grouped size x 16 is the four
+        // texels) instead of four point samples, the same pixels.
+        // The twin's grouped size x 16 is the four
         // point samples' product only for powers of two; with mip levels the
         // unit would gather from the level it picks. Never a strided texture
         // or a view of one of our targets (core `gather_texture`): the

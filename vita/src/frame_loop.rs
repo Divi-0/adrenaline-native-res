@@ -44,22 +44,22 @@ pub static SMOOTH_TEXTURES: AtomicU8 = AtomicU8::new(0);
 
 /// Debug "widetex 0|1": with the PSP-depth programs (God of War), palette
 /// and 8888 textures as U16x4 for their GE_WIDE twins (1, the default;
-/// core `FrameStart::wide`, DESIGN "sixty-fifth session"), or as before (0).
+/// core `FrameStart::wide`), or as before (0).
 pub static WIDE_TEXTURES: AtomicU8 = AtomicU8::new(1);
 
 /// Debug "blacktexels 0|1": draws onto the screen that read only black
 /// texels of an off-screen target's part with a blend that then keeps the
 /// target (God of War's shadow tiles laid over the ground) leave those
-/// triangles out (1, the default; core black_texels, DESIGN "sixty-seventh
-/// session"), or draw them all (0). The same picture either way.
+/// triangles out (1, the default; core black_texels),
+/// or draw them all (0). The same picture either way.
 pub static BLACK_TEXELS: AtomicU8 = AtomicU8::new(1);
 
 /// Debug "blacksources 0|1": a draw into an off-screen target that reads
 /// another one counts as painting only where that one's non-black texels
 /// land (1, the default; core `black_texels::Source`: God of War's shadow
 /// tiles stay known black around their blobs through the game's blur, so
-/// `BLACK_TEXELS` leaves more out), or all of its box (0, as before the
-/// seventy-seventh session). The same picture either way.
+/// `BLACK_TEXELS` leaves more out), or all of its box (0).
+/// The same picture either way.
 pub static BLACK_SOURCES: AtomicU8 = AtomicU8::new(1);
 
 /// Only these draws of a frame are drawn (count 0 = off), to find which draw makes a part of the picture (pause
@@ -821,8 +821,8 @@ impl FrameLoop {
     /// `mode` = debug "widetargets"): a view of exactly the texture's part,
     /// so the GE's clamp and wrap happen at its own edges (God of War's
     /// shadow tiles: a view running on to the end of the strip blurred the
-    /// next tile in at the edges, dark streaks Sony doesn't have; DESIGN
-    /// "sixty-sixth session"), and in mode 2 its wide copy instead if one
+    /// next tile in at the edges, dark streaks Sony doesn't have),
+    /// and in mode 2 its wide copy instead if one
     /// was read so last frame (the same pixels, faster). Nothing if the
     /// texture can't have a copy (`wide_targets::fits`).
     #[allow(clippy::too_many_arguments)]

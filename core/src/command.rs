@@ -89,6 +89,12 @@ pub mod op {
     pub const TEXGEN_MATRIX_NUMBER: u8 = 0x40;
     pub const TEXGEN_MATRIX_DATA: u8 = 0x41;
     pub const BONE_MATRIX_DATA: u8 = 0x2B;
+    /// Curves (BEZIER, SPLINE, `patch`): steps per patch along u (bits 0..7)
+    /// and v (bits 8..15), what they draw (bits 0..2: 0 triangles, 1 lines,
+    /// else points), and bit 0: the normals point the other way.
+    pub const PATCH_DIVISION: u8 = 0x36;
+    pub const PATCH_PRIMITIVE: u8 = 0x37;
+    pub const PATCH_FACING: u8 = 0x38;
     /// Viewport (24-bit floats): screen = center + scale * clip / w.
     pub const VIEWPORT_X_SCALE: u8 = 0x42;
     pub const VIEWPORT_Y_SCALE: u8 = 0x43;

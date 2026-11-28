@@ -82,8 +82,8 @@ const MAX_WIDE_SIBLINGS: usize = 96;
 
 /// A GE_FILTER fragment program of the PSP-depth set and, made on first
 /// use, the same program from its GE_WIDE twin (nativeres_x_pspwide_f:
-/// two LINEAR reads of a U16x4 texture instead of four point samples;
-/// DESIGN "sixty-fifth session"), with the same blending and vertex
+/// two LINEAR reads of a U16x4 texture instead of four point samples),
+/// with the same blending and vertex
 /// program. Its uniforms are the point program's own (made only if their
 /// layout is the same: `same_uniforms`), so draws set them as before.
 #[derive(Clone, Copy)]
@@ -93,7 +93,7 @@ struct WideSibling {
     wide: *mut gxm::FragmentProgram,
     tried: bool,
     /// The same from its GE_GATHER twin (nativeres_x_pspgather_f: one gather
-    /// of the texture as it is; DESIGN "seventy-fourth session").
+    /// of the texture as it is).
     gather: *mut gxm::FragmentProgram,
     gather_tried: bool,
     /// The point, wide and gather program again without the PSP depth
@@ -1628,7 +1628,7 @@ impl Programs {
     /// output, for a draw without depth test: such a draw does not use the
     /// depth its program writes (draw.rs `use_depth`: ALWAYS, no depth
     /// writes), and a program without it runs in one pass with 16
-    /// instructions less (DESIGN "seventy-sixth session"). `program`: a
+    /// instructions less. `program`: a
     /// GE-filtered program of the PSP-depth set (`note_wide_candidate`) or
     /// its wide or gather sibling. Made on first use from the twin
     /// `shaders::nodepth_twin` names, with the same blending and vertex

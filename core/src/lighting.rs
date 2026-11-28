@@ -836,7 +836,7 @@ impl GpuLights {
     /// as ((2x + 1)(2s + 1)) >> 10, the terms summed and clamped; the alpha
     /// the ambient alpha x material alpha the same way. The float lighting
     /// was ~1 level brighter per light (God of War's title vs Sony's screen:
-    /// 2.72 -> 2.52, DESIGN sixtieth session). Not exact: the summed ambient
+    /// 2.72 -> 2.52). Not exact: the summed ambient
     /// (global plus the directional lights') is one term (the GE truncates
     /// each light's own; God of War's lights have none), and N.L is ours in
     /// float, not the GE's float24.

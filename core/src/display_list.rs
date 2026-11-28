@@ -461,8 +461,12 @@ fn walk_list(
             visitor.visit(command, ge, memory);
             crate::phase::enter(crate::phase::WALK);
         }
-        if command.opcode() == op::PRIM {
-            ge.advance_after_draw(command.data() & 0xFFFF);
+        match command.opcode() {
+            op::PRIM => ge.advance_after_draw(command.data() & 0xFFFF),
+            // A curve reads its control points like a PRIM its vertices
+            // (PPSSPP's Execute_Bezier / Execute_Spline: AdvanceVerts).
+            op::BEZIER | op::SPLINE => ge.advance_after_draw(crate::patch::Surface::point_count(command.data())),
+            _ => {}
         }
         list.pc = next_pc;
         if transferred {
@@ -494,6 +498,8 @@ pub(crate) const PLAIN_COMMANDS: [bool; 256] = {
         op::VERTEX_ADDRESS,
         op::INDEX_ADDRESS,
         op::PRIM,
+        op::BEZIER,
+        op::SPLINE,
         op::TRANSFER_START,
     ];
     let mut index = 0;

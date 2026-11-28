@@ -135,6 +135,11 @@ pub struct FrameStats {
     pub draws_by_texture_format: [u32; 16],
     /// BEZIER and SPLINE commands.
     pub curves: u32,
+    /// Draws recorded for curves (`patch`: one per tile of a curve's grid).
+    pub curve_draws: u32,
+    /// Curves left out: through mode, skinned, or more control points than
+    /// `patch::MAX_POINTS` (lines and points count in `skipped_point_line_draws`).
+    pub curves_skipped: u32,
     pub block_transfers: u32,
     pub bounding_box_jumps: u32,
     pub signals: u32,
@@ -261,6 +266,8 @@ impl FrameStats {
             textured_draws: 0,
             draws_by_texture_format: [0; 16],
             curves: 0,
+            curve_draws: 0,
+            curves_skipped: 0,
             block_transfers: 0,
             bounding_box_jumps: 0,
             signals: 0,

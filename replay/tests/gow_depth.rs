@@ -1,6 +1,6 @@
 //! God of War's title fence: its rail boxes and planks lie less than one
 //! 16-bit depth unit apart, so the PSP's own depth arithmetic decides which
-//! one shows (DESIGN "fifty-seventh session"). The Vita's GoW programs take
+//! one shows. The Vita's GoW programs take
 //! raw vertices' depth from the GE's arithmetic (core `ge_math`, the raw
 //! vertex programs' GE_DEPTH twins); the replay models that with
 //! `--ge-depth`. Checked against Sony's own depth buffer of the left fence

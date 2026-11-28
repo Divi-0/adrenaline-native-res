@@ -64,6 +64,7 @@ pub mod opaque_source;
 pub mod options;
 
 pub mod palette_tables;
+pub mod patch;
 pub mod phase;
 pub mod psp_copy;
 pub mod psp_link;

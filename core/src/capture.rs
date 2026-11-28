@@ -111,6 +111,8 @@ pub struct Capture {
     contexts: ContextTable,
     /// Writes the draws the GPU takes raw on this thread (`frame_builder`).
     builder: FrameBuilder,
+    /// Where curves are tessellated (`recorder::record_curve`).
+    curves: crate::patch::CurveScratch,
 }
 
 impl Capture {
@@ -132,6 +134,7 @@ impl Capture {
             walk_only: false,
             contexts: ContextTable::new(),
             builder: FrameBuilder::new(),
+            curves: crate::patch::CurveScratch::new(),
         }
     }
 
@@ -473,6 +476,7 @@ impl Capture {
                     draw_states: &mut self.draw_states,
                     stream: &mut self.stream,
                     builder: Some(&mut self.builder),
+                    curves: Some(&mut self.curves),
                 };
                 let mut visitors = Both(recorder, &mut *tracer);
                 walk(&mut self.queue[0], &mut self.ge, overlaid, &mut visitors, MAX_COMMANDS_PER_WALK, &mut commands)
@@ -784,6 +788,105 @@ mod tests {
         // The second rectangle used vertices 2 and 3.
         assert_eq!(frame.vertices()[6].x, 2.0);
         assert_eq!(frame.shown_framebuffer, 0x0400_0000);
+    }
+
+    /// A 3D list with identity matrices and the viewport 100 + 10 x clip,
+    /// float positions (`(3 << 7)` plus `format`), drawing into 0x04088000.
+    fn list_3d(format: u32) -> Vec<u32> {
+        let float = |value: f32| value.to_bits() >> 8;
+        let mut words = vec![cmd(op::BASE, 0x08_0000), cmd(op::VERTEX_TYPE, (3 << 7) | format), cmd(op::FRAMEBUFFER_POINTER, 0x08_8000)];
+        words.push(cmd(op::PROJECTION_MATRIX_NUMBER, 0));
+        for value in [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] {
+            words.push(cmd(op::PROJECTION_MATRIX_DATA, float(value)));
+        }
+        for (number, data) in [(op::WORLD_MATRIX_NUMBER, op::WORLD_MATRIX_DATA), (op::VIEW_MATRIX_NUMBER, op::VIEW_MATRIX_DATA)] {
+            words.push(cmd(number, 0));
+            for value in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] {
+                words.push(cmd(data, float(value)));
+            }
+        }
+        for (opcode, value) in [(op::VIEWPORT_X_SCALE, 10.0), (op::VIEWPORT_Y_SCALE, 10.0), (op::VIEWPORT_X_CENTER, 100.0), (op::VIEWPORT_Y_CENTER, 100.0)] {
+            words.push(cmd(opcode, float(value)));
+        }
+        words
+    }
+
+    /// Writes a flat 4 x 4 grid of float control points (x = u / 3,
+    /// y = v / 3, z = 0) at `address`, with `color` (8888) before each
+    /// position if given; returns the address after them.
+    fn control_grid(memory: &mut TestMemory, address: u32, color: Option<u32>) -> u32 {
+        let mut words = Vec::new();
+        for v in 0..4 {
+            for u in 0..4 {
+                words.extend(color);
+                words.extend([u as f32 / 3.0, v as f32 / 3.0, 0.0f32].map(f32::to_bits));
+            }
+        }
+        memory.write(address, &words);
+        address + 4 * words.len() as u32
+    }
+
+    /// Kenka Bancho's yard barrier (2026-11-28) is six BEZIER commands:
+    /// drawn as the GE tessellates them (`patch`), not left out. One 4 x 4
+    /// patch cut 2 x 2: 9 vertices, 8 triangles.
+    #[test]
+    fn a_bezier_patch_is_drawn_as_triangles() {
+        let mut memory = TestMemory::default();
+        let list = 0x0890_0000;
+        control_grid(&mut memory, 0x0891_0000, Some(0xFF20_4060));
+        let mut words = list_3d(7 << 2);
+        words.extend([
+            cmd(op::VERTEX_ADDRESS, 0x91_0000),
+            cmd(op::PATCH_DIVISION, 0x0202),
+            cmd(op::BEZIER, 0x0404),
+            cmd(op::FINISH, 0),
+            cmd(op::END, 0),
+        ]);
+        memory.write(list, &words);
+        let mut frame = crate::frame::new_boxed_frame();
+        let mut capture = Capture::new();
+        capture.handle(Event::ListEnqueued { list, stall: 0, id: 0, context: 0 }, &mut memory, Some(&mut frame));
+        let stats = capture.handle(shown(), &mut memory, Some(&mut frame)).unwrap();
+
+        assert_eq!(stats.curves, 1);
+        assert_eq!(stats.curve_draws, 1);
+        let indices: u32 = frame.draws().iter().map(|draw| draw.index_count).sum();
+        assert_eq!(indices, 24);
+        // The corners: control points (0, 0) and (1, 1) on screen at 100 + 10 x.
+        let xs: Vec<f32> = frame.vertices().iter().map(|vertex| vertex.x).collect();
+        assert!(xs.contains(&100.0) && xs.contains(&110.0), "{xs:?}");
+        // The control points' colour, made opaque or kept, is the vertices'.
+        assert!(frame.vertices().iter().all(|vertex| vertex.color & 0x00FF_FFFF == 0x0020_4060));
+    }
+
+    /// After a curve the GE's vertex address is past its control points,
+    /// as after a PRIM (PPSSPP's Execute_Bezier: AdvanceVerts): a PRIM
+    /// right after it reads the vertices that follow them.
+    #[test]
+    fn a_curve_moves_the_vertex_address_past_its_control_points() {
+        let mut memory = TestMemory::default();
+        let list = 0x0890_0000;
+        let after = control_grid(&mut memory, 0x0891_0000, None);
+        // A triangle right behind the control points, at x 0.5 .. 0.75.
+        let triangle: Vec<u32> = [[0.5f32, 0.0, 0.0], [0.75, 0.0, 0.0], [0.5, 0.25, 0.0]].iter().flatten().map(|v| v.to_bits()).collect();
+        memory.write(after, &triangle);
+        let mut words = list_3d(0);
+        words.extend([
+            cmd(op::VERTEX_ADDRESS, 0x91_0000),
+            cmd(op::PATCH_DIVISION, 0x0101),
+            cmd(op::BEZIER, 0x0404),
+            cmd(op::PRIM, (3 << 16) | 3),
+            cmd(op::FINISH, 0),
+            cmd(op::END, 0),
+        ]);
+        memory.write(list, &words);
+        let mut frame = crate::frame::new_boxed_frame();
+        let mut capture = Capture::new();
+        capture.handle(Event::ListEnqueued { list, stall: 0, id: 0, context: 0 }, &mut memory, Some(&mut frame));
+        capture.handle(shown(), &mut memory, Some(&mut frame)).unwrap();
+
+        let xs: Vec<f32> = frame.vertices().iter().map(|vertex| vertex.x).collect();
+        assert!(xs.contains(&107.5), "the PRIM read the triangle behind the control points: {xs:?}");
     }
 
     /// Monster Hunter Freedom: one triangle (a 3-index strip) per PRIM, all

@@ -92,8 +92,8 @@ const MODES: [Mode; 2] = [
 ///   arithmetic (core `ge_math`, GE_DEPTH): `--ge-depth`.
 /// - gow_UCES00842/title: compared with Sony's own picture in the dump's VRAM
 ///   (`--reference-vram`): the stored picture is another frame where the
-///   title animates (the fire glow behind the fence, the menu highlight;
-///   DESIGN "fifty-ninth session"). gow_UCES00842/game keeps its stored picture: its
+///   title animates (the fire glow behind the fence, the menu highlight).
+///   gow_UCES00842/game keeps its stored picture: its
 ///   VRAM screen holds pieces of the next frame's HUD.
 fn scene_flags(name: &str) -> &'static [&'static str] {
     match name {

@@ -80,6 +80,12 @@ fn row_sum(terms: &[Option<Term>]) -> f32 {
     truncate24(((sum as f32) as f64 * pow2(top)) as f32)
 }
 
+/// `a x b + c x d` as the GE's matrix unit sums two terms (`GERowSum` of
+/// two `GEProduct`s): a curve normal's cross product (`patch`).
+pub fn product_sum(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    row_sum(&[product(a, b), product(c, d)])
+}
+
 /// `a x b` of two 4x4 matrices in the GE's row-vector layout (entry r, c at
 /// r x 4 + c), each entry summed like a row (`GECombineMatrices`).
 pub fn combine(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {

@@ -1,6 +1,6 @@
 //! Triangles whose three corners have alpha 0 draw nothing where the draw
 //! blends "source alpha, one minus source alpha or one" and writes only
-//! colour (core zero_alpha, DESIGN "seventy-eighth session"): God of War's
+//! colour (core zero_alpha): God of War's
 //! cloud layer fades to alpha 0 over most of the sky, and its title's too.
 //! The Vita leaves such triangles out; the replay does the same with
 //! `REPLAY_ZERO_ALPHA=1`: each dump must give the very same picture with
@@ -64,7 +64,7 @@ fn zero_alpha_triangles_change_nothing_in_god_of_wars_gameplay() {
     same_picture_with_fewer_triangles("game", "0", LEAST_GAME, 0);
 }
 
-/// God of War's light streaks (DESIGN "seventy-ninth session"): 256x32 index
+/// God of War's light streaks: 256x32 index
 /// textures transparent but for a few columns.
 #[test]
 fn transparent_texel_triangles_change_nothing_in_god_of_wars_gameplay() {
@@ -84,6 +84,6 @@ fn zero_alpha_triangles_change_nothing_on_god_of_wars_title() {
 /// 2026-11-26: the triangles left out in the two dumps (the frame drawn twice).
 const LEAST_GAME: u32 = 900; // 970 of 5,789
 const LEAST_TITLE: u32 = 450; // 507 of 1,471
-/// 2026-11-26 (79th): by their texels as well (lab count: 426 and 60, frame drawn twice).
+/// 2026-11-26: by their texels as well (lab count: 426 and 60, frame drawn twice).
 const LEAST_GAME_TEXELS: u32 = 300;
 const LEAST_TITLE_TEXELS: u32 = 40;

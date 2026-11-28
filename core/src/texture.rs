@@ -748,7 +748,7 @@ pub fn opaque_rows(data: &[u8], texture: &TextureDescriptor) -> u16 {
 /// (core `zero_alpha`) can leave out a triangle whose fragments filter
 /// from cells of transparent texels only (`zero_alpha::TexelTest`): God of
 /// War's light streaks are 256x32 index textures transparent but for a few
-/// columns, drawn over the whole screen (DESIGN "seventy-ninth session").
+/// columns, drawn over the whole screen.
 ///
 /// The texture's power-of-two size is cut into at most 32 columns and
 /// `MASK_CELLS` cells of at least 8x8 texels (smaller textures: one cell
@@ -1207,7 +1207,7 @@ mod tests {
         }
     }
 
-    /// The wide textures' premise (DESIGN "sixty-fifth session"): a palette
+    /// The wide textures' premise: a palette
     /// texture decoded to RGBA with its palette has the colours the GPU
     /// shows for its indices through the palette table (`palette_rgba`),
     /// for every CLUT format (entry formats, shift, mask, start) and with

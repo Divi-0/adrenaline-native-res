@@ -81,8 +81,8 @@ pub static SAMPLE_PALETTE_TEXTURES: AtomicBool = AtomicBool::new(true);
 pub const VERIFY_BYTES_PER_FRAME: u32 = 128 * 1024;
 /// Wide textures (`FrameStart::wide`) take 8 bytes a texel (a palette
 /// texture 1): only textures up to this many texels are widened (64 KiB
-/// wide) ... God of War, GPU per frame by the limit (DESIGN "sixty-fifth
-/// session"): title none 266-273 ms, 4096 texels 253, 8192 246-248, 16384
+/// wide) ... God of War, GPU per frame by the limit:
+/// title none 266-273 ms, 4096 texels 253, 8192 246-248, 16384
 /// 247; gameplay none 278.5, 4096 276.3, 8192 273.8, 16384 306 (128x128
 /// wide textures thrash the texture cache: 8x a palette texture's bytes).
 pub const WIDE_MAX_TEXELS: u32 = 8192;
@@ -94,7 +94,7 @@ pub static WIDE_MAX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 /// of textures (1.1 as palette textures), more than the 6 MiB arena, and
 /// pushed the rest into main memory (free memory touched 0); its pixels sit
 /// on few small textures (title: 1 MiB of wide textures carries 87 % of
-/// them; DESIGN "sixty-fifth session").
+/// them).
 pub const WIDE_ARENA_RESERVE: u32 = 1536 * 1024;
 /// Textures kept as before for lack of room are widened once there is, at
 /// most this many per frame (each a decode on the display thread).
@@ -267,7 +267,7 @@ pub struct FrameStart {
     pub smooth: bool,
     /// Palette and 8888 textures as `GpuFormat::Wide16` (`gpu::wide_texture`):
     /// the display side draws them with the GE_WIDE programs (God of War's
-    /// PSP-depth set, DESIGN "sixty-fifth session").
+    /// PSP-depth set).
     pub wide: bool,
     /// Log every lookup of the
     /// textures at this address. 0 = off, [`TRACE_VRAM`]: waits and decodes

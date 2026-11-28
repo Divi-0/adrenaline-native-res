@@ -36,8 +36,8 @@ pub struct GpuTexture {
 ///
 /// `Wide16` (the cache's wide mode, `FrameStart::wide`): RGBA with 16 bits a
 /// channel, k x 257 (the same k / 255 when sampled), for the programs that
-/// filter as the GE from two LINEAR reads (GE_WIDE, DESIGN "sixty-fifth
-/// session": the texture unit lerps 16-bit channels exactly enough, 8-bit
+/// filter as the GE from two LINEAR reads (GE_WIDE:
+/// the texture unit lerps 16-bit channels exactly enough, 8-bit
 /// ones it rounds). 8 bytes a texel.
 ///
 /// The numbers are what the C side's `NativeResCreateTexture` expects.
@@ -120,8 +120,8 @@ pub fn wide_texture(texture: &TextureDescriptor) -> bool {
 }
 
 /// True if a GE-filtered draw may take the four texels of its texture from
-/// one gather (the GE_GATHER programs' `tex2D_gather4`, DESIGN
-/// "seventy-fourth session") instead of four point samples:
+/// one gather (the GE_GATHER programs' `tex2D_gather4`)
+/// instead of four point samples:
 ///
 /// - never a strided texture (the views of parts of our targets,
 ///   `sceGxmTextureInitLinearStrided`): the texture unit does not apply the

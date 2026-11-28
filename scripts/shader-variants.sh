@@ -119,13 +119,13 @@ done
 # the defines listed after it (GE_FILTER: the GE's texture filter),
 # nativeres_x_f -> nativeres_x_pspdepth_f. The GE_FILTER ones also as
 # nativeres_x_pspwide_f with GE_WIDE: the GE's filter from the texture cache's
-# U16x4 copies (two LINEAR reads; DESIGN "sixty-fifth session"), drawn instead
+# U16x4 copies (two LINEAR reads), drawn instead
 # of the pspdepth twin when the draw's texture is one, and as
 # nativeres_x_pspgather_f with GE_GATHER: the GE's filter from one gather of
-# the texture as it is (tex2D_gather4; DESIGN "seventy-fourth session").
+# the texture as it is (tex2D_gather4).
 # A stem marked NO_DEPTH also as nativeres_x_nodepth_f, _nodepthwide_f and
 # _nodepthgather_f: those three without PSP_DEPTH, for draws without depth
-# test (DESIGN "seventy-sixth session").
+# test.
 twins() {
   grep -v '^#' psp_depth_twins.txt | tr -d '\r' | while read -r stem defines; do
     [ -n "$stem" ] || continue

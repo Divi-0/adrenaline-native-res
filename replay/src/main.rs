@@ -65,6 +65,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--slope-mip") {
         nativeres_core::texture::SLOPE_MIP.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-curves`: BEZIER / SPLINE commands left out, as before 2026-11-28
+    // (core `patch::CURVES`, debug `curves 0`).
+    if args.iter().any(|arg| arg == "--no-curves") {
+        nativeres_core::patch::CURVES.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_LIGHTS=0: lit draws with their vertex colours as they are
     // (`lighting::LIGHTS_ON` off), for comparing costs.
     if std::env::var("NATIVERES_LIGHTS").is_ok_and(|value| value == "0") {
@@ -423,7 +428,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     // memory holds it (Sony's own picture of this frame, where the dump has
     // it: God of War's screen) instead of the picture the dump stored, which
     // can be another frame where the game animates (God of War's title: the
-    // fire glow, the menu highlight; DESIGN "fifty-ninth session").
+    // fire glow, the menu highlight).
     let vram_reference = if std::env::args().any(|arg| arg == "--reference-vram") {
         let shown = stats.displayed.ok_or("--reference-vram: the frame shows no framebuffer")?;
         let picture = dump.memory.framebuffer_picture(shown.address, shown.stride, shown.pixel_format, raster::WIDTH / 2, raster::HEIGHT / 2);

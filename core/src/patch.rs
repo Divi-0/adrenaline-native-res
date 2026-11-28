@@ -1,0 +1,768 @@
+//! The GE's curved surfaces: BEZIER (0x05) and SPLINE (0x06) draw a grid of
+//! 4x4 control points as triangles, cut into PATCH_DIVISION steps per patch.
+//!
+//! Evaluated as the GE does it, bit exact (ppsspp-ref GPU/Common/SplineCommon.cpp,
+//! `TessellateBezierGE` / `TessellateSplineGE`, from the gpu/probe experiments
+//! exp48-51, exp139-145): the parameter is k/256, rounded toward the middle of
+//! the patch; each control column is evaluated at v first, then the row of
+//! those at u, by de Casteljau (Bezier) or de Boor (spline) with the GE's
+//! lerp in 16-bit fixed point (`lerp`). Colours take the same lerp on
+//! (c << 7) | 0x7F per channel. Without texture coordinates in the vertices
+//! the GE generates them: the patch's index plus k/256. Normals (only with
+//! lighting, vertex normals or environment mapping) are the cross product of
+//! the two tangents the de Casteljau leaves, summed as the matrix unit does.
+//!
+//! The recorder (`recorder::record_curve`) reads the control points, has a
+//! tile of the grid evaluated at a time (`tiles`, `evaluate`) into a vertex
+//! buffer of its own format (`curve_format`) and records it as an indexed
+//! triangle list read through `CurveMemory`, like any PRIM.
+
+use crate::memory::PspMemory;
+use crate::vertex::VertexFormat;
+
+/// Curves are drawn (debug `curves`, default on); off: left out, as before
+/// 2026-11-28 (the GE's address still moves past their control points).
+pub static CURVES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The most control points a curve may have to be drawn (the GE takes up to
+/// 255 x 255). Games use few: Kenka Bancho's yard barrier 4x4 and 4x8.
+pub const MAX_POINTS: usize = 256;
+/// The most vertices of one tile (one recorded draw).
+pub const TILE_VERTICES: usize = 256;
+/// The most indices of one tile: 6 per quad, fewer quads than vertices.
+pub const TILE_INDICES: usize = 6 * TILE_VERTICES;
+/// A spline tile spans at most this many control columns (`tiles`).
+const MAX_COLUMNS: usize = 20;
+/// Words of one vertex in the curve format, at most (texture coordinates,
+/// colour, normal, position).
+pub const MAX_VERTEX_WORDS: usize = 9;
+
+/// Where `CurveMemory` serves a tile's vertices and indices: addresses that
+/// are no PSP memory, so nothing else is read there.
+pub const VERTEX_BASE: u32 = 0x0F00_0000;
+pub const INDEX_BASE: u32 = 0x0F80_0000;
+
+/// One control point, as the GE takes it: position and texture coordinates
+/// scaled to the GE's numbers (`VertexFormat::position_scale`,
+/// `texcoord_scale`), the colour per channel (R, G, B, A).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ControlPoint {
+    pub position: [f32; 3],
+    pub texcoord: [f32; 2],
+    pub color: [u8; 4],
+}
+
+impl ControlPoint {
+    pub const ZERO: ControlPoint = ControlPoint { position: [0.0; 3], texcoord: [0.0; 2], color: [0; 4] };
+}
+
+/// What a curve command draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Bezier,
+    /// Bit 0: the first edge is open, bit 1: the last edge is open.
+    Spline { type_u: u32, type_v: u32 },
+}
+
+/// A curve command's grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Surface {
+    pub kind: Kind,
+    pub points_u: u32,
+    pub points_v: u32,
+    pub patches_u: u32,
+    pub patches_v: u32,
+    /// PATCH_DIVISION: steps per patch (at least 1).
+    pub tess_u: u32,
+    pub tess_v: u32,
+}
+
+impl Surface {
+    /// The grid of a BEZIER or SPLINE command with data `data` and
+    /// PATCH_DIVISION `division` (7 bits per axis, 0 taken as 1, as
+    /// PPSSPP's GPUState getPatchDivisionU/V and SurfaceInfo::BaseInit).
+    /// `None` when it draws nothing: fewer than 4 points along u or v
+    /// (PPSSPP's SubmitCurve: the hardware draws nothing then).
+    pub fn of(spline: bool, data: u32, division: u32) -> Option<Surface> {
+        let points_u = data & 0xFF;
+        let points_v = (data >> 8) & 0xFF;
+        if points_u < 4 || points_v < 4 {
+            return None;
+        }
+        let (kind, patches_u, patches_v) = if spline {
+            (Kind::Spline { type_u: (data >> 16) & 3, type_v: (data >> 18) & 3 }, points_u - 3, points_v - 3)
+        } else {
+            (Kind::Bezier, (points_u - 1) / 3, (points_v - 1) / 3)
+        };
+        Some(Surface {
+            kind,
+            points_u,
+            points_v,
+            patches_u,
+            patches_v,
+            tess_u: (division & 0x7F).max(1),
+            tess_v: ((division >> 8) & 0x7F).max(1),
+        })
+    }
+
+    /// The control points a curve command reads: the GE moves its vertex
+    /// (or index) address past them afterwards, like after a PRIM
+    /// (PPSSPP's Execute_Bezier / Execute_Spline, AdvanceVerts).
+    pub fn point_count(data: u32) -> u32 {
+        (data & 0xFF) * ((data >> 8) & 0xFF)
+    }
+
+    /// Vertex grids: a Bezier surface has one per patch (each patch its own
+    /// vertices, PPSSPP's BezierSurface), a spline one for all of it.
+    fn grids(&self) -> (u32, u32) {
+        match self.kind {
+            Kind::Bezier => (self.patches_u, self.patches_v),
+            Kind::Spline { .. } => (1, 1),
+        }
+    }
+
+    /// Quads along u and v of one grid.
+    fn quads(&self) -> (u32, u32) {
+        match self.kind {
+            Kind::Bezier => (self.tess_u, self.tess_v),
+            Kind::Spline { .. } => (self.patches_u * self.tess_u, self.patches_v * self.tess_v),
+        }
+    }
+
+    /// The parameter of vertex `index` along u (`v`: along v) of grid
+    /// `grid` (a Bezier patch's number along that axis).
+    fn param(&self, along_v: bool, grid: u32, index: u32) -> Param {
+        let (tess, patches) = if along_v { (self.tess_v, self.patches_v) } else { (self.tess_u, self.patches_u) };
+        match self.kind {
+            Kind::Bezier => {
+                let k = param256(index, tess);
+                Param { first: 3 * grid, alpha: [k; 6], generated: grid as f32 + k as f32 * (1.0 / 256.0) }
+            }
+            Kind::Spline { type_u, type_v } => spline_param(index, tess, patches, if along_v { type_v } else { type_u }),
+        }
+    }
+}
+
+/// Where a vertex lies along one axis: the first of the 4 control points
+/// it is made of, the 6 lerp factors of the de Casteljau / de Boor (all k
+/// for Bezier) and the texture coordinate the GE generates there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Param {
+    first: u32,
+    alpha: [i32; 6],
+    generated: f32,
+}
+
+/// What the tessellation takes from the control points (PPSSPP's
+/// SubdivisionSurface::Tessellate parameters).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sampled {
+    /// Normals: with vertex normals, lighting or environment mapping
+    /// (shade mapping uses the normal even with lighting off, exp143).
+    pub normals: bool,
+    /// The vertices have colours (else the material's colour is used).
+    pub colors: bool,
+    /// The vertices have texture coordinates (else they are generated).
+    pub texcoords: bool,
+    /// PATCH_FACING bit 0: the normals point the other way.
+    pub facing: bool,
+}
+
+/// The vertex format a tile is recorded in: float texture coordinates
+/// (sampled or generated), 8888 colours if the control points have them,
+/// float normals if made, float positions, 16-bit indices. No weights and
+/// no morphing (`recorder::record_curve` leaves skinned curves out).
+pub fn curve_format(sampled: Sampled) -> VertexFormat {
+    let color = if sampled.colors { 7 << 2 } else { 0 };
+    let normal = if sampled.normals { 3 << 5 } else { 0 };
+    VertexFormat(3 | color | normal | (3 << 7) | (2 << 11))
+}
+
+/// Words per vertex of `curve_format(sampled)`.
+pub fn vertex_words(sampled: Sampled) -> usize {
+    2 + sampled.colors as usize + 3 * sampled.normals as usize + 3
+}
+
+/// One rectangle of a grid's quads: recorded as one draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tile {
+    /// The grid (a Bezier patch; 0, 0 for a spline).
+    pub grid_u: u32,
+    pub grid_v: u32,
+    /// Its quads: columns `u0..u1`, rows `v0..v1` (vertices to `u1`, `v1`).
+    pub u0: u32,
+    pub u1: u32,
+    pub v0: u32,
+    pub v1: u32,
+}
+
+impl Tile {
+    pub fn vertex_count(&self) -> usize {
+        ((self.u1 - self.u0 + 1) * (self.v1 - self.v0 + 1)) as usize
+    }
+
+    pub fn index_count(&self) -> usize {
+        (6 * (self.u1 - self.u0) * (self.v1 - self.v0)) as usize
+    }
+}
+
+/// The tiles of `surface` in the GE's order (PPSSPP's BuildIndex: Bezier
+/// patch by patch, u outer, v inner; in a grid row by row), each at most
+/// `TILE_VERTICES` vertices: a grid whose rows fit is cut into bands of
+/// whole rows, so its triangles keep the GE's order.
+pub fn tiles(surface: &Surface) -> impl Iterator<Item = Tile> {
+    let surface = *surface;
+    let (grids_u, grids_v) = surface.grids();
+    let (quads_u, quads_v) = surface.quads();
+    // Quads per tile along u: the whole row if two rows of vertices fit; a
+    // spline tile spans at most MAX_COLUMNS - 3 segments' control columns.
+    let mut step_u = quads_u.min(TILE_VERTICES as u32 / 2 - 1);
+    if let Kind::Spline { .. } = surface.kind {
+        step_u = step_u.min((MAX_COLUMNS as u32 - 4) * surface.tess_u);
+    }
+    let step_v = (TILE_VERTICES as u32 / (step_u + 1) - 1).min(quads_v).max(1);
+    (0..grids_u).flat_map(move |grid_u| {
+        (0..grids_v).flat_map(move |grid_v| {
+            (0..quads_v.div_ceil(step_v)).flat_map(move |band| {
+                let v0 = band * step_v;
+                let v1 = (v0 + step_v).min(quads_v);
+                (0..quads_u.div_ceil(step_u)).map(move |piece| {
+                    let u0 = piece * step_u;
+                    let u1 = (u0 + step_u).min(quads_u);
+                    Tile { grid_u, grid_v, u0, u1, v0, v1 }
+                })
+            })
+        })
+    })
+}
+
+/// The GE's parameter for step `i` of `n`: k/256, rounded toward the
+/// middle (PPSSPP's BezierParam256).
+pub fn param256(i: u32, n: u32) -> i32 {
+    let (i, n) = (i as i32, n as i32);
+    if 2 * i <= n {
+        256 * i / n
+    } else {
+        256 - 256 * (n - i) / n
+    }
+}
+
+/// 2^e as a double (e from -1022 to 1023).
+fn pow2(e: i32) -> f64 {
+    f64::from_bits(((e + 1023) as u64) << 52)
+}
+
+/// The GE's lerp of a curve (PPSSPP's GEBezierLerp): both operands in
+/// 16-bit fixed point at the larger one's exponent, truncated toward zero,
+/// then a + floor((b - a) k / 256). At k = 0 or 256 an operand passes
+/// unchanged.
+pub fn lerp(a: f32, b: f32, k: i32) -> f32 {
+    if k == 0 {
+        return a;
+    }
+    if k == 256 {
+        return b;
+    }
+    let (ba, bb) = (a.to_bits(), b.to_bits());
+    let (ea, eb) = (((ba >> 23) & 0xFF) as i32, ((bb >> 23) & 0xFF) as i32);
+    let e = ea.max(eb);
+    if e == 0 {
+        return 0.0;
+    }
+    // The mantissa (24 bits) shifted to 16 bits at exponent e.
+    let fixed = |bits: u32, exponent: i32| -> i32 {
+        if exponent == 0 || e - exponent >= 16 {
+            return 0;
+        }
+        let m = (((bits & 0x007F_FFFF) | 0x0080_0000) >> (e - exponent + 8)) as i32;
+        if bits & 0x8000_0000 != 0 {
+            -m
+        } else {
+            m
+        }
+    };
+    let (fa, fb) = (fixed(ba, ea), fixed(bb, eb));
+    let r = fa + (((fb - fa) * k) >> 8);
+    // r x 2^(e - 127 - 15): exact in a double, one rounding to float.
+    (r as f64 * pow2(e - 142)) as f32
+}
+
+/// The cubic at `alpha` (de Casteljau for Bezier: all six k; de Boor for a
+/// spline): the value and the last two points (the tangent's ends).
+fn eval(p: [f32; 4], alpha: &[i32; 6]) -> (f32, f32, f32) {
+    let l0 = lerp(p[0], p[1], alpha[0]);
+    let l1 = lerp(p[1], p[2], alpha[1]);
+    let l2 = lerp(p[2], p[3], alpha[2]);
+    let m0 = lerp(l0, l1, alpha[3]);
+    let m1 = lerp(l1, l2, alpha[4]);
+    (lerp(m0, m1, alpha[5]), m0, m1)
+}
+
+/// `eval` of a colour channel in 15 bits: integer lerps.
+fn eval_color(p: [i32; 4], alpha: &[i32; 6]) -> i32 {
+    let lerp = |a: i32, b: i32, k: i32| a + (((b - a) * k) >> 8);
+    let l0 = lerp(p[0], p[1], alpha[0]);
+    let l1 = lerp(p[1], p[2], alpha[1]);
+    let l2 = lerp(p[2], p[3], alpha[2]);
+    lerp(lerp(l0, l1, alpha[3]), lerp(l1, l2, alpha[4]), alpha[5])
+}
+
+/// A spline's parameter at vertex `index` of an axis (PPSSPP's
+/// GESplineParamAt): de Boor at k/256 in segment `seg`; each blending
+/// factor (t - K[i]) / span from the nearer of its two knots, in 1/256. A
+/// segment's last point is the next one's first (k = 0). An open end
+/// repeats its knot four times.
+fn spline_param(index: u32, tess: u32, patches: u32, kind: u32) -> Param {
+    let mut seg = (index / tess) as i32;
+    let mut k = param256(index % tess, tess);
+    let patches = patches as i32;
+    if seg == patches {
+        seg = patches - 1;
+        k = 256;
+    }
+    let knot = |i: i32| -> i32 {
+        if i < 3 && kind & 1 != 0 {
+            0
+        } else if i > patches + 3 && kind & 2 != 0 {
+            patches
+        } else {
+            i - 3
+        }
+    };
+    let l = seg + 3;
+    let knots = [l - 2, l - 1, l, l - 1, l, l];
+    let levels = [1, 1, 1, 2, 2, 3];
+    let mut alpha = [0; 6];
+    for n in 0..6 {
+        let i = knots[n];
+        let span = knot(i + 4 - levels[n]) - knot(i);
+        let dl = 256 * (seg - knot(i)) + k;
+        let dr = 256 * span - dl;
+        alpha[n] = if span == 0 {
+            0
+        } else if dl <= dr {
+            dl / span
+        } else {
+            256 - dr / span
+        };
+    }
+    Param { first: seg as u32, alpha, generated: seg as f32 + k as f32 * (1.0 / 256.0) }
+}
+
+/// One control column evaluated at a v (PPSSPP's GEBezierColumn).
+#[derive(Clone, Copy, Default)]
+struct Column {
+    position: [f32; 3],
+    /// The de Casteljau's last two points, for the normal's v tangent.
+    ab: [f32; 3],
+    bc: [f32; 3],
+    texcoord: [f32; 2],
+    /// 15 bits per channel.
+    color: [i32; 4],
+}
+
+/// Evaluates `tile` of `surface` from `points` (row by row, `points_u` per
+/// row): its vertices into `vertices` in `curve_format(sampled)`
+/// (`vertex_words` words each, row by row, u fastest) and its triangles
+/// into `indices` (two per quad, PPSSPP's CopyQuadIndex: top left, bottom
+/// left, top right; top right, bottom left, bottom right). Returns the
+/// numbers of vertices and indices written.
+pub fn evaluate(
+    surface: &Surface,
+    points: &[ControlPoint],
+    sampled: Sampled,
+    tile: &Tile,
+    vertices: &mut [u32],
+    indices: &mut [u16],
+) -> (usize, usize) {
+    let words = vertex_words(sampled);
+    let width = (tile.u1 - tile.u0 + 1) as usize;
+    let mut written = 0;
+    // The control columns a vertex row of the tile uses.
+    let first_u = surface.param(false, tile.grid_u, tile.u0).first;
+    let last_u = surface.param(false, tile.grid_u, tile.u1).first + 3;
+    let column_count = ((last_u - first_u + 1) as usize).min(MAX_COLUMNS);
+    let mut columns = [Column::default(); MAX_COLUMNS];
+    for iv in tile.v0..=tile.v1 {
+        let pv = surface.param(true, tile.grid_v, iv);
+        for (c, column) in columns[..column_count].iter_mut().enumerate() {
+            let point = |r: u32| &points[((pv.first + r) * surface.points_u + first_u + c as u32) as usize];
+            let rows = [point(0), point(1), point(2), point(3)];
+            for j in 0..3 {
+                let (value, ab, bc) = eval(rows.map(|p| p.position[j]), &pv.alpha);
+                column.position[j] = value;
+                column.ab[j] = ab;
+                column.bc[j] = bc;
+            }
+            if sampled.texcoords {
+                for j in 0..2 {
+                    column.texcoord[j] = eval(rows.map(|p| p.texcoord[j]), &pv.alpha).0;
+                }
+            }
+            if sampled.colors {
+                for j in 0..4 {
+                    column.color[j] = eval_color(rows.map(|p| ((p.color[j] as i32) << 7) | 0x7F), &pv.alpha);
+                }
+            }
+        }
+        for iu in tile.u0..=tile.u1 {
+            let pu = surface.param(false, tile.grid_u, iu);
+            let base = (pu.first - first_u) as usize;
+            let cols = &columns[base..base + 4];
+            let mut position = [0.0f32; 3];
+            let mut tangent_u = [0.0f32; 3];
+            let mut tangent_v = [0.0f32; 3];
+            for j in 0..3 {
+                let (value, ab, bc) = eval([cols[0].position[j], cols[1].position[j], cols[2].position[j], cols[3].position[j]], &pu.alpha);
+                position[j] = value;
+                if sampled.normals {
+                    tangent_u[j] = crate::ge_math::add(bc, -ab);
+                    let along_bc = eval([cols[0].bc[j], cols[1].bc[j], cols[2].bc[j], cols[3].bc[j]], &pu.alpha).0;
+                    let along_ab = eval([cols[0].ab[j], cols[1].ab[j], cols[2].ab[j], cols[3].ab[j]], &pu.alpha).0;
+                    tangent_v[j] = crate::ge_math::add(along_bc, -along_ab);
+                }
+            }
+            let out = &mut vertices[written * words..(written + 1) * words];
+            let mut at = 0;
+            let texcoord = if sampled.texcoords {
+                [0, 1].map(|j| eval([cols[0].texcoord[j], cols[1].texcoord[j], cols[2].texcoord[j], cols[3].texcoord[j]], &pu.alpha).0)
+            } else {
+                [pu.generated, pv.generated]
+            };
+            out[0] = texcoord[0].to_bits();
+            out[1] = texcoord[1].to_bits();
+            at += 2;
+            if sampled.colors {
+                let mut color = 0u32;
+                for j in 0..4 {
+                    let channel = eval_color([cols[0].color[j], cols[1].color[j], cols[2].color[j], cols[3].color[j]], &pu.alpha) >> 7;
+                    color |= (channel as u32 & 0xFF) << (8 * j);
+                }
+                out[at] = color;
+                at += 1;
+            }
+            if sampled.normals {
+                // Unnormalized (lighting normalizes it; exp142).
+                for j in 0..3 {
+                    let (j1, j2) = ((j + 1) % 3, (j + 2) % 3);
+                    let n = crate::ge_math::product_sum(tangent_u[j1], tangent_v[j2], -tangent_u[j2], tangent_v[j1]);
+                    out[at + j] = (if sampled.facing { -n } else { n }).to_bits();
+                }
+                at += 3;
+            }
+            for j in 0..3 {
+                out[at + j] = position[j].to_bits();
+            }
+            written += 1;
+        }
+    }
+    let mut count = 0;
+    for qv in 0..(tile.v1 - tile.v0) as usize {
+        for qu in 0..(tile.u1 - tile.u0) as usize {
+            let top = (qv * width + qu) as u16;
+            let bottom = top + width as u16;
+            indices[count..count + 6].copy_from_slice(&[top, bottom, top + 1, top + 1, bottom, bottom + 1]);
+            count += 6;
+        }
+    }
+    (written, count)
+}
+
+/// PSP memory with a tile's vertices at `VERTEX_BASE` and its indices at
+/// `INDEX_BASE` (16-bit, two to a word, the first in the low half);
+/// everything else (textures, palettes) read from `inner`.
+pub struct CurveMemory<'a, M: PspMemory> {
+    pub inner: &'a mut M,
+    pub vertices: &'a [u32],
+    pub indices: &'a [u32],
+}
+
+impl<M: PspMemory> CurveMemory<'_, M> {
+    /// The tile's words at `address` (`None`: not the tile's address).
+    fn own_words(&self, address: u32) -> Option<&[u32]> {
+        let (base, words) = if (VERTEX_BASE..INDEX_BASE).contains(&address) {
+            (VERTEX_BASE, self.vertices)
+        } else if Self::is_own(address) {
+            (INDEX_BASE, self.indices)
+        } else {
+            return None;
+        };
+        Some(words.get(((address - base) / 4) as usize..).unwrap_or(&[]))
+    }
+
+    /// The word at `address` if it is one of the tile's (`Some(None)`: past
+    /// its end).
+    fn own(&self, address: u32) -> Option<Option<u32>> {
+        self.own_words(address).map(|words| words.first().copied())
+    }
+
+    fn is_own(address: u32) -> bool {
+        (VERTEX_BASE..INDEX_BASE + 0x0080_0000).contains(&address)
+    }
+}
+
+impl<M: PspMemory> PspMemory for CurveMemory<'_, M> {
+    fn read_u32(&mut self, address: u32) -> Option<u32> {
+        match self.own(address) {
+            Some(word) => word,
+            None => self.inner.read_u32(address),
+        }
+    }
+
+    fn read_words(&mut self, address: u32, out: &mut [u32]) -> Option<()> {
+        if !Self::is_own(address) {
+            return self.inner.read_words(address, out);
+        }
+        for (index, word) in out.iter_mut().enumerate() {
+            *word = self.own(address.wrapping_add(4 * index as u32)).flatten()?;
+        }
+        Some(())
+    }
+
+    fn borrow_words(&mut self, address: u32, count: usize) -> Option<&[u32]> {
+        if Self::is_own(address) {
+            return self.own_words(address)?.get(..count);
+        }
+        self.inner.borrow_words(address, count)
+    }
+
+    fn copied_hash(&mut self, address: u32, count: usize) -> Option<u64> {
+        if Self::is_own(address) {
+            return None;
+        }
+        self.inner.copied_hash(address, count)
+    }
+
+    fn defer(&mut self, address: u32, bytes: u32) -> bool {
+        !Self::is_own(address) && self.inner.defer(address, bytes)
+    }
+
+    fn redirect_source(&mut self, address: u32, bytes: u32) -> Option<u32> {
+        if Self::is_own(address) {
+            return None;
+        }
+        self.inner.redirect_source(address, bytes)
+    }
+
+    fn zero_copy(&self, address: u32, bytes: u32) -> bool {
+        !Self::is_own(address) && self.inner.zero_copy(address, bytes)
+    }
+
+    fn read_samples(&mut self, address: u32, positions: &[usize], out: &mut [u32]) -> Option<()> {
+        if !Self::is_own(address) {
+            return self.inner.read_samples(address, positions, out);
+        }
+        for (word, &position) in out.iter_mut().zip(positions) {
+            *word = self.own(address.wrapping_add(4 * position as u32)).flatten()?;
+        }
+        Some(())
+    }
+}
+
+/// A curve's working memory (`recorder::record_curve`), kept with the
+/// capture (it is too big for the capture thread's stack). Zero bytes are a
+/// valid value (`Capture::init_zeroed`).
+pub struct CurveScratch {
+    pub points: [ControlPoint; MAX_POINTS],
+    pub vertices: [u32; TILE_VERTICES * MAX_VERTEX_WORDS],
+    /// 16-bit indices, two to a word (`indices_mut`).
+    pub indices: [u32; TILE_INDICES / 2],
+}
+
+impl CurveScratch {
+    pub const fn new() -> Self {
+        CurveScratch {
+            points: [ControlPoint::ZERO; MAX_POINTS],
+            vertices: [0; TILE_VERTICES * MAX_VERTEX_WORDS],
+            indices: [0; TILE_INDICES / 2],
+        }
+    }
+
+}
+
+/// Index words as 16-bit indices (little-endian: the first of a word's two
+/// in its low half, as the PSP reads them).
+pub fn halves(words: &mut [u32]) -> &mut [u16] {
+    // Safe: u32 words are two u16s each, suitably aligned.
+    unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u16, 2 * words.len()) }
+}
+
+impl Default for CurveScratch {
+    fn default() -> Self {
+        CurveScratch::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(x: f32, y: f32, z: f32) -> ControlPoint {
+        ControlPoint { position: [x, y, z], texcoord: [x, y], color: [255, 255, 255, 255] }
+    }
+
+    #[test]
+    fn the_parameter_is_rounded_toward_the_middle_of_the_patch() {
+        // PPSSPP's BezierParam256: 1/3 is 85 from the start, 2/3 is 171 (256 - 85).
+        assert_eq!([0, 1, 2, 3].map(|i| param256(i, 3)), [0, 85, 171, 256]);
+        assert_eq!(param256(32, 64), 128);
+        assert_eq!(param256(1, 64), 4);
+        assert_eq!(param256(63, 64), 252);
+    }
+
+    #[test]
+    fn the_curve_lerp_works_in_16_bit_fixed_point_and_truncates() {
+        assert_eq!(lerp(0.0, 1.0, 128), 0.5);
+        assert_eq!(lerp(3.0, 5.0, 0), 3.0);
+        assert_eq!(lerp(3.0, 5.0, 256), 5.0);
+        // At the larger exponent (2^0 for 1.5) a tiny operand vanishes:
+        // 1.5 + (0 - 1.5) x 64 / 256, with 2^-20 truncated to nothing.
+        assert_eq!(lerp(1.5, 1.0 / 1048576.0, 64), 1.125);
+        // floor, not round: 1 + floor((2 - 1) x 32768 x 85 / 256) / 32768.
+        let r = lerp(1.0, 2.0, 85);
+        assert_eq!(r, 1.0 + ((32768 * 85) >> 8) as f32 / 32768.0);
+        // Negative steps floor toward minus infinity.
+        assert_eq!(lerp(1.0, 0.0, 85), 1.0 - ((32768 * 85 + 255) >> 8) as f32 / 32768.0);
+    }
+
+    #[test]
+    fn a_bezier_command_with_fewer_than_4_points_draws_nothing() {
+        assert_eq!(Surface::of(false, 0x0303, 0x0101), None);
+        assert_eq!(Surface::of(false, 0x0404, 0x0101).map(|s| (s.patches_u, s.patches_v)), Some((1, 1)));
+        // 4 x 8 points: 1 x 2 patches (the yard barrier's 05000804).
+        assert_eq!(Surface::of(false, 0x0804, 0x0140).map(|s| (s.patches_u, s.patches_v, s.tess_u, s.tess_v)), Some((1, 2, 64, 1)));
+        // A division of 0 is 1; only 7 bits count.
+        assert_eq!(Surface::of(false, 0x0404, 0x80).map(|s| (s.tess_u, s.tess_v)), Some((1, 1)));
+        assert_eq!(Surface::point_count(0x0804), 32);
+    }
+
+    #[test]
+    fn a_bezier_patch_passes_through_its_corners_and_has_one_grid_per_patch() {
+        // A flat 4 x 7 grid: two patches along v, the shared row 3.
+        let mut points = [ControlPoint::ZERO; 28];
+        for v in 0..7 {
+            for u in 0..4 {
+                points[v * 4 + u] = point(u as f32, v as f32, 0.0);
+            }
+        }
+        let surface = Surface::of(false, 0x0704, 0x0202).unwrap();
+        let tiles: Vec<Tile> = tiles(&surface).collect();
+        assert_eq!(tiles.len(), 2);
+        assert_eq!((tiles[1].grid_u, tiles[1].grid_v), (0, 1));
+        let sampled = Sampled { texcoords: true, ..Sampled::default() };
+        let mut vertices = [0u32; TILE_VERTICES * MAX_VERTEX_WORDS];
+        let mut indices = [0u16; TILE_INDICES];
+        let (count, index_count) = evaluate(&surface, &points, sampled, &tiles[1], &mut vertices, &mut indices);
+        assert_eq!((count, index_count), (9, 24));
+        let at = |n: usize, w: usize| f32::from_bits(vertices[n * vertex_words(sampled) + w]);
+        // Vertex 0 (u, v = 0) is control point (0, 3); vertex 8 is (3, 6).
+        assert_eq!([at(0, 2), at(0, 3), at(0, 4)], [0.0, 3.0, 0.0]);
+        assert_eq!([at(8, 2), at(8, 3), at(8, 4)], [3.0, 6.0, 0.0]);
+        // The middle of a straight, evenly spaced line is its middle.
+        assert_eq!([at(4, 2), at(4, 3)], [1.5, 4.5]);
+        assert_eq!(&indices[..6], &[0, 3, 1, 1, 3, 4]);
+    }
+
+    #[test]
+    fn without_texture_coordinates_the_ge_generates_the_patch_parameter() {
+        let mut points = [ControlPoint::ZERO; 16 * 2];
+        for v in 0..4 {
+            for u in 0..7 {
+                points[v * 7 + u] = point(u as f32, v as f32, 0.0);
+            }
+        }
+        let surface = Surface::of(false, 0x0407, 0x0103).unwrap();
+        let sampled = Sampled::default();
+        let mut vertices = [0u32; TILE_VERTICES * MAX_VERTEX_WORDS];
+        let mut indices = [0u16; TILE_INDICES];
+        // The second patch along u: u = 1 + k/256.
+        let tile = tiles(&surface).nth(1).unwrap();
+        assert_eq!(tile.grid_u, 1);
+        let (count, _) = evaluate(&surface, &points, sampled, &tile, &mut vertices, &mut indices);
+        assert_eq!(count, 8);
+        let uv = |n: usize| [0, 1].map(|w| f32::from_bits(vertices[n * vertex_words(sampled) + w]));
+        assert_eq!(uv(0), [1.0, 0.0]);
+        assert_eq!(uv(1), [1.0 + 85.0 / 256.0, 0.0]);
+        assert_eq!(uv(3), [2.0, 0.0]);
+        assert_eq!(uv(7), [2.0, 1.0]);
+    }
+
+    #[test]
+    fn colours_are_lerped_in_15_bits() {
+        // One patch, colour 0 on the left column, 255 on the others; the
+        // GE's (c << 7) | 0x7F lerp at k = 128 of 0x007F .. 0x7FFF.
+        let mut points = [ControlPoint::ZERO; 16];
+        for v in 0..4 {
+            for u in 0..4 {
+                let c = if u == 0 { 0 } else { 255 };
+                points[v * 4 + u] = ControlPoint { position: [u as f32, v as f32, 0.0], texcoord: [0.0; 2], color: [c, c, c, 255] };
+            }
+        }
+        let surface = Surface::of(false, 0x0404, 0x0102).unwrap();
+        let sampled = Sampled { colors: true, ..Sampled::default() };
+        let mut vertices = [0u32; TILE_VERTICES * MAX_VERTEX_WORDS];
+        let mut indices = [0u16; TILE_INDICES];
+        let tile = tiles(&surface).next().unwrap();
+        evaluate(&surface, &points, sampled, &tile, &mut vertices, &mut indices);
+        let lerp = |a: i32, b: i32| a + (((b - a) * 128) >> 8);
+        let (lo, hi) = (0x7F, (255 << 7) | 0x7F);
+        let a = lerp(lo, hi);
+        let expected = (lerp(lerp(a, hi), lerp(hi, hi)) >> 7) as u32;
+        let color = vertices[vertex_words(sampled) + 2];
+        assert_eq!(color & 0xFF, expected);
+        assert_eq!(color >> 24, 255);
+    }
+
+    #[test]
+    fn an_open_spline_passes_through_its_end_points() {
+        // 5 x 4 control points along a line, both ends open (type 3).
+        let mut points = [ControlPoint::ZERO; 20];
+        for v in 0..4 {
+            for u in 0..5 {
+                points[v * 5 + u] = point((u * u) as f32, v as f32, 0.0);
+            }
+        }
+        let surface = Surface::of(true, 0x000F_0405, 0x0102).unwrap();
+        assert_eq!((surface.patches_u, surface.patches_v), (2, 1));
+        let sampled = Sampled::default();
+        let mut vertices = [0u32; TILE_VERTICES * MAX_VERTEX_WORDS];
+        let mut indices = [0u16; TILE_INDICES];
+        let tile = tiles(&surface).next().unwrap();
+        let (count, index_count) = evaluate(&surface, &points, sampled, &tile, &mut vertices, &mut indices);
+        assert_eq!((count, index_count), (5 * 2, 6 * 4));
+        let x = |n: usize| f32::from_bits(vertices[n * vertex_words(sampled) + 2]);
+        assert_eq!(x(0), 0.0);
+        assert_eq!(x(4), 16.0);
+    }
+
+    #[test]
+    fn tiles_cut_long_grids_into_bands_of_whole_rows() {
+        // 64 x 40 quads: 65 vertices a row, 3 rows of quads per tile.
+        let surface = Surface { kind: Kind::Bezier, points_u: 4, points_v: 4, patches_u: 1, patches_v: 1, tess_u: 64, tess_v: 40 };
+        let all: Vec<Tile> = tiles(&surface).collect();
+        assert!(all.iter().all(|t| t.vertex_count() <= TILE_VERTICES && t.u0 == 0 && t.u1 == 64));
+        assert_eq!(all.iter().map(|t| t.v1 - t.v0).sum::<u32>(), 40);
+        // Rows too long for two rows of vertices are cut along u too.
+        let wide = Surface { kind: Kind::Spline { type_u: 3, type_v: 3 }, points_u: 40, points_v: 4, patches_u: 37, patches_v: 1, tess_u: 127, tess_v: 1 };
+        assert!(tiles(&wide).all(|t| t.vertex_count() <= TILE_VERTICES));
+        assert_eq!(tiles(&wide).map(|t| t.u1 - t.u0).sum::<u32>(), 37 * 127);
+    }
+
+    #[test]
+    fn curve_memory_serves_the_tile_and_passes_the_rest_on() {
+        use crate::memory::test_memory::TestMemory;
+        let mut inner = TestMemory::default();
+        inner.write(0x0880_0000, &[0x1234_5678]);
+        let vertices = [7u32, 8, 9];
+        let indices = [1u32 | 2 << 16, 3];
+        let mut memory = CurveMemory { inner: &mut inner, vertices: &vertices, indices: &indices };
+        assert_eq!(memory.read_u32(VERTEX_BASE + 4), Some(8));
+        assert_eq!(memory.read_u16(INDEX_BASE + 2), Some(2));
+        assert_eq!(memory.read_u16(INDEX_BASE + 4), Some(3));
+        assert_eq!(memory.read_u32(0x0880_0000), Some(0x1234_5678));
+        let mut out = [0u32; 3];
+        assert_eq!(memory.read_words(VERTEX_BASE, &mut out), Some(()));
+        assert_eq!(out, [7, 8, 9]);
+        assert_eq!(memory.read_words(VERTEX_BASE + 4, &mut out), None);
+    }
+}

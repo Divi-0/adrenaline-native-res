@@ -1,6 +1,6 @@
 // shacc: precise
 // NativeRes: fragment program for nativeres_texture_v.cg: wide copies of
-// off-screen targets (wide_targets.rs, DESIGN "sixty-sixth session").
+// off-screen targets (wide_targets.rs).
 //
 // Drawn into an 8888 surface twice as wide as the copied part of the
 // target: pixel 2x of a row gets texel x's (r, r, g, g), pixel 2x + 1 its

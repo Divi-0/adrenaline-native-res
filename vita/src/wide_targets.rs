@@ -1,5 +1,4 @@
-//! Wide copies of off-screen targets (display thread only; DESIGN
-//! "sixty-sixth session").
+//! Wide copies of off-screen targets (display thread only).
 //!
 //! God of War's GE_WIDE programs filter a texture as the GE from two LINEAR
 //! reads instead of four point samples, but only from a U16x4 texture

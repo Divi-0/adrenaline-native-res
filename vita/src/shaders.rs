@@ -7,16 +7,15 @@
 //!
 //! Each program is a static named like its file (programs.rs registers them).
 //! The programs the PSP's whole-unit depth changes come as twins (`Twin`):
-//! the normal one and the `_pspdepth_` one, which writes the PSP depth
-//! (DESIGN "fifty-seventh session"); which of the two a game gets goes by
+//! the normal one and the `_pspdepth_` one, which writes the PSP depth;
+//! which of the two a game gets goes by
 //! its title ID (core game_quirks.rs). draw.rs keeps one program set per
 //! kind (programs are registered once and never released) and switches
 //! between them when the game changes (`Draws::choose_programs`).
 //!
 //! The PSP-depth twins are embedded zlib-compressed as one pack
 //! (scripts/pack-depth-twins.py) and unpacked only when a game needs them
-//! (`load_depth_pack`): ~64 KB instead of ~250 KB in every other game
-//! (DESIGN "sixty-first session").
+//! (`load_depth_pack`): ~64 KB instead of ~250 KB in every other game.
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -103,15 +102,15 @@ fn depth_program(name: &[u8]) -> Option<*const u8> {
 
 /// The GE_WIDE twin (nativeres_x_pspwide_f) of the pack's program
 /// `program` (a nativeres_x_pspdepth_f: GE_FILTER fragment programs only),
-/// for drawing wide textures (core `GpuFormat::Wide16`, DESIGN "sixty-fifth
-/// session"); None for any other program, or before the pack is loaded.
+/// for drawing wide textures (core `GpuFormat::Wide16`);
+/// None for any other program, or before the pack is loaded.
 pub fn wide_twin(program: *const crate::gxm::Program) -> Option<*const crate::gxm::Program> {
     filter_twin(program, b"_pspwide_")
 }
 
 /// The GE_GATHER twin (nativeres_x_pspgather_f) of the pack's program
 /// `program`, as `wide_twin`: the GE's filter from one gather of the texture
-/// as it is (DESIGN "seventy-fourth session").
+/// as it is.
 pub fn gather_twin(program: *const crate::gxm::Program) -> Option<*const crate::gxm::Program> {
     filter_twin(program, b"_pspgather_")
 }
@@ -120,7 +119,7 @@ pub fn gather_twin(program: *const crate::gxm::Program) -> Option<*const crate::
 /// nativeres_x_pspdepth_f, _pspwide_f or _pspgather_f whose stem is marked
 /// NO_DEPTH in psp_depth_twins.txt): nativeres_x_nodepth_f, _nodepthwide_f,
 /// _nodepthgather_f, the same program without the depth output, for draws
-/// without depth test (DESIGN "seventy-sixth session"). None for any other
+/// without depth test. None for any other
 /// program.
 pub fn nodepth_twin(program: *const crate::gxm::Program) -> Option<*const crate::gxm::Program> {
     const FORMS: [(&[u8], &[u8]); 3] =

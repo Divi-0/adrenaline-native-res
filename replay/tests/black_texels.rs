@@ -1,12 +1,12 @@
 //! God of War's shadow passes lay each 64x64 shadow tile over the ground
 //! with "target x (1 - texel)": triangles that sample only the tile's black
-//! texels change nothing, and the Vita leaves them out (core black_texels,
-//! DESIGN "sixty-seventh session"). The replay does the same with
+//! texels change nothing, and the Vita leaves them out (core black_texels).
+//! The replay does the same with
 //! `REPLAY_BLACK_TEXELS=1`: the gameplay dump must give the very same
 //! picture with and without, and some triangles must go: also those inside
 //! a tile's reach that the tile's blob does not reach, known since the
 //! black texels are followed through the game's blur of the strip (core
-//! `black_texels::Source`, DESIGN "seventy-seventh session"). Skipped
+//! `black_texels::Source`). Skipped
 //! without the private test directory's dump (see regression.rs).
 
 use std::path::{Path, PathBuf};

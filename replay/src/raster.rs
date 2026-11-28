@@ -43,7 +43,7 @@ thread_local! {
     // PSP depth program's: the plane of the floored vertex depths at each
     // 2x pixel's centre (not the PSP pixel's), "floor(plane + 0.01) <=
     // stored" (a "<" with one unit of bias): how far that picture lies
-    // from Sony's (God of War: farther; DESIGN "eightieth session").
+    // from Sony's (God of War: farther).
     // 2: plus a slope bias toward passing of the plane's largest step per 2x
     // pixel (GXM's depth bias factor 1); 3: of half its two steps (the most
     // the PSP centre lies away), so every fragment the PSP centre passes

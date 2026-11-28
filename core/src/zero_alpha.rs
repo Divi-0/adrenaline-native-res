@@ -16,8 +16,7 @@
 //! long as the draw writes nothing but its blended colour: no depth, no
 //! stencil. Such a triangle is left out; God of War's cloud layer is a dome
 //! of ~100 triangles that fades to alpha 0 over most of the sky (62 % of the
-//! layer's fragments in its first gameplay scene, ~0.9 screens a frame;
-//! DESIGN "seventy-eighth session").
+//! layer's fragments in its first gameplay scene, ~0.9 screens a frame).
 //!
 //! - `keeps_target`: the draw's blend and state.
 //! - `raw_zero_stays_zero`, `RawAlphas`: raw vertices (in PSP RAM or the
@@ -876,7 +875,7 @@ mod tests {
 
     #[test]
     fn a_corner_without_a_finite_texture_coordinate_keeps_the_triangle() {
-        // Regression (79th session): `f32::min` / `max` pass a NaN over, so a NaN
+        // Regression: `f32::min` / `max` pass a NaN over, so a NaN
         // corner dropped out of the box and a triangle over the streak counted as
         // transparent. Every corner, both axes, NaN and infinities.
         let (texture, data) = streak_texture(256, 32, false);

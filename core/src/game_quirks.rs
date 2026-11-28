@@ -5,7 +5,7 @@
 //! (as PPSSPP's compat.ini does for its depth flags).
 
 /// Games drawn with the PSP's whole-unit depth (the depth-writing GPU
-/// programs, vita/src/shaders.rs `Twin`; DESIGN "fifty-seventh session"):
+/// programs, vita/src/shaders.rs `Twin`):
 /// vertex depth floored, the plane taken at the PSP pixel's centre and
 /// floored, written by the fragment programs. Not bit-exact with the PSP
 /// (float vertex maths: ~91 % of God of War's title depth exact), but near-
@@ -22,7 +22,7 @@
 /// samples, 1/16 positions, each lerp truncated; nativeres_textured_f.cg
 /// `GeTexel`): God of War's clut textures, doubled by "modulate x2", came out
 /// brighter with the Vita's rounding filter (title vs Sony's own VRAM 3.48 ->
-/// 2.87 in the replay, DESIGN "fifty-ninth session"; user: God of War only,
+/// 2.87 in the replay; user: God of War only,
 /// 2026-11-24). It costs GPU time (four dependent reads a pixel).
 const PSP_DEPTH_GAMES: &[&[u8]] = &[
     // God of War: Chains of Olympus: discs (Europe, US, Asia, Japan, Korea).

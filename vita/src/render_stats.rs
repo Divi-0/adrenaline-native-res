@@ -133,8 +133,7 @@ pub struct RenderStats {
     /// programs (the GE's bilinear filter; core `ge_filter_read`).
     pub ge_filter_draws: u32,
     /// GE-filtered draws of a wide texture (core `GpuFormat::Wide16`)
-    /// through the GE_WIDE twin of their program (draw.rs; DESIGN
-    /// "sixty-fifth session"); ...
+    /// through the GE_WIDE twin of their program (draw.rs); ...
     pub ge_wide_draws: u32,
     /// ... ones whose program has no usable twin (drawn by the four point
     /// samples: the same pixels, slower);
@@ -144,26 +143,26 @@ pub struct RenderStats {
     /// (should stay 0 in God of War, whose set filters every texture as the GE).
     pub ge_wide_inexact: u32,
     /// GE-filtered draws through the GE_GATHER twin of their program
-    /// (draw.rs `GE_GATHER`; DESIGN "seventy-fourth session"), and ones whose
+    /// (draw.rs `GE_GATHER`), and ones whose
     /// program has no usable twin (four point samples: the same pixels).
     pub ge_gather_draws: u32,
     pub ge_gather_missed: u32,
-    /// Textures from off-screen targets drawn wide (wide_targets.rs, DESIGN
-    /// "sixty-sixth session"): textures given a wide copy, copies made
+    /// Textures from off-screen targets drawn wide (wide_targets.rs):
+    /// textures given a wide copy, copies made
     /// and the copy scenes that made them.
     pub wide_target_textures: u32,
     pub wide_copies: u32,
     pub wide_copy_scenes: u32,
     /// Draws onto the screen reading black texels with a blend that keeps
-    /// the target there (core black_texels, DESIGN "sixty-seventh
-    /// session"), their triangles left out and kept, and the draws left
+    /// the target there (core black_texels),
+    /// their triangles left out and kept, and the draws left
     /// out whole.
     pub black_draws: u32,
     pub black_culled: u32,
     pub black_kept: u32,
     pub black_skipped: u32,
     /// Blended draws with triangles whose three corners have alpha 0 (core
-    /// zero_alpha, DESIGN "seventy-eighth session"), those triangles left
+    /// zero_alpha), those triangles left
     /// out and the others kept, and the draws left out whole.
     pub alpha0_draws: u32,
     pub alpha0_culled: u32,

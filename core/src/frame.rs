@@ -416,13 +416,13 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
 /// it (its stencil, which these blends leave alone) or nobody does.
 /// Measured instead and dropped: the GE's source term by the program with
 /// GXM's rounded destination term (no frame read): half the gain at half
-/// the GPU cost (DESIGN, fifty-first session).
+/// the GPU cost.
 ///
 /// FIX B: God of War's bloom downsampling blends its small 1x targets as
 /// texel x 0x55 + target x FIX B 0x55; GXM's rounded target term left the
 /// bloom brighter (replay: title vs Sony's screen 2.87 -> 2.71, signed red
-/// +1.33 -> +0.91; Vita: signed green / blue -0.35 each; DESIGN, sixtieth
-/// session). The generic program costs GoW's title ~+5..10 ms GPU (its
+/// +1.33 -> +0.91; Vita: signed green / blue -0.35 each).
+/// The generic program costs GoW's title ~+5..10 ms GPU (its
 /// GE-filter twin; two passes into the small 1x targets).
 pub fn wide_variant(flags: u32, blend: u32, keep_target_alpha: bool) -> Option<ReadVariant> {
     use crate::blend::{BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
@@ -466,7 +466,7 @@ pub fn wide_variant(flags: u32, blend: u32, keep_target_alpha: bool) -> Option<R
 ///
 /// God of War's bloom chain (2026-11-23): each pass sampling a target came
 /// out ~0.5 levels brighter than the GE's truncating filter, the bloom
-/// ~1.6 levels over the whole picture (DESIGN, fifty-fourth session).
+/// ~1.6 levels over the whole picture.
 /// Off-screen draws only: the program costs ~27 ns a pixel (four dependent
 /// texture reads); the off-screen ones are 1x and small (GoW +5..7 ms GPU,
 /// ~80 % of the gain), draws onto the 2x screen cost +18 ms (title, its
@@ -476,7 +476,7 @@ pub fn wide_variant(flags: u32, blend: u32, keep_target_alpha: bool) -> Option<R
 /// GE: their program set's textured programs all do (not this function).
 /// (2026-11-23 the GE filter everywhere seemed to move other games further
 /// from the PSP; re-measured 2026-11-24 with the current replay it is closer
-/// in 27 of 28 scenes: DESIGN "fifty-ninth session".)
+/// in 27 of 28 scenes.)
 pub fn ge_filter_read(
     flags: u32,
     tests: u32,
@@ -1098,7 +1098,7 @@ pub const RING_STRIP: u32 = 1 << 31;
 /// Vita's GPU shades a vertex once per index, so a strip vertex once instead
 /// of up to three times as a triangle-list corner (God of War's gameplay:
 /// ~87k indices instead of ~131k corners a frame, vertex-only GPU time
-/// 71 -> 60 ms, same pixels; 68th session). The capture writes them so
+/// 71 -> 60 ms, same pixels). The capture writes them so
 /// into the index ring (`write_ring_indices`); the display draws ring strips
 /// as strips and builds whichever way this says for draws it builds itself.
 pub static STRIP_RUNS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);

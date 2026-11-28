@@ -1,6 +1,6 @@
 //! Texels known to be black, and the triangles that therefore change nothing.
 //!
-//! God of War's shadows (2026-11-24, sixty-seventh session): each frame the
+//! God of War's shadows (2026-11-24): each frame the
 //! game clears a strip of seven 64x64 tiles to black, draws a grey blob per
 //! character into its tile, and then lays every tile over the ground with a
 //! big projected mesh (~200 triangles, ~1/3 of the screen at 2x) blended as
@@ -19,7 +19,7 @@
 //!   another off-screen target paints only where that one's non-black
 //!   texels land (`Source`): the game blurs the whole strip through a
 //!   half-size target and back, which else left every tile painted all
-//!   over (2026-11-26, seventy-seventh session).
+//!   over (2026-11-26).
 //! - `zero_source_keeps_target`: a draw for which a fragment of texel colour
 //!   0 changes nothing (source colour 0 with an additive blend whose
 //!   destination factor is one or one minus the source colour; no depth,

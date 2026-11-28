@@ -582,7 +582,7 @@ fn index_textures_are_the_same_texture_with_another_palette() {
     assert_ne!(test.use_texture(&tile), smooth);
 }
 
-/// The wide mode (God of War, DESIGN "sixty-fifth session"): palette and
+/// The wide mode (God of War): palette and
 /// 8888 textures of power-of-two sizes as `Wide16`, decoded with their
 /// palette (so the palette is part of the key); others as before.
 #[test]
