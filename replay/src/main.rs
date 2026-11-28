@@ -22,7 +22,9 @@
 //! amplified, black = identical), and prints the average difference per
 //! screen region. `--reference-vram`: compared with the shown framebuffer
 //! in the dump's memory instead (Sony's own picture of the dumped frame,
-//! where the dump holds it).
+//! where the dump holds it). `--box=x,y,w,h` (PSP pixels, repeatable):
+//! also prints the difference in that box at 480x272, our picture averaged
+//! 2x2 (mean absolute difference and signed bias per channel).
 //!
 //! `--ge-filter`: every textured draw filters as the GE, as the Vita draws
 //! the games of core game_quirks.rs `PSP_DEPTH_GAMES` (God of War).
@@ -458,6 +460,10 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         write_png(&format!("{base}-original.png"), &enlarged)?;
         write_png(&format!("{base}-diff.png"), &compare::difference_image(&image, &enlarged))?;
         compare::print_region_differences(&image, &enlarged, raster::WIDTH, raster::HEIGHT);
+        for area in std::env::args().filter_map(|arg| arg.strip_prefix("--box=").map(str::to_string)) {
+            let area = compare::parse_box(&area).ok_or_else(|| format!("--box={area}: expected x,y,w,h in PSP pixels"))?;
+            compare::print_box_difference(&image, raster::WIDTH, original, area);
+        }
     } else {
         println!("(no original picture in this dump)");
     }

@@ -33,6 +33,50 @@ pub fn difference_image(ours: &[u32], original: &[u32]) -> Vec<u32> {
         .collect()
 }
 
+/// A box `x,y,w,h` in PSP pixels (480x272), as `--box=` takes it.
+pub fn parse_box(text: &str) -> Option<[usize; 4]> {
+    let values: Vec<usize> = text.split(',').map(|value| value.trim().parse().ok()).collect::<Option<_>>()?;
+    let [x, y, w, h] = values[..] else { return None };
+    (w > 0 && h > 0).then_some([x, y, w, h])
+}
+
+/// `--box=x,y,w,h`: the difference to the original picture in one box at
+/// PSP resolution, our picture box-averaged 2x2: the mean absolute
+/// difference over the three channels (0..255) and the signed bias per
+/// channel (ours - original), as one line
+/// `box x,y,w,h: abs A bias R G B pixels N`.
+pub fn print_box_difference(ours: &[u32], width: usize, original: &OriginalPicture, area: [usize; 4]) {
+    let [x0, y0, w, h] = area;
+    let (x1, y1) = ((x0 + w).min(original.width), (y0 + h).min(original.height));
+    let (mut abs, mut signed, mut count) = (0i64, [0i64; 3], 0i64);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let mut sum = [0i32; 3];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let pixel = channels(ours[(2 * y + dy) * width + 2 * x + dx]);
+                (0..3).for_each(|i| sum[i] += pixel[i]);
+            }
+            let reference = channels(original.pixels[y * original.width + x]);
+            for i in 0..3 {
+                // Ours averaged over its 2x2 block, in quarter levels.
+                let difference = (sum[i] - 4 * reference[i]) as i64;
+                abs += difference.abs();
+                signed[i] += difference;
+            }
+            count += 1;
+        }
+    }
+    let count = count.max(1) as f64 * 4.0;
+    println!(
+        "box {x0},{y0},{w},{h}: abs {:.3} bias {:+.3} {:+.3} {:+.3} pixels {}",
+        abs as f64 / (3.0 * count),
+        signed[0] as f64 / count,
+        signed[1] as f64 / count,
+        signed[2] as f64 / count,
+        (count / 4.0) as usize
+    );
+}
+
 /// Average difference (0..255) per region of a 6 x 4 grid.
 pub fn print_region_differences(ours: &[u32], original: &[u32], width: usize, height: usize) {
     let (columns, rows) = (6, 4);

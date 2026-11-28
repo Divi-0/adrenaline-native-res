@@ -47,18 +47,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod common;
+use common::{scene_flags, tests_dir, Mode, MODES};
+
 /// The difference to the original may move this much without counting as
 /// better or worse (the dumps' original pictures are from the same frame,
 /// but small rounding changes shouldn't be called improvements).
 const DIFF_TOLERANCE: f64 = 0.05;
-
-/// `NATIVERES_TESTS`, or `tests/` at the repository root.
-fn tests_dir() -> PathBuf {
-    match std::env::var_os("NATIVERES_TESTS") {
-        Some(dir) => PathBuf::from(dir),
-        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests"),
-    }
-}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Result {
@@ -66,41 +61,6 @@ struct Result {
     diff: f64,
     /// The replay's frame line, for the report only.
     summary: String,
-}
-
-/// One way of replaying the dumps, with its own baseline.
-struct Mode {
-    /// The replay's extra arguments.
-    flags: &'static [&'static str],
-    /// The baseline's file in the test directory.
-    expected: &'static str,
-    /// Added to the pictures' names.
-    suffix: &'static str,
-}
-
-const MODES: [Mode; 2] = [
-    Mode { flags: &[], expected: "expected.txt", suffix: "" },
-    Mode { flags: &["--raw", "--twice"], expected: "expected-raw.txt", suffix: "-raw" },
-];
-
-/// The replay's extra arguments for scene `name` ("<game>/<scene>"), in
-/// every mode:
-/// - God of War: its program set on the Vita filters every texture as the
-///   GE (core game_quirks.rs `PSP_DEPTH_GAMES`): `--ge-filter`; its lit
-///   vertex programs light as the GE (core `lighting::GE_LIGHTING`):
-///   `--ge-light`; its raw vertex programs take the depth from the GE's
-///   arithmetic (core `ge_math`, GE_DEPTH): `--ge-depth`.
-/// - gow_UCES00842/title: compared with Sony's own picture in the dump's VRAM
-///   (`--reference-vram`): the stored picture is another frame where the
-///   title animates (the fire glow behind the fence, the menu highlight).
-///   gow_UCES00842/game keeps its stored picture: its
-///   VRAM screen holds pieces of the next frame's HUD.
-fn scene_flags(name: &str) -> &'static [&'static str] {
-    match name {
-        "gow_UCES00842/title" | "gow_UCES00842/upgrade-menu" => &["--ge-filter", "--ge-light", "--ge-depth", "--reference-vram"],
-        _ if name.starts_with("gow_UCES00842/") => &["--ge-filter", "--ge-light", "--ge-depth"],
-        _ => &[],
-    }
 }
 
 /// Replays one dump; `name` is "<game>/<scene>".
