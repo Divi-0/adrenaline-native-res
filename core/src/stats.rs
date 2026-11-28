@@ -140,6 +140,10 @@ pub struct FrameStats {
     /// Curves left out: through mode, skinned, or more control points than
     /// `patch::MAX_POINTS` (lines and points count in `skipped_point_line_draws`).
     pub curves_skipped: u32,
+    /// The frame's curves' tessellation so far, in `patch::Surface::cost` units.
+    pub curve_cost: u32,
+    /// Curves left out because they would take the frame past `patch::BUDGET`.
+    pub curves_over_budget: u32,
     pub block_transfers: u32,
     pub bounding_box_jumps: u32,
     pub signals: u32,
@@ -268,6 +272,8 @@ impl FrameStats {
             curves: 0,
             curve_draws: 0,
             curves_skipped: 0,
+            curve_cost: 0,
+            curves_over_budget: 0,
             block_transfers: 0,
             bounding_box_jumps: 0,
             signals: 0,

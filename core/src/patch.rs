@@ -24,6 +24,21 @@ use crate::vertex::VertexFormat;
 /// 2026-11-28 (the GE's address still moves past their control points).
 pub static CURVES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
+/// The tessellation a frame may spend on curves, in `Surface::cost` units
+/// (debug `curvebudget`, 0 = no limit). A curve that would go past it is
+/// left out whole, as all curves were before 2026-11-28; the ones before it
+/// in the frame are drawn. The tessellation runs inside the capture's walk:
+/// Kenka Bancho's word mini-game swirl (seven splines, 58,170 units a
+/// frame) took the walk to ~105 ms, past the plugin's 50 ms GE sync wait,
+/// so every frame was dropped as torn and the picture stood still for
+/// seconds. ~2.4 us a unit on the Vita (2026-11-28, beam frames at budgets
+/// 0 / 6,400 / 12,000). The default keeps the Menchi Beam's frame whole
+/// (yard barrier 2,340 + ribbon 15,435 units: capture ~40 ms, the game at
+/// ~19 fps while it flies, chosen over leaving the ribbon out); the word
+/// game draws its first three arcs.
+pub static BUDGET: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(DEFAULT_BUDGET);
+pub const DEFAULT_BUDGET: u32 = 18_000;
+
 /// The most control points a curve may have to be drawn (the GE takes up to
 /// 255 x 255). Games use few: Kenka Bancho's yard barrier 4x4 and 4x8.
 pub const MAX_POINTS: usize = 256;
@@ -110,6 +125,20 @@ impl Surface {
     /// (PPSSPP's Execute_Bezier / Execute_Spline, AdvanceVerts).
     pub fn point_count(data: u32) -> u32 {
         (data & 0xFF) * ((data >> 8) & 0xFF)
+    }
+
+    /// The estimated cost of tessellating the surface (`BUDGET`): the
+    /// vertices its tiles evaluate (rows at tile borders twice), 2 units
+    /// each for Bezier, 7 for a spline (its parameter takes divisions per
+    /// vertex). Vita, 2026-11-28: Kenka Bancho's yard barrier, Bezier,
+    /// 1,170 vertices +4.3 ms (3.7 us each); the beam ribbon's splines,
+    /// 2,205 vertices ~27 ms (~12.3 us each).
+    pub fn cost(&self) -> u32 {
+        let vertices: u32 = tiles(self).map(|tile| tile.vertex_count() as u32).sum();
+        vertices.saturating_mul(match self.kind {
+            Kind::Bezier => 2,
+            Kind::Spline { .. } => 7,
+        })
     }
 
     /// Vertex grids: a Bezier surface has one per patch (each patch its own
@@ -733,6 +762,27 @@ mod tests {
         let x = |n: usize| f32::from_bits(vertices[n * vertex_words(sampled) + 2]);
         assert_eq!(x(0), 0.0);
         assert_eq!(x(4), 16.0);
+    }
+
+    #[test]
+    fn kenka_banchos_beam_frame_fits_the_budget_and_the_word_swirls_big_spline_not() {
+        // Yard barrier (2026-11-28): three 4 x 4 and three 4 x 8 Bezier
+        // commands (05000404 / 05000804), PATCH_DIVISION 36000140 (64 x 1).
+        let small = Surface::of(false, 0x0404, 0x0140).unwrap();
+        let tall = Surface::of(false, 0x0804, 0x0140).unwrap();
+        assert_eq!((small.cost(), tall.cost()), (2 * 130, 2 * 260));
+        assert!(3 * small.cost() + 3 * tall.cost() <= DEFAULT_BUDGET);
+        // Word mini-game swirl: 060c0507 at 36001410 (7 x 5 points, 16 x 20),
+        // 20 tiles of 65 x 3 vertices; then 060a0906 at 36000210 (6 x 9, 16 x 2),
+        // 3 tiles of 49 x 5.
+        let big = Surface::of(true, 0x0c_0507, 0x1410).unwrap();
+        let arc = Surface::of(true, 0x0a_0906, 0x0210).unwrap();
+        assert_eq!((big.cost(), arc.cost()), (7 * 3900, 7 * 735));
+        assert!(big.cost() > DEFAULT_BUDGET);
+        // The Menchi Beam's frame: the barrier and three of those arcs.
+        assert!(3 * small.cost() + 3 * tall.cost() + 3 * arc.cost() <= DEFAULT_BUDGET);
+        // The word game: the big spline left out, three of its six arcs drawn.
+        assert!(3 * arc.cost() <= DEFAULT_BUDGET && 4 * arc.cost() > DEFAULT_BUDGET);
     }
 
     #[test]

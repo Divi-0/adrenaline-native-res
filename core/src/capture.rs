@@ -859,6 +859,50 @@ mod tests {
         assert!(frame.vertices().iter().all(|vertex| vertex.color & 0x00FF_FFFF == 0x0020_4060));
     }
 
+    /// Kenka Bancho's word mini-game (2026-11-28): its swirl's splines took
+    /// the walk to ~105 ms a frame, every frame was dropped as torn and the
+    /// picture stood still. A curve that would take the frame's tessellation
+    /// past `patch::BUDGET` is left out whole; the curves before and after
+    /// it that fit are drawn, and the GE's address still moves past its
+    /// control points (the PRIM behind it reads its own triangle).
+    #[test]
+    fn a_curve_past_the_frames_budget_is_left_out_and_the_rest_drawn() {
+        let mut memory = TestMemory::default();
+        let list = 0x0890_0000;
+        let after = control_grid(&mut memory, 0x0891_0000, None);
+        let triangle: Vec<u32> = [[0.5f32, 0.0, 0.0], [0.75, 0.0, 0.0], [0.5, 0.25, 0.0]].iter().flatten().map(|v| v.to_bits()).collect();
+        memory.write(after, &triangle);
+        let mut words = list_3d(0);
+        words.extend([
+            cmd(op::VERTEX_ADDRESS, 0x91_0000),
+            cmd(op::PATCH_DIVISION, 0x0202),
+            cmd(op::BEZIER, 0x0404),
+            // 128 x 128 vertices in 127 tiles of 128 x 2: 65,024 units.
+            cmd(op::VERTEX_ADDRESS, 0x91_0000),
+            cmd(op::PATCH_DIVISION, 0x7F7F),
+            cmd(op::BEZIER, 0x0404),
+            cmd(op::PRIM, (3 << 16) | 3),
+            cmd(op::VERTEX_ADDRESS, 0x91_0000),
+            cmd(op::PATCH_DIVISION, 0x0202),
+            cmd(op::BEZIER, 0x0404),
+            cmd(op::FINISH, 0),
+            cmd(op::END, 0),
+        ]);
+        memory.write(list, &words);
+        let mut frame = crate::frame::new_boxed_frame();
+        let mut capture = Capture::new();
+        capture.handle(Event::ListEnqueued { list, stall: 0, id: 0, context: 0 }, &mut memory, Some(&mut frame));
+        let stats = capture.handle(shown(), &mut memory, Some(&mut frame)).unwrap();
+
+        assert!(crate::patch::DEFAULT_BUDGET < 65_024);
+        assert_eq!(stats.curves, 3);
+        assert_eq!(stats.curves_over_budget, 1, "the big curve is left out");
+        assert_eq!(stats.curve_draws, 2, "the small ones are drawn");
+        assert_eq!(stats.curve_cost, 2 * 18);
+        let xs: Vec<f32> = frame.vertices().iter().map(|vertex| vertex.x).collect();
+        assert!(xs.contains(&107.5), "the PRIM read the triangle behind the control points: {xs:?}");
+    }
+
     /// After a curve the GE's vertex address is past its control points,
     /// as after a PRIM (PPSSPP's Execute_Bezier: AdvanceVerts): a PRIM
     /// right after it reads the vertices that follow them.

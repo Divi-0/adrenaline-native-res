@@ -912,6 +912,16 @@ fn record_curve(
         stats.color_masked_draws += 1;
         return;
     }
+    // A curve that would take the frame's tessellation past the budget is
+    // left out whole (`patch::BUDGET`: a walk too slow for the game's GE
+    // sync drops every frame, the picture stands still).
+    let cost = surface.cost();
+    let budget = crate::patch::BUDGET.load(core::sync::atomic::Ordering::Relaxed);
+    if budget != 0 && stats.curve_cost.saturating_add(cost) > budget {
+        stats.curves_over_budget += 1;
+        return;
+    }
+    stats.curve_cost += cost;
     if !read_control_points(ge, memory, &mut scratch.points[..count]) {
         stats.unreadable_draws += 1;
         stats.last_unreadable_address = ge.vertex_address;

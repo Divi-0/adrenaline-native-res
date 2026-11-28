@@ -70,6 +70,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-curves") {
         nativeres_core::patch::CURVES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--curve-budget=<units>`: the frame's curve tessellation budget (core
+    // `patch::BUDGET`, debug `curvebudget`; 0 = no limit).
+    if let Some(units) = args.iter().find_map(|arg| arg.strip_prefix("--curve-budget=")).and_then(|units| units.parse().ok()) {
+        nativeres_core::patch::BUDGET.store(units, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-texel-grid`: draws on the texel grid keep their bilinear filter,
     // as before 2026-11-28 (core `texel_grid::TEXEL_GRID`, debug `texelgrid 0`).
     if args.iter().any(|arg| arg == "--no-texel-grid") {
