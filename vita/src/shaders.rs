@@ -303,6 +303,18 @@ embed_gxp!(nativeres_textured_slope_f);
 embed_gxp!(nativeres_textured_fix_slope_f);
 embed_gxp!(nativeres_textured_test_slope_f);
 embed_gxp!(nativeres_textured_test_fix_slope_f);
+embed_gxp!(nativeres_textured_test_snap_f);
+embed_gxp!(nativeres_textured_test_fix_snap_f);
+embed_gxp!(nativeres_textured_read_normalwidekeepsnap_f);
+embed_gxp!(nativeres_textured_read_normalwidekeeptestsnap_f);
+embed_gxp!(nativeres_textured_read_normalwidekeepnofogsnap_f);
+embed_gxp!(nativeres_textured_read_normalwidekeepnofogtestsnap_f);
+embed_gxp!(nativeres_textured_read_addwidekeepsnap_f);
+embed_gxp!(nativeres_textured_read_addwidekeeptestsnap_f);
+embed_gxp!(nativeres_textured_read_addwidekeepnofogsnap_f);
+embed_gxp!(nativeres_textured_read_addwidekeepnofogtestsnap_f);
+embed_gxp!(nativeres_textured_read_fixbwidekeepsnap_f);
+embed_gxp!(nativeres_textured_read_snap_f);
 embed_gxp!(nativeres_textured_flat_slope_f);
 // Draws into the PSP's 16-bit framebuffers: frame-read programs that blend
 // themselves and cut the colour as the GE does (textured and untextured).

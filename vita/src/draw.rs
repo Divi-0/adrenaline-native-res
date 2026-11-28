@@ -198,6 +198,13 @@ pub static FLAT_SHADING: AtomicI32 = AtomicI32::new(1);
 /// 2 = measuring: also the draws onto the screen (GoW +18..71 ms GPU).
 pub static GE_FILTER: AtomicI32 = AtomicI32::new(1);
 
+/// Draws on the texel grid whose triangles the GE samples off the texel's
+/// centre take the TEXEL_SNAP programs (core texel_grid.rs `GridSampling`):
+/// 1 = on (default), 0 = the nearest texel in every triangle, as before
+/// (the programs alone; core `TEXEL_SNAP`, debug `texelsnap`, turns the
+/// offsets off).
+pub static SNAP_PROGRAMS: AtomicI32 = AtomicI32::new(1);
+
 /// Whether textured `draw` may take the flat program: no fog, no specular
 /// part (the two parts it leaves out).
 fn flat_shading(frame: &Frame, draw: &Draw) -> bool {
@@ -941,6 +948,12 @@ fn ge_texel_size(texture: &gxm::Texture, linear: bool) -> [f32; 4] {
     } else {
         [width, height, 0.0, 0.0]
     }
+}
+
+/// The TEXEL_SNAP programs' uTexSize: the texture's size, the triangle's
+/// offset in 1/16 texels per axis (core texel_grid.rs `GridSampling`).
+fn snap_size(size: [f32; 2], offset: [i8; 2]) -> [f32; 4] {
+    [size[0], size[1], offset[0] as f32, offset[1] as f32]
 }
 
 fn skip(bit: u32) -> bool {
@@ -1865,6 +1878,10 @@ impl Draws {
             if !program.alpha_test.is_null() {
                 set_uniform(buffer, program.alpha_test, 4, alpha_range.as_ptr());
             }
+            // A TEXEL_SNAP twin's uTexSize (`Programs::read_snap_program`), last.
+            if let Some((parameter, values)) = self.slope_uniform.take() {
+                set_uniform(buffer, parameter, 4, values.as_ptr());
+            }
             if !program.blend_fix.is_null() {
                 set_uniform(buffer, program.blend_fix, 4, fix.as_ptr());
             }
@@ -2359,16 +2376,24 @@ impl Draws {
         // One texel per PSP pixel at the texel centres: the nearest texel,
         // the PSP's own picture at 2x (core texel_grid).
         let on_grid;
-        let draw = if nativeres_core::texel_grid::samples_texel_centres(frame, draw) {
+        let grid = nativeres_core::texel_grid::grid_sampling(frame, draw);
+        let draw = if grid.is_some() {
             stats().texel_grid_draws += 1;
             on_grid = Draw { flags: draw.flags & !draw_flags::LINEAR_FILTER, ..*draw };
             &on_grid
         } else {
             draw
         };
-        let Some((indices, index_count)) = self.draw_indices(frame, draw, draw_index, true) else {
+        // Triangles the GE samples off the texel's centre (core
+        // `GridSampling`): the TEXEL_SNAP program, drawn per run of triangles
+        // with the same offset (below), from a triangle list in the core's
+        // order (no strip; no culls, which would drop triangles from it).
+        let snap = grid.filter(|grid| !grid.is_nearest());
+        let black = black.filter(|_| snap.is_none());
+        let Some((indices, index_count)) = self.draw_indices(frame, draw, draw_index, snap.is_none()) else {
             return; // the frame pool is full
         };
+        let snap = snap.filter(|grid| index_count == 3 * grid.triangles as u32 && self.index_primitive == gxm::PRIMITIVE_TRIANGLES);
         let (mut indices, mut index_count) = (indices, index_count);
         if skip(8) {
             return;
@@ -2376,7 +2401,7 @@ impl Draws {
         // Triangles whose corners all have alpha 0 in a blend that then
         // keeps the target: left out (core zero_alpha). (Not next to the
         // black-texel cull below, which reads the draw's own index list.)
-        if black.is_none() {
+        if black.is_none() && snap.is_none() {
             if let Some((list, count)) = self.cull_zero_alpha(frame, draw, indices, index_count) {
                 if count == 0 {
                     return; // nothing of the draw is left
@@ -2486,6 +2511,22 @@ impl Draws {
         };
         let read = read_program.is_some();
         let read_alpha_range = if tested { alpha_range } else { ALPHA_ALL_PASS };
+        // TEXEL_SNAP twins exist for the alpha-test programs of the normal
+        // set: an untested draw takes them with a range that lets every
+        // alpha pass. Not for frame-read programs, masked tests, the
+        // PSP-depth set (its programs filter as the GE already) or textures
+        // from our targets: the nearest texel there, as before.
+        let snap = snap.filter(|_| {
+            !mask_program
+                && !from_target
+                && uv_scale == [1.0, 1.0]
+                && self.programs.textured.tex_size_test.is_null()
+                && SNAP_PROGRAMS.load(Ordering::Relaxed) != 0
+        });
+        if snap.is_some() && !tested && !read {
+            tested = true;
+            alpha_range = ALPHA_ALL_PASS;
+        }
         let mut flat = false;
         // The constant-colour program's uTint, if the draw took it.
         let mut const_tint = None;
@@ -2708,6 +2749,35 @@ impl Draws {
                 }
             }
         }
+        // The TEXEL_SNAP sibling of the alpha-test program and the first
+        // run's uTexSize (the texture's size, the offset in 1/16 texels);
+        // without one the nearest texel in every triangle.
+        let mut snap_first = None;
+        let snap = match snap {
+            Some(grid) if !fragment.is_null() && !wide_texture => match if read {
+                self.programs.read_snap_program(tested, read_variant)
+            } else {
+                self.programs.snap_program(fragment)
+            } {
+                Some((program, parameter)) => {
+                    fragment = program;
+                    stats().texel_snap_draws += 1;
+                    // Safe: a texture description of ours.
+                    let size = unsafe { [gxm::sceGxmTextureGetWidth(&texture.gxm).max(1) as f32, gxm::sceGxmTextureGetHeight(&texture.gxm).max(1) as f32] };
+                    snap_first = Some((parameter, snap_size(size, grid.offset(0))));
+                    Some((grid, parameter, size))
+                }
+                None => {
+                    stats().texel_snap_missed += 1;
+                    None
+                }
+            },
+            Some(_) => {
+                stats().texel_snap_missed += 1;
+                None
+            }
+            None => None,
+        };
         let read_stencil = if read { stencil_state } else { None };
         // Vertices in model space: the 3D program transforms them (raw
         // draws: their own blocks, `raw_transform_of` below).
@@ -2839,8 +2909,14 @@ impl Draws {
             if !skip(2) {
                 self.use_raw_transform(frame, draw, set, program, blocks, colors, uv_scale, fragment);
                 if read {
+                    if snap_first.is_some() {
+                        self.slope_uniform = snap_first;
+                    }
                     self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
                 } else {
+                    if snap_first.is_some() {
+                        self.slope_uniform = snap_first;
+                    }
                     self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
                 }
             }
@@ -2896,8 +2972,14 @@ impl Draws {
                     }
                 }
                 if read {
+                    if snap_first.is_some() {
+                        self.slope_uniform = snap_first;
+                    }
                     self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
                 } else {
+                    if snap_first.is_some() {
+                        self.slope_uniform = snap_first;
+                    }
                     self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
                 }
             }
@@ -2999,6 +3081,33 @@ impl Draws {
                 gxm::sceGxmSetVertexStream(context(), 2, self.programs.sprites.corners as *const c_void);
             }
             let primitive = self.index_primitive;
+            if let Some((grid, parameter, size)) = snap {
+                // A draw per run of triangles with the same offset, in order
+                // (blending keeps its order); each after the first with its
+                // own uniforms (the first run's are set above).
+                let mut first = 0;
+                while first < grid.triangles {
+                    let offset = grid.offset(first);
+                    let mut end = first + 1;
+                    while end < grid.triangles && grid.offset(end) == offset {
+                        end += 1;
+                    }
+                    if first != 0 {
+                        self.slope_uniform = Some((parameter, snap_size(size, offset)));
+                        if read {
+                            self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
+                        } else {
+                            self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
+                        }
+                        stats().texel_snap_parts += 1;
+                    }
+                    let part = indices.add(3 * first);
+                    note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, part as *const c_void, 3 * (end - first) as u32));
+                    first = end;
+                }
+                nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
+                return;
+            }
             note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
             nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
             for _ in 0..DRAW_REPEAT.load(Ordering::Relaxed).clamp(0, 8) {

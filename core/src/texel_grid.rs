@@ -13,18 +13,43 @@
 //! by a unit scale per axis (mirrored allowed, no rotation, no perspective),
 //! with the PSP's pixel centres at most `CENTRE_TOLERANCE` from texel
 //! centres. Used by the Vita's draw (debug `texelgrid`) and the replay.
+//!
+//! Not quite the texel itself everywhere (`grid_sampling`): the GE
+//! interpolates u and v per triangle through fixed-point planes whose
+//! gradients come from an approximate reciprocal and are floored, anchored
+//! at one vertex, and cuts the result to 1/16 texel. So in a triangle the
+//! GE may sample a sixteenth of a texel past the centre, and its filter
+//! mixes 1/16 of the next texel into every pixel: Kenka Bancho's CONFIRM
+//! stamp (name entry) is two triangles, the upper left one samples the
+//! texel, the lower right one 1/16 lower (Sony's picture of the same frame:
+//! 0.93 of the texel + 0.06 of the one below there, the upper left 1.00;
+//! 2026-11-28). `ge_offset` reproduces it from ppsspp-ref's probed model
+//! (GPU/Software/Rasterizer.cpp ComputePlane / ComputeUVPlanes /
+//! GetTextureCoordinatesGE, Sampler.cpp TexelFixed): per triangle the GE's
+//! sample position in 1/16 texels against the texel our nearest sampling
+//! takes. Triangles with an offset are drawn by the GE's filter at that
+//! offset (Vita: the TEXEL_SNAP programs, debug `texelsnap`).
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::frame::{draw_flags, Draw, Frame, FrameVertex};
+use crate::ge_math;
 
 /// Draws on the texel grid take the nearest texel (debug `texelgrid`,
 /// default on); off: their own filter, as before 2026-11-28.
 pub static TEXEL_GRID: AtomicBool = AtomicBool::new(true);
 
+/// Triangles on the grid where the GE samples off the texel's centre take
+/// the GE's filter at its offset (debug `texelsnap`, default on); off: the
+/// nearest texel in every triangle (`grid_sampling` gives no offsets).
+pub static TEXEL_SNAP: AtomicBool = AtomicBool::new(true);
+
 /// The most triangle corners looked at; bigger draws keep their filter (the
 /// test runs for every draw drawn, on the display thread).
 pub const MAX_CORNERS: usize = 96;
+
+/// The most triangles of a draw on the grid.
+pub const MAX_TRIANGLES: usize = MAX_CORNERS / 3;
 
 /// How far a PSP pixel centre may lie from a texel centre, in texels: the
 /// GE places vertices on a 1/16 pixel grid.
@@ -38,6 +63,54 @@ const SCALE_TOLERANCE: f32 = 1.0 / 1024.0;
 /// and has at most `MAX_CORNERS` corners (`screen_corners`). False with the
 /// switch off.
 pub fn samples_texel_centres(frame: &Frame, draw: &Draw) -> bool {
+    walk(frame, draw, None)
+}
+
+/// Where the GE samples a draw on the texel grid, per triangle in the order
+/// of `Frame::screen_corners` (`Frame::draw_indices`): `offsets[i]` is the
+/// GE's sample position in triangle i, in 1/16 texels per axis, from the
+/// start of the texel the nearest texel takes there, minus half a texel:
+/// (TexelFixed(s x size x 16) - 8) - 16 k. 0 = the texel itself (its
+/// centre), 1 = 1/16 of the next texel mixed in, -1 = 1/16 of the one
+/// before (wrapping into the texel before). Sprites (`RECTANGLES`,
+/// `RAW_SPRITES`: one plane per sprite on the GE, not modelled), triangles
+/// without area and draws with a triangle whose offset isn't the same at
+/// all its pixels get 0 (the nearest texel, as before), as does every
+/// triangle with `TEXEL_SNAP` off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridSampling {
+    pub triangles: usize,
+    pub offsets: [[i8; 2]; MAX_TRIANGLES],
+}
+
+impl GridSampling {
+    /// Every triangle takes the nearest texel (no offsets).
+    pub fn is_nearest(&self) -> bool {
+        self.offsets[..self.triangles].iter().all(|&offset| offset == [0, 0])
+    }
+
+    /// Triangle `i`'s offset ([0, 0] past the end).
+    pub fn offset(&self, i: usize) -> [i8; 2] {
+        if i < self.triangles {
+            self.offsets[i]
+        } else {
+            [0, 0]
+        }
+    }
+}
+
+/// `samples_texel_centres` with the GE's offset of each triangle
+/// (`GridSampling`), or None if the draw isn't on the grid.
+pub fn grid_sampling(frame: &Frame, draw: &Draw) -> Option<GridSampling> {
+    let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES] };
+    if !walk(frame, draw, Some(&mut sampling)) {
+        return None;
+    }
+    Some(sampling)
+}
+
+/// The grid test, filling `sampling` (offsets) if given.
+fn walk(frame: &Frame, draw: &Draw, mut sampling: Option<&mut GridSampling>) -> bool {
     let wanted = draw_flags::TEXTURED | draw_flags::LINEAR_FILTER;
     if !TEXEL_GRID.load(Ordering::Relaxed) || draw.flags & wanted != wanted || draw.flags & draw_flags::MIPS != 0 {
         return false;
@@ -51,6 +124,11 @@ pub fn samples_texel_centres(frame: &Frame, draw: &Draw) -> bool {
         return false;
     };
     let size = (texture.width as f32, texture.height as f32);
+    let offsets = sampling.is_some()
+        && TEXEL_SNAP.load(Ordering::Relaxed)
+        && draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_SPRITES) == 0;
+    let centre = viewport_centre(frame, draw);
+    let mut varies = false;
     let mut corners = frame.screen_corners(draw);
     let mut seen = 0;
     let mut any = false;
@@ -59,13 +137,57 @@ pub fn samples_texel_centres(frame: &Frame, draw: &Draw) -> bool {
         if seen > MAX_CORNERS {
             return false;
         }
-        match on_texel_grid([&a, &b, &c], size) {
-            Some(true) => any = true,
-            Some(false) => return false,
+        let mut offset = [0i8; 2];
+        match texel_map([&a, &b, &c], size) {
+            Some(Some(map)) => {
+                any = true;
+                if offsets && !varies {
+                    match ge_offset([&a, &b, &c], size, &map, centre) {
+                        Some(found) => offset = found,
+                        None => varies = true,
+                    }
+                }
+            }
+            Some(None) => return false,
             None => {} // no area: draws nothing
+        }
+        if let Some(sampling) = sampling.as_deref_mut() {
+            sampling.offsets[sampling.triangles] = offset;
+            sampling.triangles += 1;
+        }
+    }
+    if varies {
+        // A triangle whose offset changes inside it: the nearest texel in
+        // all, as before (neither way is the GE's there).
+        if let Some(sampling) = sampling {
+            sampling.offsets = [[0; 2]; MAX_TRIANGLES];
         }
     }
     any
+}
+
+/// The viewport centre (screen offset taken off) of a draw the GE
+/// transforms (raw or GPU-transformed), None in through mode.
+fn viewport_centre(frame: &Frame, draw: &Draw) -> Option<(f32, f32)> {
+    if draw.flags & draw_flags::RAW_VERTICES != 0 {
+        return frame.raw_transform_of(draw).map(|(_, camera)| (camera.viewport[0], camera.viewport[1]));
+    }
+    frame.transform_of(draw).map(|transform| (transform.viewport[0], transform.viewport[1]))
+}
+
+/// A screen coordinate in subpixels as the GE has it. Transformed vertices
+/// (`centre`: the viewport's centre, screen offset taken off): the GE adds
+/// the scaled coordinate to the centre register (in 2048 .. 4096, a
+/// multiple of 1/16) with its adder, which truncates the smaller term to
+/// 1/16 toward zero (`ge_math::add`): left of and above the centre the
+/// position rounds up, right of and below it down (Kenka Bancho's button
+/// hints at y 11.98 are at 12, its stamp at y 215.98 at 215.94: measured
+/// against Sony's picture). Through mode: floor(x x 16).
+fn subpixel(value: f32, centre: Option<f32>) -> i64 {
+    match centre {
+        Some(centre) => (centre * 16.0) as i64 + ((value - centre) * 16.0) as i64,
+        None => ge_math::floor(value * 16.0) as i64,
+    }
 }
 
 /// Whether the draw's w is the same for every vertex: through mode, or a
@@ -81,11 +203,25 @@ fn affine(frame: &Frame, draw: &Draw) -> bool {
 
 /// One triangle: `Some(true)` if it lies on the texel grid, `None` if it
 /// has (almost) no area.
-pub fn on_texel_grid(corners: [&FrameVertex; 3], (width, height): (f32, f32)) -> Option<bool> {
+pub fn on_texel_grid(corners: [&FrameVertex; 3], size: (f32, f32)) -> Option<bool> {
+    texel_map(corners, size).map(|map| map.is_some())
+}
+
+/// How a triangle on the grid maps the screen to texels: texel u =
+/// `sign[0]` x u + `offset[0]` for screen x (v likewise for y).
+#[derive(Clone, Copy, Debug)]
+pub struct TexelMap {
+    sign: [f32; 2],
+    offset: [f32; 2],
+}
+
+/// The triangle's map if it lies on the texel grid (`Some(None)`: not on
+/// it), `None` if it has (almost) no area.
+fn texel_map(corners: [&FrameVertex; 3], (width, height): (f32, f32)) -> Option<Option<TexelMap>> {
     let [a, b, c] = corners;
     let w = a.w;
     if (b.w - w).abs() > SCALE_TOLERANCE * w.abs() || (c.w - w).abs() > SCALE_TOLERANCE * w.abs() {
-        return Some(false);
+        return Some(None);
     }
     let (e1, e2) = ((b.x - a.x, b.y - a.y), (c.x - a.x, c.y - a.y));
     let det = e1.0 * e2.1 - e1.1 * e2.0;
@@ -102,14 +238,167 @@ pub fn on_texel_grid(corners: [&FrameVertex; 3], (width, height): (f32, f32)) ->
     let m11 = (t2.1 * e1.0 - t1.1 * e2.0) / det;
     let unit = |m: f32| (m.abs() - 1.0).abs() <= SCALE_TOLERANCE;
     if !unit(m00) || !unit(m11) || m01.abs() > SCALE_TOLERANCE || m10.abs() > SCALE_TOLERANCE {
-        return Some(false);
+        return Some(None);
     }
     // Pixel centre x + 0.5 lands on texel m00 (x + 0.5) + offset: a texel
     // centre (k + 0.5) when the offset (with m00 = +-1) is a whole number.
-    let centred = |offset: f32| (offset - crate::ge_math::floor(offset + 0.5)).abs() <= CENTRE_TOLERANCE;
-    let offset_u = ta.0 - m00.signum() * a.x;
-    let offset_v = ta.1 - m11.signum() * a.y;
-    Some(centred(offset_u) && centred(offset_v))
+    let centred = |offset: f32| (offset - ge_math::floor(offset + 0.5)).abs() <= CENTRE_TOLERANCE;
+    let sign = [m00.signum(), m11.signum()];
+    let offset = [ta.0 - sign[0] * a.x, ta.1 - sign[1] * a.y];
+    Some((centred(offset[0]) && centred(offset[1])).then_some(TexelMap { sign, offset }))
+}
+
+/// A texture coordinate's plane as the GE sets it up (ppsspp-ref
+/// Rasterizer.cpp `ComputePlane` through `FixedPlane`): the three values as
+/// 15-bit integers at the largest one's exponent, gradients n / det x 2^14
+/// per subpixel from the setup reciprocal, floored, anchored at the
+/// leftmost vertex (the rightmost when the long edge is the right side).
+struct UvPlane {
+    base: i64,
+    kx: i64,
+    ky: i64,
+    /// 2^-shift: takes a plane value back to the coordinate.
+    scale: f64,
+}
+
+impl UvPlane {
+    fn new(x: [i64; 3], y: [i64; 3], values: [f64; 3]) -> Self {
+        // SharedShift: 14 - the largest exponent of a value that isn't 0.
+        let exponent = |v: f64| ((v.to_bits() >> 52) & 0x7FF) as i32 - 1023;
+        let largest = values.iter().filter(|&&v| v != 0.0).map(|&v| exponent(v)).max();
+        let shift = largest.map_or(0, |e| 14 - e);
+        let z = values.map(|v| (v * ge_math::pow2(shift)) as i64);
+        let scale = ge_math::pow2(-shift);
+        let det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+        if det == 0 {
+            return UvPlane { base: z[0] << 14, kx: 0, ky: 0, scale };
+        }
+        let nx = (z[1] - z[0]) * (y[2] - y[0]) - (z[2] - z[0]) * (y[1] - y[0]);
+        let ny = (z[2] - z[0]) * (x[1] - x[0]) - (z[1] - z[0]) * (x[2] - x[0]);
+        let (q, e) = ge_math::setup_recip(det.unsigned_abs());
+        let sign = if det < 0 { -1 } else { 1 };
+        let kx = (sign * nx * q) >> (e + 2);
+        let ky = (sign * ny * q) >> (e + 2);
+        // The vertices top, middle, bottom (by y, then x).
+        let above = |a: usize, b: usize| y[a] < y[b] || (y[a] == y[b] && x[a] < x[b]);
+        let (mut top, mut mid, mut bot) = (0, 1, 2);
+        if above(mid, top) {
+            core::mem::swap(&mut mid, &mut top);
+        }
+        if above(bot, mid) {
+            core::mem::swap(&mut bot, &mut mid);
+        }
+        if above(mid, top) {
+            core::mem::swap(&mut mid, &mut top);
+        }
+        let cross = (x[bot] - x[top]) * (y[mid] - y[top]) - (y[bot] - y[top]) * (x[mid] - x[top]);
+        let flat = y[top] == y[mid] || y[mid] == y[bot];
+        let right = cross > 0 && !flat;
+        let mut anchor = 0;
+        for i in 1..3 {
+            let further = if right { x[i] > x[anchor] } else { x[i] < x[anchor] };
+            if further || (x[i] == x[anchor] && y[i] < y[anchor]) {
+                anchor = i;
+            }
+        }
+        UvPlane { base: (z[anchor] << 14) - kx * x[anchor] - ky * y[anchor], kx, ky, scale }
+    }
+
+    /// The plane's value at subpixel (x, y), floored, as a float24.
+    fn at(&self, x: i64, y: i64) -> f32 {
+        ge_math::truncate24((((self.base + self.kx * x + self.ky * y) >> 14) as f64 * self.scale) as f32)
+    }
+}
+
+/// The GE's sample offset of a triangle on the grid (`GridSampling`), the
+/// same at four pixels (near each corner and in the middle; the GE's error
+/// against the exact coordinate is linear across the triangle up to its
+/// truncations, so these bound it), or None where they differ or w isn't a
+/// positive float24 the GE's reciprocal takes.
+pub fn ge_offset(corners: [&FrameVertex; 3], (width, height): (f32, f32), map: &TexelMap, centre: Option<(f32, f32)>) -> Option<[i8; 2]> {
+    // Screen positions in subpixels, as the GE has them (`subpixel`; then
+    // TransformUnit ClipToScreen: floor(x x 16) of the GE's value).
+    let x = corners.map(|c| subpixel(c.x, centre.map(|centre| centre.0)));
+    let y = corners.map(|c| subpixel(c.y, centre.map(|centre| centre.1)));
+    // q = 1 / w, s = u q, t = v q per vertex (ComputeUVPlanes).
+    let mut q = [0.0f64; 3];
+    let mut s = [0.0f64; 3];
+    let mut t = [0.0f64; 3];
+    for (i, corner) in corners.iter().enumerate() {
+        let w24 = ge_math::truncate24(corner.w);
+        if !(w24 > 0.0) || !w24.is_finite() || w24.to_bits() >> 23 >= 126 + 127 {
+            return None;
+        }
+        let r = ge_math::recip(w24) as f64;
+        q[i] = r;
+        s[i] = ge_math::product_to_f24(ge_math::truncate24(corner.u) as f64 * r) as f64;
+        t[i] = ge_math::product_to_f24(ge_math::truncate24(corner.v) as f64 * r) as f64;
+    }
+    let planes = [UvPlane::new(x, y, s), UvPlane::new(x, y, t)];
+    let q_plane = UvPlane::new(x, y, q);
+    let sizes = [width, height];
+    // The offset at PSP pixel (px, py): the GE's 1/16-texel position there
+    // (GetTextureCoordinatesGE, TexelFixed) against the texel ours takes.
+    let offset_at = |px: i64, py: i64| -> Option<[i32; 2]> {
+        let (cx, cy) = (16 * px + 8, 16 * py + 8);
+        let qv = q_plane.at(cx, cy);
+        if !(qv > 0.0) || qv.to_bits() >> 23 >= 126 + 127 {
+            return None;
+        }
+        let r = ge_math::recip(qv) as f64;
+        let centre = [px as f32 + 0.5, py as f32 + 0.5];
+        let mut out = [0i32; 2];
+        for axis in 0..2 {
+            let coordinate = ge_math::uv_product(planes[axis].at(cx, cy) as f64 * r);
+            let fixed = (coordinate * sizes[axis] * 16.0) as i32 - 8;
+            let ours = ge_math::floor(map.sign[axis] * centre[axis] + map.offset[axis]) as i32;
+            out[axis] = fixed - 16 * ours;
+        }
+        Some(out)
+    };
+    // Four pixels: 1.5 pixels in from each corner towards the middle, and
+    // the middle.
+    let middle = ((corners[0].x + corners[1].x + corners[2].x) / 3.0, (corners[0].y + corners[1].y + corners[2].y) / 3.0);
+    let pixel = |(px, py): (f32, f32)| (ge_math::floor(px) as i64, ge_math::floor(py) as i64);
+    let inward = |c: &FrameVertex| {
+        let (dx, dy) = (middle.0 - c.x, middle.1 - c.y);
+        let length = libm_hypot(dx, dy);
+        let step = if length > 1.5 { 1.5 / length } else { 1.0 };
+        (c.x + dx * step, c.y + dy * step)
+    };
+    // The middle's offset holds for the triangle when the corners' are within
+    // one step of it: a corner on a pixel centre (subpixel 16k + 8) samples
+    // its own row and column exactly, the floored gradient takes the rest
+    // a step lower (Kenka Bancho's NAME ENTRY logo at x, y 0.5: offset 0 in
+    // row and column 0, -1 everywhere else, Sony's picture -1). The draw
+    // takes the middle's: those rows are a sixteenth off, as they were.
+    let first = offset_at(pixel(middle).0, pixel(middle).1)?;
+    for corner in corners {
+        let (px, py) = pixel(inward(corner));
+        let found = offset_at(px, py)?;
+        if (0..2).any(|axis| (found[axis] - first[axis]).abs() > 1) {
+            return None;
+        }
+    }
+    // Far offsets would mean the map is off (the test allows 1/16).
+    if first.iter().any(|&o| !(-8..=8).contains(&o)) {
+        return None;
+    }
+    Some([first[0] as i8, first[1] as i8])
+}
+
+/// sqrt(x^2 + y^2) without libm (no_std): a few Newton steps from a
+/// bound, enough for a step length.
+fn libm_hypot(x: f32, y: f32) -> f32 {
+    let square = x * x + y * y;
+    if square <= 0.0 {
+        return 0.0;
+    }
+    let mut r = x.abs() + y.abs();
+    for _ in 0..8 {
+        r = 0.5 * (r + square / r);
+    }
+    r
 }
 
 #[cfg(test)]
@@ -147,5 +436,113 @@ mod tests {
         assert_eq!(on_texel_grid([&a, &corner(42.0, 10.0, 0.0, 0.5), &corner(10.0, 42.0, 0.5, 0.0)], (64.0, 64.0)), Some(false));
         // No area.
         assert_eq!(on_texel_grid([&a, &a, &corner(10.0, 42.0, 0.0, 0.5)], (64.0, 64.0)), None);
+    }
+
+    /// The GE's offset of triangle `corners` (on the grid), transformed
+    /// with the viewport centre (240, 136) as Kenka Bancho's menus are.
+    fn offset_of(corners: [&FrameVertex; 3], size: (f32, f32)) -> Option<[i8; 2]> {
+        let map = texel_map(corners, size).flatten().expect("on the grid");
+        ge_offset(corners, size, &map, Some((240.0, 136.0)))
+    }
+
+    #[test]
+    fn the_ge_rounds_screen_positions_toward_the_viewport_centre() {
+        // 1/16 steps toward the centre: up left of / above it, down right
+        // of / below it; through mode floors.
+        assert_eq!(subpixel(343.97842, Some(240.0)), 5503); // 343.9375
+        assert_eq!(subpixel(215.97878, Some(136.0)), 3455); // 215.9375
+        assert_eq!(subpixel(11.981895, Some(136.0)), 192); // 12
+        assert_eq!(subpixel(198.98062, Some(240.0)), 3184); // 199
+        assert_eq!(subpixel(11.981895, None), 191);
+    }
+
+    #[test]
+    fn button_hints_above_the_centre_sample_a_sixteenth_texel_higher_in_their_first_triangle() {
+        // Kenka Bancho's name entry, the "Confirm" hint (draw 10): 32x24
+        // pixels at (259.98, 11.98), u 0.3125 .. 0.5625 of 128, v 0.125 ..
+        // 0.21875 of 256. Sony's picture: the upper left triangle 15/16 of
+        // the texel and 1/16 of the one above, the lower right the texel.
+        let size = (128.0, 256.0);
+        let tl = corner(259.9797, 11.981895, 0.3125, 0.125);
+        let tr = corner(291.97922, 11.981895, 0.5625, 0.125);
+        let bl = corner(259.9797, 35.98152, 0.3125, 0.21875);
+        let br = corner(291.97922, 35.98152, 0.5625, 0.21875);
+        assert_eq!(offset_of([&tl, &tr, &bl], size), Some([0, -1]));
+        assert_eq!(offset_of([&bl, &tr, &br], size), Some([0, 0]));
+    }
+
+    #[test]
+    fn the_ges_second_triangle_of_a_stamp_samples_a_sixteenth_texel_lower() {
+        // Kenka Bancho's CONFIRM stamp (name entry, draw 7 of
+        // tests/dumps/kb_ULUS10442/name-entry.bin): 96x48 pixels, u and v
+        // 0 .. 0.75 of a 128x64 CLUT4 texture, a strip of two triangles.
+        // Sony's picture: the upper left triangle the texel itself, the
+        // lower right one 15/16 of it and 1/16 of the texel below.
+        let size = (128.0, 64.0);
+        let tl = corner(343.97842, 215.97878, 0.0, 0.0);
+        let tr = corner(439.97693, 215.97878, 0.75, 0.0);
+        let bl = corner(343.97842, 263.97806, 0.0, 0.75);
+        let br = corner(439.97693, 263.97806, 0.75, 0.75);
+        assert_eq!(offset_of([&tl, &tr, &bl], size), Some([0, 0]));
+        assert_eq!(offset_of([&bl, &tr, &br], size), Some([0, 1]));
+        // The corners' order doesn't matter (the plane is the triangle's).
+        assert_eq!(offset_of([&br, &bl, &tr], size), Some([0, 1]));
+    }
+
+    #[test]
+    fn the_hud_fireballs_left_of_and_above_the_centre_sample_a_sixteenth_texel_back() {
+        // The yard HUD's fireball: u 96 .. 128 of
+        // 128, v 0 .. 44 of 64 texels, at (133.98, 30.98): the GE has it at
+        // (134, 31). Sony's frozen yard frame: 1/16 of the texel to the left
+        // in both triangles (+0.08; the fireballs overlap, 9 px apart, so
+        // the vertical part can't be told apart there).
+        let size = (128.0, 64.0);
+        let tl = corner(133.98163, 30.9816, 0.75, 0.0);
+        let tr = corner(165.98114, 30.9816, 1.0, 0.0);
+        let bl = corner(133.98163, 74.98093, 0.75, 0.6875);
+        let br = corner(165.98114, 74.98093, 1.0, 0.6875);
+        assert_eq!(offset_of([&tl, &tr, &bl], size), Some([-1, -1]));
+        assert_eq!(offset_of([&bl, &tr, &br], size), Some([-1, 0]));
+    }
+
+    #[test]
+    fn a_corner_on_a_pixel_centre_takes_the_offset_of_the_triangles_middle() {
+        // Kenka Bancho's NAME ENTRY logo (name entry, draw 13): 143x55 pixels
+        // at (0.48, 0.48), the GE's (0.5, 0.5), u 168.5 .. 311.5 and v 226.5
+        // .. 281.5 of a 512x512 texture. Row and column 0 sample their
+        // texels exactly, the rest 1/16 back (Sony: +0.06 from the left in
+        // both triangles, from above in the upper left one).
+        let size = (512.0, 512.0);
+        let tl = corner(0.48365784, 0.48207092, 0.32910156, 0.4423828);
+        let tr = corner(143.48148, 0.48207092, 0.60839844, 0.4423828);
+        let bl = corner(0.48365784, 55.481224, 0.32910156, 0.5498047);
+        let br = corner(143.48148, 55.481224, 0.60839844, 0.5498047);
+        assert_eq!(offset_of([&tl, &tr, &bl], size), Some([-1, -1]));
+        assert_eq!(offset_of([&bl, &tr, &br], size), Some([-1, 0]));
+    }
+
+    #[test]
+    fn a_power_of_two_quad_on_whole_pixels_samples_its_texels() {
+        // 64x32 pixels at (100, 50), the whole 64x32 texture: the setup
+        // reciprocal of a power-of-two area is exact, no offset anywhere.
+        let size = (64.0, 32.0);
+        let tl = corner(100.0, 50.0, 0.0, 0.0);
+        let tr = corner(164.0, 50.0, 1.0, 0.0);
+        let bl = corner(100.0, 82.0, 0.0, 1.0);
+        let br = corner(164.0, 82.0, 1.0, 1.0);
+        assert_eq!(offset_of([&tl, &tr, &bl], size), Some([0, 0]));
+        assert_eq!(offset_of([&bl, &tr, &br], size), Some([0, 0]));
+    }
+
+    #[test]
+    fn the_setup_reciprocal_of_a_power_of_two_is_exact() {
+        // n / det x 2^14 for det = 2^k: floor(n 2^14 / 2^k).
+        for k in [4, 10, 20, 30] {
+            let (q, e) = ge_math::setup_recip(1u64 << k);
+            assert_eq!(e, k);
+            for n in [12345i64, -12345, 1 << 30] {
+                assert_eq!((n * q) >> (e + 2), (n << 14) >> k, "det 2^{k}, n {n}");
+            }
+        }
     }
 }

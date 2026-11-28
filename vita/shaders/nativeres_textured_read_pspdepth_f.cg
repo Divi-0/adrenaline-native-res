@@ -165,7 +165,7 @@
 #define FLOOR(x) ((x) - frac(x))
 float4 GeShade(float4 texel, float4 vertexColor, float3 specular, float fog, float4 fogAndScale)
 {
-#ifdef GE_FILTER
+#if defined(GE_FILTER) || defined(TEXEL_SNAP)
 	float4 t = texel; // GeTexel's whole values
 #else
 	float4 t = FLOOR(texel * 255.0f + 0.5f);
@@ -281,6 +281,31 @@ float4 GeTexel(sampler2D tex, float2 uv, float4 size)
 #else
 #define SAMPLE(tex, uv) tex2D(tex, uv)
 #endif
+#ifdef TEXEL_SNAP
+// TEXEL_SNAP (the wide textured ways' ..snap_f twins, scripts/shader-variants.sh;
+// debug `texelsnap`): draws on the texel grid whose triangle the GE samples a
+// sixteenth of a texel off the texel's centre, as nativeres_textured_test_f.cg
+// describes it (keep SnapTexel the same there). uTexSize (last): xy = the
+// texture's size, zw = the triangle's offset in 1/16 texels.
+float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
+{
+	float2 step = 1.0f / size.xy;
+	float2 p = FLOOR(uv * size.xy) * 16.0f + size.zw;
+	float2 m = p * (1.0f / 16.0f);
+	float2 fraction = frac(m); // f / 16, exact
+	float2 at = (m - fraction + 0.5f) * step;
+	float2 next = at + step;
+	float4 a = tex2D<float4>(tex, at);
+	float4 b = tex2D<float4>(tex, float2(next.x, at.y));
+	float4 c = tex2D<float4>(tex, float2(at.x, next.y));
+	float4 d = tex2D<float4>(tex, next);
+	float4 top = FLOOR((a + (b - a) * fraction.x) * 255.0f + (1.0f / 32.0f));
+	float4 bottom = FLOOR((c + (d - c) * fraction.x) * 255.0f + (1.0f / 32.0f));
+	return FLOOR(top + (bottom - top) * fraction.y);
+}
+#undef SAMPLE
+#define SAMPLE(tex, uv) SnapTexel(tex, uv, uTexSize)
+#endif
 
 float DitherValue(float2 position, float4 row0, float4 row1, float4 row2, float4 row3)
 {
@@ -349,6 +374,10 @@ __nativecolor __regformat unsigned char4 main(
 	uniform float4 uTexSize,
 #endif
 	uniform float4 uFogAndScale
+#ifdef TEXEL_SNAP
+	// Last: the other uniforms stay where the program without it has them.
+	, uniform float4 uTexSize
+#endif
 #endif
 #ifdef READ_DITHER
 	, uniform sampler2D uDitherTexture : TEXUNIT1

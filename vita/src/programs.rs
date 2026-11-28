@@ -128,6 +128,10 @@ const MAX_SLOPE_SIBLINGS: usize = 64;
 /// twin has the program's uniforms where it has them, plus uTexSize last
 /// (`extends_uniforms`), so draws set the others through the program's own
 /// parameters and the level constants through `tex_size`.
+///
+/// The alpha-test programs also get a TEXEL_SNAP twin the same way (`snap`:
+/// draws on the texel grid whose triangles the GE samples off the texel's
+/// centre, core texel_grid.rs `GridSampling`), uTexSize last too.
 #[derive(Clone, Copy)]
 struct SlopeSibling {
     point: *mut gxm::FragmentProgram,
@@ -138,6 +142,10 @@ struct SlopeSibling {
     slope_gxp: *const gxm::Program,
     vertex_gxp: *const gxm::Program,
     info: Option<gxm::BlendInfo>,
+    snap_gxp: *const gxm::Program,
+    snap: *mut gxm::FragmentProgram,
+    snap_tex_size: *const ProgramParameter,
+    snap_tried: bool,
 }
 
 const NO_SLOPE_SIBLING: SlopeSibling = SlopeSibling {
@@ -149,7 +157,22 @@ const NO_SLOPE_SIBLING: SlopeSibling = SlopeSibling {
     slope_gxp: null(),
     vertex_gxp: null(),
     info: None,
+    snap_gxp: null(),
+    snap: null_mut(),
+    snap_tex_size: null(),
+    snap_tried: false,
 };
+
+/// The TEXEL_SNAP twin of textured `kind`'s program (normal set only; the
+/// alpha-test programs, which also take untested draws with a range that
+/// passes everything).
+fn snap_gxp(kind: Kind) -> Option<*const gxm::Program> {
+    Some(match kind {
+        Kind::TexturedTest => gxp(&shaders::nativeres_textured_test_snap_f),
+        Kind::TexturedTestFix => gxp(&shaders::nativeres_textured_test_fix_snap_f),
+        _ => return None,
+    })
+}
 
 /// The SLOPE_LOD twin of textured `kind`'s program (normal set only).
 fn slope_gxp(kind: Kind) -> Option<*const gxm::Program> {
@@ -768,6 +791,10 @@ pub struct ReadProgram {
     /// Textured ones that filter as the GE (`GeTexel`, the PSP-depth set's
     /// twins), else null.
     pub tex_size: *const ProgramParameter,
+    /// Its TEXEL_SNAP twin and that one's uTexSize (`Programs::read_snap_program`).
+    snap: *mut gxm::FragmentProgram,
+    snap_tex_size: *const ProgramParameter,
+    snap_tried: bool,
 }
 
 /// The generic frame-read programs' own parameters (`Programs::
@@ -852,6 +879,34 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
 /// The compiled frame-read program of `variant` (as `read_index`). The
 /// "off" ones keep the alpha by GXM's colour mask: one program for both,
 /// and for `ReadWay::Precut` (GXM blends).
+/// The TEXEL_SNAP twin of the textured frame-read program `read_gxp` gives
+/// (the generic one and the 8-bit targets' ways, normal set), or None.
+fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Program> {
+    use ReadWay::{Add, FixB, Normal};
+    use shaders::*;
+    if shaders::psp_depth() {
+        return None;
+    }
+    let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide } = variant else {
+        return Some(gxp(&nativeres_textured_read_snap_f));
+    };
+    if !wide || dither || green6 || !keep_alpha || shaders::psp_depth() {
+        return None;
+    }
+    Some(match (way, fogless, tested) {
+        (Normal, false, false) => gxp(&nativeres_textured_read_normalwidekeepsnap_f),
+        (Normal, false, true) => gxp(&nativeres_textured_read_normalwidekeeptestsnap_f),
+        (Normal, true, false) => gxp(&nativeres_textured_read_normalwidekeepnofogsnap_f),
+        (Normal, true, true) => gxp(&nativeres_textured_read_normalwidekeepnofogtestsnap_f),
+        (Add, false, false) => gxp(&nativeres_textured_read_addwidekeepsnap_f),
+        (Add, false, true) => gxp(&nativeres_textured_read_addwidekeeptestsnap_f),
+        (Add, true, false) => gxp(&nativeres_textured_read_addwidekeepnofogsnap_f),
+        (Add, true, true) => gxp(&nativeres_textured_read_addwidekeepnofogtestsnap_f),
+        (FixB, _, false) => gxp(&nativeres_textured_read_fixbwidekeepsnap_f),
+        _ => return None,
+    })
+}
+
 fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::Program {
     use ReadWay::{Add, FixB, Invisible, Normal, Off, Precut, Subtract};
     use shaders::*;
@@ -986,6 +1041,9 @@ impl ReadProgram {
             blend_fix: null(),
             stencil_test: null(),
             tex_size: null(),
+            snap: null_mut(),
+            snap_tex_size: null(),
+            snap_tried: false,
         }
     }
 
@@ -1704,6 +1762,39 @@ impl Programs {
         (!sibling.slope.is_null() && !sibling.tex_size.is_null()).then_some((sibling.slope, sibling.tex_size))
     }
 
+    /// The TEXEL_SNAP sibling of alpha-test blend program `point` and its
+    /// uTexSize (core texel_grid.rs `GridSampling`: draws on the texel grid
+    /// with a triangle the GE samples off the texel's centre), made on first
+    /// use; None if `point` has none (not an alpha-test program of the normal
+    /// set, or the twin couldn't be made or doesn't extend its uniforms): the
+    /// draw then takes the nearest texel (draw.rs).
+    pub fn snap_program(&mut self, point: *mut gxm::FragmentProgram) -> Option<(*mut gxm::FragmentProgram, *const ProgramParameter)> {
+        let index = (0..self.slope_count).find(|&i| self.slope[i].point == point)?;
+        let sibling = &mut self.slope[index];
+        if sibling.snap_gxp.is_null() {
+            return None;
+        }
+        if !sibling.snap_tried {
+            sibling.snap_tried = true;
+            let fits = extends_uniforms(sibling.fragment_gxp, sibling.snap_gxp, b"uTexSize ");
+            if fits {
+                if let Some(id) = register(sibling.snap_gxp) {
+                    let info = sibling.info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
+                    sibling.snap = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
+                    // Safe: a checked program.
+                    sibling.snap_tex_size = unsafe { gxm::sceGxmProgramFindParameterByName(sibling.snap_gxp, b"uTexSize ".as_ptr()) };
+                }
+            }
+            render_log::line(format_args!(
+                "snap program {}: {}
+",
+                index,
+                if !fits { "other uniforms (not used)" } else if sibling.snap.is_null() { "failed" } else { "ready" }
+            ));
+        }
+        (!sibling.snap.is_null() && !sibling.snap_tex_size.is_null()).then_some((sibling.snap, sibling.snap_tex_size))
+    }
+
     /// The frame-read program `variant` for a draw into a 16-bit PSP
     /// target (`textured` or not, `tested`: with the alpha test), or None
     /// if it can't be made.
@@ -1723,6 +1814,39 @@ impl Programs {
     /// `read_program` with `ReadVariant::Generic`; null before).
     pub fn generic_uniforms(&self, textured: bool) -> &GenericUniforms {
         &self.read_generic[textured as usize]
+    }
+
+    /// The TEXEL_SNAP twin of textured frame-read program `variant` (made
+    /// with `read_program` before) and its uTexSize, made on first use; None
+    /// if it has none (`read_snap_gxp`) or it couldn't be made: the draw then
+    /// takes the nearest texel.
+    pub fn read_snap_program(&mut self, tested: bool, variant: ReadVariant) -> Option<(*mut gxm::FragmentProgram, *const ProgramParameter)> {
+        let index = read_index(true, tested, variant);
+        let program = &mut self.read[index];
+        if program.program.is_null() {
+            return None;
+        }
+        if !program.snap_tried {
+            program.snap_tried = true;
+            let base = read_gxp(true, tested, variant);
+            let twin = read_snap_gxp(tested, variant);
+            let fits = twin.is_some_and(|twin| !base.is_null() && extends_uniforms(base, twin, b"uTexSize\0"));
+            if let (true, Some(twin)) = (fits, twin) {
+                if let Some(id) = register(twin) {
+                    let info = read_blend_info(variant);
+                    let info_pointer = info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
+                    program.snap = basic_programs::fragment_program(id, info_pointer, gxp(&shaders::nativeres_textured_v));
+                    program.snap_tex_size = parameter(twin, b"uTexSize\0");
+                }
+            }
+            if twin.is_some() {
+                render_log::line(format_args!(
+                    "snap read program ({variant:?}, tested {tested}): {}\n",
+                    if !fits { "other uniforms (not used)" } else if program.snap.is_null() { "failed" } else { "ready" }
+                ));
+            }
+        }
+        (!program.snap.is_null() && !program.snap_tex_size.is_null()).then_some((program.snap, program.snap_tex_size))
     }
 
     /// The frame-read program made before (`read_program`).
@@ -2162,6 +2286,7 @@ impl Programs {
                         slope_gxp,
                         vertex_gxp: gxp(&shaders::nativeres_textured_v),
                         info,
+                        snap_gxp: snap_gxp(kind).unwrap_or(null()),
                         ..NO_SLOPE_SIBLING
                     };
                     self.slope_count += 1;

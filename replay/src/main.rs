@@ -75,6 +75,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-texel-grid") {
         nativeres_core::texel_grid::TEXEL_GRID.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-texel-snap`: every triangle on the texel grid takes the nearest
+    // texel, also where the GE samples off its centre (core
+    // `texel_grid::TEXEL_SNAP`, debug `texelsnap 0`).
+    if args.iter().any(|arg| arg == "--no-texel-snap") {
+        nativeres_core::texel_grid::TEXEL_SNAP.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_LIGHTS=0: lit draws with their vertex colours as they are
     // (`lighting::LIGHTS_ON` off), for comparing costs.
     if std::env::var("NATIVERES_LIGHTS").is_ok_and(|value| value == "0") {

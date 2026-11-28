@@ -402,7 +402,31 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
         GE_FILTER_DRAW.store(ge_filter, std::sync::atomic::Ordering::Relaxed);
         // On the PSP's pixel grid one texel per pixel: the nearest texel, as
         // the Vita draws it (core texel_grid; replay --no-texel-grid: off).
-        POINT_DRAW.store(nativeres_core::texel_grid::samples_texel_centres(frame, draw), std::sync::atomic::Ordering::Relaxed);
+        // Per triangle the GE's offset from the texel's centre (core
+        // texel_grid::grid_sampling: the GE's filter there).
+        let grid = nativeres_core::texel_grid::grid_sampling(frame, draw);
+        // Debugging: REPLAY_SHOW_GRID=1 lists the draws on the grid with
+        // their triangles' offsets and first corner.
+        if let Some(grid) = grid.filter(|_| std::env::var_os("REPLAY_SHOW_GRID").is_some()) {
+            let first = frame.screen_corners(draw).next();
+            let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+            for v in frame.screen_corners(draw) {
+                (lo, hi) = ((lo.0.min(v.x), lo.1.min(v.y)), (hi.0.max(v.x), hi.1.max(v.y)));
+            }
+            println!(
+                "grid draw {index}: tex {} flags {:x} offsets {:?} box {:.2},{:.2}-{:.2},{:.2} first {:?}",
+                draw.texture,
+                draw.flags,
+                &grid.offsets[..grid.triangles],
+                lo.0,
+                lo.1,
+                hi.0,
+                hi.1,
+                first.map(|v| (v.x, v.y, v.u, v.v))
+            );
+        }
+        POINT_DRAW.store(grid.is_some(), std::sync::atomic::Ordering::Relaxed);
+        GRID_SAMPLING.with(|cell| cell.set(grid));
         // Debugging: REPLAY_LIST_TARGET_READS=1 lists the draws sampling one
         // of our targets (the GE-filtered ones).
         if from_target.is_some() && std::env::var_os("REPLAY_LIST_TARGET_READS").is_some() {
@@ -665,7 +689,11 @@ fn draw_one_black(
     let zero_alpha = ZERO_ALPHA.with(|on| *on) && culls_zero_alpha(frame, draw);
     let texels = if ZERO_ALPHA.with(|on| *on) && ZERO_TEXELS.with(|on| *on) { texel_test(frame, draw, texture) } else { None };
     let mut corners = frame.screen_corners(draw);
+    let grid = GRID_SAMPLING.with(|cell| cell.get());
+    let mut triangle = 0;
     while let (Some(a), Some(b), Some(c)) = (corners.next(), corners.next(), corners.next()) {
+        SNAP_OFFSET.with(|cell| cell.set(grid.map_or([0, 0], |grid| grid.offset(triangle))));
+        triangle += 1;
         if black.is_some_and(|black| !black.keeps_triangle([&a, &b, &c])) {
             culled += 1;
             continue;
@@ -1295,6 +1323,14 @@ static GE_FILTER_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// `texel_grid::samples_texel_centres`).
 static POINT_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    /// The draw being drawn's GE offsets per triangle on the texel grid
+    /// (core `texel_grid::grid_sampling`), and the offset of the triangle
+    /// being drawn (in 1/16 texels; [0, 0]: the nearest texel).
+    static GRID_SAMPLING: std::cell::Cell<Option<nativeres_core::texel_grid::GridSampling>> = const { std::cell::Cell::new(None) };
+    static SNAP_OFFSET: std::cell::Cell<[i8; 2]> = const { std::cell::Cell::new([0, 0]) };
+}
+
 /// The filter of the draw being drawn (`GE_FILTER_DRAW`).
 fn draw_filter() -> Filter {
     if GE_FILTER_DRAW.load(std::sync::atomic::Ordering::Relaxed) { Filter::Ge } else { Filter::Gpu }
@@ -1400,7 +1436,16 @@ fn sample(texture: &Texture, draw: &Draw, u: f32, v: f32, filter: Filter) -> Col
     let x = u * texture.width as f32;
     let y = v * texture.height as f32;
     if draw.flags & draw_flags::LINEAR_FILTER == 0 || POINT_DRAW.load(std::sync::atomic::Ordering::Relaxed) {
-        return texel(x.floor() as i64, y.floor() as i64);
+        let offset = SNAP_OFFSET.with(|cell| cell.get());
+        if draw.flags & draw_flags::LINEAR_FILTER == 0 || offset == [0, 0] {
+            return texel(x.floor() as i64, y.floor() as i64);
+        }
+        // On the texel grid where the GE samples off the texel's centre
+        // (core texel_grid::GridSampling): the GE's filter at the PSP
+        // pixel's position, the texel ours takes + the offset in 1/16
+        // texels (the Vita's TEXEL_SNAP programs).
+        let (bx, by) = (x.floor() as i64 * 16 + offset[0] as i64, y.floor() as i64 * 16 + offset[1] as i64);
+        return ge_lerp(texture, draw, bx, by);
     }
     if filter == Filter::Ge && one_read_filter() {
         // Measuring (REPLAY_ONE_READ=1): the GE's truncation without its 1/16
@@ -1422,16 +1467,7 @@ fn sample(texture: &Texture, draw: &Draw, u: f32, v: f32, filter: Filter) -> Col
     }
     if filter == Filter::Ge {
         let fixed = |value: f32| (value * 16.0) as i64 - 8;
-        let (bx, by) = (fixed(x), fixed(y));
-        let (fx, fy) = ((bx & 15) as u32, (by & 15) as u32);
-        let (x0, y0) = (bx >> 4, by >> 4);
-        let raw = |x: i64, y: i64| texture.pixels[wrap(y, texture.height, clamp_v) * texture.width + wrap(x, texture.width, clamp_u)];
-        let lerp = |a: u32, b: u32, f: u32| -> u32 {
-            (0..4).fold(0, |out, c| out | (((a >> (8 * c)) & 0xFF) * (16 - f) + ((b >> (8 * c)) & 0xFF) * f) >> 4 << (8 * c))
-        };
-        let top = lerp(raw(x0, y0), raw(x0 + 1, y0), fx);
-        let bottom = lerp(raw(x0, y0 + 1), raw(x0 + 1, y0 + 1), fx);
-        return Color::from_rgba(lerp(top, bottom, fy));
+        return ge_lerp(texture, draw, fixed(x), fixed(y));
     }
     // Bilinear: blend the four texels around the sample point.
     let (x, y) = (x - 0.5, y - 0.5);
@@ -1445,6 +1481,24 @@ fn sample(texture: &Texture, draw: &Draw, u: f32, v: f32, filter: Filter) -> Col
     // model within 0.4 levels; the plain mix, which the programs truncate,
     // was ~1.6 darker).
     Color::from_rgba(Color::mix(top, bottom, fy).to_rgba())
+}
+
+/// The GE's bilinear filter at (bx, by) in 1/16 texels, half a texel back
+/// already (TexelFixed - 8): the texel bx >> 4 and the next by the fraction
+/// bx & 15, each lerp truncated, the horizontal ones first (ppsspp-ref
+/// GPU/Software/Sampler.cpp SampleLinearLevelT).
+fn ge_lerp(texture: &Texture, draw: &Draw, bx: i64, by: i64) -> Color {
+    let clamp_u = draw.flags & draw_flags::CLAMP_U != 0;
+    let clamp_v = draw.flags & draw_flags::CLAMP_V != 0;
+    let (fx, fy) = ((bx & 15) as u32, (by & 15) as u32);
+    let (x0, y0) = (bx >> 4, by >> 4);
+    let raw = |x: i64, y: i64| texture.pixels[wrap(y, texture.height, clamp_v) * texture.width + wrap(x, texture.width, clamp_u)];
+    let lerp = |a: u32, b: u32, f: u32| -> u32 {
+        (0..4).fold(0, |out, c| out | (((a >> (8 * c)) & 0xFF) * (16 - f) + ((b >> (8 * c)) & 0xFF) * f) >> 4 << (8 * c))
+    };
+    let top = lerp(raw(x0, y0), raw(x0 + 1, y0), fx);
+    let bottom = lerp(raw(x0, y0 + 1), raw(x0 + 1, y0 + 1), fx);
+    Color::from_rgba(lerp(top, bottom, fy))
 }
 
 fn wrap(coordinate: i64, size: usize, clamp: bool) -> usize {

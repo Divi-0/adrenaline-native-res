@@ -18,6 +18,9 @@
 #   nativeres_textured[_fix|_test|_test_fix|_flat]_slope_f.cg
 #                                   the textured, BLEND_FIX, alpha-test and flat programs + SLOPE_LOD
 #                                   (the GE's slope level mode, setting `slopemip`)
+#   nativeres_textured_test[_fix]_snap_f.cg
+#                                   the alpha-test and its BLEND_FIX program + TEXEL_SNAP (draws on the
+#                                   texel grid whose triangles the GE samples off the texel's centre)
 #   nativeres_textured_ge_f.cg      nativeres_textured_f.cg + GE_FILTER (the GE's bilinear filter,
 #                                   draws reading our targets; no PSP-depth twin: that set's
 #                                   textured programs all filter as the GE)
@@ -35,7 +38,7 @@
 #                                   UNTEXTURED READ_SUBTRACT READ_565 (one, one, reverse subtract)
 #   nativeres_color_read_invisible[keep][dither]_f.cg
 #                                   UNTEXTURED READ_INVISIBLE (normal blends of alpha 0)
-#   nativeres_textured_read_<way>widekeep[nofog][test]_f.cg, nativeres_color_read_<way>widekeep_f.cg
+#   nativeres_textured_read_<way>widekeep[nofog][test][snap]_f.cg, nativeres_color_read_<way>widekeep_f.cg
 #                                   8-bit targets (READ_WIDE READ_KEEP_ALPHA: the normal / add blend as
 #                                   the GE does, no cut; frame read)
 # Run after changing a source, then compile the shaders on the Vita
@@ -78,6 +81,8 @@ variant nativeres_textured_f SLOPE_LOD nativeres_textured_slope_f
 variant nativeres_textured_f "BLEND_FIX SLOPE_LOD" nativeres_textured_fix_slope_f
 variant nativeres_textured_test_f SLOPE_LOD nativeres_textured_test_slope_f
 variant nativeres_textured_test_f "BLEND_FIX SLOPE_LOD" nativeres_textured_test_fix_slope_f
+variant nativeres_textured_test_f TEXEL_SNAP nativeres_textured_test_snap_f
+variant nativeres_textured_test_f "BLEND_FIX TEXEL_SNAP" nativeres_textured_test_fix_snap_f
 variant nativeres_textured_flat_f SLOPE_LOD nativeres_textured_flat_slope_f
 variant nativeres_textured_read_f UNTEXTURED nativeres_color_read_f
 for dither in "" dither; do
@@ -156,9 +161,17 @@ for way in normal add; do
   variant nativeres_textured_read_f "$WAY READ_WIDE READ_KEEP_ALPHA READ_TEST" nativeres_textured_read_${way}widekeeptest_f
   variant nativeres_textured_read_f "$WAY READ_WIDE READ_KEEP_ALPHA NO_FOG" nativeres_textured_read_${way}widekeepnofog_f
   variant nativeres_textured_read_f "$WAY READ_WIDE READ_KEEP_ALPHA NO_FOG READ_TEST" nativeres_textured_read_${way}widekeepnofogtest_f
+  # Their TEXEL_SNAP twins (draws on the texel grid the GE samples off the texel's centre).
+  variant nativeres_textured_read_f "$WAY READ_WIDE READ_KEEP_ALPHA TEXEL_SNAP" nativeres_textured_read_${way}widekeepsnap_f
+  variant nativeres_textured_read_f "$WAY READ_WIDE READ_KEEP_ALPHA READ_TEST TEXEL_SNAP" nativeres_textured_read_${way}widekeeptestsnap_f
+  variant nativeres_textured_read_f "$WAY READ_WIDE READ_KEEP_ALPHA NO_FOG TEXEL_SNAP" nativeres_textured_read_${way}widekeepnofogsnap_f
+  variant nativeres_textured_read_f "$WAY READ_WIDE READ_KEEP_ALPHA NO_FOG READ_TEST TEXEL_SNAP" nativeres_textured_read_${way}widekeepnofogtestsnap_f
   variant nativeres_textured_read_f "UNTEXTURED $WAY READ_WIDE READ_KEEP_ALPHA" nativeres_color_read_${way}widekeep_f
 done
 # FIX B onto 8-bit targets with the stencil test (READ_FIXB, core frame.rs
 # `ReadWay::FixB`): God of War's full-screen stencil pass and bloom downsampling.
 variant nativeres_textured_read_f "READ_FIXB READ_WIDE READ_KEEP_ALPHA" nativeres_textured_read_fixbwidekeep_f
+variant nativeres_textured_read_f "READ_FIXB READ_WIDE READ_KEEP_ALPHA TEXEL_SNAP" nativeres_textured_read_fixbwidekeepsnap_f
+# The generic textured frame-read program's TEXEL_SNAP twin (stencil values, masked tests).
+variant nativeres_textured_read_f TEXEL_SNAP nativeres_textured_read_snap_f
 twins
