@@ -400,6 +400,9 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             ),
         };
         GE_FILTER_DRAW.store(ge_filter, std::sync::atomic::Ordering::Relaxed);
+        // On the PSP's pixel grid one texel per pixel: the nearest texel, as
+        // the Vita draws it (core texel_grid; replay --no-texel-grid: off).
+        POINT_DRAW.store(nativeres_core::texel_grid::samples_texel_centres(frame, draw), std::sync::atomic::Ordering::Relaxed);
         // Debugging: REPLAY_LIST_TARGET_READS=1 lists the draws sampling one
         // of our targets (the GE-filtered ones).
         if from_target.is_some() && std::env::var_os("REPLAY_LIST_TARGET_READS").is_some() {
@@ -1288,6 +1291,9 @@ fn native_mode() -> u8 {
 
 /// Whether the draw being drawn filters as the GE does (`Filter::Ge`).
 static GE_FILTER_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The draw being drawn takes the nearest texel whatever its filter (core
+/// `texel_grid::samples_texel_centres`).
+static POINT_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The filter of the draw being drawn (`GE_FILTER_DRAW`).
 fn draw_filter() -> Filter {
@@ -1393,7 +1399,7 @@ fn sample(texture: &Texture, draw: &Draw, u: f32, v: f32, filter: Filter) -> Col
 
     let x = u * texture.width as f32;
     let y = v * texture.height as f32;
-    if draw.flags & draw_flags::LINEAR_FILTER == 0 {
+    if draw.flags & draw_flags::LINEAR_FILTER == 0 || POINT_DRAW.load(std::sync::atomic::Ordering::Relaxed) {
         return texel(x.floor() as i64, y.floor() as i64);
     }
     if filter == Filter::Ge && one_read_filter() {

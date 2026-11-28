@@ -70,6 +70,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-curves") {
         nativeres_core::patch::CURVES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-texel-grid`: draws on the texel grid keep their bilinear filter,
+    // as before 2026-11-28 (core `texel_grid::TEXEL_GRID`, debug `texelgrid 0`).
+    if args.iter().any(|arg| arg == "--no-texel-grid") {
+        nativeres_core::texel_grid::TEXEL_GRID.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_LIGHTS=0: lit draws with their vertex colours as they are
     // (`lighting::LIGHTS_ON` off), for comparing costs.
     if std::env::var("NATIVERES_LIGHTS").is_ok_and(|value| value == "0") {

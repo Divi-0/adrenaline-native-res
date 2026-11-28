@@ -2356,6 +2356,16 @@ impl Draws {
         black: Option<BlackOutside>,
     ) {
         let convert_start = draw_clock();
+        // One texel per PSP pixel at the texel centres: the nearest texel,
+        // the PSP's own picture at 2x (core texel_grid).
+        let on_grid;
+        let draw = if nativeres_core::texel_grid::samples_texel_centres(frame, draw) {
+            stats().texel_grid_draws += 1;
+            on_grid = Draw { flags: draw.flags & !draw_flags::LINEAR_FILTER, ..*draw };
+            &on_grid
+        } else {
+            draw
+        };
         let Some((indices, index_count)) = self.draw_indices(frame, draw, draw_index, true) else {
             return; // the frame pool is full
         };

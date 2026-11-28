@@ -76,6 +76,7 @@ pub mod report;
 pub mod snapshot;
 pub mod span;
 pub mod stats;
+pub mod texel_grid;
 pub mod texgen_run;
 pub mod texture;
 pub mod texture_cache;
