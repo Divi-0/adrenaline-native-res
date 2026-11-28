@@ -52,6 +52,7 @@ arm-vita-eabi-gcc -Wl,-q -nostartfiles -nostdlib \
   -lSceKernelModulemgr_stub -lSceProcessmgr_stub \
   -lSceGxm_stub_weak -lSceDisplay_stub_weak -lSceCompat_stub_weak -lSceKernelDmacMgr_stub_weak \
   -lSceIofilemgr_stub_weak -lSceSysmodule_stub_weak -lScePower_stub_weak -lSceNet_stub_weak -lSceRtc_stub_weak \
+  -lSceCtrl_stub_weak -lSceAppUtil_stub_weak -lScePgf_stub_weak \
   -Wl,--end-group
 vita-elf-create -e vita/exports.yml "$OUT/nativeres.elf" "$OUT/nativeres.velf"
 vita-make-fself -c "$OUT/nativeres.velf" target/adrenaline-native-res.suprx

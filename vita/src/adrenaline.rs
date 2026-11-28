@@ -24,10 +24,14 @@ struct AdrenalineConfig {
     flux_mode: u8,
     /// Settings > Memory Stick location (`MemoryStickLocation`).
     ms_location: u8,
-    rest: [u8; 23],
-    /// Settings > "NativeRes Renderer" (the fork's menu, below Graphics
-    /// Filtering): 0 = on (default; older files have 0 in this former
-    /// padding), 1 = off. Stock Adrenaline keeps the byte when it saves.
+    rest: [u8; 22],
+    /// "NativeRes Options" > "2D Graphics" (core options_menu `Look::saved`):
+    /// 0 = never chosen (the chooser opens at the next game start), 1 Sharp,
+    /// 2 Soft. Padding in Adrenaline's struct, kept when it saves.
+    nativeres_look: u8,
+    /// "NativeRes Options" > "Enabled" (the renderer): 0 = on (default;
+    /// older files have 0 in this former padding), 1 = off. Stock
+    /// Adrenaline keeps the byte when it saves.
     nativeres_renderer_off: u8,
 }
 
@@ -37,6 +41,7 @@ const _: () = assert!(core::mem::size_of::<AdrenalineConfig>() == CONFIG_BYTES);
 pub const CONFIG_BYTES: usize = 36;
 pub const GRAPHICS_FILTERING_OFFSET: usize = 8;
 pub const NO_SMOOTH_GRAPHICS_OFFSET: usize = 9;
+pub const LOOK_OFFSET: usize = 34;
 pub const RENDERER_OFF_OFFSET: usize = 35;
 
 /// `GraphicFilterMode::FILTER_BILINEAR`: Adrenaline's own smooth picture.
@@ -79,6 +84,10 @@ const HOME_MENU_OFFSET: usize = 20;
 const APP_TYPE_OFFSET: usize = 436 + 1024;
 /// PSP_INIT_KEYCONFIG_VSH: the XMB.
 const APP_TYPE_VSH: i32 = 0x100;
+/// SCE_APP_TYPE_GAME / SCE_APP_TYPE_APP: what Adrenaline's menu pauses
+/// (EnterAdrenalineMenu).
+const APP_TYPE_GAME: i32 = 0x200;
+const APP_TYPE_APP: i32 = 0x400;
 /// DRAW_NATIVE (adrenaline_vita.h): homebrew drawing at the Vita's
 /// resolution itself.
 pub const DRAW_NATIVE_ADDRESS: u32 = 0xABCD_EF00;
@@ -252,19 +261,62 @@ pub fn graphics_filtering() -> Option<u8> {
     config().map(|config| unsafe { read_volatile(addr_of!((*config).graphics_filtering)) })
 }
 
-/// Settings > "NativeRes Renderer", or None before Adrenaline's settings
+/// "NativeRes Options" > "Enabled" (the renderer), or None before Adrenaline's settings
 /// are found.
 pub fn renderer_switch() -> Option<bool> {
     // Safe: a byte the menu may change; any value read is fine.
     config().map(|config| unsafe { read_volatile(addr_of!((*config).nativeres_renderer_off)) } == 0)
 }
 
-/// Sets "NativeRes Renderer" without saving it (Adrenaline saves it with
+/// Sets "Enabled" without saving it (Adrenaline saves it with
 /// its other settings the next time its menu changes one).
 pub fn set_renderer_switch(on: bool) {
     if let Some(config) = config() {
         // Safe: a byte; the menu writes it the same way.
         unsafe { write_volatile(addr_of_mut!((*config).nativeres_renderer_off), (!on) as u8) }
+    }
+}
+
+/// "NativeRes Options" > "2D Graphics" as saved (`nativeres_look`), or
+/// None before Adrenaline's settings are found.
+pub fn look_byte() -> Option<u8> {
+    // Safe: a byte; any value read is fine.
+    config().map(|config| unsafe { read_volatile(addr_of!((*config).nativeres_look)) })
+}
+
+/// Sets "2D Graphics" (saved by `save_settings` or with Adrenaline's next
+/// save).
+pub fn set_look_byte(byte: u8) {
+    if let Some(config) = config() {
+        // Safe: a byte of Adrenaline's settings.
+        unsafe { write_volatile(addr_of_mut!((*config).nativeres_look), byte) }
+    }
+}
+
+/// Adrenaline's settings files (menu.c SaveAdrSetting): the one in
+/// ux0:data always, the one in the app's folder only where it exists.
+const SETTINGS_FILE: &[u8] = b"ux0:data/PSPEMUCFW/adrenaline.bin\0";
+const APP_SETTINGS_FILE: &[u8] = b"ux0:app/PSPEMUCFW/adrenaline.bin\0";
+
+/// Writes `settings` (Adrenaline's struct as it should be saved) to its
+/// files, as Adrenaline's own save does. Returns the first file's result
+/// (bytes written, or the error).
+pub fn save_settings(settings: &[u8; CONFIG_BYTES]) -> i32 {
+    // Safe: NUL-terminated paths; writes from our buffer only.
+    unsafe {
+        let write = |path: &[u8], flags: i32| -> i32 {
+            let fd = sys::sceIoOpen(path.as_ptr(), flags, 0o777);
+            if fd < 0 {
+                return fd;
+            }
+            let written = sys::sceIoWrite(fd, settings.as_ptr().cast(), CONFIG_BYTES as u32);
+            sys::sceIoClose(fd);
+            written
+        };
+        let result = write(SETTINGS_FILE, sys::SCE_O_WRONLY | sys::SCE_O_CREAT | sys::SCE_O_TRUNC);
+        // Without SCE_O_CREAT: only if the file is there.
+        write(APP_SETTINGS_FILE, sys::SCE_O_WRONLY | sys::SCE_O_TRUNC);
+        result
     }
 }
 
@@ -305,6 +357,24 @@ fn write_area(offset: usize, value: i32) -> bool {
         writeback(area.cast(), ADRENALINE_SIZE);
     }
     true
+}
+
+/// The request waiting for the PSP side (`PSP_CMD_*`, 0 none): the PSP
+/// side clears it when it takes a pause or resume.
+pub fn pending_request() -> i32 {
+    let area = area(KERMIT_INPUT_MODE);
+    // Safe: as `write_area`.
+    if area.is_null() {
+        0
+    } else {
+        unsafe { read_volatile(area.add(PSP_CMD_OFFSET) as *const i32) }
+    }
+}
+
+/// Takes back the request Adrenaline just wrote, before its interrupt
+/// (options_screen.rs: a pause changing hands).
+pub fn cancel_request() {
+    write_area(PSP_CMD_OFFSET, 0);
 }
 
 /// Asks the PSP side to do `command` (`PSP_CMD_*`), as Adrenaline's
@@ -418,6 +488,14 @@ pub fn home_menu() -> bool {
 pub fn xmb() -> bool {
     // Safe: as `pops_mode`.
     unsafe { read_volatile(sys::psp_to_vita(ADRENALINE_ADDRESS + APP_TYPE_OFFSET as u32) as *const i32) == APP_TYPE_VSH }
+}
+
+/// A PSP game or app runs (not the XMB, not a PS1 game): what
+/// Adrenaline's menu pauses.
+pub fn psp_game() -> bool {
+    // Safe: as `pops_mode`.
+    let app_type = unsafe { read_volatile(sys::psp_to_vita(ADRENALINE_ADDRESS + APP_TYPE_OFFSET as u32) as *const i32) };
+    (app_type == APP_TYPE_GAME || app_type == APP_TYPE_APP) && !pops_mode()
 }
 
 /// Homebrew draws at the Vita's resolution itself (DRAW_NATIVE).

@@ -21,3 +21,8 @@ debug-hooks = []
 
 [lib]
 name = "nativeres_core"
+
+[dev-dependencies]
+# Unpacks the options menu's pack in its test (options_menu.rs), as the Vita
+# side does.
+miniz_oxide = { version = "0.9", default-features = false }

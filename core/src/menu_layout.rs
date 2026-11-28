@@ -1,4 +1,4 @@
-//! Where "NativeRes Renderer" goes in Adrenaline's Settings entries
+//! Where "NativeRes Options" goes in Adrenaline's Settings entries
 //! (renderer/vita/src/menu.rs reads the entries, this decides).
 //!
 //! The entry count is a constant of Adrenaline's tab table, so the switch

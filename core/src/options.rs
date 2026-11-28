@@ -13,7 +13,7 @@
 //! ```
 //!
 //! The renderer's on/off switch is not here: it is Adrenaline's setting
-//! "NativeRes Renderer" (renderer/vita/src/adrenaline.rs).
+//! "NativeRes Options" > "Enabled" (renderer/vita/src/adrenaline.rs).
 
 /// `startskip=` bits: parts of the plugin not started, to find which of
 /// them a crash at Adrenaline's start needs.
@@ -23,7 +23,7 @@ pub mod start_skip {
     pub const IO_HOOKS: u32 = 1;
     /// Installing the PSP plugin into <ms0>/seplugins (psp_plugin.rs).
     pub const PSP_PLUGIN: u32 = 2;
-    /// Our "NativeRes Renderer" entry in Adrenaline's menu (menu.rs).
+    /// Our "NativeRes Options" entry in Adrenaline's menu (menu.rs).
     pub const MENU: u32 = 4;
     // 8 and 16: an extension's parts (renderer/vita/src/ext.rs).
     /// The display loop's hooks (display_hooks.rs): no renderer at all.

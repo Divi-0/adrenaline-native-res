@@ -26,10 +26,17 @@
 //! other threads (states.c's LCD sync for a savestate picture) pass through.
 //!
 //! On ScePspemu: `sceCompatWriteSharedCtrl` (the PSP's buttons: an
-//! extension's injected ones are added) and `sceKernelCreateThread` (threads
-//! noted, `ext::note_thread`). On AdrenalineUser: `sceKernelCreateThread`, which tells
-//! when Adrenaline starts its threads (InitAdrenaline: the PSP side boots),
-//! our moment to start (plugin.rs).
+//! extension's injected ones are added; none while our options menu is
+//! open) and `sceKernelCreateThread` (threads noted, `ext::note_thread`).
+//! On AdrenalineUser: `sceKernelCreateThread`, which tells when Adrenaline
+//! starts its threads (InitAdrenaline: the PSP side boots), our moment to
+//! start (plugin.rs), and `sceCompatInterrupt`, which sends Adrenaline's
+//! requests to the PSP side: a pause or resume changing hands between
+//! Adrenaline's menu and ours is taken back there (options_screen.rs).
+//!
+//! Our options menu (options_screen.rs) is drawn at the end of the
+//! display's scene (`sceGxmEndScene`), over everything the loop drew; its
+//! first-start chooser opens after our first frame of a game.
 
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -56,6 +63,7 @@ const SCE_DMACMGR_NID: u32 = 0xA9E5_B2F0;
 const DMAC_MEMCPY_NID: u32 = 0x9B2F_F739;
 const SCE_COMPAT_NID: u32 = 0x0F35_909D;
 const LCDC_SYNC_NID: u32 = 0xBD17_7787;
+const COMPAT_INTERRUPT_NID: u32 = 0xD6AA_36DD;
 const WRITE_SHARED_CTRL_NID: u32 = 0x2306_FFED;
 const SCE_LIBKERNEL_NID: u32 = 0xCAE9_ACE6;
 const CREATE_THREAD_NID: u32 = 0xC5C1_1EE7;
@@ -75,6 +83,15 @@ static LCDC_SYNC: Hook = Hook::new();
 static WRITE_SHARED_CTRL: Hook = Hook::new();
 static EMULATOR_CREATE_THREAD: Hook = Hook::new();
 static USER_CREATE_THREAD: Hook = Hook::new();
+static COMPAT_INTERRUPT: Hook = Hook::new();
+/// The sceCompatInterrupt hook is set (options_screen.rs needs it).
+static COMPAT_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// True if a pause can change hands between Adrenaline's menu and ours
+/// (the sceCompatInterrupt hook is set).
+pub fn pause_hand_over() -> bool {
+    COMPAT_HOOKED.load(Relaxed)
+}
 
 /// Sony's picture of the PSP screen (SCE_PSPEMU_FRAMEBUFFER) and the size
 /// the loop copies (SCE_PSPEMU_FRAMEBUFFER_SIZE: 512 x 272 RGBA).
@@ -291,6 +308,7 @@ unsafe extern "C" fn begin_scene_hooked(
     if screen.xmb {
         // The game was quit: its last frame is never shown again.
         frame_loop::leave_game();
+        crate::options_screen::left_game();
     }
     let ours = if !display_loop::ours_to_draw(screen) {
         frame_loop::clear_held_for_textures();
@@ -304,6 +322,9 @@ unsafe extern "C" fn begin_scene_hooked(
     };
     SHOWING_OURS.store(ours, Relaxed);
     SHOWED_SONY.store(!ours, Relaxed);
+    if ours {
+        crate::options_screen::first_start(screen.savestate_screen);
+    }
     SONY_TEXTURE_SET.store(false, Relaxed);
     let profile = profile();
     profile.start = start;
@@ -372,6 +393,8 @@ type EndScene = unsafe extern "C" fn(*mut Context, *const gxm::Notification, *co
 
 unsafe extern "C" fn end_scene_hooked(context: *mut Context, vertex: *const gxm::Notification, fragment: *const gxm::Notification) -> i32 {
     if context == CONTEXT.load(Relaxed) && on_display_thread() {
+        // Our options menu over everything the loop drew.
+        crate::options_screen::display_pass();
         profile().drawn = now();
     }
     let next: EndScene = core::mem::transmute(END_SCENE.next());
@@ -471,9 +494,32 @@ type WriteSharedCtrl = unsafe extern "C" fn(*mut CtrlDataPsp) -> i32;
 unsafe extern "C" fn write_shared_ctrl_hooked(pad: *mut CtrlDataPsp) -> i32 {
     if !pad.is_null() {
         (*pad).buttons |= ext::injected_buttons();
+        // Our options menu takes the buttons (the XMB or a PS1 game, which
+        // run on behind it).
+        if crate::options_screen::is_open() {
+            (*pad).buttons = 0;
+        }
     }
     let next: WriteSharedCtrl = core::mem::transmute(WRITE_SHARED_CTRL.next());
     next(pad)
+}
+
+type CompatInterrupt = unsafe extern "C" fn(i32) -> i32;
+
+/// KERMIT_VIRTUAL_INTR_IMPOSE_CH1: Adrenaline's request to the PSP side
+/// (SendAdrenalineRequest wrote it into psp_cmd just before).
+const KERMIT_REQUEST_INTERRUPT: i32 = 9;
+
+/// Adrenaline sends a request: a pause or resume changing hands with our
+/// options menu is taken back instead (options_screen.rs, the pause
+/// doesn't nest).
+unsafe extern "C" fn compat_interrupt_hooked(interrupt: i32) -> i32 {
+    let next: CompatInterrupt = core::mem::transmute(COMPAT_INTERRUPT.next());
+    if interrupt == KERMIT_REQUEST_INTERRUPT && !crate::options_screen::adrenaline_request(adrenaline::pending_request()) {
+        adrenaline::cancel_request();
+        return 0;
+    }
+    next(interrupt)
 }
 
 type CreateThread = unsafe extern "C" fn(*const u8, sys::ThreadEntry, i32, u32, u32, i32, *mut c_void) -> SceUID;
@@ -590,6 +636,10 @@ pub fn install() -> (usize, usize) {
             ("sceDmacMemcpy", DMAC_MEMCPY.hook_import(ADRENALINE_USER, SCE_DMACMGR_NID, DMAC_MEMCPY_NID, dmac_memcpy_hooked as *const c_void)),
             ("sceCompatLCDCSync", LCDC_SYNC.hook_import(ADRENALINE_USER, SCE_COMPAT_NID, LCDC_SYNC_NID, lcdc_sync_hooked as *const c_void)),
             (
+                "sceCompatInterrupt",
+                COMPAT_INTERRUPT.hook_import(ADRENALINE_USER, SCE_COMPAT_NID, COMPAT_INTERRUPT_NID, compat_interrupt_hooked as *const c_void),
+            ),
+            (
                 "sceKernelCreateThread",
                 USER_CREATE_THREAD.hook_import(ADRENALINE_USER, SCE_LIBKERNEL_NID, CREATE_THREAD_NID, user_create_thread_hooked as *const c_void),
             ),
@@ -611,6 +661,9 @@ pub fn install() -> (usize, usize) {
     for (name, id) in ids {
         render_log::line(format_args!("hook {}: {:08x}\n", name, id));
         if id >= 0 {
+            if name == "sceCompatInterrupt" {
+                COMPAT_HOOKED.store(true, Relaxed);
+            }
             set += 1;
         } else {
             crate::user_log::line(format_args!("ERROR: hook on {} failed ({:08x})", name, id as u32));

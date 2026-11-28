@@ -42,6 +42,8 @@
 //!   the worker thread for big textures).
 //! - `sys`: the Vita system functions we call.
 //! - `adrenaline`: the few things that need Adrenaline's own state.
+//! - `menu`, `options_screen`: our entry in Adrenaline's Settings and our
+//!   own "NativeRes Options" menu (with the first-start 2D graphics chooser).
 //! - `blocks`: our memory blocks and the table of them ("memory").
 //! - `render_log`: the renderer's log ring.
 //! - `shaders`: our GPU programs (compiled GXP), embedded.
@@ -76,6 +78,7 @@ pub mod log;
 pub mod mem;
 pub mod menu;
 pub mod options;
+pub mod options_screen;
 pub mod palettes;
 pub mod platform;
 pub mod plugin;

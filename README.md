@@ -56,9 +56,13 @@ You need a PS Vita with HENkaku/taiHEN (tested: firmware 3.65 with Enso) and Adr
    It only loads inside Adrenaline, never at boot. Keep any other `*PSPEMUCFW` lines you already have.
 4. Reboot the Vita, then start Adrenaline. At its first start the plugin writes its PSP side to
    `<Memory Stick>/seplugins/nativeres.prx` and adds its line to `seplugins/plugins.txt`.
-5. Start a PSP game. The renderer is on by default. Switch it in Adrenaline's menu: **Settings →
-   NativeRes Renderer**, right below Graphics Filtering. With it on, the picture is drawn with the GPU
-   whatever filter is selected; your filter setting is kept.
+5. Start a PSP game. The renderer is on by default. The first time, NativeRes pauses the game and
+   asks how 2D graphics (HUDs, menus, text) should look: **Sharp** or **Soft**, shown side by side.
+   Pick one; it is saved for all games.
+6. To change things later, open Adrenaline's menu: **Settings → NativeRes Options**, right below
+   Graphics Filtering. **Enabled** switches the renderer on or off, **2D Graphics** shows the same
+   Sharp / Soft choice again. With the renderer on, the picture is drawn with the GPU whatever filter
+   is selected; your filter setting is kept.
 
 **Savestates:** Adrenaline's savestates contain the PSP side's code. After installing a new version,
 make new savestates; loading an old one runs the old PSP side.

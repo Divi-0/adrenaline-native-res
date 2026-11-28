@@ -4,16 +4,19 @@
 //! it), changed later only at run time (the setters below); nothing is
 //! saved.
 //!
-//! The renderer's on/off switch is Adrenaline's setting "NativeRes
-//! Renderer" (below Graphics Filtering; saved with Adrenaline's settings).
-//! With it on, the display loop draws whatever Graphics Filtering is
-//! selected (menu.c); the selected filter is never changed (user,
-//! 2026-11-14).
+//! The renderer's on/off switch and the 2D graphics look (the core's texel
+//! grid) are our menu's, "NativeRes Options" (options_screen.rs), kept in
+//! two bytes of Adrenaline's settings and saved with them: one setting for
+//! all games. With the renderer on, the display loop draws whatever
+//! Graphics Filtering is selected (menu.c); the selected filter is never
+//! changed (user, 2026-11-14).
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering::Relaxed};
 
 use nativeres_core::options::{start_skip, Options};
+use nativeres_core::options_menu::Look;
 
+use crate::adrenaline::CONFIG_BYTES;
 use crate::{adrenaline, frame_loop, menu, render_log, sys};
 
 /// Where we read our settings from.
@@ -50,13 +53,13 @@ pub fn skipped(part: u32) -> bool {
 /// The ARM clock our thread keeps (`armclock=`).
 static ARM_CLOCK: AtomicI32 = AtomicI32::new(444);
 
-/// 1 if the renderer is on: Adrenaline's "NativeRes Renderer" (on until
-/// its settings are found) and not paused.
+/// 1 if the renderer is on: "NativeRes Options" > "Enabled" (on until
+/// Adrenaline's settings are found) and not paused.
 pub fn renderer_enabled() -> i32 {
     (!PAUSED.load(Relaxed) && adrenaline::renderer_switch().unwrap_or(true)) as i32
 }
 
-/// Sets "NativeRes Renderer" (not saved).
+/// Sets "Enabled" (not saved).
 pub fn set_renderer(on: bool) {
     adrenaline::set_renderer_switch(on);
 }
@@ -121,7 +124,7 @@ fn load() {
     keep_arm_clock(options.arm_clock);
 }
 
-/// Our settings thread: applies the file, puts "NativeRes Renderer" into
+/// Our settings thread: applies the file, puts "NativeRes Options" into
 /// Adrenaline's menu and keeps Graphics Filtering in line (menu.rs, every
 /// 50 ms), and keeps the ARM clock, also every 50 ms: the system lowers it
 /// again after standby and at every PSP reboot (a game's start drops it to
@@ -130,6 +133,8 @@ fn load() {
 unsafe extern "C" fn options_thread(_args: u32, _argp: *mut core::ffi::c_void) -> i32 {
     load();
     let mut menu_installed = false;
+    // The 2D graphics look last put into the core (none yet).
+    let mut applied_look: Option<u8> = None;
     // Menu tries left before the user log says the entry wasn't found.
     let mut menu_tries_left = 200;
     loop {
@@ -142,16 +147,37 @@ unsafe extern "C" fn options_thread(_args: u32, _argp: *mut core::ffi::c_void) -
             menu_installed = menu::try_install();
             if menu_installed {
                 if menu::installed() {
-                    crate::user_log::line(format_args!("OK: \"NativeRes Renderer\" added to Adrenaline's Settings"));
+                    crate::user_log::line(format_args!("OK: \"NativeRes Options\" added to Adrenaline's Settings"));
                 } else {
-                    crate::user_log::line(format_args!("WARNING: no room for \"NativeRes Renderer\" in Adrenaline's Settings"));
+                    crate::user_log::line(format_args!("WARNING: no room for \"NativeRes Options\" in Adrenaline's Settings"));
                 }
             } else if menu_tries_left > 0 {
                 menu_tries_left -= 1;
                 if menu_tries_left == 0 {
                     crate::user_log::line(format_args!(
-                        "WARNING: Adrenaline's Settings menu not found after 10 s: no \"NativeRes Renderer\" switch (Adrenaline version?)"
+                        "WARNING: Adrenaline's Settings menu not found after 10 s: no \"NativeRes Options\" entry (Adrenaline version?)"
                     ));
+                }
+            }
+        }
+        // The saved 2D graphics look into the core's texel grid when the
+        // byte changes (at the start, our menu, "Reset Adrenaline
+        // Settings"); the debug `texelgrid` switch holds in between.
+        if let Some(byte) = adrenaline::look_byte() {
+            if applied_look != Some(byte) {
+                applied_look = Some(byte);
+                let look = Look::from_saved(byte).unwrap_or(Look::DEFAULT);
+                nativeres_core::texel_grid::TEXEL_GRID.store(look.texel_grid(), Relaxed);
+            }
+        }
+        // Our menu closed with a change: Adrenaline's settings file, as
+        // Adrenaline saves it (the Graphics Filtering chosen in its menu).
+        if crate::options_screen::take_save_request() {
+            if let Some(settings) = menu::settings_for_file() {
+                let written = adrenaline::save_settings(&settings);
+                render_log::line(format_args!("options: Adrenaline's settings saved ({})\n", written));
+                if written != CONFIG_BYTES as i32 {
+                    crate::user_log::line(format_args!("WARNING: Adrenaline's settings not saved ({:08x})", written as u32));
                 }
             }
         }

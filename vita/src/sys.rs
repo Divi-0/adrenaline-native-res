@@ -235,10 +235,135 @@ extern "C" {
 /// is `sub r12, pc, #8; mov pc, #0` (a jump to 0), a filled one `movw/movt
 /// r12; bx r12` (stage 3's proof, 2026-11-13).
 pub fn net_imports_filled() -> bool {
+    import_filled(sceNetInit as *const u32)
+}
+
+/// True once the loader has filled the (weak) import stub at `stub` (see
+/// `net_imports_filled`): calling an unfilled one jumps to 0.
+pub fn import_filled(stub: *const u32) -> bool {
     const UNFILLED_SECOND_WORD: u32 = 0xE3A0_F000; // mov pc, #0
-    let stub = sceNetInit as *const u32;
     // Safe: the stub is three words of our own code segment (readable).
     unsafe { core::ptr::read_volatile(stub.add(1)) != UNFILLED_SECOND_WORD }
+}
+
+// ------------------------------------------------- the options menu (options_screen.rs)
+
+/// SceCtrlData (vitasdk psp2common/ctrl.h: 32 bytes; this one is larger,
+/// room to spare); only the buttons are read.
+#[repr(C)]
+pub struct SceCtrlData {
+    pub time_stamp: u64,
+    pub buttons: u32,
+    pub rest: [u8; 52],
+}
+
+pub const SCE_CTRL_UP: u32 = 0x0010;
+pub const SCE_CTRL_RIGHT: u32 = 0x0020;
+pub const SCE_CTRL_DOWN: u32 = 0x0040;
+pub const SCE_CTRL_LEFT: u32 = 0x0080;
+pub const SCE_CTRL_CIRCLE: u32 = 0x2000;
+pub const SCE_CTRL_CROSS: u32 = 0x4000;
+
+/// SCE_SYSTEM_PARAM_ID_ENTER_BUTTON, and its value for circle (Japan).
+pub const SCE_SYSTEM_PARAM_ID_ENTER_BUTTON: u32 = 2;
+pub const SCE_SYSTEM_PARAM_ENTER_BUTTON_CIRCLE: i32 = 0;
+
+/// SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND.
+pub const SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND: i32 = 1;
+
+/// SCE_SYSMODULE_PGF: libpgf, the system font Adrenaline's menu draws with.
+pub const SCE_SYSMODULE_PGF: u32 = 0x000E;
+/// SCE_FONT_PIXELFORMAT_8: one byte of coverage per pixel.
+pub const SCE_FONT_PIXELFORMAT_8: u32 = 2;
+
+pub type SceFontLibHandle = *mut c_void;
+pub type SceFontHandle = *mut c_void;
+
+/// SceFontNewLibParams (0x2C bytes).
+#[repr(C)]
+pub struct SceFontNewLibParams {
+    pub user_data: *mut c_void,
+    pub num_fonts: u32,
+    pub cache_data: *mut c_void,
+    pub alloc: Option<unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void>,
+    pub free: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    pub callbacks: [*mut c_void; 6],
+}
+
+const _: () = assert!(core::mem::size_of::<SceFontNewLibParams>() == 0x2C);
+
+/// SceFontStyle (0xA8 bytes).
+#[repr(C)]
+pub struct SceFontStyle {
+    pub font_h: f32,
+    pub font_v: f32,
+    pub font_h_res: f32,
+    pub font_v_res: f32,
+    pub font_weight: f32,
+    pub font_family: u16,
+    pub font_style: u16,
+    pub font_style_sub: u16,
+    pub font_language: u16,
+    pub font_region: u16,
+    pub font_country: u16,
+    pub font_name: [u8; 64],
+    pub font_file_name: [u8; 64],
+    pub font_attributes: u32,
+    pub font_expire: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<SceFontStyle>() == 0xA8);
+
+/// SceFontCharInfo (0x3C bytes).
+#[repr(C)]
+#[derive(Default)]
+pub struct SceFontCharInfo {
+    pub bitmap_width: u32,
+    pub bitmap_height: u32,
+    pub bitmap_left: i32,
+    pub bitmap_top: i32,
+    pub sfp26_width: u32,
+    pub sfp26_height: u32,
+    pub sfp26_ascender: i32,
+    pub sfp26_descender: i32,
+    pub sfp26_bearing_hx: i32,
+    pub sfp26_bearing_hy: i32,
+    pub sfp26_bearing_vx: i32,
+    pub sfp26_bearing_vy: i32,
+    pub sfp26_advance_h: i32,
+    pub sfp26_advance_v: i32,
+    pub shadow_flags: i16,
+    pub shadow_id: i16,
+}
+
+const _: () = assert!(core::mem::size_of::<SceFontCharInfo>() == 0x3C);
+
+/// SceFontGlyphImage (0x18 bytes).
+#[repr(C)]
+pub struct SceFontGlyphImage {
+    pub pixel_format: u32,
+    pub x_pos64: i32,
+    pub y_pos64: i32,
+    pub buf_width: u16,
+    pub buf_height: u16,
+    pub bytes_per_line: u16,
+    pub pad: u16,
+    pub buffer: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<SceFontGlyphImage>() == 0x18);
+
+extern "C" {
+    pub fn sceCtrlPeekBufferPositive(port: i32, data: *mut SceCtrlData, count: i32) -> i32;
+    pub fn sceAppUtilSystemParamGetInt(id: u32, value: *mut i32) -> i32;
+
+    pub fn sceFontNewLib(params: *mut SceFontNewLibParams, error: *mut u32) -> SceFontLibHandle;
+    pub fn sceFontDoneLib(lib: SceFontLibHandle) -> i32;
+    pub fn sceFontFindOptimumFont(lib: SceFontLibHandle, style: *mut SceFontStyle, error: *mut u32) -> i32;
+    pub fn sceFontOpen(lib: SceFontLibHandle, index: i32, mode: i32, error: *mut u32) -> SceFontHandle;
+    pub fn sceFontClose(font: SceFontHandle) -> i32;
+    pub fn sceFontGetCharInfo(font: SceFontHandle, code: u32, info: *mut SceFontCharInfo) -> i32;
+    pub fn sceFontGetCharGlyphImage(font: SceFontHandle, code: u32, image: *mut SceFontGlyphImage) -> i32;
 }
 
 /// Microseconds since the process started.

@@ -62,6 +62,7 @@ pub mod menu_layout;
 pub mod offscreen;
 pub mod opaque_source;
 pub mod options;
+pub mod options_menu;
 
 pub mod palette_tables;
 pub mod patch;

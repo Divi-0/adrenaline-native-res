@@ -1,9 +1,15 @@
-//! "NativeRes Renderer" in Adrenaline's own menu (Settings, right below
+//! "NativeRes Options" in Adrenaline's own menu (Settings, right below
 //! Graphics Filtering), added from outside as a plugin on stock Adrenaline
 //! can: no C of ours in Adrenaline (user, 2026-11-14).
 //!
+//! - The entry is a callback entry: chosen, it closes Adrenaline's menu
+//!   (its own "Exit Adrenaline Menu" function, found in its Main tab) and
+//!   opens ours (options_screen.rs), with the game kept paused. Where that
+//!   function or the pause hand-over (display_hooks' sceCompatInterrupt
+//!   hook) is missing, the entry is the older On/Off switch of the
+//!   renderer ("NativeRes Renderer").
 //! - Adrenaline's Settings entries (menu.c `settings_entries`, in its
-//!   data) get our switch right below Graphics Filtering
+//!   data) get our entry right below Graphics Filtering
 //!   (nativeres_core::menu_layout). Their count is a constant of the tab
 //!   table (`tab_entries`, which ended up read-only with the code). With a
 //!   blank line below the filter (Adrenaline built from master) the switch
@@ -60,6 +66,38 @@ unsafe impl Sync for Text {}
 static RENDERER_NAME: Text = Text(b"NativeRes Renderer\0".as_ptr());
 /// 0 = On (`nativeres_renderer_off` 0), 1 = Off.
 static RENDERER_OPTIONS: [Text; 2] = [Text(b"On\0".as_ptr()), Text(b"Off\0".as_ptr())];
+static OPTIONS_NAME: Text = Text(b"NativeRes Options\0".as_ptr());
+
+/// `MENU_ENTRY_TYPE_CALLBACK`: Enter calls `callback` (drawn centred, in
+/// `color`).
+const MENU_ENTRY_TYPE_CALLBACK: i32 = 3;
+/// menu.h WHITE.
+const WHITE: u32 = 0xFFFF_FFFF;
+
+/// Adrenaline's `ExitAdrenalineMenu` (the callback of Main > "Exit
+/// Adrenaline Menu"), 0 until found.
+static EXIT_MENU: AtomicUsize = AtomicUsize::new(0);
+
+/// Our entry's callback: Adrenaline's display thread, inside its menu's
+/// button handling.
+unsafe extern "C" fn options_entry() -> i32 {
+    crate::options_screen::open_from_settings();
+    0
+}
+
+/// Closes Adrenaline's menu as its own "Exit Adrenaline Menu" does (saves
+/// its settings if changed, resumes the game, hands the screen back).
+/// False if the function wasn't found.
+pub fn exit_adrenaline_menu() -> bool {
+    let exit = EXIT_MENU.load(Relaxed);
+    if exit == 0 {
+        return false;
+    }
+    // Safe: Adrenaline's own menu callback (`int (*)()`), called from its
+    // display thread as its menu does.
+    unsafe { core::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(exit)() };
+    true
+}
 
 /// More Settings entries than this: not Adrenaline's table.
 const MAX_ENTRIES: usize = 48;
@@ -102,12 +140,40 @@ fn name_of(entry: *const MenuEntry) -> usize {
 
 /// Adrenaline's Settings tab: its entries (in its data, writable), how many,
 /// and where the tab's `entries` word is (`n_entries` follows it): segment
-/// index and offset in it, for `taiInjectData`.
+/// index and offset in it, for `taiInjectData`. `exit_menu`: the callback
+/// of Main > "Exit Adrenaline Menu" (0 if not found).
 struct SettingsTab {
     entries: *mut MenuEntry,
     count: usize,
     segment: i32,
     offset: u32,
+    exit_menu: usize,
+}
+
+/// The callback of "Exit Adrenaline Menu" among the Main tab's entries
+/// (`entries`, `count` words from the tab table), 0 if not there.
+fn find_exit_menu(ranges: &[(usize, usize); 2], entries: usize, count: usize) -> usize {
+    let (data, data_end) = ranges[1];
+    let (text, text_end) = ranges[0];
+    if count == 0
+        || count > MAX_ENTRIES
+        || !span::inside(entries as u32, (count * core::mem::size_of::<MenuEntry>()) as u32, data as u32, data_end as u32)
+    {
+        return 0;
+    }
+    let entries = entries as *const MenuEntry;
+    for index in 0..count {
+        // Safe: inside the data segment (checked above).
+        let entry = unsafe { read_volatile(entries.add(index)) };
+        let callback = entry.callback & !1;
+        if entry.kind == MENU_ENTRY_TYPE_CALLBACK
+            && is_text(ranges, entry.name as usize, b"Exit Adrenaline Menu\0")
+            && span::inside(callback as u32, 4, text as u32, text_end as u32)
+        {
+            return entry.callback;
+        }
+    }
+    0
 }
 
 /// Adrenaline's Settings tab: from the `TabEntry` named "Settings" right
@@ -134,7 +200,14 @@ fn find_settings_entries(ranges: &[(usize, usize); 2]) -> Option<SettingsTab> {
             let entries = entries as *mut MenuEntry;
             // Safe: inside the data segment (checked above).
             if (0..count).any(|entry| is_text(ranges, name_of(unsafe { entries.add(entry) }), b"Graphics Filtering\0")) {
-                return Some(SettingsTab { entries, count, segment: segment as i32, offset: ((index + 1) * 4) as u32 });
+                // The Main tab is the one before States (TabEntry: name,
+                // entries, n_entries, moveable).
+                let exit_menu = if index >= 8 && is_text(ranges, word(index - 8), b"Main\0") {
+                    find_exit_menu(ranges, word(index - 7), word(index - 6))
+                } else {
+                    0
+                };
+                return Some(SettingsTab { entries, count, segment: segment as i32, offset: ((index + 1) * 4) as u32, exit_menu });
             }
         }
     }
@@ -211,19 +284,42 @@ fn install() -> Option<bool> {
                 *line = Line::Blank;
             }
         }
-        let switch = MenuEntry {
-            name: RENDERER_NAME.0,
-            kind: MENU_ENTRY_TYPE_OPTION,
-            color: 0,
-            callback: 0,
-            value: config.add(RENDERER_OFF_OFFSET),
-            options: RENDERER_OPTIONS.as_ptr(),
-            n_options: RENDERER_OPTIONS.len() as i32,
+        // Our own menu needs Adrenaline's menu exit and the pause hand-over;
+        // without them, the renderer's On/Off switch as before.
+        let options = tab.exit_menu != 0 && crate::display_hooks::pause_hand_over();
+        EXIT_MENU.store(if options { tab.exit_menu } else { 0 }, Relaxed);
+        let switch = if options {
+            MenuEntry {
+                name: OPTIONS_NAME.0,
+                kind: MENU_ENTRY_TYPE_CALLBACK,
+                color: WHITE,
+                callback: options_entry as *const () as usize,
+                value: core::ptr::null_mut(),
+                options: core::ptr::null(),
+                n_options: 0,
+            }
+        } else {
+            MenuEntry {
+                name: RENDERER_NAME.0,
+                kind: MENU_ENTRY_TYPE_OPTION,
+                color: 0,
+                callback: 0,
+                value: config.add(RENDERER_OFF_OFFSET),
+                options: RENDERER_OPTIONS.as_ptr(),
+                n_options: RENDERER_OPTIONS.len() as i32,
+            }
         };
+        let entry_name = if options { "NativeRes Options" } else { "NativeRes Renderer" };
+        render_log::line(format_args!(
+            "menu: exit function {:08x}, pause hand-over {}: \"{}\"\n",
+            tab.exit_menu,
+            crate::display_hooks::pause_hand_over() as i32,
+            entry_name
+        ));
         USER_FILTER.store(read_volatile(config.add(GRAPHICS_FILTERING_OFFSET)), Relaxed);
         match menu_layout::plan(&lines[..count]) {
             None => {
-                render_log::line(format_args!("menu: no Graphics Filtering for \"NativeRes Renderer\" ({} entries)\n", count));
+                render_log::line(format_args!("menu: no Graphics Filtering for \"{}\" ({} entries)\n", entry_name, count));
                 return Some(false);
             }
             Some(Layout::InPlace { filter, blank }) => {
@@ -233,7 +329,8 @@ fn install() -> Option<bool> {
                 write_volatile(core::ptr::addr_of_mut!((*entries.add(filter)).value), USER_FILTER.as_ptr());
                 write_volatile(entries.add(filter + 1), switch);
                 render_log::line(format_args!(
-                    "menu: \"NativeRes Renderer\" at entry {} of {} (entries {:08x}, blank line {} gone), filter {}\n",
+                    "menu: \"{}\" at entry {} of {} (entries {:08x}, blank line {} gone), filter {}\n",
+                    entry_name,
                     filter + 1,
                     count,
                     entries as usize,
@@ -265,7 +362,8 @@ fn install() -> Option<bool> {
                     return Some(false);
                 }
                 render_log::line(format_args!(
-                    "menu: \"NativeRes Renderer\" at entry {} of {} (copy {:08x} of {:08x}, tab in segment {} +{:x}), filter {}\n",
+                    "menu: \"{}\" at entry {} of {} (copy {:08x} of {:08x}, tab in segment {} +{:x}), filter {}\n",
+                    entry_name,
                     filter + 1,
                     count + 1,
                     grown as usize,
@@ -317,7 +415,10 @@ fn drawn_filter(config: *const u8, filter: u8) -> u8 {
     // "Sharp bilinear without scanlines" without smoothing: Adrenaline's
     // direct sharp scale (the display loop draws nothing).
     let direct_sharp = filter == 5 && no_smooth;
-    if renderer_on && !pops && !native && (original || direct_sharp) {
+    // Our options menu is drawn into the loop's scene: the loop must draw,
+    // also with the renderer off.
+    let drawn_by_loop = renderer_on || crate::options_screen::is_open();
+    if drawn_by_loop && !pops && !native && (original || direct_sharp) {
         FILTER_BILINEAR
     } else {
         filter
@@ -408,11 +509,21 @@ pub fn config_write(data: *const c_void, size: u32) -> Option<[u8; CONFIG_BYTES]
     if data != config as *const c_void {
         return None;
     }
+    settings_for_file()
+}
+
+/// Adrenaline's settings as its file should hold them: with the Graphics
+/// Filtering chosen in its menu (once our entry is in), not the one we draw
+/// with.
+pub fn settings_for_file() -> Option<[u8; CONFIG_BYTES]> {
+    let config = adrenaline::config_address()?;
     sync();
     let mut copy = [0u8; CONFIG_BYTES];
     // Safe: Adrenaline's settings, CONFIG_BYTES long.
     unsafe { core::ptr::copy_nonoverlapping(config, copy.as_mut_ptr(), CONFIG_BYTES) };
-    copy[GRAPHICS_FILTERING_OFFSET] = USER_FILTER.load(Relaxed);
+    if INSTALLED.load(Relaxed) {
+        copy[GRAPHICS_FILTERING_OFFSET] = USER_FILTER.load(Relaxed);
+    }
     Some(copy)
 }
 

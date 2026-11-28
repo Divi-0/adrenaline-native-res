@@ -15,7 +15,8 @@ use crate::{gxm, sys};
 
 /// A mapped block: its id (for `free_block`) and its memory.
 pub struct GpuBlock {
-    #[allow(dead_code)] // nothing frees these blocks yet
+    /// Freed only by the options menu (options_screen.rs); the renderer's
+    /// own blocks live for the whole session.
     pub uid: sys::SceUID,
     pub base: *mut u8,
 }
