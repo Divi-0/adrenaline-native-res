@@ -2518,12 +2518,15 @@ impl Draws {
         // filter as the GE) has them for frame-read draws without depth
         // test (`Programs::read_snap_program`: God of War's 2D panels); its
         // other grid draws keep the nearest texel and count as missed.
+        // Every grid draw left at the nearest texel this way counts as
+        // missed (renderstats `texel_snap_missed`: where twins are lacking).
         let psp_set = !self.programs.textured.tex_size_test.is_null();
+        let snap = snap.filter(|_| SNAP_PROGRAMS.load(Ordering::Relaxed) != 0);
         let snap = snap.filter(|_| {
-            !mask_program && !from_target && uv_scale == [1.0, 1.0] && SNAP_PROGRAMS.load(Ordering::Relaxed) != 0
-        });
-        let snap = snap.filter(|_| {
-            let fits = !psp_set || (read && draw.tests & test_flags::DEPTH_TEST == 0);
+            let fits = !mask_program
+                && !from_target
+                && uv_scale == [1.0, 1.0]
+                && (!psp_set || (read && draw.tests & test_flags::DEPTH_TEST == 0));
             if !fits {
                 stats().texel_snap_missed += 1;
             }

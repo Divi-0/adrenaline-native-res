@@ -137,7 +137,8 @@ pub struct RenderStats {
     /// Of them, drawn by a TEXEL_SNAP program (a triangle the GE samples off
     /// the texel's centre, core `GridSampling`), the draws beyond the first
     /// per such draw (runs of another offset), and those that wanted one but
-    /// took the nearest texel (no program for them).
+    /// took the nearest texel (no program for them, or a masked alpha test, a
+    /// texture from our targets, scaled UVs; draw.rs).
     pub texel_snap_draws: u32,
     pub texel_snap_parts: u32,
     pub texel_snap_missed: u32,
