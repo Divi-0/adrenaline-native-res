@@ -880,9 +880,10 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
 /// "off" ones keep the alpha by GXM's colour mask: one program for both,
 /// and for `ReadWay::Precut` (GXM blends).
 /// The TEXEL_SNAP twin of the textured frame-read program `read_gxp` gives
-/// (the generic one and the 8-bit targets' ways, normal set), or None.
+/// (the generic one, the 8-bit targets' ways and the 5551 normal, off and
+/// precut ways, normal set), or None.
 fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Program> {
-    use ReadWay::{Add, FixB, Normal};
+    use ReadWay::{Add, FixB, Normal, Off, Precut};
     use shaders::*;
     if shaders::psp_depth() {
         return None;
@@ -890,7 +891,29 @@ fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Progr
     let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide } = variant else {
         return Some(gxp(&nativeres_textured_read_snap_f));
     };
-    if !wide || dither || green6 || !keep_alpha || shaders::psp_depth() {
+    if !wide && !green6 && way == Normal {
+        // 5551 (Monster Hunter Freedom's menu backgrounds: sprites on the grid).
+        return Some(match (keep_alpha, tested, dither) {
+            (false, false, false) => gxp(&nativeres_textured_read_normalsnap_f),
+            (false, true, false) => gxp(&nativeres_textured_read_normaltestsnap_f),
+            (true, false, false) => gxp(&nativeres_textured_read_normalkeepsnap_f),
+            (true, true, false) => gxp(&nativeres_textured_read_normalkeeptestsnap_f),
+            (false, false, true) => gxp(&nativeres_textured_read_normaldithersnap_f),
+            (false, true, true) => gxp(&nativeres_textured_read_normaltestdithersnap_f),
+            (true, false, true) => gxp(&nativeres_textured_read_normalkeepdithersnap_f),
+            (true, true, true) => gxp(&nativeres_textured_read_normalkeeptestdithersnap_f),
+        });
+    }
+    if !wide && !green6 && (way == Off || way == Precut) {
+        // Opaque textures (blend and test dropped): MHF's character select.
+        return Some(match (tested, dither) {
+            (false, false) => gxp(&nativeres_textured_read_offsnap_f),
+            (true, false) => gxp(&nativeres_textured_read_offtestsnap_f),
+            (false, true) => gxp(&nativeres_textured_read_offdithersnap_f),
+            (true, true) => gxp(&nativeres_textured_read_offtestdithersnap_f),
+        });
+    }
+    if !wide || dither || green6 || !keep_alpha {
         return None;
     }
     Some(match (way, fogless, tested) {

@@ -72,11 +72,12 @@ pub fn samples_texel_centres(frame: &Frame, draw: &Draw) -> bool {
 /// start of the texel the nearest texel takes there, minus half a texel:
 /// (TexelFixed(s x size x 16) - 8) - 16 k. 0 = the texel itself (its
 /// centre), 1 = 1/16 of the next texel mixed in, -1 = 1/16 of the one
-/// before (wrapping into the texel before). Sprites (`RECTANGLES`,
-/// `RAW_SPRITES`: one plane per sprite on the GE, not modelled), triangles
-/// without area and draws with a triangle whose offset isn't the same at
-/// all its pixels get 0 (the nearest texel, as before), as does every
-/// triangle with `TEXEL_SNAP` off.
+/// before (wrapping into the texel before). Both triangles of a sprite
+/// (`RECTANGLES`, `RAW_SPRITES`) take the sprite's offset (`sprite_offset`:
+/// one plane per sprite on the GE). Triangles without area, rotated sprites
+/// and draws with a triangle whose offset isn't the same at all its pixels
+/// get 0 (the nearest texel, as before), as does every triangle with
+/// `TEXEL_SNAP` off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GridSampling {
     pub triangles: usize,
@@ -124,32 +125,55 @@ fn walk(frame: &Frame, draw: &Draw, mut sampling: Option<&mut GridSampling>) -> 
         return false;
     };
     let size = (texture.width as f32, texture.height as f32);
-    let offsets = sampling.is_some()
-        && TEXEL_SNAP.load(Ordering::Relaxed)
-        && draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_SPRITES) == 0;
+    let offsets = sampling.is_some() && TEXEL_SNAP.load(Ordering::Relaxed);
+    let sprites = draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_SPRITES) != 0;
     let centre = viewport_centre(frame, draw);
     let mut varies = false;
     let mut corners = frame.screen_corners(draw);
     let mut seen = 0;
     let mut any = false;
+    // Sprites: the first triangle of the pair (corners A, (B x, A y),
+    // (A x, B y)) and its offset, which the second takes on.
+    let mut sprite_first: Option<(FrameVertex, FrameVertex, FrameVertex, Option<TexelMap>)> = None;
     while let (Some(a), Some(b), Some(c)) = (corners.next(), corners.next(), corners.next()) {
         seen += 3;
         if seen > MAX_CORNERS {
             return false;
         }
         let mut offset = [0i8; 2];
-        match texel_map([&a, &b, &c], size) {
-            Some(Some(map)) => {
-                any = true;
-                if offsets && !varies {
-                    match ge_offset([&a, &b, &c], size, &map, centre) {
-                        Some(found) => offset = found,
-                        None => varies = true,
-                    }
-                }
-            }
+        let map = texel_map([&a, &b, &c], size);
+        match map {
+            Some(Some(_)) => any = true,
             Some(None) => return false,
             None => {} // no area: draws nothing
+        }
+        if offsets && !varies {
+            if sprites {
+                // One plane for the whole sprite (`sprite_offset`): found at
+                // its second triangle, whose second corner is B.
+                match sprite_first.take() {
+                    None => sprite_first = Some((a, b, c, map.flatten())),
+                    Some((first_a, first_b, first_c, first_map)) => {
+                        let sprite_map = first_map.or(map.flatten());
+                        if let Some(sprite_map) = sprite_map {
+                            match sprite_offset([&first_a, &first_b, &first_c, &b], size, &sprite_map, centre) {
+                                Some(found) => offset = found,
+                                None => varies = true,
+                            }
+                        }
+                        if let Some(sampling) = sampling.as_deref_mut() {
+                            if let Some(previous) = sampling.triangles.checked_sub(1) {
+                                sampling.offsets[previous] = offset;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(Some(map)) = map {
+                match ge_offset([&a, &b, &c], &[&a, &b, &c], size, &map, centre) {
+                    Some(found) => offset = found,
+                    None => varies = true,
+                }
+            }
         }
         if let Some(sampling) = sampling.as_deref_mut() {
             sampling.offsets[sampling.triangles] = offset;
@@ -310,12 +334,37 @@ impl UvPlane {
     }
 }
 
-/// The GE's sample offset of a triangle on the grid (`GridSampling`), the
-/// same at four pixels (near each corner and in the middle; the GE's error
-/// against the exact coordinate is linear across the triangle up to its
-/// truncations, so these bound it), or None where they differ or w isn't a
-/// positive float24 the GE's reciprocal takes.
-pub fn ge_offset(corners: [&FrameVertex; 3], (width, height): (f32, f32), map: &TexelMap, centre: Option<(f32, f32)>) -> Option<[i8; 2]> {
+/// The GE's sample offset of a sprite on the grid (`GridSampling`), from
+/// our two triangles' corners A, (B x, A y), (A x, B y) and B. The GE
+/// draws a sprite with one set of UV planes for all its pixels, built as a
+/// triangle's from three corners: top left, top right, bottom left, each
+/// with s and q from the vertex that gives its x and t from the one that
+/// gives its y (ppsspp-ref Rasterizer.cpp `DrawRectangle`, probed: gpu/probe
+/// exp57, exp122, exp129). Our corners carry x with u and y with v, so the
+/// sprite's top left, top right and bottom left corners are the GE's three.
+/// None (the nearest texel) for a rotated sprite (drawn bottom left to top
+/// right or top right to bottom left: the GE swaps s and t there, which
+/// neither the Vita nor the replay draws) and where `ge_offset` gives none.
+pub fn sprite_offset(corners: [&FrameVertex; 4], size: (f32, f32), map: &TexelMap, centre: Option<(f32, f32)>) -> Option<[i8; 2]> {
+    let [a, _, _, b] = corners;
+    if (a.x < b.x) != (a.y < b.y) {
+        return None;
+    }
+    let at = |x: f32, y: f32| corners.into_iter().find(|c| c.x == x && c.y == y);
+    let (left, right) = (a.x.min(b.x), a.x.max(b.x));
+    let (top, bottom) = (a.y.min(b.y), a.y.max(b.y));
+    let (top_left, top_right, bottom_left) = (at(left, top)?, at(right, top)?, at(left, bottom)?);
+    ge_offset([top_left, top_right, bottom_left], &corners, size, map, centre)
+}
+
+/// The GE's sample offset of a triangle on the grid (`GridSampling`) whose
+/// UV planes come from `corners`, over the pixels inside `area` (the
+/// triangle itself, or a sprite's four corners): the same at a pixel near
+/// each of `area`'s corners and in its middle (the GE's error against the
+/// exact coordinate is linear across the plane up to its truncations, so
+/// these bound it), or None where they differ or w isn't a positive float24
+/// the GE's reciprocal takes.
+pub fn ge_offset(corners: [&FrameVertex; 3], area: &[&FrameVertex], (width, height): (f32, f32), map: &TexelMap, centre: Option<(f32, f32)>) -> Option<[i8; 2]> {
     // Screen positions in subpixels, as the GE has them (`subpixel`; then
     // TransformUnit ClipToScreen: floor(x x 16) of the GE's value).
     let x = corners.map(|c| subpixel(c.x, centre.map(|centre| centre.0)));
@@ -356,9 +405,10 @@ pub fn ge_offset(corners: [&FrameVertex; 3], (width, height): (f32, f32), map: &
         }
         Some(out)
     };
-    // Four pixels: 1.5 pixels in from each corner towards the middle, and
-    // the middle.
-    let middle = ((corners[0].x + corners[1].x + corners[2].x) / 3.0, (corners[0].y + corners[1].y + corners[2].y) / 3.0);
+    // A pixel 1.5 pixels in from each corner of the area towards its
+    // middle, and the middle.
+    let count = area.len() as f32;
+    let middle = (area.iter().map(|c| c.x).sum::<f32>() / count, area.iter().map(|c| c.y).sum::<f32>() / count);
     let pixel = |(px, py): (f32, f32)| (ge_math::floor(px) as i64, ge_math::floor(py) as i64);
     let inward = |c: &FrameVertex| {
         let (dx, dy) = (middle.0 - c.x, middle.1 - c.y);
@@ -373,7 +423,7 @@ pub fn ge_offset(corners: [&FrameVertex; 3], (width, height): (f32, f32), map: &
     // row and column 0, -1 everywhere else, Sony's picture -1). The draw
     // takes the middle's: those rows are a sixteenth off, as they were.
     let first = offset_at(pixel(middle).0, pixel(middle).1)?;
-    for corner in corners {
+    for &corner in area {
         let (px, py) = pixel(inward(corner));
         let found = offset_at(px, py)?;
         if (0..2).any(|axis| (found[axis] - first[axis]).abs() > 1) {
@@ -442,7 +492,7 @@ mod tests {
     /// with the viewport centre (240, 136) as Kenka Bancho's menus are.
     fn offset_of(corners: [&FrameVertex; 3], size: (f32, f32)) -> Option<[i8; 2]> {
         let map = texel_map(corners, size).flatten().expect("on the grid");
-        ge_offset(corners, size, &map, Some((240.0, 136.0)))
+        ge_offset(corners, &corners, size, &map, Some((240.0, 136.0)))
     }
 
     #[test]
@@ -519,6 +569,38 @@ mod tests {
         let br = corner(143.48148, 55.481224, 0.60839844, 0.5498047);
         assert_eq!(offset_of([&tl, &tr, &bl], size), Some([-1, -1]));
         assert_eq!(offset_of([&bl, &tr, &br], size), Some([-1, 0]));
+    }
+
+    /// The GE's offset of a sprite from A to B (our corners A, (B x, A y),
+    /// (A x, B y), B), transformed with the viewport centre (240, 136).
+    fn sprite_offset_of(a: FrameVertex, b: FrameVertex, size: (f32, f32)) -> Option<[i8; 2]> {
+        let ba = FrameVertex { x: b.x, u: b.u, ..a };
+        let ab = FrameVertex { y: b.y, v: b.v, ..a };
+        let map = texel_map([&a, &ba, &ab], size).flatten().expect("on the grid");
+        sprite_offset([&a, &ba, &ab, &b], size, &map, Some((240.0, 136.0)))
+    }
+
+    #[test]
+    fn a_sprite_samples_through_one_plane_from_its_top_left_top_right_and_bottom_left_corners() {
+        // The CONFIRM stamp's rectangle as a sprite: the GE's one plane is
+        // the upper left triangle's, so the whole sprite samples the texel
+        // itself, where two triangles put the lower right one 1/16 lower
+        // (ppsspp-ref Rasterizer.cpp DrawRectangle).
+        let size = (128.0, 64.0);
+        let tl = corner(343.97842, 215.97878, 0.0, 0.0);
+        let br = corner(439.97693, 263.97806, 0.75, 0.75);
+        assert_eq!(sprite_offset_of(tl, br, size), Some([0, 0]));
+        // Drawn from B to A: the same corners, the same plane.
+        assert_eq!(sprite_offset_of(br, tl, size), Some([0, 0]));
+        // The "Confirm" hint as a sprite: the upper left triangle's -1/16 v
+        // everywhere.
+        let size = (128.0, 256.0);
+        let (tl, br) = (corner(259.9797, 11.981895, 0.3125, 0.125), corner(291.97922, 35.98152, 0.5625, 0.21875));
+        assert_eq!(sprite_offset_of(tl, br, size), Some([0, -1]));
+        // Rotated (bottom left to top right): the GE swaps s and t, not
+        // modelled.
+        let (bl, tr) = (corner(259.9797, 35.98152, 0.3125, 0.21875), corner(291.97922, 11.981895, 0.5625, 0.125));
+        assert_eq!(sprite_offset_of(bl, tr, size), None);
     }
 
     #[test]

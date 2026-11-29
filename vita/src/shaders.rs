@@ -315,6 +315,19 @@ embed_gxp!(nativeres_textured_read_addwidekeepnofogsnap_f);
 embed_gxp!(nativeres_textured_read_addwidekeepnofogtestsnap_f);
 embed_gxp!(nativeres_textured_read_fixbwidekeepsnap_f);
 embed_gxp!(nativeres_textured_read_snap_f);
+// ... and of the 5551 normal and off ways (frame-read programs below).
+embed_gxp!(nativeres_textured_read_normalsnap_f);
+embed_gxp!(nativeres_textured_read_normaltestsnap_f);
+embed_gxp!(nativeres_textured_read_normalkeepsnap_f);
+embed_gxp!(nativeres_textured_read_normalkeeptestsnap_f);
+embed_gxp!(nativeres_textured_read_normaldithersnap_f);
+embed_gxp!(nativeres_textured_read_normaltestdithersnap_f);
+embed_gxp!(nativeres_textured_read_normalkeepdithersnap_f);
+embed_gxp!(nativeres_textured_read_normalkeeptestdithersnap_f);
+embed_gxp!(nativeres_textured_read_offsnap_f);
+embed_gxp!(nativeres_textured_read_offtestsnap_f);
+embed_gxp!(nativeres_textured_read_offdithersnap_f);
+embed_gxp!(nativeres_textured_read_offtestdithersnap_f);
 embed_gxp!(nativeres_textured_flat_slope_f);
 // Draws into the PSP's 16-bit framebuffers: frame-read programs that blend
 // themselves and cut the colour as the GE does (textured and untextured).

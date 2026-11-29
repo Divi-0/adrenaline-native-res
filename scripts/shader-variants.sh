@@ -38,6 +38,8 @@
 #                                   UNTEXTURED READ_SUBTRACT READ_565 (one, one, reverse subtract)
 #   nativeres_color_read_invisible[keep][dither]_f.cg
 #                                   UNTEXTURED READ_INVISIBLE (normal blends of alpha 0)
+#   nativeres_textured_read_{normal[keep],off}[test][dither]snap_f.cg
+#                                   the 5551 normal and off ways + TEXEL_SNAP (sprites and triangles on the texel grid)
 #   nativeres_textured_read_<way>widekeep[nofog][test][snap]_f.cg, nativeres_color_read_<way>widekeep_f.cg
 #                                   8-bit targets (READ_WIDE READ_KEEP_ALPHA: the normal / add blend as
 #                                   the GE does, no cut; frame read)
@@ -174,4 +176,19 @@ variant nativeres_textured_read_f "READ_FIXB READ_WIDE READ_KEEP_ALPHA" nativere
 variant nativeres_textured_read_f "READ_FIXB READ_WIDE READ_KEEP_ALPHA TEXEL_SNAP" nativeres_textured_read_fixbwidekeepsnap_f
 # The generic textured frame-read program's TEXEL_SNAP twin (stencil values, masked tests).
 variant nativeres_textured_read_f TEXEL_SNAP nativeres_textured_read_snap_f
+# TEXEL_SNAP twins of the 5551 normal and off ways (Monster Hunter Freedom's menu
+# backgrounds: full-screen sprites on the texel grid, dithered, alpha-tested).
+for dither in "" dither; do
+  DITHER=$([ -n "$dither" ] && echo READ_DITHER)
+  for keep in "" keep; do
+    KEEP=$([ -n "$keep" ] && echo READ_KEEP_ALPHA)
+    for test in "" test; do
+      TEST=$([ -n "$test" ] && echo READ_TEST)
+      variant nativeres_textured_read_f "READ_NORMAL $KEEP $TEST $DITHER TEXEL_SNAP" nativeres_textured_read_normal${keep}${test}${dither}snap_f
+    done
+  done
+  # The off way (opaque textures: blend and test dropped; also the precut way).
+  variant nativeres_textured_read_f "READ_OFF $DITHER TEXEL_SNAP" nativeres_textured_read_off${dither}snap_f
+  variant nativeres_textured_read_f "READ_OFF READ_TEST $DITHER TEXEL_SNAP" nativeres_textured_read_offtest${dither}snap_f
+done
 twins
