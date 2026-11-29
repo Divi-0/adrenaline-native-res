@@ -375,6 +375,7 @@ extern "C" {
         data: *const f32,
     ) -> i32;
     pub fn sceGxmSetFrontDepthFunc(context: *mut Context, function: u32);
+    pub fn sceGxmSetFrontDepthBias(context: *mut Context, factor: i32, units: i32);
     pub fn sceGxmSetFrontDepthWriteEnable(context: *mut Context, mode: u32);
     pub fn sceGxmSetFrontFragmentProgramEnable(context: *mut Context, mode: u32);
     pub fn sceGxmSetCullMode(context: *mut Context, mode: u32);

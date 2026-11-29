@@ -876,6 +876,27 @@ impl GpuTransform {
     }
 }
 
+/// Depth bias units the GPU gives a draw whose corners the CPU transformed
+/// (no `Draw::transform`, no raw vertices) with an "or equal" depth test
+/// (`<=` 5: minus, `>=` 7: plus; `units` > 0), so it passes where the GE's
+/// equal depths pass. The CPU's float maths and the GPU's vertex programs
+/// round differently: Kenka Bancho's cars draw their paint as raw vertices
+/// (GPU) and an additive reflection over the same triangles on the CPU
+/// route (texgen), ">=" against the paint; the two depths differed by up
+/// to ~3 GXM units, the reflection failed at scattered pixels and the
+/// pattern moved with the car (a stipple flicker). 0 for every other draw
+/// and test (a strict test must still fail on equal depths, as on the PSP).
+pub fn cpu_corner_depth_bias(draw: &Draw, units: i32) -> i32 {
+    if units <= 0 || draw.transform != 0 || draw.flags & draw_flags::RAW_VERTICES != 0 || draw.tests & test_flags::DEPTH_TEST == 0 {
+        return 0;
+    }
+    match (draw.tests >> test_flags::DEPTH_FUNCTION_SHIFT) & 7 {
+        5 => -units,
+        7 => units,
+        _ => 0,
+    }
+}
+
 impl Draw {
     /// Everything but the vertex and index ranges is the same: the two can
     /// be one GPU draw. Field by field rather than comparing copies, as it
@@ -2839,6 +2860,32 @@ pub const TARGETS_OUTDATED_AFTER_US: u64 = 1_000_000;
 /// capture session) or no frame was drawn for a second or more.
 pub fn targets_outdated(last_drawn: u32, frame_number: u32, idle_us: u64) -> bool {
     last_drawn != 0 && (frame_number < last_drawn || idle_us >= TARGETS_OUTDATED_AFTER_US)
+}
+
+#[cfg(test)]
+mod cpu_corner_depth_bias_tests {
+    use super::*;
+
+    fn draw(function: u32, flags: u32, transform: u32) -> Draw {
+        Draw { tests: test_flags::DEPTH_TEST | function << test_flags::DEPTH_FUNCTION_SHIFT, flags, transform, ..Draw::default() }
+    }
+
+    /// KB's car reflection: CPU corners, ">=": pushed toward passing.
+    #[test]
+    fn cpu_corner_draws_pass_or_equal_depth_tests_like_the_ge() {
+        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487, 0), 8), 8);
+        assert_eq!(cpu_corner_depth_bias(&draw(5, 0x487, 0), 8), -8);
+        // Strict tests, equality, always / never: no bias.
+        for function in [0, 1, 2, 3, 4, 6] {
+            assert_eq!(cpu_corner_depth_bias(&draw(function, 0x487, 0), 8), 0, "function {function}");
+        }
+        // GPU-transformed or raw draws (the paint): no bias.
+        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487, 41), 8), 0);
+        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487 | draw_flags::RAW_VERTICES, 0), 8), 0);
+        // No depth test, or the bias switched off.
+        assert_eq!(cpu_corner_depth_bias(&Draw { tests: 7 << test_flags::DEPTH_FUNCTION_SHIFT, ..draw(7, 0x487, 0) }, 8), 0);
+        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487, 0), 0), 0);
+    }
 }
 
 #[cfg(test)]

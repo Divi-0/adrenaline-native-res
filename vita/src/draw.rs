@@ -979,6 +979,8 @@ struct GxmState {
     texture: Option<gxm::Texture>,
     scissor: Option<[u32; 4]>,
     depth: Option<(u32, u32)>,
+    /// The depth bias units as set (`CPU_DEPTH_BIAS`).
+    depth_bias: Option<i32>,
     cull: Option<u32>,
     /// The transform and texture coordinate scale the 3D / raw programs'
     /// uniforms were set for.
@@ -1008,6 +1010,7 @@ const FORGOTTEN: GxmState = GxmState {
     texture: None,
     scissor: None,
     depth: None,
+    depth_bias: None,
     cull: None,
     transform: null(),
     uv_scale: [0.0; 2],
@@ -1208,6 +1211,13 @@ fn run_triangles(primitive: u16, count: u16) -> u32 {
 
 /// The PSP's depth compare functions (ZTEST register) in its order: never,
 /// always, equal, not equal, less, less or equal, greater, greater or equal.
+/// GXM depth bias units for CPU-made corners drawn with an "or equal"
+/// depth test (core `frame::cpu_corner_depth_bias`; debug `cpudepthbias`,
+/// 0 = none). Kenka Bancho's car reflections: 4 to 15 all pass where the GE
+/// passes, none draws through what is in front (2026-11-29); GXM's field
+/// wraps at 16.
+pub static CPU_DEPTH_BIAS: AtomicI32 = AtomicI32::new(8);
+
 const DEPTH_FUNCTIONS: [u32; 8] = [
     gxm::DEPTH_FUNC_NEVER,
     gxm::DEPTH_FUNC_ALWAYS,
@@ -1425,6 +1435,7 @@ impl Draws {
     fn use_depth(&mut self, draw: &Draw) {
         if draw.tests & test_flags::DEPTH_TEST == 0 || NO_DEPTH.load(Ordering::Relaxed) != 0 {
             self.set_depth(gxm::DEPTH_FUNC_ALWAYS, gxm::DEPTH_WRITE_DISABLED);
+            self.set_depth_bias(0);
             return;
         }
         let write = draw.tests & test_flags::DEPTH_WRITE_DISABLED == 0;
@@ -1432,6 +1443,18 @@ impl Draws {
             DEPTH_FUNCTIONS[((draw.tests >> test_flags::DEPTH_FUNCTION_SHIFT) & 7) as usize],
             if write { gxm::DEPTH_WRITE_ENABLED } else { gxm::DEPTH_WRITE_DISABLED },
         );
+        // CPU-made corners drawn "or equal" over the GPU's: a few units toward
+        // passing (core `cpu_corner_depth_bias`).
+        self.set_depth_bias(nativeres_core::frame::cpu_corner_depth_bias(draw, CPU_DEPTH_BIAS.load(Ordering::Relaxed)));
+    }
+
+    fn set_depth_bias(&mut self, units: i32) {
+        if self.state.depth_bias == Some(units) {
+            return;
+        }
+        // Safe: the display's context.
+        unsafe { gxm::sceGxmSetFrontDepthBias(context(), 0, units) };
+        self.state.depth_bias = Some(units);
     }
 
     /// Limits drawing to the PSP scissor rectangle (inclusive PSP pixels).
@@ -4070,6 +4093,7 @@ pub fn draw_tests() {
 pub fn end_draws() {
     let draws = draws();
     draws.use_default_viewport();
+    draws.set_depth_bias(0);
     // Safe: the display thread's context.
     unsafe { gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_NONE, 0, 0, 0, 0) };
     draws.state.scissor = None;
