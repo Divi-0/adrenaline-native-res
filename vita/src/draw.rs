@@ -2513,16 +2513,25 @@ impl Draws {
         let read_alpha_range = if tested { alpha_range } else { ALPHA_ALL_PASS };
         // TEXEL_SNAP twins exist for the alpha-test programs of the normal
         // set: an untested draw takes them with a range that lets every
-        // alpha pass. Not for frame-read programs, masked tests, the
-        // PSP-depth set (its programs filter as the GE already) or textures
-        // from our targets: the nearest texel there, as before.
+        // alpha pass. Not for masked tests or textures from our targets: the
+        // nearest texel there, as before. The PSP-depth set (its programs
+        // filter as the GE) has them for frame-read draws without depth
+        // test (`Programs::read_snap_program`: God of War's 2D panels); its
+        // other grid draws keep the nearest texel and count as missed.
+        let psp_set = !self.programs.textured.tex_size_test.is_null();
         let snap = snap.filter(|_| {
-            !mask_program
-                && !from_target
-                && uv_scale == [1.0, 1.0]
-                && self.programs.textured.tex_size_test.is_null()
-                && SNAP_PROGRAMS.load(Ordering::Relaxed) != 0
+            !mask_program && !from_target && uv_scale == [1.0, 1.0] && SNAP_PROGRAMS.load(Ordering::Relaxed) != 0
         });
+        let snap = snap.filter(|_| {
+            let fits = !psp_set || (read && draw.tests & test_flags::DEPTH_TEST == 0);
+            if !fits {
+                stats().texel_snap_missed += 1;
+            }
+            fits
+        });
+        // Snapped in the PSP-depth set: the twin samples the four texels
+        // itself, from the point-filtered texture (no wide / gather sibling).
+        let psp_snap = psp_set && snap.is_some();
         if snap.is_some() && !tested && !read {
             tested = true;
             alpha_range = ALPHA_ALL_PASS;
@@ -2670,7 +2679,7 @@ impl Draws {
         // Safe: a texture description of ours.
         let wide_texture = unsafe { gxm::sceGxmTextureGetFormat(&texture.gxm) } == gxm::TEXTURE_FORMAT_U16U16U16U16_ABGR;
         let mut wide_filter = false;
-        if wide_texture && ge_size.is_some() && !ge_target_read {
+        if wide_texture && ge_size.is_some() && !ge_target_read && !psp_snap {
             match self.programs.wide_program(fragment) {
                 Some(program) if WIDE_PROGRAMS.load(Ordering::Relaxed) != 0 => {
                     fragment = program;
@@ -2692,7 +2701,7 @@ impl Draws {
         // target parts gave a wrong picture that way (most of the screen
         // darker) and a lab scene of that kind crashed the GPU.
         let mut gather_filter = false;
-        if !wide_texture && ge_size.is_some() && !ge_target_read && GE_GATHER.load(Ordering::Relaxed) != 0 {
+        if !wide_texture && ge_size.is_some() && !ge_target_read && !psp_snap && GE_GATHER.load(Ordering::Relaxed) != 0 {
             // Safe: a texture description of ours.
             let (width, height, levels, strided) = unsafe {
                 (
@@ -2754,7 +2763,9 @@ impl Draws {
         // without one the nearest texel in every triangle.
         let mut snap_first = None;
         let snap = match snap {
-            Some(grid) if !fragment.is_null() && !wide_texture => match if read {
+            // (Wide textures only in the PSP-depth set, point-sampled there:
+            // their k x 257 / 65535 = k / 255 as an 8-bit texel's.)
+            Some(grid) if !fragment.is_null() && (!wide_texture || psp_snap) => match if read {
                 self.programs.read_snap_program(tested, read_variant)
             } else {
                 self.programs.snap_program(fragment)
@@ -2765,6 +2776,11 @@ impl Draws {
                     // Safe: a texture description of ours.
                     let size = unsafe { [gxm::sceGxmTextureGetWidth(&texture.gxm).max(1) as f32, gxm::sceGxmTextureGetHeight(&texture.gxm).max(1) as f32] };
                     snap_first = Some((parameter, snap_size(size, grid.offset(0))));
+                    // The PSP-depth set's twin takes the offset in the GE
+                    // filter's uTexSize: not overwritten with the filter's size.
+                    if psp_snap {
+                        ge_size = None;
+                    }
                     Some((grid, parameter, size))
                 }
                 None => {

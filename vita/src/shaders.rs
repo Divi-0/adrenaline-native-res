@@ -127,6 +127,15 @@ pub fn nodepth_twin(program: *const crate::gxm::Program) -> Option<*const crate:
     FORMS.iter().find_map(|(from, to)| renamed_twin(program, from, to))
 }
 
+/// The TEXEL_SNAP twin WITHOUT the PSP depth of the pack's program `program`
+/// (a nativeres_x_pspdepth_f whose stem is marked SNAP in
+/// psp_depth_twins.txt): nativeres_x_nodepthsnap_f, the same uniforms (the
+/// GE filter's uTexSize carries the triangle's offset), for draws on the
+/// texel grid without depth test. None for any other program.
+pub fn snap_twin(program: *const crate::gxm::Program) -> Option<*const crate::gxm::Program> {
+    renamed_twin(program, b"_pspdepth_", b"_nodepthsnap_")
+}
+
 /// The pack's program named as `program` (a nativeres_x_pspdepth_f) with
 /// `twin` in place of "_pspdepth_".
 fn filter_twin(program: *const crate::gxm::Program, twin: &[u8]) -> Option<*const crate::gxm::Program> {

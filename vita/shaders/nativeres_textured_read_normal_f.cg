@@ -285,7 +285,10 @@ float4 GeTexel(sampler2D tex, float2 uv, float4 size)
 // debug `texelsnap`): draws on the texel grid whose triangle the GE samples a
 // sixteenth of a texel off the texel's centre, as nativeres_textured_test_f.cg
 // describes it (keep SnapTexel the same there). uTexSize (last): xy = the
-// texture's size, zw = the triangle's offset in 1/16 texels.
+// texture's size, zw = the triangle's offset in 1/16 texels. With GE_FILTER
+// (God of War's PSP-depth set, psp_depth_twins.txt SNAP: the twins
+// nativeres_x_nodepthsnap_f, without the PSP depth) it is the GE filter's
+// uTexSize, in its place, with these values; SnapTexel in place of GeTexel.
 float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
 {
 	float2 step = 1.0f / size.xy;
@@ -373,8 +376,10 @@ __nativecolor __regformat unsigned char4 main(
 	uniform float4 uTexSize,
 #endif
 	uniform float4 uFogAndScale
-#ifdef TEXEL_SNAP
+#if defined(TEXEL_SNAP) && !defined(GE_FILTER)
 	// Last: the other uniforms stay where the program without it has them.
+	// With GE_FILTER (the PSP-depth set's ..nodepthsnap_f twins) the GE
+	// filter's uTexSize above is it: the same uniforms as that program.
 	, uniform float4 uTexSize
 #endif
 #endif

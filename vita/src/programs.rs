@@ -881,12 +881,18 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
 /// and for `ReadWay::Precut` (GXM blends).
 /// The TEXEL_SNAP twin of the textured frame-read program `read_gxp` gives
 /// (the generic one, the 8-bit targets' ways and the 5551 normal, off and
-/// precut ways, normal set), or None.
+/// precut ways, normal set; in the PSP-depth set the SNAP-marked twins
+/// without the PSP depth, `shaders::snap_twin`), or None.
 fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Program> {
     use ReadWay::{Add, FixB, Normal, Off, Precut};
     use shaders::*;
     if shaders::psp_depth() {
-        return None;
+        // The PSP-depth set (God of War): the program's twin without the
+        // PSP depth + TEXEL_SNAP from the depth pack (marked SNAP in
+        // psp_depth_twins.txt: the generic way and the 8-bit targets' normal
+        // and FIX B ways its 2D panels take), with the program's own
+        // uniforms; for draws without depth test only (draw.rs).
+        return shaders::snap_twin(read_gxp(true, tested, variant));
     }
     let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide } = variant else {
         return Some(gxp(&nativeres_textured_read_snap_f));
@@ -1853,7 +1859,11 @@ impl Programs {
             program.snap_tried = true;
             let base = read_gxp(true, tested, variant);
             let twin = read_snap_gxp(tested, variant);
-            let fits = twin.is_some_and(|twin| !base.is_null() && extends_uniforms(base, twin, b"uTexSize\0"));
+            // The PSP-depth set's twins keep the program's uniforms (its GE
+            // filter's uTexSize takes the offset); the others add uTexSize last.
+            let fits = twin.is_some_and(|twin| {
+                !base.is_null() && if shaders::psp_depth() { same_uniforms(base, twin) } else { extends_uniforms(base, twin, b"uTexSize\0") }
+            });
             if let (true, Some(twin)) = (fits, twin) {
                 if let Some(id) = register(twin) {
                     let info = read_blend_info(variant);
