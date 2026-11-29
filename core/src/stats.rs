@@ -137,6 +137,9 @@ pub struct FrameStats {
     pub curves: u32,
     /// Draws recorded for curves (`patch`: one per tile of a curve's grid).
     pub curve_draws: u32,
+    /// Corners of curve tiles that took a vertex already made for an earlier
+    /// triangle of the tile (`patch::SHARED_CORNERS`).
+    pub curve_corners_shared: u32,
     /// Curves left out: through mode, skinned, or more control points than
     /// `patch::MAX_POINTS` (lines and points count in `skipped_point_line_draws`).
     pub curves_skipped: u32,
@@ -271,6 +274,7 @@ impl FrameStats {
             draws_by_texture_format: [0; 16],
             curves: 0,
             curve_draws: 0,
+            curve_corners_shared: 0,
             curves_skipped: 0,
             curve_cost: 0,
             curves_over_budget: 0,

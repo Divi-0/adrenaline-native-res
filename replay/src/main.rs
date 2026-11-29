@@ -77,6 +77,11 @@ fn main() -> ExitCode {
     if let Some(units) = args.iter().find_map(|arg| arg.strip_prefix("--curve-budget=")).and_then(|units| units.parse().ok()) {
         nativeres_core::patch::BUDGET.store(units, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-shared-corners`: a curve tile's vertices made once per corner, as
+    // before 2026-11-29 (core `patch::SHARED_CORNERS`, debug `curvecorners 0`).
+    if args.iter().any(|arg| arg == "--no-shared-corners") {
+        nativeres_core::patch::SHARED_CORNERS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-texgen-q`: projective texgens divide per corner, as before
     // 2026-11-29 (core `transform::PROJECTIVE_PER_PIXEL`, debug `texgenq 0`).
     if args.iter().any(|arg| arg == "--no-texgen-q") {

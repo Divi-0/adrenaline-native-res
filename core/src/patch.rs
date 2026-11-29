@@ -39,6 +39,13 @@ pub static CURVES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 pub static BUDGET: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(DEFAULT_BUDGET);
 pub const DEFAULT_BUDGET: u32 = 18_000;
 
+/// A curve tile's vertices are read, lit and transformed once each on the
+/// CPU path, however many triangles share them (debug `curvecorners`,
+/// default on); off: once per corner, as before 2026-11-29 (a grid vertex
+/// is a corner of up to six triangles, ~3-4 corners a vertex). The same
+/// per-vertex work either way: the triangles get the same corner values.
+pub static SHARED_CORNERS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 /// The most control points a curve may have to be drawn (the GE takes up to
 /// 255 x 255). Games use few: Kenka Bancho's yard barrier 4x4 and 4x8.
 pub const MAX_POINTS: usize = 256;
@@ -286,19 +293,26 @@ fn pow2(e: i32) -> f64 {
 /// then a + floor((b - a) k / 256). At k = 0 or 256 an operand passes
 /// unchanged.
 pub fn lerp(a: f32, b: f32, k: i32) -> f32 {
+    f32::from_bits(lerp_bits(a.to_bits(), b.to_bits(), k))
+}
+
+/// `lerp` on the floats' bits, in integers only. The result r x 2^(e - 142)
+/// is exact as a float (|r| < 2^16 fits the 24-bit mantissa), so its bits
+/// are put together directly; only a result below the normal range (or
+/// past it) takes the double, whose rounding decides there.
+#[inline]
+pub fn lerp_bits(ba: u32, bb: u32, k: i32) -> u32 {
     if k == 0 {
-        return a;
+        return ba;
     }
     if k == 256 {
-        return b;
+        return bb;
     }
-    let (ba, bb) = (a.to_bits(), b.to_bits());
     let (ea, eb) = (((ba >> 23) & 0xFF) as i32, ((bb >> 23) & 0xFF) as i32);
     let e = ea.max(eb);
     if e == 0 {
-        return 0.0;
+        return 0;
     }
-    // The mantissa (24 bits) shifted to 16 bits at exponent e.
     let fixed = |bits: u32, exponent: i32| -> i32 {
         if exponent == 0 || e - exponent >= 16 {
             return 0;
@@ -312,19 +326,34 @@ pub fn lerp(a: f32, b: f32, k: i32) -> f32 {
     };
     let (fa, fb) = (fixed(ba, ea), fixed(bb, eb));
     let r = fa + (((fb - fa) * k) >> 8);
+    if r == 0 {
+        return 0;
+    }
+    let magnitude = r.unsigned_abs();
+    let msb = 31 - magnitude.leading_zeros() as i32;
+    let biased = msb + e - 15;
+    if biased <= 0 || biased >= 255 {
+        return lerp_result_outside_normal(r, e);
+    }
+    (r as u32 & 0x8000_0000) | (biased as u32) << 23 | ((magnitude << (23 - msb)) & 0x007F_FFFF)
+}
+
+#[cold]
+#[inline(never)]
+fn lerp_result_outside_normal(r: i32, e: i32) -> u32 {
     // r x 2^(e - 127 - 15): exact in a double, one rounding to float.
-    (r as f64 * pow2(e - 142)) as f32
+    ((r as f64 * pow2(e - 142)) as f32).to_bits()
 }
 
 /// The cubic at `alpha` (de Casteljau for Bezier: all six k; de Boor for a
 /// spline): the value and the last two points (the tangent's ends).
-fn eval(p: [f32; 4], alpha: &[i32; 6]) -> (f32, f32, f32) {
-    let l0 = lerp(p[0], p[1], alpha[0]);
-    let l1 = lerp(p[1], p[2], alpha[1]);
-    let l2 = lerp(p[2], p[3], alpha[2]);
-    let m0 = lerp(l0, l1, alpha[3]);
-    let m1 = lerp(l1, l2, alpha[4]);
-    (lerp(m0, m1, alpha[5]), m0, m1)
+fn eval(p: [u32; 4], alpha: &[i32; 6]) -> (u32, u32, u32) {
+    let l0 = lerp_bits(p[0], p[1], alpha[0]);
+    let l1 = lerp_bits(p[1], p[2], alpha[1]);
+    let l2 = lerp_bits(p[2], p[3], alpha[2]);
+    let m0 = lerp_bits(l0, l1, alpha[3]);
+    let m1 = lerp_bits(l1, l2, alpha[4]);
+    (lerp_bits(m0, m1, alpha[5]), m0, m1)
 }
 
 /// `eval` of a colour channel in 15 bits: integer lerps.
@@ -381,11 +410,12 @@ fn spline_param(index: u32, tess: u32, patches: u32, kind: u32) -> Param {
 /// One control column evaluated at a v (PPSSPP's GEBezierColumn).
 #[derive(Clone, Copy, Default)]
 struct Column {
-    position: [f32; 3],
+    /// Floats' bits (`lerp_bits`).
+    position: [u32; 3],
     /// The de Casteljau's last two points, for the normal's v tangent.
-    ab: [f32; 3],
-    bc: [f32; 3],
-    texcoord: [f32; 2],
+    ab: [u32; 3],
+    bc: [u32; 3],
+    texcoord: [u32; 2],
     /// 15 bits per channel.
     color: [i32; 4],
 }
@@ -412,20 +442,26 @@ pub fn evaluate(
     let last_u = surface.param(false, tile.grid_u, tile.u1).first + 3;
     let column_count = ((last_u - first_u + 1) as usize).min(MAX_COLUMNS);
     let mut columns = [Column::default(); MAX_COLUMNS];
+    // The u parameters, the same in every row: worked out once per tile
+    // (a spline's take divisions). A tile is at most TILE_VERTICES / 2 wide.
+    let mut params_u = [Param { first: 0, alpha: [0; 6], generated: 0.0 }; TILE_VERTICES / 2];
+    for (param, iu) in params_u.iter_mut().zip(tile.u0..=tile.u1) {
+        *param = surface.param(false, tile.grid_u, iu);
+    }
     for iv in tile.v0..=tile.v1 {
         let pv = surface.param(true, tile.grid_v, iv);
         for (c, column) in columns[..column_count].iter_mut().enumerate() {
             let point = |r: u32| &points[((pv.first + r) * surface.points_u + first_u + c as u32) as usize];
             let rows = [point(0), point(1), point(2), point(3)];
             for j in 0..3 {
-                let (value, ab, bc) = eval(rows.map(|p| p.position[j]), &pv.alpha);
+                let (value, ab, bc) = eval(rows.map(|p| p.position[j].to_bits()), &pv.alpha);
                 column.position[j] = value;
                 column.ab[j] = ab;
                 column.bc[j] = bc;
             }
             if sampled.texcoords {
                 for j in 0..2 {
-                    column.texcoord[j] = eval(rows.map(|p| p.texcoord[j]), &pv.alpha).0;
+                    column.texcoord[j] = eval(rows.map(|p| p.texcoord[j].to_bits()), &pv.alpha).0;
                 }
             }
             if sampled.colors {
@@ -434,21 +470,20 @@ pub fn evaluate(
                 }
             }
         }
-        for iu in tile.u0..=tile.u1 {
-            let pu = surface.param(false, tile.grid_u, iu);
+        for pu in &params_u[..width] {
             let base = (pu.first - first_u) as usize;
             let cols = &columns[base..base + 4];
-            let mut position = [0.0f32; 3];
+            let mut position = [0u32; 3];
             let mut tangent_u = [0.0f32; 3];
             let mut tangent_v = [0.0f32; 3];
             for j in 0..3 {
                 let (value, ab, bc) = eval([cols[0].position[j], cols[1].position[j], cols[2].position[j], cols[3].position[j]], &pu.alpha);
                 position[j] = value;
                 if sampled.normals {
-                    tangent_u[j] = crate::ge_math::add(bc, -ab);
+                    tangent_u[j] = crate::ge_math::add(f32::from_bits(bc), -f32::from_bits(ab));
                     let along_bc = eval([cols[0].bc[j], cols[1].bc[j], cols[2].bc[j], cols[3].bc[j]], &pu.alpha).0;
                     let along_ab = eval([cols[0].ab[j], cols[1].ab[j], cols[2].ab[j], cols[3].ab[j]], &pu.alpha).0;
-                    tangent_v[j] = crate::ge_math::add(along_bc, -along_ab);
+                    tangent_v[j] = crate::ge_math::add(f32::from_bits(along_bc), -f32::from_bits(along_ab));
                 }
             }
             let out = &mut vertices[written * words..(written + 1) * words];
@@ -456,10 +491,10 @@ pub fn evaluate(
             let texcoord = if sampled.texcoords {
                 [0, 1].map(|j| eval([cols[0].texcoord[j], cols[1].texcoord[j], cols[2].texcoord[j], cols[3].texcoord[j]], &pu.alpha).0)
             } else {
-                [pu.generated, pv.generated]
+                [pu.generated.to_bits(), pv.generated.to_bits()]
             };
-            out[0] = texcoord[0].to_bits();
-            out[1] = texcoord[1].to_bits();
+            out[0] = texcoord[0];
+            out[1] = texcoord[1];
             at += 2;
             if sampled.colors {
                 let mut color = 0u32;
@@ -480,7 +515,7 @@ pub fn evaluate(
                 at += 3;
             }
             for j in 0..3 {
-                out[at + j] = position[j].to_bits();
+                out[at + j] = position[j];
             }
             written += 1;
         }
@@ -637,6 +672,64 @@ mod tests {
         assert_eq!(param256(32, 64), 128);
         assert_eq!(param256(1, 64), 4);
         assert_eq!(param256(63, 64), 252);
+    }
+
+    /// The lerp as first written (2026-11-28): the reference for `lerp_bits`.
+    fn lerp_reference(a: f32, b: f32, k: i32) -> f32 {
+        if k == 0 {
+            return a;
+        }
+        if k == 256 {
+            return b;
+        }
+        let (ba, bb) = (a.to_bits(), b.to_bits());
+        let (ea, eb) = (((ba >> 23) & 0xFF) as i32, ((bb >> 23) & 0xFF) as i32);
+        let e = ea.max(eb);
+        if e == 0 {
+            return 0.0;
+        }
+        let fixed = |bits: u32, exponent: i32| -> i32 {
+            if exponent == 0 || e - exponent >= 16 {
+                return 0;
+            }
+            let m = (((bits & 0x007F_FFFF) | 0x0080_0000) >> (e - exponent + 8)) as i32;
+            if bits & 0x8000_0000 != 0 { -m } else { m }
+        };
+        let (fa, fb) = (fixed(ba, ea), fixed(bb, eb));
+        let r = fa + (((fb - fa) * k) >> 8);
+        (r as f64 * pow2(e - 142)) as f32
+    }
+
+    #[test]
+    fn the_integer_lerp_gives_the_bits_of_the_double_one() {
+        // Random bit patterns (every exponent, NaN, infinity, subnormals,
+        // -0.0), operands of nearby exponents, and every k.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let specials = [0u32, 0x8000_0000, 1, 0x007F_FFFF, 0x0080_0000, 0x0080_0001, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0x3F80_0000, 0xBF80_0000, 0x0700_0000, 0x0780_0000, 0x8780_0000];
+        let mut checked = 0;
+        for round in 0..3_000_000u32 {
+            let r = next();
+            let a = match round % 4 {
+                0 => r as u32,
+                1 => specials[(r >> 40) as usize % specials.len()],
+                _ => (r as u32 & 0x807F_FFFF) | ((((r >> 32) as u32 % 40) + if round % 8 < 4 { 0 } else { 100 }) << 23),
+            };
+            let near = (((a >> 23) & 0xFF) as i64 + ((r >> 48) as i64 % 20) - 10).clamp(0, 255) as u32;
+            let b = if round % 3 == 0 { (r >> 32) as u32 } else { ((r >> 20) as u32 & 0x807F_FFFF) | (near << 23) };
+            let k = (round % 257) as i32;
+            for (a, b) in [(a, b), (b, a)] {
+                let want = lerp_reference(f32::from_bits(a), f32::from_bits(b), k).to_bits();
+                assert_eq!(lerp_bits(a, b, k), want, "{a:08x} {b:08x} {k}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
     }
 
     #[test]

@@ -1080,6 +1080,7 @@ impl DrawStream {
             stats.last_unreadable_address = consumer.last_unreadable_address;
         }
         stats.frame_overflows += consumer.frame_overflows;
+        stats.curve_corners_shared += core::mem::take(&mut consumer.curve_corners_shared);
         consumer.unreadable_draws = 0;
         consumer.frame_overflows = 0;
         for reason in 0..crate::recorder::fallback::COUNT {

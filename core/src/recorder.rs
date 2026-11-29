@@ -1757,6 +1757,14 @@ fn record_on_cpu(
     });
     let mut corners = VertexReader::new(format, layout, memory, call.vertex_address, call.index_address);
     let mut screen_corners = CornerCache::new();
+    // A curve tile (`record_curve`, its vertices served at `patch::VERTEX_BASE`)
+    // is an indexed triangle list over a grid: a vertex is a corner of up to
+    // six triangles, more than `CornerCache`'s last three remember. Its
+    // corners are kept per vertex index (a tile has at most TILE_VERTICES).
+    let mut tile_corners = (call.vertex_address == crate::patch::VERTEX_BASE
+        && format.index_format() != IndexFormat::None
+        && crate::patch::SHARED_CORNERS.load(core::sync::atomic::Ordering::Relaxed))
+    .then_some([None::<Corner>; crate::patch::TILE_VERTICES]);
 
     let recorded: Result<(), Failure> = match primitive_type {
         primitive::RECTANGLES => {
@@ -1814,7 +1822,16 @@ fn record_on_cpu(
                     // the triangles refer to it by index.
                     let mut screen = [Corner::Unreadable; 3];
                     for (slot, index) in indices.into_iter().enumerate() {
-                        screen[slot] = screen_corners.get(index, |index| {
+                        // The corner's place in `tile_corners`, and the corner if made already.
+                        let shared = tile_corners.as_ref().and_then(|_| corners.index_of(index)).filter(|&i| (i as usize) < crate::patch::TILE_VERTICES);
+                        if let (Some(table), Some(i)) = (tile_corners.as_ref(), shared) {
+                            if let Some(made) = table[i as usize] {
+                                screen[slot] = made;
+                                stats.curve_corners_shared += 1;
+                                continue;
+                            }
+                        }
+                        let mut make = |index: u32, corners: &mut VertexReader<'_, _>| {
                             // The fast path, straight from the vertex's fields.
                             let (raw, base) = match &lit {
                                 None => match corners.get_3d(index) {
@@ -1840,7 +1857,11 @@ fn record_on_cpu(
                                 }
                                 None => Corner::BehindNearPlane,
                             }
-                        });
+                        };
+                        screen[slot] = match (tile_corners.as_mut(), shared) {
+                            (Some(table), Some(i)) => *table[i as usize].insert(make(index, &mut corners)),
+                            _ => screen_corners.get(index, |index| make(index, &mut corners)),
+                        };
                     }
                     if let [Corner::OnScreen(a), Corner::OnScreen(b), Corner::OnScreen(c)] = screen {
                         // All in front of the near plane (the usual case).
@@ -4413,13 +4434,19 @@ impl<'a, M: PspMemory> VertexReader<'a, M> {
     /// Where the n-th vertex of the draw is, following the index buffer.
     #[inline]
     fn address_of(&mut self, n: u32) -> Option<u32> {
-        let index = match self.format.index_format() {
+        let index = self.index_of(n)?;
+        Some(self.vertex_address.wrapping_add(index.wrapping_mul(self.layout.size)))
+    }
+
+    /// The n-th vertex's index (n itself without an index buffer).
+    #[inline]
+    fn index_of(&mut self, n: u32) -> Option<u32> {
+        Some(match self.format.index_format() {
             IndexFormat::None => n,
             IndexFormat::U8 => self.memory.read_u8(self.index_address + n)? as u32,
             IndexFormat::U16 => self.memory.read_u16(self.index_address + 2 * n)? as u32,
             IndexFormat::U32 => self.memory.read_u32(self.index_address + 4 * n)?,
-        };
-        Some(self.vertex_address.wrapping_add(index.wrapping_mul(self.layout.size)))
+        })
     }
 
     fn get(&mut self, n: u32) -> Option<Vertex> {

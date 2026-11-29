@@ -57,3 +57,26 @@ fn the_yard_barrier_is_drawn_from_its_bezier_patches() {
         }
     }
 }
+
+/// A curve tile's vertices made once each (core `patch::SHARED_CORNERS`)
+/// instead of once per corner: the same picture, bit for bit, in the gate
+/// (Bezier barrier) and the Menchi Beam frame (splines), with far fewer
+/// frame vertices.
+#[test]
+fn shared_curve_corners_give_the_same_picture() {
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
+    std::fs::create_dir_all(&out).unwrap();
+    for scene in ["gate", "beam"] {
+        let dump = tests_dir().join(format!("dumps/kb_ULUS10442/{scene}.bin"));
+        if !dump.exists() {
+            eprintln!("skipped: no {}", dump.display());
+            return;
+        }
+        let (old_png, new_png) = (out.join(format!("{scene}-corners-old.png")), out.join(format!("{scene}-corners-shared.png")));
+        let (_, old) = region_differences(&dump, &old_png, &["--raw", "--no-shared-corners"]);
+        let (_, new) = region_differences(&dump, &new_png, &["--raw"]);
+        assert!(!old.contains("curve_shared=") && new.contains("curve_shared="), "{scene}: {old}
+{new}");
+        assert_eq!(std::fs::read(&old_png).unwrap(), std::fs::read(&new_png).unwrap(), "{scene}: pictures differ");
+    }
+}
