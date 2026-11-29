@@ -4007,6 +4007,7 @@ pub fn draw_state(draw: &Draw) {
     draws.set_scissor(draw);
     draws.use_depth(draw);
     draws.use_cull(draw);
+    nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
 }
 
 /// Textured draw `draw_index` of `frame` with `texture` (one of our texture

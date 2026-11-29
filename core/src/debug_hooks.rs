@@ -24,6 +24,7 @@
 //! | `VertexMade` | a vertex program was made (`basic_programs::vertex_program`) | the program | address of five words: its patcher id, its attributes (address, count), its streams (address, count) | - |
 //! | `VertexSet` | display thread, a frame draw is about to set its vertex program (`draw.rs`) | the program | 0 | 0, or another vertex program to set in its place |
 //! | `VertexUniforms` | display thread, a default uniform buffer was reserved for the vertex program that is set (`draw.rs`); the renderer writes all of that program's uniforms right after | the buffer | 0 | - |
+//! | `DepthState` | display thread, a frame draw's scissor, depth test and culling were just set (`draw::draw_state`); a tool may change the GXM depth state for it | address of the `Draw` | 0 | - |
 //!
 //! Times are the process time in us (low 32 bits). A hook on `PartStart` /
 //! `PartEnd` takes over the `cycles` parts that are measured
@@ -45,9 +46,10 @@ pub enum Point {
     VertexMade,
     VertexSet,
     VertexUniforms,
+    DepthState,
 }
 
-pub const POINTS: usize = 12;
+pub const POINTS: usize = 13;
 /// `a` of a `span` point at its begin and end.
 pub const BEGIN: u32 = 0;
 pub const END: u32 = 1;
