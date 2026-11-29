@@ -77,6 +77,11 @@ fn main() -> ExitCode {
     if let Some(units) = args.iter().find_map(|arg| arg.strip_prefix("--curve-budget=")).and_then(|units| units.parse().ok()) {
         nativeres_core::patch::BUDGET.store(units, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-texgen-q`: projective texgens divide per corner, as before
+    // 2026-11-29 (core `transform::PROJECTIVE_PER_PIXEL`, debug `texgenq 0`).
+    if args.iter().any(|arg| arg == "--no-texgen-q") {
+        nativeres_core::transform::PROJECTIVE_PER_PIXEL.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-texel-grid`: draws on the texel grid keep their bilinear filter,
     // as before 2026-11-28 (core `texel_grid::TEXEL_GRID`, debug `texelgrid 0`).
     if args.iter().any(|arg| arg == "--no-texel-grid") {

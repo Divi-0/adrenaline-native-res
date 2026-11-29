@@ -126,17 +126,24 @@ impl TexgenKernel {
         let m = &self.matrix;
         let row = |i: usize| source[0].mul_n(m[i]).mla_n(source[1], m[3 + i]).mla_n(source[2], m[6 + i]).add(F4::splat(m[9 + i]));
         let (mut u, mut v) = (row(0), row(1));
+        let mut corner_w = clip_w;
         if self.projective {
             let (mut us, mut vs, ws) = (u.lanes(), v.lanes(), row(2).lanes());
+            // `Texgen::apply`: w / q where q > 0, the GE's per-pixel divide.
+            let per_pixel = crate::transform::PROJECTIVE_PER_PIXEL.load(core::sync::atomic::Ordering::Relaxed);
+            let mut cw = w;
             for lane in 0..4 {
                 if ws[lane] != 0.0 {
                     us[lane] /= ws[lane];
                     vs[lane] /= ws[lane];
+                    if per_pixel && ws[lane] > 0.0 {
+                        cw[lane] /= ws[lane];
+                    }
                 }
             }
-            (u, v) = (F4::from_lanes(us), F4::from_lanes(vs));
+            (u, v, corner_w) = (F4::from_lanes(us), F4::from_lanes(vs), F4::from_lanes(cw));
         }
-        F4::store(out, [screen_x, screen_y, depth, clip_w, u, v, F4::from_bits(colors), fog]);
+        F4::store(out, [screen_x, screen_y, depth, corner_w, u, v, F4::from_bits(colors), fog]);
     }
 }
 

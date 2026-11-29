@@ -1570,9 +1570,11 @@ fn prepare_now(
             None if lit && ambient_lighting.is_none() => approximations |= approx::LIGHTS_LEFT_OUT,
             _ => {}
         }
-        // Texgen: exact for mode 1 (`Texgen`) unless projective (divided
-        // per vertex); mode 2 (shade mapping) not done yet.
-        if textured && ge.register(op::TEXTURE_MAP_MODE) & 3 != 0 && texgen.is_none_or(|texgen| texgen.projective) {
+        // Texgen: exact for mode 1 (`Texgen`; projective ones divide per
+        // pixel with `transform::PROJECTIVE_PER_PIXEL`, else per corner);
+        // mode 2 (shade mapping) not done yet.
+        let per_pixel = crate::transform::PROJECTIVE_PER_PIXEL.load(core::sync::atomic::Ordering::Relaxed);
+        if textured && ge.register(op::TEXTURE_MAP_MODE) & 3 != 0 && texgen.is_none_or(|texgen| texgen.projective && !per_pixel) {
             approximations |= approx::TEXGEN;
         }
     }
@@ -1829,7 +1831,7 @@ fn record_on_cpu(
                                 Some(mut vertex) => {
                                     if let Some(texgen) = &prepared.texgen {
                                         let normal = if texgen.needs_normal() { corners.get_3d_lit(index).and_then(|(_, normal)| normal) } else { None };
-                                        (vertex.u, vertex.v) = texgen.uv(&raw, normal);
+                                        texgen.apply(&raw, normal, &mut vertex);
                                     }
                                     match geometry.add_vertex(first_vertex, vertex) {
                                         Some(number) => Corner::OnScreen(number),

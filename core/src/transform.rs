@@ -1807,15 +1807,23 @@ mod tests {
 /// Worked out per draw from the GE state (`of`), never cached with the
 /// transform: draws with it take the per-corner path (recorder.rs), which
 /// sets each vertex's u, v from it (`uv`).
+/// Projective texgens divide per pixel as the GE does (debug `texgenq`,
+/// default on): a corner's w becomes w / q (`Texgen::apply`, the texgen
+/// kernel), so the GPU's perspective interpolation of u = s / q, v = t / q
+/// gives (sum l s / w) / (sum l q / w). Off: divided per corner (before
+/// 2026-11-29), which made Kenka Bancho's car reflections swim and flicker
+/// while the cars moved. Corners with q <= 0 keep their w.
+pub static PROJECTIVE_PER_PIXEL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Texgen {
     source: u32,
     matrix: [f32; 12],
     position_scale: f32,
     texcoord_scale: f32,
-    /// PPSSPP's MatrixNeedsProjection: u and v are divided by w (per pixel
-    /// on the PSP; per vertex here, so only exact while w is the same
-    /// across a triangle).
+    /// PPSSPP's MatrixNeedsProjection: u and v are divided by q, per pixel
+    /// on the PSP; here per corner with w / q as the corner's w, which
+    /// gives the same (`PROJECTIVE_PER_PIXEL`).
     pub projective: bool,
 }
 
@@ -1855,6 +1863,13 @@ impl Texgen {
     /// normal (scaled, `VertexFormat::decode_normal`; `None`: none decoded,
     /// taken as (0, 0, 1) like PPSSPP's default source).
     pub fn uv(&self, raw: &Raw3d, normal: Option<[f32; 3]>) -> (f32, f32) {
+        let (u, v, _) = self.uvq(raw, normal);
+        (u, v)
+    }
+
+    /// `uv` and the projective q it divided by (1 when not projective or
+    /// q = 0, where nothing is divided).
+    fn uvq(&self, raw: &Raw3d, normal: Option<[f32; 3]>) -> (f32, f32, f32) {
         let source = match self.source {
             0 => raw.position.map(|value| value * self.position_scale),
             1 => [raw.texcoord[0] * self.texcoord_scale, raw.texcoord[1] * self.texcoord_scale, 0.0],
@@ -1866,10 +1881,23 @@ impl Texgen {
         if self.projective {
             let w = row(2);
             if w != 0.0 {
-                return (u / w, v / w);
+                return (u / w, v / w, w);
             }
         }
-        (u, v)
+        (u, v, 1.0)
+    }
+
+    /// Sets `vertex`'s texture coordinates (`uv`) from its raw fields and
+    /// normal; `vertex` comes from `Transform::frame_vertex`. A projective
+    /// texgen with q > 0 also takes w / q as the vertex's w
+    /// (`PROJECTIVE_PER_PIXEL`): the GPU's perspective interpolation of u, v
+    /// then gives the GE's per-pixel s / q, t / q.
+    pub fn apply(&self, raw: &Raw3d, normal: Option<[f32; 3]>, vertex: &mut FrameVertex) {
+        let (u, v, q) = self.uvq(raw, normal);
+        (vertex.u, vertex.v) = (u, v);
+        if self.projective && q > 0.0 && PROJECTIVE_PER_PIXEL.load(core::sync::atomic::Ordering::Relaxed) {
+            vertex.w /= q;
+        }
     }
 }
 
@@ -1935,6 +1963,82 @@ mod texgen_tests {
         let (u, _) = plain.uv(&raw([0.0; 3], [0.0; 2]), Some([3.0, 0.0, 4.0]));
         assert!((u - 3.0 / 5.0).abs() < 1e-6, "{u}");
         assert!(plain.needs_normal() && !Texgen::of(&ge_with(1, matrix), POSITION_16).unwrap().needs_normal());
+    }
+
+    /// A projective texgen (TEXTURE_MAP_MODE 1, the matrix's third row not
+    /// (0, 0, 0, 1)) divides per PIXEL on the GE: s, t and q are interpolated
+    /// with perspective and s / q, t / q taken at each pixel (PPSSPP: a
+    /// projective texture lookup). Our corners carry u, v and w; the GPU
+    /// interpolates u with weights 1 / w. With u = s / q, v = t / q and
+    /// w / q as the corner's w, that is (sum l s / w) / (sum l q / w), the
+    /// GE's value; the corner's position and depth stay (x, y and z are
+    /// already divided, the vertex program scales them by w only to steer
+    /// the interpolation). Kenka Bancho's car reflections: q per corner
+    /// 0.4..1.2 from the normals; divided per corner (as before) the
+    /// reflection swam over each triangle and flickered on a moving car.
+    #[test]
+    fn projective_texgen_interpolates_like_the_ge_per_pixel() {
+        let set = |ge: &mut GeState, opcode: u8, data: u32| ge.set_register(Command(((opcode as u32) << 24) | data));
+        let set_float = |ge: &mut GeState, opcode: u8, value: f32| ge.set_register(Command(((opcode as u32) << 24) | (value.to_bits() >> 8)));
+        let upload = |ge: &mut GeState, number: u8, data: u8, values: &[f32]| {
+            ge.set_register(Command((number as u32) << 24));
+            for value in values {
+                ge.set_register(Command(((data as u32) << 24) | (value.to_bits() >> 8)));
+            }
+        };
+        // KB's taxi reflection (carmove96b.bin, prim 4636's texgen matrix), source 2: normalized normals.
+        let matrix = [0.0022639632, 0.38957214, 0.017970085, -0.38694, 0.0, 0.04874897, 0.048696518, -0.018112183, 0.3865204, 0.5, 0.5, 0.7999878];
+        let mut ge = ge_with(1 | 2 << 8, matrix);
+        set_float(&mut ge, op::VIEWPORT_X_SCALE, 240.0);
+        set_float(&mut ge, op::VIEWPORT_Y_SCALE, -136.0);
+        set_float(&mut ge, op::VIEWPORT_X_CENTER, 2048.0);
+        set_float(&mut ge, op::VIEWPORT_Y_CENTER, 2048.0);
+        set_float(&mut ge, op::VIEWPORT_Z_SCALE, -32767.5);
+        set_float(&mut ge, op::VIEWPORT_Z_CENTER, 32767.5);
+        set(&mut ge, op::SCREEN_OFFSET_X, (2048 - 240) << 4);
+        set(&mut ge, op::SCREEN_OFFSET_Y, (2048 - 136) << 4);
+        upload(&mut ge, op::WORLD_MATRIX_NUMBER, op::WORLD_MATRIX_DATA, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        upload(&mut ge, op::VIEW_MATRIX_NUMBER, op::VIEW_MATRIX_DATA, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        // Perspective: w = -z, near plane at z = -1.
+        upload(&mut ge, op::PROJECTION_MATRIX_NUMBER, op::PROJECTION_MATRIX_DATA, &[1.5, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, -2.0, 0.0]);
+        // Float positions, normals (as a lit car's: float).
+        let format = VertexFormat(3 << 5 | 3 << 7);
+        let transform = Transform::new(&ge, format);
+        let texgen = Texgen::of(&ge, format).unwrap();
+        assert!(texgen.projective);
+        // A long triangle going into the distance (w 2 .. 12), normals turning: q 0.45 .. 1.15.
+        let corners = [([-1.0, -0.5, -2.0], [0.0, 0.0, 1.0]), ([1.0, -0.5, -12.0], [0.2, 0.3, -0.93]), ([0.5, 0.8, -5.0], [-0.9, 0.1, 0.4])];
+        let mut ge_side = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 3]; // s, t, q, clip w
+        let mut ours = [FrameVertex::default(); 3];
+        for (k, &(position, normal)) in corners.iter().enumerate() {
+            let raw = raw(position, [0.0; 2]);
+            let mut vertex = transform.frame_vertex(&raw, 0).expect("in front");
+            let n = texgen.normal_source(Some(normal));
+            let row = |i: usize| n[0] * matrix[i] + n[1] * matrix[3 + i] + n[2] * matrix[6 + i] + matrix[9 + i];
+            ge_side[k] = (row(0), row(1), row(2), vertex.w);
+            texgen.apply(&raw, Some(normal), &mut vertex);
+            ours[k] = vertex;
+        }
+        let spread = ge_side.iter().map(|c| c.2).fold((f32::MAX, f32::MIN), |(lo, hi), q| (lo.min(q), hi.max(q)));
+        assert!(spread.1 - spread.0 > 0.3, "q should vary: {spread:?}");
+        for lambda in [[1.0 / 3.0; 3], [0.6, 0.3, 0.1], [0.1, 0.1, 0.8], [0.05, 0.9, 0.05], [0.45, 0.1, 0.45]] {
+            // The GE: s, t, q with perspective, divided at the pixel.
+            let ge_sum = |f: &dyn Fn(&(f32, f32, f32, f32)) -> f32| -> f64 { (0..3).map(|k| lambda[k] as f64 * f(&ge_side[k]) as f64 / ge_side[k].3 as f64).sum() };
+            let q = ge_sum(&|c| c.2);
+            let (s_ge, t_ge) = (ge_sum(&|c| c.0) / q, ge_sum(&|c| c.1) / q);
+            // The GPU: u, v with perspective by our corners' w.
+            let gpu = |f: &dyn Fn(&FrameVertex) -> f32| -> f64 {
+                let (sum, weight) = (0..3).fold((0.0f64, 0.0f64), |(sum, weight), k| (sum + lambda[k] as f64 * f(&ours[k]) as f64 / ours[k].w as f64, weight + lambda[k] as f64 / ours[k].w as f64));
+                sum / weight
+            };
+            let (u, v) = (gpu(&|c| c.u), gpu(&|c| c.v));
+            assert!((u - s_ge).abs() < 1e-5 && (v - t_ge).abs() < 1e-5, "at {lambda:?}: ours ({u}, {v}), the GE ({s_ge}, {t_ge})");
+        }
+        // The corners themselves keep the GE's s / q, t / q and their place.
+        for k in 0..3 {
+            let (s, t, q, _) = ge_side[k];
+            assert!((ours[k].u - s / q).abs() < 1e-6 && (ours[k].v - t / q).abs() < 1e-6);
+        }
     }
 
     /// `TexgenKernel::transform4` gives what `frame_vertex` and `uv` give,
@@ -2026,7 +2130,7 @@ mod texgen_tests {
                                 behind_seen += 1;
                             }
                             Some(mut expected) => {
-                                (expected.u, expected.v) = texgen.uv(&raws[lane], Some(normals[lane]));
+                                texgen.apply(&raws[lane], Some(normals[lane]), &mut expected);
                                 assert!(behind & (1 << lane) == 0, "lane {lane} should be in front");
                                 let bits = |v: &FrameVertex| [v.x, v.y, v.z, v.w, v.u, v.v, f32::from_bits(v.color), v.fog].map(f32::to_bits);
                                 assert_eq!(bits(&out[lane]), bits(&expected), "source {source} {:?}", raws[lane]);
