@@ -82,6 +82,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-shared-corners") {
         nativeres_core::patch::SHARED_CORNERS.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-curve-neon`: curves evaluated along u without NEON (core
+    // `patch::NEON_EVAL`, debug `curveneon 0`; only ARM builds use NEON).
+    if args.iter().any(|arg| arg == "--no-curve-neon") {
+        nativeres_core::patch::NEON_EVAL.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-texgen-q`: projective texgens divide per corner, as before
     // 2026-11-29 (core `transform::PROJECTIVE_PER_PIXEL`, debug `texgenq 0`).
     if args.iter().any(|arg| arg == "--no-texgen-q") {

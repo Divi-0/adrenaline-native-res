@@ -407,17 +407,36 @@ fn spline_param(index: u32, tess: u32, patches: u32, kind: u32) -> Param {
     Param { first: seg as u32, alpha, generated: seg as f32 + k as f32 * (1.0 / 256.0) }
 }
 
-/// One control column evaluated at a v (PPSSPP's GEBezierColumn).
+/// One control column evaluated at a v (PPSSPP's GEBezierColumn), as the
+/// floats' bits (`lerp_bits`) in the order a row's u evaluation takes them
+/// four at a time (`eval4`): position x, y, z and texture u; texture v and
+/// the de Casteljau's last two points `ab`, `bc` (the normal's v tangent).
 #[derive(Clone, Copy, Default)]
 struct Column {
-    /// Floats' bits (`lerp_bits`).
-    position: [u32; 3],
-    /// The de Casteljau's last two points, for the normal's v tangent.
-    ab: [u32; 3],
-    bc: [u32; 3],
-    texcoord: [u32; 2],
+    lanes: [u32; 12],
     /// 15 bits per channel.
     color: [i32; 4],
+}
+
+/// `Column::lanes`: where each value is.
+const POSITION: usize = 0;
+const TEXCOORD_U: usize = 3;
+const TEXCOORD_V: usize = 4;
+const AB: usize = 5;
+const BC: usize = 8;
+
+/// A vertex's evaluation along u (from four columns at a u): what
+/// `evaluate` writes out or makes the normal of, as floats' bits.
+#[derive(Clone, Copy, Default)]
+struct AlongU {
+    position: [u32; 3],
+    texcoord: [u32; 2],
+    /// The u de Casteljau's last two points of the position (tangent u).
+    ab_u: [u32; 3],
+    bc_u: [u32; 3],
+    /// The columns' `ab` and `bc` evaluated along u (tangent v).
+    along_ab: [u32; 3],
+    along_bc: [u32; 3],
 }
 
 /// Evaluates `tile` of `surface` from `points` (row by row, `points_u` per
@@ -426,6 +445,11 @@ struct Column {
 /// into `indices` (two per quad, PPSSPP's CopyQuadIndex: top left, bottom
 /// left, top right; top right, bottom left, bottom right). Returns the
 /// numbers of vertices and indices written.
+///
+/// On the Vita the evaluations along u run four lanes at a time in NEON
+/// (`neon::along_u`, the same integer steps as `lerp_bits`; debug
+/// `curveneon`); a tile where a lane needs the double (a result outside
+/// the normal floats) is evaluated again without.
 pub fn evaluate(
     surface: &Surface,
     points: &[ControlPoint],
@@ -434,6 +458,29 @@ pub fn evaluate(
     vertices: &mut [u32],
     indices: &mut [u16],
 ) -> (usize, usize) {
+    #[cfg(target_arch = "arm")]
+    if NEON_EVAL.load(core::sync::atomic::Ordering::Relaxed) {
+        if let Some(counts) = evaluate_with::<true>(surface, points, sampled, tile, vertices, indices) {
+            return counts;
+        }
+    }
+    evaluate_with::<false>(surface, points, sampled, tile, vertices, indices).unwrap_or((0, 0))
+}
+
+/// The evaluations along u in NEON (debug `curveneon`, default on; only on
+/// the Vita's ARM): the same bits as without (replay `--no-curve-neon`).
+pub static NEON_EVAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// `evaluate` with the evaluations along u in NEON (`NEON`) or not; `None`
+/// if a NEON lane needed the double.
+fn evaluate_with<const NEON: bool>(
+    surface: &Surface,
+    points: &[ControlPoint],
+    sampled: Sampled,
+    tile: &Tile,
+    vertices: &mut [u32],
+    indices: &mut [u16],
+) -> Option<(usize, usize)> {
     let words = vertex_words(sampled);
     let width = (tile.u1 - tile.u0 + 1) as usize;
     let mut written = 0;
@@ -448,6 +495,7 @@ pub fn evaluate(
     for (param, iu) in params_u.iter_mut().zip(tile.u0..=tile.u1) {
         *param = surface.param(false, tile.grid_u, iu);
     }
+    let mut neon_lanes = neon::Lanes::new();
     for iv in tile.v0..=tile.v1 {
         let pv = surface.param(true, tile.grid_v, iv);
         for (c, column) in columns[..column_count].iter_mut().enumerate() {
@@ -455,13 +503,13 @@ pub fn evaluate(
             let rows = [point(0), point(1), point(2), point(3)];
             for j in 0..3 {
                 let (value, ab, bc) = eval(rows.map(|p| p.position[j].to_bits()), &pv.alpha);
-                column.position[j] = value;
-                column.ab[j] = ab;
-                column.bc[j] = bc;
+                column.lanes[POSITION + j] = value;
+                column.lanes[AB + j] = ab;
+                column.lanes[BC + j] = bc;
             }
             if sampled.texcoords {
                 for j in 0..2 {
-                    column.texcoord[j] = eval(rows.map(|p| p.texcoord[j].to_bits()), &pv.alpha).0;
+                    column.lanes[TEXCOORD_U + j] = eval(rows.map(|p| p.texcoord[j].to_bits()), &pv.alpha).0;
                 }
             }
             if sampled.colors {
@@ -473,26 +521,19 @@ pub fn evaluate(
         for pu in &params_u[..width] {
             let base = (pu.first - first_u) as usize;
             let cols = &columns[base..base + 4];
-            let mut position = [0u32; 3];
+            let wanted = (sampled.texcoords || sampled.normals, sampled.normals);
+            let along = if NEON { neon_lanes.along_u(cols, &pu.alpha, wanted) } else { along_u(cols, &pu.alpha, wanted) };
             let mut tangent_u = [0.0f32; 3];
             let mut tangent_v = [0.0f32; 3];
-            for j in 0..3 {
-                let (value, ab, bc) = eval([cols[0].position[j], cols[1].position[j], cols[2].position[j], cols[3].position[j]], &pu.alpha);
-                position[j] = value;
-                if sampled.normals {
-                    tangent_u[j] = crate::ge_math::add(f32::from_bits(bc), -f32::from_bits(ab));
-                    let along_bc = eval([cols[0].bc[j], cols[1].bc[j], cols[2].bc[j], cols[3].bc[j]], &pu.alpha).0;
-                    let along_ab = eval([cols[0].ab[j], cols[1].ab[j], cols[2].ab[j], cols[3].ab[j]], &pu.alpha).0;
-                    tangent_v[j] = crate::ge_math::add(f32::from_bits(along_bc), -f32::from_bits(along_ab));
+            if sampled.normals {
+                for j in 0..3 {
+                    tangent_u[j] = crate::ge_math::add(f32::from_bits(along.bc_u[j]), -f32::from_bits(along.ab_u[j]));
+                    tangent_v[j] = crate::ge_math::add(f32::from_bits(along.along_bc[j]), -f32::from_bits(along.along_ab[j]));
                 }
             }
             let out = &mut vertices[written * words..(written + 1) * words];
             let mut at = 0;
-            let texcoord = if sampled.texcoords {
-                [0, 1].map(|j| eval([cols[0].texcoord[j], cols[1].texcoord[j], cols[2].texcoord[j], cols[3].texcoord[j]], &pu.alpha).0)
-            } else {
-                [pu.generated.to_bits(), pv.generated.to_bits()]
-            };
+            let texcoord = if sampled.texcoords { along.texcoord } else { [pu.generated.to_bits(), pv.generated.to_bits()] };
             out[0] = texcoord[0];
             out[1] = texcoord[1];
             at += 2;
@@ -514,11 +555,12 @@ pub fn evaluate(
                 }
                 at += 3;
             }
-            for j in 0..3 {
-                out[at + j] = position[j];
-            }
+            out[at..at + 3].copy_from_slice(&along.position);
             written += 1;
         }
+    }
+    if NEON && neon_lanes.needed_double() {
+        return None;
     }
     let mut count = 0;
     for qv in 0..(tile.v1 - tile.v0) as usize {
@@ -529,7 +571,181 @@ pub fn evaluate(
             count += 6;
         }
     }
-    (written, count)
+    Some((written, count))
+}
+
+/// A vertex's evaluations along u from its four columns at `alpha`: the
+/// position (and its last two de Casteljau points), and when `wanted` says
+/// so the texture coordinates (`.0`) and the columns' `ab` / `bc` (`.1`,
+/// normals).
+fn along_u(cols: &[Column], alpha: &[i32; 6], wanted: (bool, bool)) -> AlongU {
+    let lane = |n: usize| [cols[0].lanes[n], cols[1].lanes[n], cols[2].lanes[n], cols[3].lanes[n]];
+    let mut along = AlongU::default();
+    for j in 0..3 {
+        let (value, ab, bc) = eval(lane(POSITION + j), alpha);
+        along.position[j] = value;
+        along.ab_u[j] = ab;
+        along.bc_u[j] = bc;
+    }
+    if wanted.0 {
+        along.texcoord = [eval(lane(TEXCOORD_U), alpha).0, eval(lane(TEXCOORD_V), alpha).0];
+    }
+    if wanted.1 {
+        for j in 0..3 {
+            along.along_ab[j] = eval(lane(AB + j), alpha).0;
+            along.along_bc[j] = eval(lane(BC + j), alpha).0;
+        }
+    }
+    along
+}
+
+/// `along_u` four lanes at a time: `lerp_bits` as NEON integer steps.
+#[cfg(target_arch = "arm")]
+mod neon {
+    use super::{AlongU, Column, BC, POSITION, TEXCOORD_U};
+    use core::arch::arm::*;
+
+    /// The lanes that needed the double (`lerp_result_outside_normal`) so
+    /// far, all of a tile's evaluations or'ed together.
+    pub(super) struct Lanes(uint32x4_t);
+
+    impl Lanes {
+        pub(super) fn new() -> Lanes {
+            Lanes(unsafe { vdupq_n_u32(0) })
+        }
+
+        /// Whether a lane needed the double: the tile is evaluated again
+        /// without NEON (one move to a core register per tile).
+        pub(super) fn needed_double(&self) -> bool {
+            unsafe {
+                let halves = vorr_u32(vget_low_u32(self.0), vget_high_u32(self.0));
+                vget_lane_u32::<0>(vpmax_u32(halves, halves)) != 0
+            }
+        }
+
+        /// `super::along_u`: vectors of four lanes in `Column::lanes`' order
+        /// (x, y, z, texture u; texture v, ab; bc), the results stored
+        /// through memory (one store per vector, no lane moves).
+        #[inline(always)]
+        pub(super) fn along_u(&mut self, cols: &[Column], alpha: &[i32; 6], wanted: (bool, bool)) -> AlongU {
+            let mut out = [0u32; 20];
+            unsafe {
+                let vector = |at: usize| [0, 1, 2, 3].map(|c| vld1q_u32(cols[c].lanes.as_ptr().add(at)));
+                let (value, ab, bc) = eval4(vector(POSITION), alpha, &mut self.0);
+                vst1q_u32(out[0..4].as_mut_ptr(), value);
+                vst1q_u32(out[4..8].as_mut_ptr(), ab);
+                vst1q_u32(out[8..12].as_mut_ptr(), bc);
+                if wanted.0 || wanted.1 {
+                    // Texture v and the columns' ab.
+                    vst1q_u32(out[12..16].as_mut_ptr(), eval4(vector(TEXCOORD_U + 1), alpha, &mut self.0).0);
+                }
+                if wanted.1 {
+                    vst1q_u32(out[16..20].as_mut_ptr(), eval4(vector(BC), alpha, &mut self.0).0);
+                }
+            }
+            AlongU {
+                position: [out[0], out[1], out[2]],
+                texcoord: [out[3], out[12]],
+                ab_u: [out[4], out[5], out[6]],
+                bc_u: [out[8], out[9], out[10]],
+                along_ab: [out[13], out[14], out[15]],
+                along_bc: [out[16], out[17], out[18]],
+            }
+        }
+    }
+
+    /// `super::eval` on four lanes.
+    #[inline(always)]
+    unsafe fn eval4(p: [uint32x4_t; 4], alpha: &[i32; 6], bad: &mut uint32x4_t) -> (uint32x4_t, uint32x4_t, uint32x4_t) {
+        let l0 = lerp4(p[0], p[1], alpha[0], bad);
+        let l1 = lerp4(p[1], p[2], alpha[1], bad);
+        let l2 = lerp4(p[2], p[3], alpha[2], bad);
+        let m0 = lerp4(l0, l1, alpha[3], bad);
+        let m1 = lerp4(l1, l2, alpha[4], bad);
+        (lerp4(m0, m1, alpha[5], bad), m0, m1)
+    }
+
+    /// `super::lerp_bits` on four lanes: both operands in 16-bit fixed point
+    /// at the larger exponent, a + floor((b - a) k / 256), the result's bits
+    /// put together. A lane whose result is outside the normal floats is
+    /// marked in `bad` (its bits here are not the GE's).
+    #[inline(always)]
+    pub(super) unsafe fn lerp4(a: uint32x4_t, b: uint32x4_t, k: i32, bad: &mut uint32x4_t) -> uint32x4_t {
+        if k == 0 {
+            return a;
+        }
+        if k == 256 {
+            return b;
+        }
+        let exponent_mask = vdupq_n_u32(0xFF);
+        let ea = vandq_u32(vshrq_n_u32::<23>(a), exponent_mask);
+        let eb = vandq_u32(vshrq_n_u32::<23>(b), exponent_mask);
+        let e = vmaxq_u32(ea, eb);
+        let (fa, fb) = (fixed4(a, ea, e), fixed4(b, eb, e));
+        let r = vaddq_s32(fa, vshrq_n_s32::<8>(vmulq_n_s32(vsubq_s32(fb, fa), k)));
+        let magnitude = vreinterpretq_u32_s32(vabsq_s32(r));
+        let msb = vsubq_s32(vdupq_n_s32(31), vreinterpretq_s32_u32(vclzq_u32(magnitude)));
+        let biased = vaddq_s32(msb, vsubq_s32(vreinterpretq_s32_u32(e), vdupq_n_s32(15)));
+        let mantissa = vandq_u32(vshlq_u32(magnitude, vsubq_s32(vdupq_n_s32(23), msb)), vdupq_n_u32(0x007F_FFFF));
+        let sign = vandq_u32(vreinterpretq_u32_s32(r), vdupq_n_u32(0x8000_0000));
+        let bits = vorrq_u32(vorrq_u32(sign, vshlq_n_u32::<23>(vreinterpretq_u32_s32(biased))), mantissa);
+        let nonzero = vtstq_u32(magnitude, magnitude);
+        let outside = vorrq_u32(vcleq_s32(biased, vdupq_n_s32(0)), vcgeq_s32(biased, vdupq_n_s32(255)));
+        *bad = vorrq_u32(*bad, vandq_u32(outside, nonzero));
+        vandq_u32(bits, nonzero)
+    }
+
+    /// The mantissa of `x` (exponent field `ex`) in 16 bits at exponent `e`,
+    /// truncated toward zero, signed; 0 for a zero exponent or 16 and more
+    /// steps below `e` (`lerp_bits`' `fixed`).
+    #[inline(always)]
+    unsafe fn fixed4(x: uint32x4_t, ex: uint32x4_t, e: uint32x4_t) -> int32x4_t {
+        let steps = vsubq_u32(e, ex);
+        let shift = vreinterpretq_s32_u32(vaddq_u32(steps, vdupq_n_u32(8)));
+        let mantissa = vorrq_u32(vandq_u32(x, vdupq_n_u32(0x007F_FFFF)), vdupq_n_u32(0x0080_0000));
+        let m = vreinterpretq_s32_u32(vshlq_u32(mantissa, vnegq_s32(shift)));
+        let negative = vcltq_s32(vreinterpretq_s32_u32(x), vdupq_n_s32(0));
+        let m = vbslq_s32(negative, vnegq_s32(m), m);
+        let valid = vandq_u32(vtstq_u32(ex, ex), vcltq_u32(steps, vdupq_n_u32(16)));
+        vandq_s32(m, vreinterpretq_s32_u32(valid))
+    }
+
+    /// NEON against `lerp_bits` (tests on an ARM machine).
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn lerp4_lanes(a: [u32; 4], b: [u32; 4], k: i32) -> ([u32; 4], bool) {
+        unsafe {
+            let mut bad = vdupq_n_u32(0);
+            let r = lerp4(vld1q_u32(a.as_ptr()), vld1q_u32(b.as_ptr()), k, &mut bad);
+            let mut out = [0u32; 4];
+            vst1q_u32(out.as_mut_ptr(), r);
+            let mut flags = [0u32; 4];
+            vst1q_u32(flags.as_mut_ptr(), bad);
+            (out, flags.iter().any(|&f| f != 0))
+        }
+    }
+}
+
+/// Without NEON (the PC): the plain evaluation.
+#[cfg(not(target_arch = "arm"))]
+mod neon {
+    use super::{AlongU, Column};
+
+    pub(super) struct Lanes;
+
+    impl Lanes {
+        pub(super) fn new() -> Lanes {
+            Lanes
+        }
+
+        pub(super) fn needed_double(&self) -> bool {
+            false
+        }
+
+        pub(super) fn along_u(&mut self, cols: &[Column], alpha: &[i32; 6], wanted: (bool, bool)) -> AlongU {
+            super::along_u(cols, alpha, wanted)
+        }
+    }
 }
 
 /// PSP memory with a tile's vertices at `VERTEX_BASE` and its indices at
@@ -730,6 +946,54 @@ mod tests {
             }
         }
         assert!(checked > 0);
+    }
+
+    /// The NEON lerp (`neon::lerp4`, on an ARM machine) against `lerp_bits`
+    /// on the same operand pairs as the test above, four lanes at a time:
+    /// the same bits, or the lane marked for the double.
+    #[cfg(target_arch = "arm")]
+    #[test]
+    fn the_neon_lerp_gives_the_bits_of_the_integer_one() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let specials = [0u32, 0x8000_0000, 1, 0x007F_FFFF, 0x0080_0000, 0x0080_0001, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0x3F80_0000, 0xBF80_0000, 0x0700_0000, 0x0780_0000, 0x8780_0000];
+        let (mut checked, mut doubled) = (0u32, 0u32);
+        for round in 0..1_500_000u32 {
+            let k = (round % 257) as i32;
+            let mut a = [0u32; 4];
+            let mut b = [0u32; 4];
+            for lane in 0..4 {
+                let r = next();
+                a[lane] = match (round + lane as u32) % 4 {
+                    0 => r as u32,
+                    1 => specials[(r >> 40) as usize % specials.len()],
+                    _ => (r as u32 & 0x807F_FFFF) | ((((r >> 32) as u32 % 40) + if round % 8 < 4 { 0 } else { 100 }) << 23),
+                };
+                let near = (((a[lane] >> 23) & 0xFF) as i64 + ((r >> 48) as i64 % 20) - 10).clamp(0, 255) as u32;
+                b[lane] = if round % 3 == 0 { (r >> 32) as u32 } else { ((r >> 20) as u32 & 0x807F_FFFF) | (near << 23) };
+            }
+            for (a, b) in [(a, b), (b, a)] {
+                let (got, needs_double) = neon::lerp4_lanes(a, b, k);
+                let want = [0, 1, 2, 3].map(|lane| lerp_bits(a[lane], b[lane], k));
+                if needs_double {
+                    doubled += 1;
+                    // Only lanes whose result leaves the normal floats differ.
+                    for lane in 0..4 {
+                        let normal = matches!(want[lane] >> 23 & 0xFF, 1..=254) || want[lane] & 0x7FFF_FFFF == 0;
+                        assert!(got[lane] == want[lane] || !normal, "{:08x} {:08x} {k}", a[lane], b[lane]);
+                    }
+                } else {
+                    assert_eq!(got, want, "{a:08x?} {b:08x?} {k}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 0 && doubled > 0, "{checked} {doubled}");
     }
 
     #[test]
