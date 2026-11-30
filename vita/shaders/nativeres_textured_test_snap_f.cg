@@ -48,7 +48,7 @@
 // round so, Kenka Bancho's CONFIRM stamp). Each of our 2x2 pixels of a PSP
 // pixel takes the PSP pixel's sample: the texel the nearest texel would take,
 // floor(uv x size), back half a texel and on by the triangle's offset in 1/16
-// texels, then the GE's filter as GeTexel (four point samples, truncated
+// texels, then the GE's filter as GeTexel (one gather of the four texels, truncated
 // lerps). uTexSize (last, as SLOPE_LOD's): xy = the texture's size, zw = the
 // offset per axis in 1/16 texels (-8 .. 8). Draws whose offset is 0 in every
 // triangle take the nearest texel without it (draw.rs).
@@ -204,8 +204,31 @@ float4 GeTexel(sampler2D tex, float2 uv, float4 size)
 // The PSP pixel's sample (TEXEL_SNAP above): the texel the nearest texel
 // takes (each of our pixels lies a quarter texel from the PSP pixel's centre,
 // the centre within 1/16 of the texel's), in 1/16 texels, + the offset; then
-// the four point samples and lerps of GeTexel. Every value a multiple of 1/16
+// the four texels and lerps of GeTexel. Every value a multiple of 1/16
 // texel and the size a power of two: exact.
+#ifndef GE_FILTER
+// The four texels from one gather at the corner they share, as GE_GATHER's
+// GeTexel (its comment: the middle of the footprint, half a texel from where
+// it would change, so the unit takes these four whatever its rounding; the
+// same texels as four point samples, device test gathertest). The texture is
+// LINEAR-filtered for it, power-of-two, no mip levels, no view of our targets
+// (draw.rs, core `gather_texture`; debug `snapgather`). 1 read instead of 4
+// (2026-11-30).
+float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
+{
+	float2 step = 1.0f / size.xy;
+	float2 p = FLOOR(uv * size.xy) * 16.0f + size.zw;
+	float2 m = p * (1.0f / 16.0f);
+	float2 fraction = frac(m); // f / 16, exact
+	float4 t[4];
+	tex2D_gather4(tex, (m - fraction) * step + step, t);
+	float4 top = FLOOR((t[0] + (t[1] - t[0]) * fraction.x) * 255.0f + (1.0f / 32.0f));
+	float4 bottom = FLOOR((t[2] + (t[3] - t[2]) * fraction.x) * 255.0f + (1.0f / 32.0f));
+	return FLOOR(top + (bottom - top) * fraction.y);
+}
+#else
+// (No twin of this program has GE_FILTER; nativeres_textured_read_f.cg's PSP-depth
+// set reads four point samples there.)
 float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
 {
 	float2 step = 1.0f / size.xy;
@@ -222,6 +245,7 @@ float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
 	float4 bottom = FLOOR((c + (d - c) * fraction.x) * 255.0f + (1.0f / 32.0f));
 	return FLOOR(top + (bottom - top) * fraction.y);
 }
+#endif // GE_FILTER
 #undef SAMPLE
 #define SAMPLE(tex, uv) SnapTexel(tex, uv, uTexSize)
 #endif

@@ -932,6 +932,14 @@ pub static WIDE_PROGRAMS: AtomicU32 = AtomicU32::new(1);
 /// 1 is the default; 0: the four point samples.
 pub static GE_GATHER: AtomicU32 = AtomicU32::new(1);
 
+/// Debug "snapgather 0|1": the TEXEL_SNAP twins of the normal set read their
+/// four texels with one gather (SnapTexel, nativeres_textured_test_f.cg),
+/// so their texture is LINEAR-filtered (1, the default). 0: the texture
+/// point-filtered, as the programs before the gather needed (only for
+/// comparing them with their committed binaries, debug `refprograms`: the
+/// gather twins then read only one texel).
+pub static SNAP_GATHER: AtomicU32 = AtomicU32::new(1);
+
 fn smooth_textures() -> bool {
     crate::frame_loop::SMOOTH_TEXTURES.load(Ordering::Relaxed) != 0
 }
@@ -2788,10 +2796,27 @@ impl Draws {
         // run's uTexSize (the texture's size, the offset in 1/16 texels);
         // without one the nearest texel in every triangle.
         let mut snap_first = None;
+        // The normal set's twins take their four texels from one gather
+        // (SnapTexel): only from a texture the texture unit gathers from as
+        // the four point samples (core `gather_texture`: power-of-two, no
+        // mip levels, no strided view or target texture); else the nearest
+        // texel, counted as missed (none seen: KB, MHF, FF1 grid textures).
+        let snap_gather = snap.is_some() && !psp_snap && !wide_texture && {
+            // Safe: a texture description of ours.
+            let (width, height, levels, strided) = unsafe {
+                (
+                    gxm::sceGxmTextureGetWidth(&texture.gxm),
+                    gxm::sceGxmTextureGetHeight(&texture.gxm),
+                    gxm::sceGxmTextureGetMipmapCount(&texture.gxm),
+                    gxm::sceGxmTextureGetType(&texture.gxm) == gxm::TEXTURE_TYPE_LINEAR_STRIDED,
+                )
+            };
+            nativeres_core::texture_cache::gpu::gather_texture(width, height, levels, strided, from_target)
+        };
         let snap = match snap {
             // (Wide textures only in the PSP-depth set, point-sampled there:
             // their k x 257 / 65535 = k / 255 as an 8-bit texel's.)
-            Some(grid) if !fragment.is_null() && (!wide_texture || psp_snap) => match if read {
+            Some(grid) if !fragment.is_null() && (snap_gather || psp_snap) => match if read {
                 self.programs.read_snap_program(tested, read_variant)
             } else {
                 self.programs.snap_program(fragment)
@@ -3038,8 +3063,10 @@ impl Draws {
             let mut gxm_texture = texture.gxm;
             // GE_FILTER programs filter themselves from point samples; their
             // GE_WIDE siblings from the texture unit's 16-bit lerps, their
-            // GE_GATHER siblings from the four texels of its footprint.
-            let linear = wide_filter || gather_filter || ((draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) && ge_size.is_none());
+            // GE_GATHER siblings from the four texels of its footprint, as
+            // the normal set's TEXEL_SNAP twins (`snap_gather`).
+            let snap_linear = snap.is_some() && snap_gather && SNAP_GATHER.load(Ordering::Relaxed) != 0;
+            let linear = wide_filter || gather_filter || snap_linear || ((draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) && ge_size.is_none());
             if wide_texture && !wide_filter && linear {
                 stats().ge_wide_inexact += 1;
             }
