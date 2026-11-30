@@ -232,6 +232,21 @@ impl VramRequests {
         false
     }
 
+    /// The block at physical `address` is in the plugin's copy but
+    /// distrusted after a pause (`DISTRUST_FRAMES`): `block_ready` said no
+    /// only until it is copied again in full, which its own range in the
+    /// next plan does quickly (unlike a block never copied, whose copy may
+    /// not come within a wait).
+    pub fn distrusted(&self, address: u32) -> bool {
+        let Some(block) = address.checked_sub(VRAM_START).map(|offset| (offset / BLOCK_SIZE) as usize) else {
+            return false;
+        };
+        block < BLOCKS
+            && self.ready[block]
+            && self.distrusted_until[block] != 0
+            && (self.distrusted_until[block].wrapping_sub(self.frame) as i32) > 0
+    }
+
     /// Neither read nor copied again in full for STALE_FRAMES frames or
     /// more (but read before).
     fn stale(&self, block: usize) -> bool {
@@ -783,6 +798,39 @@ mod tests {
         assert!(ranges.iter().enumerate().all(|(i, range)| !ranges[..i].contains(range)), "no extra range: {ranges:?}");
         frame(&mut requests, 3, 3);
         assert!(requests.block_ready(sublist));
+    }
+
+    /// `distrusted` tells a block only distrusted after a pause (in the
+    /// copy, copied again in full quickly) from one never copied (its copy
+    /// may not come within a wait): the capture's data reads wait for the
+    /// first kind only.
+    #[test]
+    fn distrusted_is_only_a_copied_block_back_after_a_pause() {
+        let mut requests = Box::new(VramRequests::new());
+        let sublist = block_address(0x555);
+        let every_frame = block_address(0x400);
+        let never_copied = block_address(0x600);
+        requests.block_ready(sublist);
+        requests.block_ready(every_frame);
+        frame(&mut requests, 0, 1);
+        frame(&mut requests, 1, 1);
+        assert!(requests.block_ready(sublist));
+        assert!(!requests.distrusted(sublist), "read every frame: trusted");
+        frame(&mut requests, 1, 1);
+        for _ in 0..STALE_FRAMES {
+            assert!(requests.block_ready(every_frame));
+            frame(&mut requests, 1, 1);
+        }
+        assert!(!requests.block_ready(sublist), "back after a pause");
+        assert!(requests.distrusted(sublist));
+        assert!(!requests.block_ready(never_copied));
+        assert!(!requests.distrusted(never_copied), "never copied: not merely distrusted");
+        assert!(!requests.distrusted(0x0880_0000), "outside VRAM");
+        requests.plan_mid_frame(1);
+        requests.published(2);
+        assert!(requests.note_copied(2));
+        assert!(requests.block_ready(sublist));
+        assert!(!requests.distrusted(sublist), "copied again in full: trusted");
     }
 
     /// Run 2 in MHF's village (2026-11-20): the walk's waits went on, but

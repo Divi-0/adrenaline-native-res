@@ -795,6 +795,60 @@ pub struct VitaBlocks<'a> {
     /// Ask `vram` whether a VRAM block is in the plugin's copy (off for
     /// reading a dumped frame's textures: those aren't the capture's).
     check_vram: bool,
+    /// Wait right where a read finds its VRAM block not ready
+    /// (`VRAM_DATA_WAIT`); `None`: such a read fails.
+    wait: Option<DataWait<'a>>,
+}
+
+/// A walk's wait for a VRAM block where it reads it: vertices, indices,
+/// palettes, lists (`VRAM_DATA_WAIT`). While the game waits for us in its
+/// GE sync, its VRAM is what the GE drew this frame with, so the plugin's
+/// copy taken now is the frame's own data.
+struct DataWait<'a> {
+    ring: &'a SharedRing,
+    /// The plugin's sync timeouts when the event started: once it counts
+    /// another, it stopped holding the game and nothing is waited for.
+    timeouts: u32,
+    /// When the event's first wait began (0: none yet): all its waits share
+    /// `VRAM_WAIT_LIMIT_US`.
+    first_stop: u64,
+}
+
+impl VitaBlocks<'_> {
+    /// `VramRequests::block_ready`, and if the block is only distrusted
+    /// after a pause (`DISTRUST_FRAMES`: in the copy, maybe stale) and a wait
+    /// is allowed, its copy in full requested mid-frame and waited for. Such
+    /// a block used to fail every read for up to 3 frames (lists stopped
+    /// and waited, data reads didn't), and each of those frames was held
+    /// back: Kenka Bancho's Menchi Beam start, 2 frames (100 ms) twice per
+    /// beam; with the wait one ~8 ms wait each, every frame shown. Blocks
+    /// never copied are not waited for here: at a scene start (MHF's intro,
+    /// 80 blocks) their copy often missed the wait's limit, the frame was
+    /// held back anyway and the game held up to 18 ms longer.
+    fn vram_ready(&mut self, block: u32) -> bool {
+        if self.vram.block_ready(block) {
+            return true;
+        }
+        if !self.vram.distrusted(block) {
+            return false;
+        }
+        let Some(wait) = self.wait.as_mut() else {
+            return false;
+        };
+        let started = sys::now_us();
+        if wait.first_stop == 0 {
+            wait.first_stop = started;
+        }
+        let copied = wait_for_vram_copy(self.vram, wait.ring, wait.first_stop, wait.timeouts);
+        VRAM_DATA_WAITS.fetch_add(1, Ordering::Relaxed);
+        VRAM_DATA_WAIT_US.fetch_add((sys::now_us() - started) as u32, Ordering::Relaxed);
+        if copied && self.vram.block_ready(block) {
+            // The first read's miss is made good.
+            self.vram.set_missing(self.vram.missing().saturating_sub(1));
+            return true;
+        }
+        false
+    }
 }
 
 impl BlockSource for VitaBlocks<'_> {
@@ -802,7 +856,7 @@ impl BlockSource for VitaBlocks<'_> {
         // VRAM is read from the plugin's copy, which may not hold this block
         // yet: it would read as zeros (NOP commands, for a list in VRAM).
         let in_vram = (VRAM_START..VRAM_START + VRAM_SIZE).contains(&address);
-        if in_vram && self.check_vram && !self.vram.block_ready(address) {
+        if in_vram && self.check_vram && !self.vram_ready(address) {
             return false;
         }
         let source = platform::psp_memory(address, BLOCK_SIZE);
@@ -843,7 +897,7 @@ impl BlockSource for VitaBlocks<'_> {
         }
         let mut block = address & !(BLOCK_SIZE - 1);
         while block < end {
-            if !self.vram.block_ready(block) {
+            if !self.vram_ready(block) {
                 return false;
             }
             block += BLOCK_SIZE;
@@ -864,7 +918,7 @@ impl BlockSource for VitaBlocks<'_> {
         if self.check_vram && (VRAM_START..VRAM_START + VRAM_SIZE).contains(&address) {
             let mut block = address & !(BLOCK_SIZE - 1);
             while block < end {
-                if !self.vram.block_ready(block) {
+                if !self.vram_ready(block) {
                     return false;
                 }
                 block += BLOCK_SIZE;
@@ -880,7 +934,7 @@ impl BlockSource for VitaBlocks<'_> {
             return false;
         }
         let in_vram = (VRAM_START..VRAM_START + VRAM_SIZE).contains(&address);
-        if in_vram && self.check_vram && !self.vram.block_ready(address & !(BLOCK_SIZE - 1)) {
+        if in_vram && self.check_vram && !self.vram_ready(address & !(BLOCK_SIZE - 1)) {
             return false;
         }
         let bytes = 4 * out.len() as u32;
@@ -904,13 +958,16 @@ impl BlockSource for VitaBlocks<'_> {
 
 impl CaptureState {
     fn memory(&mut self, check_vram: bool) -> BlockCache<'_, VitaBlocks<'_>, CAPTURE_BLOCKS> {
-        let source = VitaBlocks { dump: &mut self.dump, vram: &mut self.vram, copies: &mut self.copies, check_vram };
+        let source = VitaBlocks { dump: &mut self.dump, vram: &mut self.vram, copies: &mut self.copies, check_vram, wait: None };
         BlockCache::new(self.capture.store(), source)
     }
 
     /// Handles one event; true if it completed a frame (then `last_frame`
     /// holds its statistics). Draws are recorded into `frame` if given.
-    fn handle(&mut self, event: &RawEvent, frame: Option<&mut Frame>) -> bool {
+    /// `ring`: reads that find a VRAM block not ready wait for its copy
+    /// (`DataWait`), while the walks wait for VRAM at all
+    /// (`Capture::vram_waits`) and `VRAM_DATA_WAIT` is on.
+    fn handle(&mut self, event: &RawEvent, frame: Option<&mut Frame>, ring: Option<&SharedRing>) -> bool {
         let Some(parsed) = Event::from_ring(event.event_type, event.args) else {
             return false;
         };
@@ -918,8 +975,11 @@ impl CaptureState {
             self.dump.record_event(event.event_type, &event.args);
         }
         let CaptureState { capture, last_frame, dump, vram, copies, .. } = self;
+        let wait = ring
+            .filter(|_| capture.vram_waits && VRAM_DATA_WAIT.load(Ordering::Relaxed))
+            .map(|ring| DataWait { ring, timeouts: ring.header().sync_timeouts, first_stop: 0 });
         let (capture, store) = capture.with_store();
-        let mut memory = BlockCache::new(store, VitaBlocks { dump, vram, copies, check_vram: true });
+        let mut memory = BlockCache::new(store, VitaBlocks { dump, vram, copies, check_vram: true, wait });
         memory.whole_blocks = COPY_LINES.load(Ordering::Relaxed) == 0;
         let result = match capture.handle(parsed, &mut memory, frame) {
             Some(stats) => {
@@ -1009,7 +1069,7 @@ impl CaptureState {
             let frame = if recording { Some(unsafe { frames::building() }) } else { None };
             let CaptureState { capture, dump, vram, copies, .. } = self;
             let (capture, store) = capture.with_store();
-            let mut memory = BlockCache::new(store, VitaBlocks { dump, vram, copies, check_vram: true });
+            let mut memory = BlockCache::new(store, VitaBlocks { dump, vram, copies, check_vram: true, wait: None });
             memory.whole_blocks = COPY_LINES.load(Ordering::Relaxed) == 0;
             if copied {
                 capture.resume_after_vram(&mut memory, frame, waited);
@@ -1030,28 +1090,7 @@ impl CaptureState {
     /// gets a range of its own, which the plugin copies in full
     /// (`VramRequests::block_ready`, `DISTRUST_FRAMES`).
     fn wait_for_new_vram(&mut self, ring: &SharedRing, first_stop: u64, timeouts: u32) -> bool {
-        let table = vram_table();
-        // Safe: as in request_vram.
-        let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
-        let plan = self.vram.plan_mid_frame(copied);
-        // Safe: the table is mapped PSP memory the plugin also uses.
-        let Some(generation) = (unsafe { publish_vram_plan(table, &plan) }) else {
-            return false;
-        };
-        self.vram.published(generation);
-        loop {
-            // Safe: as above.
-            let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
-            let game_moved_on = ring.header().sync_timeouts != timeouts;
-            if game_moved_on || sys::now_us() - first_stop >= VRAM_WAIT_LIMIT_US {
-                return false;
-            }
-            if self.vram.note_copied(copied) {
-                return true;
-            }
-            // Safe: a plain kernel call.
-            unsafe { sys::sceKernelDelayThread(50) };
-        }
+        wait_for_vram_copy(&mut self.vram, ring, first_stop, timeouts)
     }
 
     fn send_vram_plan(&mut self, plan: &Plan) {
@@ -1060,6 +1099,33 @@ impl CaptureState {
         if let Some(generation) = unsafe { publish_vram_plan(table, plan) } {
             self.vram.published(generation);
         }
+    }
+}
+
+/// Publishes the table with the blocks the walk just missed and waits until
+/// the plugin has copied it (`CaptureState::wait_for_new_vram`, `DataWait`).
+fn wait_for_vram_copy(vram: &mut VramRequests, ring: &SharedRing, first_stop: u64, timeouts: u32) -> bool {
+    let table = vram_table();
+    // Safe: as in request_vram.
+    let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
+    let plan = vram.plan_mid_frame(copied);
+    // Safe: the table is mapped PSP memory the plugin also uses.
+    let Some(generation) = (unsafe { publish_vram_plan(table, &plan) }) else {
+        return false;
+    };
+    vram.published(generation);
+    loop {
+        // Safe: as above.
+        let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
+        let game_moved_on = ring.header().sync_timeouts != timeouts;
+        if game_moved_on || sys::now_us() - first_stop >= VRAM_WAIT_LIMIT_US {
+            return false;
+        }
+        if vram.note_copied(copied) {
+            return true;
+        }
+        // Safe: a plain kernel call.
+        unsafe { sys::sceKernelDelayThread(50) };
     }
 }
 
@@ -1246,6 +1312,16 @@ const VRAM_WAIT_LIMIT_US: u64 = 30_000;
 /// default) or stop there as before (0).
 pub static VRAM_WAIT_WANTED: AtomicBool = AtomicBool::new(true);
 
+/// Debug `vramdatawait 0|1`: every capture read that finds its VRAM block
+/// distrusted after a pause (vertices, indices, palettes too, not only
+/// lists) waits for its copy in full where it reads (1, default), or fails
+/// as before (0: the frame counts as missing VRAM and is held back).
+/// Capture log `vdata=<waits>/<us>`.
+pub static VRAM_DATA_WAIT: AtomicBool = AtomicBool::new(true);
+/// Reads that waited (`VRAM_DATA_WAIT`) and their time since the last log line.
+static VRAM_DATA_WAITS: AtomicU32 = AtomicU32::new(0);
+static VRAM_DATA_WAIT_US: AtomicU32 = AtomicU32::new(0);
+
 /// Debug `gestate`: asks the plugin for the GE's state in a running game
 /// (no new session). It replaces ours; the log line's `gestate_regdiff=` /
 /// `gestate_mtxdiff=` say how far our walk was from it (0 / 0 = exact).
@@ -1291,7 +1367,7 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
     let method = copy_method::name(method);
     let _ = write!(
         text,
-        "frame={} rec={} dt={}.{}ms cpu={}us run={}us copy={}us/{}x/{}direct/{}k stream={}waited/{}busy waits={}/{}/{}/{}/{} badread={}@{:08x}+{:x} vram={}x/{}k/{}us/{} sync={}/{}us enq={}/{}us changes={} thread={}/{:08x} vramlist={}k/{}missing@{:08x} free={}k ours={}k wakes={} copier={}us/{}/{}/{} helped={}/{}/{}/{}/{} gesync={}/{}ms/{} behind={}.{}ms ",
+        "frame={} rec={} dt={}.{}ms cpu={}us run={}us copy={}us/{}x/{}direct/{}k stream={}waited/{}busy waits={}/{}/{}/{}/{} badread={}@{:08x}+{:x} vram={}x/{}k/{}us/{} sync={}/{}us enq={}/{}us changes={} thread={}/{:08x} vramlist={}k/{}missing@{:08x} vdata={}/{}us free={}k ours={}k wakes={} copier={}us/{}/{}/{} helped={}/{}/{}/{}/{} gesync={}/{}ms/{} behind={}.{}ms ",
         timing.frame_number,
         recorded as u8,
         frame_time / 1000,
@@ -1328,6 +1404,8 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
         state.vram.capture_blocks(),
         state.vram.missing(),
         state.vram.first_missing(),
+        VRAM_DATA_WAITS.swap(0, Ordering::Relaxed),
+        VRAM_DATA_WAIT_US.swap(0, Ordering::Relaxed),
         crate::blocks::free_user_memory().max(0) / 1024,
         crate::blocks::our_memory() / 1024,
         crate::recorder_thread::WAKES.load(Ordering::Relaxed),
@@ -1670,7 +1748,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             let handle_start = sys::now_us();
             let stream_waited_before = recorder_thread::producer_waited_us();
             let missing_before = state.vram.missing();
-            let completed = state.handle(&event, frame);
+            let completed = state.handle(&event, frame, Some(&ring));
             if state.capture.waiting_for_vram().is_some() {
                 state.settle_vram_waits(&ring, recording, missing_before);
             }
