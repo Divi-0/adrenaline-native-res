@@ -1147,6 +1147,15 @@ pub struct Frame {
     pub occluders_end: u32,
 }
 
+/// The bytes of `words` as they lie in memory: on this little-endian
+/// target, each u16 low byte first, as the GPU reads an index.
+fn u16_bytes(words: &[u16]) -> &[u8] {
+    const _: () = assert!(cfg!(target_endian = "little"));
+    // Safe: the same memory, 2 bytes per u16, u8 has no alignment needs and
+    // every byte value is valid; borrowed as long as `words`.
+    unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, 2 * words.len()) }
+}
+
 /// `Frame::draw_ring_index` of a draw whose list isn't in the ring.
 pub const NO_RING_INDICES: u32 = u32::MAX;
 
@@ -1560,9 +1569,10 @@ impl Frame {
                     }
                 }
             } else {
-                for (bytes, index) in out.chunks_exact_mut(2).zip(stored) {
-                    bytes.copy_from_slice(&index.to_le_bytes());
-                }
+                // One block copy: a little-endian u16's bytes are its ring
+                // bytes. Index by index it cost ~8 cycles each (MHF's quest:
+                // ~81k corners, 1.45 ms at the frame's end).
+                out[..2 * stored.len()].copy_from_slice(u16_bytes(stored));
             }
             self.draw_ring_index[i] = placed.offset / 2;
         }

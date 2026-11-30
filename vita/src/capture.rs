@@ -1334,7 +1334,9 @@ static TORN_FRAMES: AtomicU32 = AtomicU32::new(0);
 
 /// One line per frame, e.g. `frame=12 dt=16.7ms cpu=... lists=1/1 ...`.
 /// `sync`: the ring header, for the plugin's GE sync counts (`gesync=`).
-fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent, recorded: bool, sync: &RingHeader) {
+/// `vram_counts`: the VRAM requests' capture blocks, unready reads and the
+/// first unready address as the frame left them.
+fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent, recorded: bool, sync: &RingHeader, vram_counts: (u32, u32, u32)) {
     // Since the last line: the capture thread waiting for the recorder
     // thread (room in the draw stream, end of the frame), and the recorder
     // thread recording. Which half holds the other up, live.
@@ -1402,9 +1404,9 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
         changes,
         runs,
         error,
-        state.vram.capture_blocks(),
-        state.vram.missing(),
-        state.vram.first_missing(),
+        vram_counts.0,
+        vram_counts.1,
+        vram_counts.2,
         VRAM_DATA_WAITS.swap(0, Ordering::Relaxed),
         VRAM_DATA_WAIT_US.swap(0, Ordering::Relaxed),
         crate::blocks::free_user_memory().max(0) / 1024,
@@ -1807,12 +1809,12 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 SKIN_DRAW.store(draw, Ordering::Relaxed);
                 SKIN_TRIANGLES.store(triangles, Ordering::Relaxed);
             }
-            log_frame(state, &mut timing, &event, recording, &ring.header());
+            // The log line's VRAM counts as the frame left them (the gate takes
+            // `missing`, the next plan sets `capture_blocks`; both come first).
+            let vram_counts = (state.vram.capture_blocks(), state.vram.missing(), state.vram.first_missing());
             if recording {
                 let frame = frames::building();
                 CAPTURED_FRAME_NUMBER.store(frame.frame_number, Ordering::Relaxed);
-                state.request_vram(Some(frame));
-                ext::dump_finish(state, frame);
                 // A frame that lost events can lack whole display lists (it
                 // showed as a black flash), and one that read VRAM not
                 // copied yet lacks what is there: keep showing the last one.
@@ -1836,8 +1838,22 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     sync_timeouts: (timeouts_at_start, ring.header().sync_timeouts),
                 };
                 if gate.should_show(&checks) {
+                    // Published first, the bookkeeping after it (the next
+                    // VRAM plan, a dump, the log line: ~0.45 ms in MHF's
+                    // quest), so the display has the frame that much sooner.
+                    // The published frame is only read below, and the
+                    // producer writes its slot again only two publishes on
+                    // (frames.rs, triple buffer).
+                    let published: *const Frame = frame;
                     frames::publish();
+                    // Safe: see above; no reference to the building frame is
+                    // used after the publish.
+                    let frame = unsafe { &*published };
+                    state.request_vram(Some(frame));
+                    ext::dump_finish(state, frame);
                 } else {
+                    state.request_vram(Some(frame));
+                    ext::dump_finish(state, frame);
                     if checks.sync_timeouts.0 != checks.sync_timeouts.1 {
                         TORN_FRAMES.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1853,6 +1869,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 state.vram.take_missing();
                 state.request_vram(None);
             }
+            log_frame(state, &mut timing, &event, recording, &ring.header(), vram_counts);
             // The walk missed commands the GE ran: get the GE's registers.
             // (Again if an earlier request went unanswered past its limit.)
             let request_open = state.capture.waiting_for_ge_state() && ge_state_frames < ge_state_limit;
