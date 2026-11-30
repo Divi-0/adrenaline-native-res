@@ -605,8 +605,11 @@ impl Capture {
                 if let Some(ring) = ring {
                     frame.write_ring_indices(ring);
                 }
-                stats.cache = cache.next_frame();
-                if let Some(raw) = self.builder.next_frame() {
+                // The runs stay put while the display or the GPU may read
+                // them (`raw_arena::protection`).
+                let protection = crate::raw_arena::protection(self.frames_completed);
+                stats.cache = cache.next_frame_with(protection);
+                if let Some(raw) = self.builder.next_frame(protection) {
                     stats.cache.note_raw(raw);
                 }
             }

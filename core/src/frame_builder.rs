@@ -300,13 +300,13 @@ impl FrameBuilder {
     }
 
     /// A recorded frame is finished: the arena's and the ring's runs of it
-    /// stay put (`RawArena::next_frame`) while the builder holds them; the
-    /// arena's statistics then.
-    pub fn next_frame(&mut self) -> Option<crate::raw_arena::RawStats> {
+    /// stay put as `protection` says (`RawArena::next_frame_with`) while the
+    /// builder holds them; the arena's statistics then.
+    pub fn next_frame(&mut self, protection: crate::raw_arena::Protection) -> Option<crate::raw_arena::RawStats> {
         if let Some(ring) = self.ring.as_mut() {
-            ring.next_frame();
+            ring.next_frame_with(protection);
         }
-        self.raw.as_mut().map(|raw| raw.next_frame())
+        self.raw.as_mut().map(|raw| raw.next_frame_with(protection))
     }
 
     /// Before a job that makes draws is queued: the `QueuedDraw::segment`

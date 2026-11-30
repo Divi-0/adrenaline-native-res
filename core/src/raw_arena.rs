@@ -87,11 +87,148 @@ pub fn zero_copy_upload_wanted(source: u32, bytes: u32) -> bool {
 /// position without anything else, 3 bytes).
 pub const WINDOW_BYTES: u32 = 65_536 * 3;
 
-/// Recorded frames whose runs stay put (the current one included). The
-/// vertex cache keeps 6 (`vertex_cache::PROTECTED_FRAMES`): the frame being
-/// recorded, the newest finished one, the one shown, the one before it on
-/// the GPU, and room to spare. The same here.
+/// Recorded frames whose runs stay put (the current one included) under
+/// `Protection::Recent`. The vertex cache keeps 6
+/// (`vertex_cache::PROTECTED_FRAMES`): the frame being recorded, the newest
+/// finished one, the one shown, the one before it on the GPU, and room to
+/// spare. The same here.
 pub const PROTECTED_FRAMES: usize = 6;
+
+/// Whether the runs stay put only as long as the display may still read them
+/// (`Protection::From`, the display's report `report_display_use`), instead
+/// of for the last `PROTECTED_FRAMES` recorded frames (false). On by default
+/// since 2026-11-30: Monster Hunter Freedom's quest fields copy ~1,050 KiB of
+/// raw runs a frame, so six frames (~6.2 MiB) didn't fit the 6 MiB arena:
+/// every sixth frame sent ~300 runs to the CPU path and took 83 ms instead of
+/// ~30. The display holds three or four recorded frames at a time.
+pub static FOLLOW_DISPLAY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The display's report (`report_display_use`): the newest recorded frame it
+/// took and the oldest one it, or the GPU, may still read
+/// (`Frame::frame_number`s). Two words, no 64-bit atomics on the Vita: a read
+/// between two reports may mix them, which is safe: the oldest frame only
+/// moves forward and any oldest the display ever reported is still at or
+/// before every frame it reads now; the taken frame only chooses between
+/// the rules.
+static DISPLAY_TAKEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static DISPLAY_OLDEST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Set with the first report: before it, the two words mean nothing.
+static DISPLAY_REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Display thread: it took recorded frame `taken` (the one it draws or keeps
+/// showing), and `oldest` is the oldest recorded frame whose runs it or the
+/// GPU may still read (`DisplayUse::oldest_in_use`).
+pub fn report_display_use(taken: u32, oldest: u32) {
+    use core::sync::atomic::Ordering;
+    DISPLAY_OLDEST.store(oldest, Ordering::Release);
+    DISPLAY_TAKEN.store(taken, Ordering::Release);
+    DISPLAY_REPORTED.store(true, Ordering::Release);
+}
+
+/// How long a recorded frame's runs stay put (`RawArena::next_frame_with`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protection {
+    /// The last `PROTECTED_FRAMES` recorded frames, `finished` (the
+    /// `Frame::frame_number` of the frame just recorded) included.
+    Recent { finished: u32 },
+    /// From recorded frame `oldest` on: the display, or the GPU, may still
+    /// read it and every frame after it. Frame `finished`, just recorded and
+    /// not yet handed over, is always kept.
+    From { finished: u32, oldest: u32 },
+}
+
+/// The capture thread at the end of recording frame `finished`: how long
+/// the runs stay put. `From` the display's oldest frame in use when
+/// `FOLLOW_DISPLAY` is on and the display keeps taking frames; else
+/// `Recent`. A display that took none of the last `PROTECTED_FRAMES` frames
+/// (renderer off, a movie, no report yet, a new game's frame numbers) isn't
+/// drawing them: the old rule then, so runs don't pile up and go to the CPU.
+pub fn protection(finished: u32) -> Protection {
+    use core::sync::atomic::Ordering;
+    if !FOLLOW_DISPLAY.load(Ordering::Relaxed) || !DISPLAY_REPORTED.load(Ordering::Acquire) {
+        return Protection::Recent { finished };
+    }
+    let taken = DISPLAY_TAKEN.load(Ordering::Acquire);
+    let oldest = DISPLAY_OLDEST.load(Ordering::Acquire);
+    protection_from_report(finished, taken, oldest)
+}
+
+/// `protection` for a display report of frames `taken` and `oldest`.
+fn protection_from_report(finished: u32, taken: u32, oldest: u32) -> Protection {
+    let behind = finished.wrapping_sub(taken) as i32;
+    if !(0..PROTECTED_FRAMES as i32).contains(&behind) {
+        return Protection::Recent { finished };
+    }
+    Protection::From { finished, oldest }
+}
+
+/// Recorded frames whose start the arena remembers for `Protection::From`.
+/// The display holds 3-4 (newest taken, the one before on the GPU); a
+/// frame older than this keeps the protection where it is.
+const STARTS: usize = 16;
+
+/// Display drawings whose recorded frame `DisplayUse` remembers: more than
+/// can be on the GPU at once (`frame_pool::fence_frame` keeps it to 2-3).
+const DRAWINGS: usize = 8;
+
+/// The display thread's view of which recorded frames it still reads
+/// (`report_display_use`): the frame it took last, and the frames of its
+/// recent drawings until the GPU has finished them.
+pub struct DisplayUse {
+    /// (display frame `render_count`, recorded `Frame::frame_number`) of
+    /// the last drawings, oldest first.
+    drawings: [(u32, u32); DRAWINGS],
+    count: usize,
+    /// An unfinished drawing was pushed out of `drawings`: the oldest frame
+    /// in use is unknown until a newer drawing is known finished.
+    lost: bool,
+}
+
+impl DisplayUse {
+    pub const fn new() -> Self {
+        DisplayUse { drawings: [(0, 0); DRAWINGS], count: 0, lost: false }
+    }
+
+    /// Display frame `render_count` draws recorded frame `frame`.
+    pub fn drawing(&mut self, render_count: u32, frame: u32) {
+        if self.count == DRAWINGS {
+            self.drawings.copy_within(1.., 0);
+            self.count -= 1;
+            self.lost = true;
+        }
+        self.drawings[self.count] = (render_count, frame);
+        self.count += 1;
+    }
+
+    /// The GPU has finished every display frame up to `finished` (the newest
+    /// one whose segment is done, `frame_pool`; GXM finishes scenes in the
+    /// order they were submitted, so the older ones too). Forgets them.
+    pub fn gpu_finished(&mut self, finished: u32) {
+        let newest = self.drawings[..self.count].iter().rposition(|&(render, _)| finished.wrapping_sub(render) as i32 >= 0);
+        if let Some(index) = newest {
+            self.drawings.copy_within(index + 1..self.count, 0);
+            self.count -= index + 1;
+            self.lost = false;
+        }
+    }
+
+    /// The oldest recorded frame still read, with `taken` the frame the
+    /// display holds now (drawn next, or shown again: redraws, pauses).
+    /// None while it is unknown (`lost`).
+    pub fn oldest_in_use(&self, taken: u32) -> Option<u32> {
+        if self.lost {
+            return None;
+        }
+        let older = |a: u32, b: u32| if b.wrapping_sub(a) as i32 >= 0 { a } else { b };
+        Some(self.drawings[..self.count].iter().fold(taken, |oldest, &(_, frame)| older(oldest, frame)))
+    }
+}
+
+impl Default for DisplayUse {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Raw runs of the current recorded frame, for the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,6 +252,10 @@ pub struct RawStats {
     /// Where the arena stood when a run didn't fit: its length, head and
     /// oldest protected position (KiB, positions modulo 4 GiB) and frame.
     pub full_at: [u32; 4],
+    /// KiB of runs that stay put after the frame (head to the oldest
+    /// protected position, `next_frame_with`): what the frames the display
+    /// may still read hold.
+    pub kept: u32,
 }
 
 /// Where a run was put: its byte offset in the arena and the window it
@@ -167,8 +308,15 @@ pub struct RawArena {
     /// The window state before the newest reservation (`undo_last`).
     last_window_start: u64,
     last_window_offset: u32,
-    /// `protected_from`, worked out once per frame (`next_frame`).
+    /// The oldest position no run may overwrite, worked out once per frame
+    /// (`next_frame_with`). Only ever moves forward.
     protected: u64,
+    /// (`Frame::frame_number`, start position) of the last `STARTS`
+    /// recorded frames, oldest first (`Protection::From`).
+    starts: [(u32, u64); STARTS],
+    starts_count: usize,
+    /// The head when the frame being recorded began.
+    current_start: u64,
 }
 
 impl RawArena {
@@ -191,6 +339,9 @@ impl RawArena {
             last_window_start: 0,
             last_window_offset: 0,
             protected: 0,
+            starts: [(0, 0); STARTS],
+            starts_count: 0,
+            current_start: 0,
         }
     }
 
@@ -222,11 +373,56 @@ impl RawArena {
     /// A recorded frame is finished: its runs stay put for the next
     /// `PROTECTED_FRAMES - 1` frames. Returns its statistics.
     pub fn next_frame(&mut self) -> RawStats {
+        let finished = self.frame as u32;
+        self.next_frame_with(Protection::Recent { finished })
+    }
+
+    /// A recorded frame is finished: its runs stay put as `protection` says.
+    /// Returns its statistics.
+    pub fn next_frame_with(&mut self, protection: Protection) -> RawStats {
+        let finished = match protection {
+            Protection::Recent { finished } | Protection::From { finished, .. } => finished,
+        };
+        if self.starts_count == STARTS {
+            self.starts.copy_within(1.., 0);
+            self.starts_count -= 1;
+        }
+        self.starts[self.starts_count] = (finished, self.current_start);
+        self.starts_count += 1;
+        self.current_start = self.head;
         self.last_added = 0;
         self.frame += 1;
         self.frame_starts[(self.frame % PROTECTED_FRAMES as u64) as usize] = self.head;
-        self.protected = self.protected_from();
+        let from = match protection {
+            Protection::Recent { .. } => Some(self.protected_from()),
+            Protection::From { finished, oldest } => self.start_of(finished, oldest),
+        };
+        // Never back: room past the old mark may hold new runs already.
+        if let Some(from) = from {
+            self.protected = self.protected.max(from);
+        }
+        self.stats.kept = ((self.head - self.protected) / 1024) as u32;
         core::mem::take(&mut self.stats)
+    }
+
+    /// Where the runs of recorded frame `oldest` (or of the first recorded
+    /// frame after it: numbers of unrecorded frames have no runs) begin,
+    /// `finished` being the newest recorded frame. None if `oldest` is older
+    /// than the frames remembered: the protection then stays where it is
+    /// (it was set for a frame at least as old, the display's reports only
+    /// move forward).
+    fn start_of(&self, finished: u32, oldest: u32) -> Option<u64> {
+        // How far a frame lies before `finished` (negative: after it).
+        let age = |frame: u32| finished.wrapping_sub(frame) as i32;
+        // A report from before `finished` was handed over can't name a
+        // newer frame; if it does, keep `finished` anyway.
+        let oldest_age = age(oldest).max(0);
+        let starts = &self.starts[..self.starts_count];
+        if starts.first().is_none_or(|&(frame, _)| age(frame) < oldest_age) {
+            return None;
+        }
+        // The oldest remembered frame at `oldest` or after it.
+        starts.iter().find(|&&(frame, _)| age(frame) <= oldest_age).map(|&(_, start)| start)
     }
 
     /// The oldest position a run may not overwrite: the start of the oldest
@@ -431,6 +627,198 @@ mod tests {
             arena.next_frame();
         }
         assert!(arena.put(&run, 4).is_some());
+    }
+
+    #[test]
+    fn the_display_report_decides_the_rule() {
+        // The display took frame 98 and the GPU still reads 97: from 97.
+        assert_eq!(protection_from_report(100, 98, 97), Protection::From { finished: 100, oldest: 97 });
+        assert_eq!(protection_from_report(100, 100, 100), Protection::From { finished: 100, oldest: 100 });
+        // It took none of the last six (renderer off, a movie): the old rule.
+        assert_eq!(protection_from_report(100, 94, 94), Protection::Recent { finished: 100 });
+        // A report "from the future" (a new game's frame numbers): the old rule.
+        assert_eq!(protection_from_report(3, 5000, 4999), Protection::Recent { finished: 3 });
+        // Across the counter's wrap.
+        assert_eq!(protection_from_report(1, u32::MAX, u32::MAX - 1), Protection::From { finished: 1, oldest: u32::MAX - 1 });
+    }
+
+    #[test]
+    fn display_use_keeps_drawings_until_the_gpu_finished_them() {
+        let mut use_ = DisplayUse::new();
+        assert_eq!(use_.oldest_in_use(10), Some(10), "nothing drawn: the frame held");
+        use_.drawing(1, 10);
+        use_.drawing(2, 12);
+        assert_eq!(use_.oldest_in_use(13), Some(10));
+        use_.gpu_finished(1);
+        assert_eq!(use_.oldest_in_use(13), Some(12));
+        // A redraw of the held frame (pause, `drawonly`): still read.
+        use_.gpu_finished(2);
+        assert_eq!(use_.oldest_in_use(12), Some(12));
+        // A finished frame older than every drawing changes nothing.
+        use_.drawing(3, 13);
+        use_.gpu_finished(2);
+        assert_eq!(use_.oldest_in_use(14), Some(13));
+        // Drawings the GPU never reports (no segment) pushed out: unknown
+        // until a newer one is known finished.
+        for render in 4..4 + DRAWINGS as u32 {
+            use_.drawing(render, 20 + render);
+        }
+        assert_eq!(use_.oldest_in_use(40), None);
+        use_.gpu_finished(4 + DRAWINGS as u32 - 1);
+        assert_eq!(use_.oldest_in_use(40), Some(40));
+    }
+
+    /// One window of runs per frame in a four-window arena: the old rule
+    /// keeps six frames, so the fifth frame doesn't fit; following the
+    /// display (it reads the newest two) every frame fits.
+    #[test]
+    fn following_the_display_frees_the_room_of_frames_it_is_done_with() {
+        let run = vec![5u8; WINDOW_BYTES as usize];
+        let mut recent = arena(4);
+        let fits: Vec<bool> = (0..6u32)
+            .map(|frame| {
+                let fits = recent.put(&run, 4).is_some();
+                recent.next_frame_with(Protection::Recent { finished: frame });
+                fits
+            })
+            .collect();
+        assert_eq!(fits, [true, true, true, true, false, false], "the old rule: four frames, then full while six are kept");
+        let mut follow = arena(4);
+        for frame in 0..40u32 {
+            assert!(follow.put(&run, 4).is_some(), "frame {frame}");
+            let stats = follow.next_frame_with(Protection::From { finished: frame, oldest: frame.saturating_sub(1) });
+            assert!(stats.kept <= 2 * WINDOW_BYTES / 1024, "frame {frame}: kept {} KiB", stats.kept);
+        }
+    }
+
+    #[test]
+    fn a_frame_the_display_still_reads_is_never_overwritten() {
+        let run = vec![5u8; WINDOW_BYTES as usize];
+        let mut arena = arena(4);
+        // The display stays on frame 2 (paused, or slow GPU).
+        for frame in 0..10u32 {
+            let fits = arena.put(&run, 4).is_some();
+            assert_eq!(fits, frame < 4 + 2, "frame {frame}: frames 2.. hold the whole ring from frame 6 on");
+            arena.next_frame_with(Protection::From { finished: frame, oldest: frame.min(2) });
+        }
+        // It moves on: the room comes back.
+        arena.next_frame_with(Protection::From { finished: 10, oldest: 10 });
+        assert!(arena.put(&run, 4).is_some());
+    }
+
+    #[test]
+    fn protection_never_moves_back_and_unknown_frames_keep_it() {
+        let mut arena = arena(4);
+        for frame in 0..30u32 {
+            arena.put(&[1; 4000], 4).unwrap();
+            arena.next_frame_with(Protection::From { finished: frame, oldest: frame });
+        }
+        let protected = arena.protected;
+        // A frame older than the history (or a stale report): no change.
+        arena.put(&[1; 4000], 4).unwrap();
+        arena.next_frame_with(Protection::From { finished: 30, oldest: 2 });
+        assert_eq!(arena.protected, protected);
+        // An older but remembered frame: no step back either.
+        arena.put(&[1; 4000], 4).unwrap();
+        arena.next_frame_with(Protection::From { finished: 31, oldest: 25 });
+        assert_eq!(arena.protected, protected);
+        // Unrecorded frame numbers (gaps): the first recorded frame after.
+        let mut gaps = super::RawArena::new(Box::leak(vec![0u8; 2 * WINDOW_BYTES as usize].into_boxed_slice()));
+        gaps.put(&[1; 100], 4).unwrap();
+        gaps.next_frame_with(Protection::From { finished: 10, oldest: 10 });
+        gaps.put(&[1; 100], 4).unwrap();
+        gaps.next_frame_with(Protection::From { finished: 13, oldest: 10 });
+        assert_eq!(gaps.protected, 0);
+        gaps.put(&[1; 100], 4).unwrap();
+        gaps.next_frame_with(Protection::From { finished: 14, oldest: 12 });
+        assert_eq!(gaps.protected, 100, "frame 12 wasn't recorded: from frame 13's start");
+    }
+
+    /// A capture that records frames of random size while a display takes
+    /// them late, skips some, redraws the one it holds, and a GPU that
+    /// finishes its drawings late and in order: no run ever lands on bytes of
+    /// a frame still handed over, held, or on the GPU. (The capture follows
+    /// the display's report here whatever its lag; `protection`'s fallback
+    /// to the old rule is `the_display_report_decides_the_rule`.)
+    #[test]
+    fn runs_never_overwrite_frames_in_use() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = |limit: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % limit
+        };
+        let mut arena = arena(3);
+        let len = arena.bytes().len() as u64;
+        // (frame number, first position, last position + 1) of each recorded frame.
+        let mut frames: Vec<(u32, u64, u64)> = Vec::new();
+        let mut display = DisplayUse::new();
+        let mut report: Option<(u32, u32)> = None; // (taken, oldest)
+        let mut published: Option<u32> = None;
+        let mut held: Option<u32> = None;
+        let mut on_gpu: Vec<(u32, u32)> = Vec::new(); // (render, frame)
+        let (mut render, mut gpu_done, mut number) = (0u32, 0u32, 7u32);
+        let (mut fitted, mut full) = (0, 0);
+        for _ in 0..4000 {
+            let start = arena.head;
+            for _ in 0..1 + next(6) {
+                let length = 1 + next(70_000);
+                match arena.reserve(length, 4) {
+                    Some(_) => {
+                        fitted += 1;
+                        let end = arena.head;
+                        let in_use = |frame: u32| published == Some(frame) || held == Some(frame) || on_gpu.iter().any(|&(_, f)| f == frame);
+                        for &(frame, first, _) in frames.iter().filter(|&&(frame, ..)| in_use(frame)) {
+                            assert!(end <= first + len, "frame {number}'s run overwrote frame {frame}");
+                        }
+                    }
+                    None => full += 1,
+                }
+            }
+            frames.push((number, start, arena.head));
+            // The frame's end: protected from the display's last report.
+            let protection = match report {
+                Some((_, oldest)) => Protection::From { finished: number, oldest },
+                None => Protection::From { finished: number, oldest: number },
+            };
+            arena.next_frame_with(protection);
+            // Handed over (a newer one replaces one not taken), or held back.
+            if next(6) != 0 {
+                published = Some(number);
+            }
+            // The display: takes the newest and draws it, redraws the one it
+            // holds, or does nothing this time; it reports after taking.
+            match next(5) {
+                0 | 1 => {
+                    if let Some(frame) = published.take() {
+                        held = Some(frame);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(frame) = held {
+                display.gpu_finished(gpu_done);
+                if let Some(oldest) = display.oldest_in_use(frame) {
+                    report = Some((frame, oldest));
+                }
+                if next(3) != 0 {
+                    render += 1;
+                    display.drawing(render, frame);
+                    on_gpu.push((render, frame));
+                }
+            }
+            // The GPU finishes drawings in order, late.
+            if gpu_done < render && next(3) == 0 {
+                gpu_done += 1 + next(render - gpu_done);
+                on_gpu.retain(|&(r, _)| r > gpu_done);
+            }
+            // Some frame numbers aren't recorded.
+            number = number.wrapping_add(1 + next(3) / 2);
+        }
+        // The model's display lags a lot: the small ring fills about half
+        // the time, so both cases are exercised.
+        assert!(fitted > 1000 && full > 0, "fitted {fitted}, full {full}");
     }
 
     #[test]

@@ -224,6 +224,18 @@ pub fn fence_frame(now: u32) {
     }
 }
 
+/// The newest display frame (`render_count`) the GPU has finished, if it
+/// has finished any of the last few (`FrameFence::newest_finished`; None
+/// without a frame pool: nothing known).
+pub fn newest_finished_frame() -> Option<u32> {
+    // Safe: display thread only.
+    let state = unsafe { STATE.get() };
+    if state.memory.is_null() {
+        return None;
+    }
+    state.fence.newest_finished(state.done())
+}
+
 /// At the end of display frame `frame`'s last scene: closes the segment of
 /// everything allocated since the last call and returns the notification
 /// for sceGxmEndScene's fragment notification (null without a frame pool).

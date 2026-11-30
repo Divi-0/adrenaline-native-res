@@ -213,6 +213,9 @@ pub struct FrameLoop {
     /// acquired.
     frame_pending: bool,
     arena_tried: bool,
+    /// Which recorded frames this thread and the GPU may still read, for the
+    /// capture's raw arena and index ring (`raw_arena::report_display_use`).
+    display_use: nativeres_core::raw_arena::DisplayUse,
     last_new_frame_us: u64,
     /// The frame shown from Sony's picture (`shows_cpu_written_picture`),
     /// remembered while it stays the newest (paused) so it doesn't flip back.
@@ -316,6 +319,7 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     render_count: 0,
     frame_pending: false,
     arena_tried: false,
+    display_use: nativeres_core::raw_arena::DisplayUse::new(),
     last_new_frame_us: 0,
     cpu_picture_frame: u32::MAX,
     last_drawn_frame: 0,
@@ -449,6 +453,7 @@ impl FrameLoop {
         let Some(frame) = (unsafe { frame.as_ref() }) else {
             return false;
         };
+        self.report_display_use(frame);
         if !self.after_quit.may_show(is_new) {
             // The quit game's last frame: the next game's start shows its
             // own picture until its first frame of ours.
@@ -531,10 +536,26 @@ impl FrameLoop {
         targets.shown.is_some()
     }
 
+    /// Tells the capture which recorded frames are still read here or on
+    /// the GPU: `frame` (just taken, drawn or shown again) and those of the
+    /// drawings the GPU hasn't finished. Their raw runs and index runs stay
+    /// put; the older ones' room is free again (`raw_arena::protection`).
+    fn report_display_use(&mut self, frame: &Frame) {
+        if let Some(finished) = frame_pool::newest_finished_frame() {
+            self.display_use.gpu_finished(finished);
+        }
+        if let Some(oldest) = self.display_use.oldest_in_use(frame.frame_number) {
+            nativeres_core::raw_arena::report_display_use(frame.frame_number, oldest);
+        }
+    }
+
     /// Draws `frame` into the target of its framebuffer.
     pub fn draw_frame(&mut self, targets: &mut Targets, frame: &Frame) -> Outcome {
         self.render_count = self.render_count.wrapping_add(1);
         let render_count = self.render_count;
+        // Until the GPU has finished this display frame, the recorded
+        // frame's runs are read (`report_display_use`).
+        self.display_use.drawing(render_count, frame.frame_number);
         let start = now();
         DRAWN_DRAW_COUNT.store(frame.draw_count, Ordering::Relaxed);
 

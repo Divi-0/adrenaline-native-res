@@ -194,6 +194,13 @@ impl FrameFence {
         self.count += 1;
     }
 
+    /// The newest remembered frame whose segment the GPU has finished, with
+    /// `done` the newest finished segment (GXM finishes them in order, so
+    /// every frame before it too: `raw_arena::DisplayUse::gpu_finished`).
+    pub fn newest_finished(&self, done: u32) -> Option<u32> {
+        self.frames[..self.count].iter().rev().find(|&&(_, segment)| segment_done(done, segment)).map(|&(frame, _)| frame)
+    }
+
     /// The segment the GPU must have finished before frame `now` reuses
     /// memory retired `RETIRE_FRAMES` frames ago, if any frame that old
     /// closed one.

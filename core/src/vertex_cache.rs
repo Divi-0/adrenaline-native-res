@@ -289,6 +289,8 @@ pub struct CacheStats {
     pub raw_gathered: u32,
     /// `RawStats::full_at`.
     pub raw_full_at: [u32; 4],
+    /// `RawStats::kept`.
+    pub raw_kept: u32,
 }
 
 impl CacheStats {
@@ -303,6 +305,7 @@ impl CacheStats {
         self.raw_converted = stats.converted;
         self.raw_gathered = stats.gathered;
         self.raw_full_at = stats.full_at;
+        self.raw_kept = stats.kept;
     }
 }
 
@@ -416,13 +419,21 @@ impl VertexCache {
     /// A recorded frame is finished: its runs are protected for the next
     /// `PROTECTED_FRAMES - 1` frames. Returns the frame's statistics.
     pub fn next_frame(&mut self) -> CacheStats {
+        let finished = self.frame;
+        self.next_frame_with(crate::raw_arena::Protection::Recent { finished })
+    }
+
+    /// `next_frame`, the raw arena's and the index ring's runs kept as
+    /// `protection` says (`raw_arena::protection`); the cache's own entries
+    /// stay protected for `PROTECTED_FRAMES` frames as before.
+    pub fn next_frame_with(&mut self, protection: crate::raw_arena::Protection) -> CacheStats {
         self.frame = self.frame.wrapping_add(1);
         self.full_this_frame = false;
         if let Some(ring) = self.index_ring.as_mut() {
-            ring.next_frame();
+            ring.next_frame_with(protection);
         }
         if let Some(raw) = self.raw.as_mut() {
-            self.stats.note_raw(raw.next_frame());
+            self.stats.note_raw(raw.next_frame_with(protection));
         }
         core::mem::take(&mut self.stats)
     }
