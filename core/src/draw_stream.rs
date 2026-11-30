@@ -117,8 +117,16 @@ pub static COPIER_LAG_JOBS: AtomicU32 = AtomicU32::new(512);
 /// rounds): 27.9 -> 28.85 fps, run 33.2 -> 32.0 ms, webcam flags alike, no
 /// torn frame or sync timeout; a filmed 3-minute LA drive: no one-frame
 /// glitch in 5,095 frames, no torn frame, no sync timeout.
+///
+/// 256 since 2026-11-30: MHF's quest field copied ~40-75 of its ~560 VRAM
+/// tasks a frame on the capture thread at 128; at 256 the walk ends
+/// earlier (live A/B: game flip -> publish p50 15.3 -> 14.5 / 14.2 ms, frames
+/// up 1/3 refreshes 50-67 -> 0-6, no new sync timeout or torn frame). The
+/// same checks as 128's: MTX race start (4+4 rounds) and God of War gameplay
+/// unchanged, neither reaching 128; a filmed, pad-recorded 3-minute LA
+/// drive: 0 one-frame glitches in 5,328 frames, 0 torn, 0 sync timeouts.
 /// Debug `vramlag <tasks>` (`set_vram_lag`).
-pub static VRAM_LAG_TASKS: AtomicU32 = AtomicU32::new(128);
+pub static VRAM_LAG_TASKS: AtomicU32 = AtomicU32::new(256);
 
 /// Sets `VRAM_LAG_TASKS`, kept within 2..=`MAX_VRAM_TASKS` / 2.
 pub fn set_vram_lag(tasks: u32) {
