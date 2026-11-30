@@ -44,6 +44,10 @@ pub static TEXEL_GRID: AtomicBool = AtomicBool::new(true);
 /// nearest texel in every triangle (`grid_sampling` gives no offsets).
 pub static TEXEL_SNAP: AtomicBool = AtomicBool::new(true);
 
+/// Draws whose result `grid_sampling_memo` remembers (debug `gridmemo`,
+/// default on); off: every draw tested anew, as before 2026-11-30.
+pub static GRID_MEMO: AtomicBool = AtomicBool::new(true);
+
 /// The most triangle corners looked at; bigger draws keep their filter (the
 /// test runs for every draw drawn, on the display thread).
 pub const MAX_CORNERS: usize = 96;
@@ -110,26 +114,184 @@ pub fn grid_sampling(frame: &Frame, draw: &Draw) -> Option<GridSampling> {
     Some(sampling)
 }
 
+/// `grid_sampling`, the result remembered in `memo` for draws of at most
+/// `MEMO_CORNERS` corners (2D panels, HUD quads: the same every frame). The
+/// test after the corners (`classify`: texel maps, the GE's UV planes per
+/// triangle, ~60 % of the test's time) is a function of the corners' x, y,
+/// w, u and v, the texture's size, the viewport centre and two flags, so a
+/// draw whose inputs equal a remembered one's bit for bit gets that one's
+/// result: the same as testing it anew. Larger draws are tested as before
+/// (the same corners, in the same order). With `GRID_MEMO` off: as
+/// `grid_sampling`.
+pub fn grid_sampling_memo(frame: &Frame, draw: &Draw, memo: &mut GridMemo) -> Option<GridSampling> {
+    if !GRID_MEMO.load(Ordering::Relaxed) {
+        return grid_sampling(frame, draw);
+    }
+    let setup = setup(frame, draw)?;
+    let offsets = TEXEL_SNAP.load(Ordering::Relaxed);
+    let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES] };
+    // The corners first, on the stack.
+    let mut corners = [FrameVertex::default(); MEMO_CORNERS];
+    let mut count = 0;
+    let mut rest = frame.screen_corners(draw);
+    let mut extra = None;
+    for corner in rest.by_ref() {
+        if count == MEMO_CORNERS {
+            extra = Some(corner);
+            break;
+        }
+        corners[count] = corner;
+        count += 1;
+    }
+    if let Some(extra) = extra {
+        let found = classify(corners.into_iter().chain(Some(extra)).chain(rest), &setup, offsets, Some(&mut sampling));
+        return found.then_some(sampling);
+    }
+    let key = MemoKey::new(&corners[..count], &setup, offsets);
+    if let Some(result) = memo.find(&key) {
+        memo.hits += 1;
+        return result;
+    }
+    let found = classify(corners[..count].iter().copied(), &setup, offsets, Some(&mut sampling));
+    let result = found.then_some(sampling);
+    memo.store(key, result);
+    result
+}
+
+/// Draws of at most this many corners are remembered (`GridMemo`): a quad.
+pub const MEMO_CORNERS: usize = 6;
+const MEMO_TRIANGLES: usize = MEMO_CORNERS / 3;
+/// Key words: flags and count, size, centre, then x, y, w, u, v per corner.
+const KEY_WORDS: usize = 5 + 5 * MEMO_CORNERS;
+
+/// Everything `classify` reads of a draw of at most `MEMO_CORNERS` corners,
+/// as bits (so -0.0 and 0.0, or two NaNs, are different keys: a miss, never
+/// a wrong hit).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MemoKey([u32; KEY_WORDS]);
+
+impl MemoKey {
+    fn new(corners: &[FrameVertex], setup: &Setup, offsets: bool) -> Self {
+        let mut key = [0u32; KEY_WORDS];
+        let centre = setup.centre.unwrap_or((0.0, 0.0));
+        // Bit 31: a key (an empty slot has none).
+        key[0] = 1 << 31 | (setup.centre.is_some() as u32) << 10 | (offsets as u32) << 9 | (setup.sprites as u32) << 8 | corners.len() as u32;
+        key[1] = setup.size.0.to_bits();
+        key[2] = setup.size.1.to_bits();
+        key[3] = centre.0.to_bits();
+        key[4] = centre.1.to_bits();
+        for (slot, corner) in key[5..].chunks_exact_mut(5).zip(corners) {
+            slot.copy_from_slice(&[corner.x.to_bits(), corner.y.to_bits(), corner.w.to_bits(), corner.u.to_bits(), corner.v.to_bits()]);
+        }
+        MemoKey(key)
+    }
+
+    fn hash(&self) -> u32 {
+        self.0.iter().fold(0x811C_9DC5u32, |hash, &word| (hash ^ word).wrapping_mul(0x0100_0193).rotate_left(5))
+    }
+}
+
+/// A remembered result: on the grid or not, and the triangles' offsets.
+#[derive(Clone, Copy)]
+struct MemoEntry {
+    key: MemoKey,
+    grid: bool,
+    triangles: u8,
+    offsets: [[i8; 2]; MEMO_TRIANGLES],
+}
+
+const EMPTY_ENTRY: MemoEntry = MemoEntry { key: MemoKey([0; KEY_WORDS]), grid: false, triangles: 0, offsets: [[0; 2]; MEMO_TRIANGLES] };
+
+/// The display thread's remembered grid results (`grid_sampling_memo`):
+/// sets of two entries by the key's hash, the newer first. ~9.5 KiB.
+pub struct GridMemo {
+    entries: [[MemoEntry; 2]; GridMemo::SETS],
+    /// Draws answered from the memo (counted for the stats; wraps).
+    pub hits: u32,
+}
+
+impl GridMemo {
+    const SETS: usize = 32;
+
+    pub const fn new() -> Self {
+        GridMemo { entries: [[EMPTY_ENTRY; 2]; Self::SETS], hits: 0 }
+    }
+
+    fn find(&mut self, key: &MemoKey) -> Option<Option<GridSampling>> {
+        let set = &self.entries[key.hash() as usize % Self::SETS];
+        let entry = set.iter().find(|entry| entry.key == *key)?;
+        let mut sampling = GridSampling { triangles: entry.triangles as usize, offsets: [[0; 2]; MAX_TRIANGLES] };
+        sampling.offsets[..MEMO_TRIANGLES].copy_from_slice(&entry.offsets);
+        Some(entry.grid.then_some(sampling))
+    }
+
+    fn store(&mut self, key: MemoKey, result: Option<GridSampling>) {
+        let set = &mut self.entries[key.hash() as usize % Self::SETS];
+        let mut entry = MemoEntry { key, ..EMPTY_ENTRY };
+        if let Some(sampling) = result {
+            entry.grid = true;
+            entry.triangles = sampling.triangles.min(MEMO_TRIANGLES) as u8;
+            entry.offsets.copy_from_slice(&sampling.offsets[..MEMO_TRIANGLES]);
+        }
+        set[1] = set[0];
+        set[0] = entry;
+    }
+}
+
+impl Default for GridMemo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The grid test, filling `sampling` (offsets) if given.
-fn walk(frame: &Frame, draw: &Draw, mut sampling: Option<&mut GridSampling>) -> bool {
+fn walk(frame: &Frame, draw: &Draw, sampling: Option<&mut GridSampling>) -> bool {
+    let Some(setup) = setup(frame, draw) else {
+        return false;
+    };
+    let offsets = sampling.is_some() && TEXEL_SNAP.load(Ordering::Relaxed);
+    classify(frame.screen_corners(draw), &setup, offsets, sampling)
+}
+
+/// What the test takes from a draw besides its corners.
+#[derive(Clone, Copy)]
+struct Setup {
+    /// The texture's size in texels.
+    size: (f32, f32),
+    /// Sprites (`RECTANGLES`, `RAW_SPRITES`): one plane per pair.
+    sprites: bool,
+    /// `viewport_centre`.
+    centre: Option<(f32, f32)>,
+}
+
+/// The draw's `Setup`, or None if it can't be on the grid (switch off, not
+/// a textured linear draw without mip levels, perspective, no texture).
+fn setup(frame: &Frame, draw: &Draw) -> Option<Setup> {
     let wanted = draw_flags::TEXTURED | draw_flags::LINEAR_FILTER;
     if !TEXEL_GRID.load(Ordering::Relaxed) || draw.flags & wanted != wanted || draw.flags & draw_flags::MIPS != 0 {
-        return false;
+        return None;
     }
     // Perspective draws (most 3D draws) fail without a vertex decoded: the
     // test runs on the display thread for every textured draw drawn.
     if !affine(frame, draw) {
-        return false;
+        return None;
     }
-    let Some(texture) = frame.textures().get(draw.texture as usize) else {
-        return false;
-    };
-    let size = (texture.width as f32, texture.height as f32);
-    let offsets = sampling.is_some() && TEXEL_SNAP.load(Ordering::Relaxed);
-    let sprites = draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_SPRITES) != 0;
-    let centre = viewport_centre(frame, draw);
+    let texture = frame.textures().get(draw.texture as usize)?;
+    Some(Setup {
+        size: (texture.width as f32, texture.height as f32),
+        sprites: draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_SPRITES) != 0,
+        centre: viewport_centre(frame, draw),
+    })
+}
+
+/// The test proper over a draw's screen corners (`Frame::screen_corners`,
+/// in its order), filling `sampling` (offsets, with `offsets`) if given. A
+/// function of the corners' x, y, w, u and v, `setup` and `offsets` alone:
+/// nothing else is read (`GridMemo` relies on it).
+fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offsets: bool, mut sampling: Option<&mut GridSampling>) -> bool {
+    let Setup { size, sprites, centre } = *setup;
+    let offsets = offsets && sampling.is_some();
     let mut varies = false;
-    let mut corners = frame.screen_corners(draw);
     let mut seen = 0;
     let mut any = false;
     // Sprites: the first triangle of the pair (corners A, (B x, A y),
@@ -601,6 +763,39 @@ mod tests {
         // modelled.
         let (bl, tr) = (corner(259.9797, 35.98152, 0.3125, 0.21875), corner(291.97922, 11.981895, 0.5625, 0.125));
         assert_eq!(sprite_offset_of(bl, tr, size), None);
+    }
+
+    #[test]
+    fn the_memo_answers_only_bit_equal_inputs() {
+        // The "Confirm" hint's two triangles (offsets [0, -1], [0, 0]).
+        let size = (128.0, 256.0);
+        let tl = corner(259.9797, 11.981895, 0.3125, 0.125);
+        let tr = corner(291.97922, 11.981895, 0.5625, 0.125);
+        let bl = corner(259.9797, 35.98152, 0.3125, 0.21875);
+        let br = corner(291.97922, 35.98152, 0.5625, 0.21875);
+        let corners = [tl, tr, bl, bl, tr, br];
+        let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)) };
+        let mut fresh = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES] };
+        assert!(classify(corners.iter().copied(), &setup, true, Some(&mut fresh)));
+        assert_eq!(&fresh.offsets[..2], &[[0, -1], [0, 0]]);
+        let mut memo = GridMemo::new();
+        let key = MemoKey::new(&corners, &setup, true);
+        assert_eq!(memo.find(&key), None);
+        memo.store(key, Some(fresh));
+        assert_eq!(memo.find(&key), Some(Some(fresh)));
+        // One bit of one corner's v, the snap flag, the sprite flag or the
+        // centre: other keys, not answered.
+        let mut moved = corners;
+        moved[5].v = f32::from_bits(moved[5].v.to_bits() + 1);
+        assert_eq!(memo.find(&MemoKey::new(&moved, &setup, true)), None);
+        assert_eq!(memo.find(&MemoKey::new(&corners, &setup, false)), None);
+        assert_eq!(memo.find(&MemoKey::new(&corners, &Setup { sprites: true, ..setup }, true)), None);
+        assert_eq!(memo.find(&MemoKey::new(&corners, &Setup { centre: None, ..setup }, true)), None);
+        // A draw not on the grid is remembered as such.
+        let off = MemoKey::new(&corners[..3], &setup, true);
+        memo.store(off, None);
+        assert_eq!(memo.find(&off), Some(None));
+        assert_eq!(memo.find(&key), Some(Some(fresh)));
     }
 
     #[test]

@@ -1081,6 +1081,9 @@ pub struct Draws {
     index_primitive: u32,
     /// Which zero-copy draws `cull_zero_alpha` reads (core `zero_alpha::Memo`).
     zero_alpha_memo: zero_alpha::Memo,
+    /// The texel grid results of small draws (HUD quads), by their corners
+    /// (core `texel_grid::GridMemo`, debug `gridmemo`).
+    grid_memo: nativeres_core::texel_grid::GridMemo,
 }
 
 static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
@@ -1103,6 +1106,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     origin_x: 0,
     index_primitive: gxm::PRIMITIVE_TRIANGLES,
     zero_alpha_memo: zero_alpha::Memo::new(),
+    grid_memo: nativeres_core::texel_grid::GridMemo::new(),
 });
 
 /// The 960x544 targets' size (targets.rs `TARGET_WIDTH` / `TARGET_HEIGHT`).
@@ -2407,7 +2411,13 @@ impl Draws {
         // One texel per PSP pixel at the texel centres: the nearest texel,
         // the PSP's own picture at 2x (core texel_grid).
         let on_grid;
-        let grid = nativeres_core::texel_grid::grid_sampling(frame, draw);
+        // (Small draws answered from the memo when their corners repeat:
+        // the same result, the GE's plane maths not done again.)
+        let memo_hits = self.grid_memo.hits;
+        let grid = nativeres_core::texel_grid::grid_sampling_memo(frame, draw, &mut self.grid_memo);
+        if self.grid_memo.hits != memo_hits {
+            stats().texel_grid_memo_hits += 1;
+        }
         let draw = if grid.is_some() {
             stats().texel_grid_draws += 1;
             on_grid = Draw { flags: draw.flags & !draw_flags::LINEAR_FILTER, ..*draw };

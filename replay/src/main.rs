@@ -403,6 +403,23 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         frame.bone_float_count,
         nativeres_core::frame::MAX_BONE_FLOATS
     );
+    // REPLAY_GRID_MEMO_CHECK=1: every draw's texel grid result through the
+    // display thread's memo (core `texel_grid::grid_sampling_memo`), once
+    // when it is new and once remembered, against testing it anew: must be
+    // the same (replay/tests/texel_grid.rs).
+    if std::env::var_os("REPLAY_GRID_MEMO_CHECK").is_some() {
+        let mut memo = nativeres_core::texel_grid::GridMemo::new();
+        let (mut grid, mut differ) = (0, 0);
+        for _ in 0..2 {
+            for draw in frame.draws() {
+                let fresh = nativeres_core::texel_grid::grid_sampling(&frame, draw);
+                let remembered = nativeres_core::texel_grid::grid_sampling_memo(&frame, draw, &mut memo);
+                grid += fresh.is_some() as u32;
+                differ += (fresh != remembered) as u32;
+            }
+        }
+        println!("grid memo check: {} draws twice, {grid} on the grid, {} memo hits, {differ} differ", frame.draws().len(), memo.hits);
+    }
     let broken = frame.unfogged_draws_with_fog();
     if broken > 0 {
         println!("BROKEN: {broken} draws without fog have vertices with fog (Frame::unfogged_draws_with_fog)");

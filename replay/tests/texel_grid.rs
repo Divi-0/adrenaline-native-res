@@ -99,3 +99,46 @@ fn the_name_entry_stamps_lower_triangle_mixes_a_sixteenth_of_the_texel_below() {
     println!("stamp regions {:.2} {:.2} -> {:.2} {:.2}", old[3][4], old[3][5], new[3][4], new[3][5]);
     assert!(new[3][4] < old[3][4] - 0.15 && new[3][5] < old[3][5] - 0.15, "stamp regions {:.2} {:.2} -> {:.2} {:.2}", old[3][4], old[3][5], new[3][4], new[3][5]);
 }
+
+/// The display thread remembers grid results of small draws (core
+/// `texel_grid::grid_sampling_memo`, debug `gridmemo`): for every draw of
+/// every stored dump, new and remembered, the same result as testing it
+/// anew (`REPLAY_GRID_MEMO_CHECK`), on the CPU and the raw path.
+#[test]
+fn remembered_grid_results_equal_testing_anew() {
+    let dumps = tests_dir().join("dumps");
+    let Ok(games) = std::fs::read_dir(&dumps) else {
+        eprintln!("skipped: no {}", dumps.display());
+        return;
+    };
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
+    std::fs::create_dir_all(&out).unwrap();
+    let (mut checked, mut hits) = (0, 0u64);
+    for game in games.flatten() {
+        let Ok(scenes) = std::fs::read_dir(game.path()) else { continue };
+        for scene in scenes.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|e| e == "bin")) {
+            for extra in [&[][..], &["--raw", "--twice"][..]] {
+                let output = Command::new(env!("CARGO_BIN_EXE_replay"))
+                    .arg(&scene)
+                    .arg(out.join("grid-memo.png"))
+                    .args(extra)
+                    .env("REPLAY_GRID_MEMO_CHECK", "1")
+                    .output()
+                    .expect("can't run replay");
+                let text = String::from_utf8_lossy(&output.stdout).into_owned();
+                let Some(line) = text.lines().find(|line| line.starts_with("grid memo check:")) else {
+                    continue; // a dump the replay can't read
+                };
+                let number = |word: &str| -> u64 {
+                    let words: Vec<&str> = line.split_whitespace().collect();
+                    words.iter().rposition(|w| *w == word).and_then(|i| words[i - 1].parse().ok()).unwrap_or(0)
+                };
+                assert_eq!(number("differ"), 0, "{} {extra:?}: {line}", scene.display());
+                hits += number("memo");
+                checked += 1;
+            }
+        }
+    }
+    println!("grid memo: {checked} replays checked, {hits} memo hits");
+    assert!(checked == 0 || hits > 0, "the memo never answered");
+}
