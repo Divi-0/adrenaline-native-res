@@ -34,14 +34,23 @@
 //! none, the copy arrives late and the Vita side shows the game's own
 //! picture meanwhile (it waits for `copied_generation`). `last_copy_us` is
 //! wall time, including time the game took in between.
+//!
+//! **The hold (`VramRequestTable::hold_active`).** Where the GPU draws
+//! vertices straight from this copy (core `raw_arena::VRAM_DIRECT`), it reads
+//! it up to ~70 ms after the walk. Changed bytes then go in only after the
+//! display reports every frame that drew from the copy finished on the GPU
+//! (`hold_for_gpu`); identical bytes are never rewritten (the refresh, the
+//! whole copies at the enqueue and new ranges over known blocks compare
+//! first). The frame being walked can't be waited for: such writes are
+//! counted (`walk_writes`).
 
 use core::ffi::c_void;
 use core::ptr::{addr_of, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use nativeres_core::psp_copy::{
-    best_method, cache_line_span, copy_pieces, copy_span, CACHE_LINE_BYTES, ge_probe_list, KnownRanges, Refresh, CHECK_BLOCK_BYTES, GE_PROBE_LIST_WORDS,
-    REFRESH_BYTES_PER_FRAME,
+    best_method, cache_line_span, copy_pieces, copy_span, reached, CACHE_LINE_BYTES, ge_probe_list, CopyHold, KnownRanges, Refresh, CHECK_BLOCK_BYTES,
+    GE_PROBE_LIST_WORDS, HOLD_TIMEOUT_US, REFRESH_BYTES_PER_FRAME,
 };
 use nativeres_core::psp_link::{copy_method, VRAM_CACHED, VRAM_COPY_ADDRESS, VRAM_COPY_CACHED_ADDRESS, VRAM_UNCACHED};
 use nativeres_core::vram_requests::{VramRange, MAX_RANGES, VRAM_SIZE};
@@ -373,6 +382,116 @@ fn verify_copy(offset: u32, size: u32) {
     }
 }
 
+/// Debug `copyverify` bit 4: every rolling-refresh piece counts as changed
+/// under the hold (tests the hold where VRAM never changes).
+const VERIFY_FORCE_HOLD: u32 = 16;
+/// Debug `copyverify` bit 5: under the hold no whole copies at the enqueue
+/// at all, the change check's samples only (for A/Bs of their timing).
+const VERIFY_NO_WHOLE_UNDER_HOLD: u32 = 32;
+
+/// The copy hold's state (game threads and the copy thread; two words: a
+/// race costs at most one wait more or less).
+static HOLD: Global<CopyHold> = Global::new(CopyHold::new());
+
+/// Whether the GPU draws from the copy (`VramRequestTable::hold_active`).
+fn hold_active() -> bool {
+    get!(hold_active) != 0
+}
+
+/// Before changed bytes go into the copy while the GPU draws from it: waits
+/// until the display reports every frame that drew from the copy finished
+/// (`done_frame` reaching `reads_frame`), at most `HOLD_TIMEOUT_US`. The
+/// frame being walked can't be waited for (its walk needs the game to go
+/// on); writes while it has drawn from the copy are counted (`walk_writes`).
+/// Identical bytes need no hold: the GPU reads the same either way.
+fn hold_for_gpu() {
+    if !hold_active() {
+        return;
+    }
+    if get!(walk_reads) != 0 {
+        add!(walk_writes, 1);
+    }
+    let reads = get!(reads_frame);
+    // Safe: see `HOLD`.
+    let hold = unsafe { HOLD.get() };
+    if !hold.should_wait(get!(done_frame), reads) {
+        return;
+    }
+    let start = now_us();
+    loop {
+        // Safe: a plain kernel call.
+        unsafe { sceKernelDelayThread(200) };
+        if reached(get!(done_frame), reads) || !hold_active() {
+            break;
+        }
+        if now_us().wrapping_sub(start) >= HOLD_TIMEOUT_US {
+            hold.timed_out(reads);
+            add!(hold_timeouts, 1);
+            break;
+        }
+    }
+    add!(holds, 1);
+    add!(hold_us, now_us().wrapping_sub(start));
+}
+
+/// Whether the copy of `size` bytes at `offset` differs from VRAM, read
+/// through the cache (both sides' lines dropped first: VRAM changes under
+/// us, and the copy may have been written uncached).
+fn copy_differs(offset: u32, size: u32) -> bool {
+    let Some((offset, size)) = copy_span(offset, size) else { return false };
+    let (vram, copy) = (cached_vram(offset), cached_copy(offset));
+    // Safe: inside VRAM and the copy area.
+    unsafe {
+        drop_cached_lines(vram, size);
+        drop_cached_lines(copy, size);
+        (0..(size / 4) as usize).any(|word| read_volatile(vram.add(word)) != read_volatile(copy.add(word)))
+    }
+}
+
+/// The rolling refresh's piece: under the hold copied only if it differs
+/// (then after the hold), else as always.
+fn refresh_piece(offset: u32, size: u32) {
+    if hold_active() {
+        if get!(verify_copies) & VERIFY_FORCE_HOLD == 0 && !copy_differs(offset, size) {
+            return;
+        }
+        add!(held_diffs, 1);
+        hold_for_gpu();
+    }
+    copy_vram(offset, size);
+}
+
+/// A range new in the table, copied in full. Under the hold its blocks that
+/// the old ranges already held may be drawn from: those are compared and
+/// copied (after the hold) only if they differ; the rest in runs.
+fn copy_new_range(offset: u32, size: u32) {
+    let Some((offset, size)) = copy_span(offset, size) else { return };
+    if !hold_active() {
+        copy_vram(offset, size);
+        return;
+    }
+    let end = offset + size;
+    let (mut at, mut run) = (offset, offset);
+    while at < end {
+        let next = ((at / CHECK_BLOCK_BYTES + 1) * CHECK_BLOCK_BYTES).min(end);
+        if known().in_ranges(at & !(CHECK_BLOCK_BYTES - 1), u32::MAX) {
+            if run < at {
+                copy_vram(run, at - run);
+            }
+            if copy_differs(at, next - at) {
+                add!(held_diffs, 1);
+                hold_for_gpu();
+                copy_vram(at, next - at);
+            }
+            run = next;
+        }
+        at = next;
+    }
+    if run < end {
+        copy_vram(run, end - run);
+    }
+}
+
 /// The ranges copied in full and kept up to date. Written only by the copy
 /// thread (or the flip hook when there is none), with interrupts off; the
 /// game's threads read it at their GE syncs and enqueues, which run at a
@@ -407,7 +526,10 @@ fn check_ranges_for_changes(recent_mask: u32, recent: bool) {
             let index = (block / 4 + word) as usize;
             read_volatile(vram.add(index)) != read_volatile(copy.add(index))
         },
-        |block| copy_vram(block, CHECK_BLOCK_BYTES),
+        |block| {
+            hold_for_gpu();
+            copy_vram(block, CHECK_BLOCK_BYTES)
+        },
     );
     if changed != 0 {
         add!(changes, changed);
@@ -424,7 +546,27 @@ pub fn refresh_before_walk() {
     }
     let start = now_us();
     let recent = get!(recent_mask);
-    let whole = known().copy_recent_whole(recent, get!(whole_bytes), |offset, size| copy_vram(offset, size));
+    let whole = if !hold_active() {
+        known().copy_recent_whole(recent, get!(whole_bytes), |offset, size| copy_vram(offset, size))
+    } else if get!(verify_copies) & VERIFY_NO_WHOLE_UNDER_HOLD == 0 {
+        // Under the hold the whole copies compare first and write only the
+        // pieces that differ, after the hold (identical bytes stay). As
+        // long as the copy itself: MHF's quest ~2.4 ms at each enqueue.
+        // Leaving them out frees that time of the game's thread but cost
+        // ~10 ms of latency there (GPU-bound; the game's next list
+        // then meets our render on the GPU).
+        known().copy_recent_whole(recent, get!(whole_bytes), |offset, size| {
+            for (offset, size) in copy_pieces(offset, size) {
+                if copy_differs(offset, size) {
+                    add!(held_diffs, 1);
+                    hold_for_gpu();
+                    copy_vram(offset, size);
+                }
+            }
+        })
+    } else {
+        0
+    };
     check_ranges_for_changes(recent & !whole, true);
     add!(enqueue_checks, 1);
     set!(last_enqueue_check_us, now_us().wrapping_sub(start));
@@ -460,7 +602,7 @@ pub fn copy_requested_vram() {
             // Safe: the table is fixed, mapped PSP memory; i < MAX_RANGES.
             *range = unsafe { read_volatile((addr_of!((*table()).ranges) as *const VramRange).add(i)) };
             if !known().is_known(range.offset, range.size) {
-                copy_vram(range.offset, range.size);
+                copy_new_range(range.offset, range.size);
             }
         }
         // The game's threads may check for changes in between: they must
@@ -481,7 +623,7 @@ pub fn copy_requested_vram() {
     }
     check_for_changes(false);
     // Safe: copy thread only (or the flip hook without one).
-    unsafe { REFRESH.get() }.step(known(), REFRESH_BYTES_PER_FRAME, |offset, size| copy_vram(offset, size));
+    unsafe { REFRESH.get() }.step(known(), REFRESH_BYTES_PER_FRAME, refresh_piece);
     set!(last_copy_us, now_us().wrapping_sub(start));
 }
 

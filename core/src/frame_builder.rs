@@ -1129,7 +1129,13 @@ fn zero_copy_place<M: PspMemory>(memory: &mut M, address: u32, bytes: u32, plain
 /// copied.
 fn vram_copy_place<M: PspMemory>(memory: &mut M, address: u32, bytes: u32) -> Option<u32> {
     let place = crate::raw_arena::vram_copy_place(address, bytes)?;
-    memory.defer(address & !3, (bytes + (address & 3)).next_multiple_of(4)).then_some(place)
+    if !memory.defer(address & !3, (bytes + (address & 3)).next_multiple_of(4)) {
+        return None;
+    }
+    // The GPU reads the copy for this frame: the plugin holds back changes
+    // until it is done (`raw_arena::COPY_READS`).
+    crate::raw_arena::COPY_READS.store(true, core::sync::atomic::Ordering::Relaxed);
+    Some(place)
 }
 
 #[cfg(test)]

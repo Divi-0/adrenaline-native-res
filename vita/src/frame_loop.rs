@@ -453,7 +453,7 @@ impl FrameLoop {
         let Some(frame) = (unsafe { frame.as_ref() }) else {
             return false;
         };
-        self.report_display_use(frame);
+        self.report_display_use(frame, is_new);
         if !self.after_quit.may_show(is_new) {
             // The quit game's last frame: the next game's start shows its
             // own picture until its first frame of ours.
@@ -540,12 +540,21 @@ impl FrameLoop {
     /// the GPU: `frame` (just taken, drawn or shown again) and those of the
     /// drawings the GPU hasn't finished. Their raw runs and index runs stay
     /// put; the older ones' room is free again (`raw_arena::protection`).
-    fn report_display_use(&mut self, frame: &Frame) {
+    ///
+    /// Also tells the PSP plugin's copy hold up to which frame the GPU is
+    /// done (`raw_arena::DisplayUse::copy_done`): the frame taken counts as
+    /// still to be drawn when it is new or waits for textures.
+    fn report_display_use(&mut self, frame: &Frame, is_new: bool) {
         if let Some(finished) = frame_pool::newest_finished_frame() {
             self.display_use.gpu_finished(finished);
         }
         if let Some(oldest) = self.display_use.oldest_in_use(frame.frame_number) {
             nativeres_core::raw_arena::report_display_use(frame.frame_number, oldest);
+        }
+        if nativeres_core::raw_arena::vram_direct_active() {
+            if let Some(done) = self.display_use.copy_done(frame.frame_number, is_new || self.frame_pending) {
+                crate::capture::note_copy_done(done);
+            }
         }
     }
 

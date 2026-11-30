@@ -255,6 +255,18 @@ impl SyncStall {
     }
 }
 
+/// The copy hold's longest wait (`psp_link::VramRequestTable::hold_active`):
+/// the GPU finishes a frame ~55-90 ms after the game's flip (MHF's quest),
+/// and the display reports it at its next pass.
+pub const HOLD_TIMEOUT_US: u32 = 200_000;
+
+/// The copy hold's state, the GE sync wait's rule with frame numbers:
+/// `should_wait(done_frame, reads_frame)`; after a wait that gave up
+/// (`timed_out(reads_frame)`) none until the display reports that frame
+/// done, so a display that stopped drawing can't stall the game at every
+/// change.
+pub type CopyHold = SyncStall;
+
 /// Whether the count `handled` has reached `target` (wrapping counts).
 pub fn reached(handled: u32, target: u32) -> bool {
     handled.wrapping_sub(target) as i32 >= 0
@@ -651,6 +663,18 @@ mod tests {
             copied += 1;
         });
         assert!(copied >= 1);
+    }
+
+    #[test]
+    fn copy_hold_waits_for_the_frames_that_read_the_copy() {
+        let mut hold = CopyHold::new();
+        assert!(hold.should_wait(9, 10), "frame 10 read the copy, the GPU is done up to 9");
+        assert!(!hold.should_wait(10, 10));
+        assert!(!hold.should_wait(12, 10), "done ahead of the last frame that read it");
+        assert!(hold.should_wait(u32::MAX, 0), "frame numbers wrap");
+        hold.timed_out(20);
+        assert!(!hold.should_wait(15, 21), "gave up: no wait until frame 20 is done");
+        assert!(hold.should_wait(20, 21), "then again");
     }
 
     #[test]

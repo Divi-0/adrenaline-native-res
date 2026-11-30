@@ -54,12 +54,23 @@ pub static VRAM_DIRECT: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 /// for the GPU.
 pub static VRAM_COPY_GPU: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Set when a draw of the frame being recorded was placed in the plugin's
+/// copy (`vram_copy_place`); the capture takes it at the frame's end and
+/// tells the plugin which frames the GPU reads the copy for (its copy hold,
+/// `psp_link::VramRequestTable::reads_frame`, `walk_reads`).
+pub static COPY_READS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether VRAM spans are drawn from the plugin's copy now.
+pub fn vram_direct_active() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    VRAM_DIRECT.load(Relaxed) && VRAM_COPY_GPU.load(Relaxed)
+}
+
 /// Where the GPU reads `bytes` of VRAM at `address` (any VRAM segment or
 /// mirror) under `VRAM_DIRECT`: the same offset in the plugin's copy, as a
 /// physical PSP address; None if off, or not all inside VRAM.
 pub fn vram_copy_place(address: u32, bytes: u32) -> Option<u32> {
-    use core::sync::atomic::Ordering::Relaxed;
-    if !(VRAM_DIRECT.load(Relaxed) && VRAM_COPY_GPU.load(Relaxed)) || bytes == 0 {
+    if !vram_direct_active() || bytes == 0 {
         return None;
     }
     let vram = crate::memory::fold_vram_mirror(crate::memory::physical(address));
@@ -241,6 +252,24 @@ impl DisplayUse {
             self.count -= index + 1;
             self.lost = false;
         }
+    }
+
+    /// For the PSP plugin's copy hold (`psp_link::VramRequestTable::
+    /// done_frame`): the newest recorded frame such that it and every one
+    /// before it is finished on the GPU and won't be drawn again, with
+    /// `taken` the frame the display holds now and `pending` whether it
+    /// still draws it (just taken, or waiting for textures). Unlike
+    /// `oldest_in_use`, a taken frame already drawn and finished is done:
+    /// the display shows its target again without reading the frame
+    /// (only a debug redraw of a paused game reads it, and a paused game
+    /// changes nothing). None while unknown (`lost`).
+    pub fn copy_done(&self, taken: u32, pending: bool) -> Option<u32> {
+        if self.lost {
+            return None;
+        }
+        let older = |a: u32, b: u32| if b.wrapping_sub(a) as i32 >= 0 { a } else { b };
+        let unfinished = self.drawings[..self.count].iter().map(|&(_, frame)| frame).chain(pending.then_some(taken)).reduce(older);
+        Some(unfinished.map_or(taken, |oldest| oldest.wrapping_sub(1)))
     }
 
     /// The oldest recorded frame still read, with `taken` the frame the
@@ -722,6 +751,32 @@ mod tests {
         assert_eq!(use_.oldest_in_use(40), None);
         use_.gpu_finished(4 + DRAWINGS as u32 - 1);
         assert_eq!(use_.oldest_in_use(40), Some(40));
+    }
+
+    /// The copy hold's `done_frame`: a frame is done once every drawing of
+    /// it is finished and the display doesn't still have to draw it.
+    #[test]
+    fn copy_done_counts_drawn_and_finished_frames() {
+        let mut use_ = DisplayUse::new();
+        assert_eq!(use_.copy_done(10, false), Some(10), "nothing on the GPU: up to the frame held");
+        assert_eq!(use_.copy_done(10, true), Some(9), "frame 10 just taken, not drawn yet");
+        use_.drawing(1, 10);
+        assert_eq!(use_.copy_done(10, false), Some(9), "frame 10 on the GPU");
+        use_.drawing(2, 11);
+        assert_eq!(use_.copy_done(12, true), Some(9), "the oldest unfinished drawing decides");
+        use_.gpu_finished(1);
+        assert_eq!(use_.copy_done(12, true), Some(10));
+        use_.gpu_finished(2);
+        assert_eq!(use_.copy_done(12, true), Some(11), "12 still to be drawn");
+        assert_eq!(use_.copy_done(12, false), Some(12), "12 drawn and finished (or left out)");
+        // Frame numbers wrap.
+        use_.drawing(3, u32::MAX);
+        assert_eq!(use_.copy_done(0, true), Some(u32::MAX - 1));
+        // Unknown while drawings were pushed out unfinished.
+        for render in 4..4 + DRAWINGS as u32 {
+            use_.drawing(render, render);
+        }
+        assert_eq!(use_.copy_done(20, false), None);
     }
 
     /// One window of runs per frame in a four-window arena: the old rule

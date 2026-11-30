@@ -167,9 +167,37 @@ pub struct VramRequestTable {
     pub verify_checked: u32,
     pub verify_bad: u32,
     pub verify_last_bad: u32,
+    /// **The copy hold (`raw_arena::VRAM_DIRECT`).** When the GPU draws
+    /// vertices straight from the copy, it reads it up to ~70 ms after the
+    /// walk did; the plugin must not put changed bytes there before the GPU
+    /// is done with the frames that read it. Vita: 1 while VRAM_DIRECT is in
+    /// use (0: the plugin never waits).
+    pub hold_active: u32,
+    /// Vita (capture): the newest published recorded frame
+    /// (`Frame::frame_number`) that drew from the copy.
+    pub reads_frame: u32,
+    /// Vita (display): every recorded frame up to this one is finished on
+    /// the GPU and won't be drawn again (`raw_arena::DisplayUse::copy_done`).
+    /// Before writing changed bytes the plugin waits until it reaches
+    /// `reads_frame` (bounded, `psp_copy::HOLD_TIMEOUT_US`).
+    pub done_frame: u32,
+    /// Vita (capture): 1 while the frame being walked has drawn from the
+    /// copy. The plugin can't wait for that frame (its walk needs the game
+    /// to go on): changed bytes written meanwhile are counted in
+    /// `walk_writes` (exact at GE syncs, where the walk is caught up).
+    pub walk_reads: u32,
+    /// Plugin: holds that had to wait, their total wait (us), the waits
+    /// that gave up, and writes of changed bytes while `walk_reads` was set.
+    pub holds: u32,
+    pub hold_us: u32,
+    pub hold_timeouts: u32,
+    pub walk_writes: u32,
+    /// Plugin: rolling-refresh pieces and new-range blocks that differed
+    /// from VRAM under the hold (the others are left as they are).
+    pub held_diffs: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<VramRequestTable>() == 396);
+const _: () = assert!(core::mem::size_of::<VramRequestTable>() == 432);
 // The ring fits before the table, the table into the page.
 const _: () = assert!(
     core::mem::size_of::<RingHeader>() + CAPACITY as usize * core::mem::size_of::<RawEvent>()
@@ -196,6 +224,10 @@ mod tests {
         assert_eq!(offset_of!(VramRequestTable, probe_dma_lookup), 344);
         assert_eq!(offset_of!(VramRequestTable, ge_probe_request), 348);
         assert_eq!(offset_of!(VramRequestTable, last_enqueue_check_us), 372);
+        // Added after the C plugin, at the end: an older plugin (a
+        // savestate's) ignores them.
+        assert_eq!(offset_of!(VramRequestTable, hold_active), 396);
+        assert_eq!(offset_of!(VramRequestTable, held_diffs), 428);
         assert_eq!(offset_of!(RingHeader, vita_sync_events), 40);
     }
 

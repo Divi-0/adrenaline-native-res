@@ -646,11 +646,73 @@ pub fn set_vram_whole_bytes(bytes: u32) {
 /// Debug `copyverify`: bit 0: the plugin checks every VRAM copy right after
 /// making it (`VramRequestTable::verify_copies`; log `copyverify=bad/checked
 /// @last bad offset`); bit 1: the old cache maintenance; bit 2: copies in one
-/// interruptible piece (as before). Off by default.
+/// interruptible piece (as before); bit 4: under the copy hold every
+/// rolling-refresh piece counts as changed (tests the hold); bit 5: under
+/// the hold no whole copies at the enqueue (A/B of their timing). Off by
+/// default.
 static VRAM_VERIFY: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_copy_verify(on: u32) {
-    VRAM_VERIFY.store(on & 7, Ordering::Relaxed);
+    VRAM_VERIFY.store(on & 63, Ordering::Relaxed);
+}
+
+/// Debug `copyhold 0|1`: while the GPU draws vertices from the plugin's
+/// VRAM copy (`raw_arena::VRAM_DIRECT`), the plugin holds changed bytes back
+/// until the GPU is done with the frames that read it (1, the default;
+/// `VramRequestTable::hold_active`), or writes them at once (0, A4 stage 1).
+static COPY_HOLD: AtomicBool = AtomicBool::new(true);
+
+pub fn set_copy_hold(on: u32) {
+    COPY_HOLD.store(on != 0, Ordering::Relaxed);
+}
+
+/// Writes a word of the request table that the Vita side owns, if it
+/// differs (written back for the plugin, which reads it uncached).
+///
+/// # Safety
+/// `field` must be a field of the mapped request table.
+unsafe fn set_table_word(field: *mut u32, value: u32) {
+    if read_volatile(field) != value {
+        write_volatile(field, value);
+        crate::adrenaline::writeback(field as *mut c_void, 4);
+    }
+}
+
+/// At a recorded frame's end (`published`: its number if it goes to the
+/// display): tells the plugin's copy hold that the GPU reads the copy for
+/// it (`reads_frame`), the next walk hasn't read it yet (`walk_reads`), and
+/// whether to hold at all (`hold_active`). `reads_frame` first: no moment
+/// where neither covers the frame.
+fn note_copy_reads(published: Option<u32>) {
+    let reads = nativeres_core::raw_arena::COPY_READS.swap(false, Ordering::Relaxed);
+    let table = vram_table();
+    let active = COPY_HOLD.load(Ordering::Relaxed) && nativeres_core::raw_arena::vram_direct_active();
+    // Safe: fields of the mapped table.
+    unsafe {
+        if let (true, Some(frame)) = (reads, published) {
+            set_table_word(addr_of_mut!((*table).reads_frame), frame);
+        }
+        set_table_word(addr_of_mut!((*table).walk_reads), 0);
+        set_table_word(addr_of_mut!((*table).hold_active), active as u32);
+    }
+}
+
+/// Before the plugin may go on (an event handled): whether the frame being
+/// walked has drawn from the copy (`walk_reads`; the plugin counts changed
+/// bytes it writes meanwhile).
+fn note_walk_reads() {
+    if nativeres_core::raw_arena::COPY_READS.load(Ordering::Relaxed) {
+        // Safe: a field of the mapped table.
+        unsafe { set_table_word(addr_of_mut!((*vram_table()).walk_reads), 1) };
+    }
+}
+
+/// Display thread: every recorded frame up to `frame` is finished on the
+/// GPU and won't be drawn again (`raw_arena::DisplayUse::copy_done`), for
+/// the plugin's copy hold.
+pub fn note_copy_done(frame: u32) {
+    // Safe: a field of the mapped table.
+    unsafe { set_table_word(addr_of_mut!((*vram_table()).done_frame), frame) };
 }
 
 /// Menu "NativeRes Distant Textures" (Adrenaline config byte
@@ -1539,6 +1601,26 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
         );
     }
     let _ = write!(text, " torn={}", TORN_FRAMES.load(Ordering::Relaxed));
+    {
+        // The plugin's copy hold (VRAM_DIRECT): waits, their ms, waits given
+        // up, changed bytes written while the walk read the copy, pieces
+        // found changed by the refresh / new ranges.
+        let table = vram_table();
+        // Safe: the table is mapped PSP memory; volatile reads.
+        let (active, holds, hold_us, timeouts, walk, diffs) = unsafe {
+            (
+                read_volatile(addr_of!((*table).hold_active)),
+                read_volatile(addr_of!((*table).holds)),
+                read_volatile(addr_of!((*table).hold_us)),
+                read_volatile(addr_of!((*table).hold_timeouts)),
+                read_volatile(addr_of!((*table).walk_writes)),
+                read_volatile(addr_of!((*table).held_diffs)),
+            )
+        };
+        if active != 0 || holds != 0 {
+            let _ = write!(text, " hold={}/{}ms/{}/{}/{}", holds, hold_us / 1000, timeouts, walk, diffs);
+        }
+    }
     let length = text.len();
     line[length] = b'\n';
     log::append(&line[..=length]);
@@ -1728,6 +1810,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             if have_frames {
                 frames::building().clear();
             }
+            note_copy_reads(None);
             recording = false;
             skipping = false;
             capturing = true;
@@ -1789,6 +1872,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 nativeres_core::phase::leave(previous);
                 timing.syncs.copies_wait_us += (sys::now_us() - started) as u32;
             }
+            note_walk_reads();
             ring.set_handled(state.reader.consumed());
             if matches!(event.event_type, 1..=3) {
                 timing.syncs.walk_us += (sys::now_us() - handle_start) as u32;
@@ -1866,9 +1950,11 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     // Safe: see above; no reference to the building frame is
                     // used after the publish.
                     let frame = unsafe { &*published };
+                    note_copy_reads(Some(frame.frame_number));
                     state.request_vram(Some(frame));
                     ext::dump_finish(state, frame);
                 } else {
+                    note_copy_reads(None);
                     state.request_vram(Some(frame));
                     ext::dump_finish(state, frame);
                     if checks.sync_timeouts.0 != checks.sync_timeouts.1 {
