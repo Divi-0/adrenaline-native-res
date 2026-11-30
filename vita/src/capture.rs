@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64,
 
 use nativeres_core::block_cache::{BlockCache, BlockSource, BlockStore, BLOCK_SIZE, BLOCK_WORDS, CAPTURE_BLOCKS};
 use nativeres_core::capture::{Capture, Event};
+use nativeres_core::debug_hooks;
 use nativeres_core::draw_stream;
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
 use nativeres_core::frame::{Frame, FrameVertex};
@@ -1745,6 +1746,11 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             // happens at frame boundaries so no half-recorded frame is shown.
             let frame = if recording { Some(frames::building()) } else { None };
             timing.syncs.note(&event);
+            if debug_hooks::hooked(debug_hooks::Point::RingEvent) {
+                // A flip's frame: the one ending now.
+                let shown = state.capture.frames_completed();
+                debug_hooks::call(debug_hooks::Point::RingEvent, event.event_type | shown << 8, event.psp_time_us);
+            }
             let handle_start = sys::now_us();
             let stream_waited_before = recorder_thread::producer_waited_us();
             let missing_before = state.vram.missing();
