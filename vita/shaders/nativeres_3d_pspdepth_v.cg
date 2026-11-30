@@ -112,17 +112,17 @@ void main(
 	// the fragment program; 0 unless lit with it.
 	vSpecular = float3(0.0f, 0.0f, 0.0f);
 	float4 p = float4(aPosition, 1.0f);
-	float4 clip = float4(dot(uRows[0], p), dot(uRows[1], p), dot(uRows[2], p), dot(uRows[3], p));
-	float overW = 1.0f / clip.w;
-	float3 screen = float3(uViewport.xy + uViewport.zw * clip.xy * overW, saturate(uDepth.x + uDepth.y * clip.z * overW));
+	float4 clipPos = float4(dot(uRows[0], p), dot(uRows[1], p), dot(uRows[2], p), dot(uRows[3], p));
+	float overW = 1.0f / clipPos.w;
+	float3 screen = float3(uViewport.xy + uViewport.zw * clipPos.xy * overW, saturate(uDepth.x + uDepth.y * clipPos.z * overW));
 	// As nativeres_textured_v.cg: times w, so the GPU interpolates with perspective.
-	vPosition = mul(float4(screen, 1.0f), wvp) * clip.w;
+	vPosition = mul(float4(screen, 1.0f), wvp) * clipPos.w;
 	vTexcoord = aTexcoord * uUvScale;
-	vFog = float2(dot(uFogRow, p), 1.0f) * clip.w;
+	vFog = float2(dot(uFogRow, p), 1.0f) * clipPos.w;
 #ifdef PSP_DEPTH
 	float farSide = uDepth.y >= 0.0f ? 1.0f : -1.0f;
 	float pspDepth = floor(screen.z * 65535.0f);
-	vDepth = float2(farSide > 0.0f ? 65535.0f - pspDepth : pspDepth, farSide) * clip.w;
+	vDepth = float2(farSide > 0.0f ? 65535.0f - pspDepth : pspDepth, farSide) * clipPos.w;
 #endif
 
 	float4 color = aColor;
@@ -152,7 +152,7 @@ void main(
 		}
 		if (uLights[20].a > 0.5f) {
 			// Separate specular: after texturing (vSpecular).
-			vSpecular = min(specularSum, 255.0f) * (1.0f / 255.0f) * clip.w;
+			vSpecular = min(specularSum, 255.0f) * (1.0f / 255.0f) * clipPos.w;
 		} else {
 			sum += specularSum;
 		}
@@ -173,12 +173,12 @@ void main(
 		float3 specularPart = specular * specularColor;
 		if (uLights[20].a > 0.5f) {
 			// Separate specular: after texturing (vSpecular).
-			vSpecular = saturate(specularPart) * clip.w;
+			vSpecular = saturate(specularPart) * clipPos.w;
 			specularPart = float3(0.0f, 0.0f, 0.0f);
 		}
 		color.rgb = saturate(uLights[17].rgb + uLights[16].rgb * ambientColor.rgb + diffuse * diffuseColor + specularPart);
 		color.a = uLights[19].a > 0.5f ? 1.0f : saturate(uLights[16].a * ambientColor.a);
 #endif
 	}
-	vColor = color * clip.w;
+	vColor = color * clipPos.w;
 }

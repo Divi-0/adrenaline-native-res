@@ -182,7 +182,7 @@ float4 GeShade(float4 texel, float4 vertexColor, float3 specular, float fog, flo
 #ifdef NO_FOG
 	// No fog: f = 255 leaves every colour 0..255 as it is ((255 c + 255) >> 8 = c).
 	return c;
-#endif
+#else
 	float f = min(FLOOR(saturate(fog) * 256.0f + 0.01f), 255.0f);
 #ifdef FOG_UNFLOORED
 	// The caller floors it with its cut (floor(floor(x) / 8) = floor(x / 8)).
@@ -191,6 +191,7 @@ float4 GeShade(float4 texel, float4 vertexColor, float3 specular, float fog, flo
 	c.rgb = FLOOR((f * (c.rgb - fogAndScale.rgb) + (fogAndScale.rgb * 255.0f + 255.0f)) * (1.0f / 256.0f));
 #endif
 	return c;
+#endif
 }
 
 // The dither value (-8..7) of the PSP pixel under `position` (WPOS: two of
@@ -225,12 +226,12 @@ float4 GeShade(float4 texel, float4 vertexColor, float3 specular, float fog, flo
 // 565, 5551, 4444).
 float4 GeTexel(sampler2D tex, float2 uv, float4 size)
 {
-	float2 step = 1.0f / size.xy;
+	float2 texelStep = 1.0f / size.xy;
 	float2 m = FLOOR(uv * (size.xy * 16.0f)) * (1.0f / 16.0f) - size.z * (1.0f / 16.0f);
 	float2 fraction = frac(m); // f / 16, exact
 	float2 f = fraction * size.w; // 0 for the GE's nearest texel
 	float4 t[4];
-	tex2D_gather4(tex, (m - fraction) * step + step, t);
+	tex2D_gather4(tex, (m - fraction) * texelStep + texelStep, t);
 	float4 top = FLOOR((t[0] + (t[1] - t[0]) * f.x) * 255.0f + (1.0f / 32.0f));
 	float4 bottom = FLOOR((t[2] + (t[3] - t[2]) * f.x) * 255.0f + (1.0f / 32.0f));
 	return FLOOR(top + (bottom - top) * f.y);
@@ -248,27 +249,27 @@ float4 GeTexel(sampler2D tex, float2 uv, float4 size)
 // four point samples (device test getexeltest, 0 of 262144 pixels differ).
 float4 GeTexel(sampler2D tex, float2 uv, float4 size)
 {
-	float2 step = 1.0f / size.xy;
+	float2 texelStep = 1.0f / size.xy;
 	float2 m = FLOOR(uv * (size.xy * 16.0f)) * (1.0f / 16.0f) - size.z * (1.0f / 16.0f);
 	float2 fraction = frac(m); // f / 16, exact
 	// (cell.x + f.x w, cell.y) with cell = m - fraction, then the texel centres (2026-11-26;
 	// 1 instruction less than cell + 0.5 per axis). Every
 	// value a multiple of 1/16 texel below 2^19 texels and the step a power of two: each step exact
 	// in any order the compiler picks, the same coordinates as before.
-	float2 at = (m + fraction * float2(size.w - 1.0f, -1.0f)) * step + 0.5f * step;
+	float2 at = (m + fraction * float2(size.w - 1.0f, -1.0f)) * texelStep + 0.5f * texelStep;
 	float4 top = FLOOR(tex2D<float4>(tex, at) * 255.0f + (1.0f / 32.0f));
-	float4 bottom = FLOOR(tex2D<float4>(tex, float2(at.x, at.y + step.y)) * 255.0f + (1.0f / 32.0f));
+	float4 bottom = FLOOR(tex2D<float4>(tex, float2(at.x, at.y + texelStep.y)) * 255.0f + (1.0f / 32.0f));
 	return FLOOR(top + (bottom - top) * (fraction.y * size.w));
 }
 #else
 float4 GeTexel(sampler2D tex, float2 uv, float4 size)
 {
-	float2 step = 1.0f / size.xy; // only lands the reads inside their texels
+	float2 texelStep = 1.0f / size.xy; // only lands the reads inside their texels
 	float2 p = FLOOR(uv * size.xy * 16.0f) - size.z;
 	float2 m = p * (1.0f / 16.0f);
 	float2 fraction = frac(m); // f / 16, exact
-	float2 at = (m - fraction + 0.5f) * step;
-	float2 next = at + step;
+	float2 at = (m - fraction + 0.5f) * texelStep;
+	float2 next = at + texelStep;
 	float2 f = fraction * size.w; // 0 for the GE's nearest texel
 	float4 a = tex2D<float4>(tex, at);
 	float4 b = tex2D<float4>(tex, float2(next.x, at.y));
@@ -298,12 +299,12 @@ float4 GeTexel(sampler2D tex, float2 uv, float4 size)
 // it, draw.rs, debug `snapgather`). 1 read instead of 4 (2026-11-30).
 float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
 {
-	float2 step = 1.0f / size.xy;
+	float2 texelStep = 1.0f / size.xy;
 	float2 p = FLOOR(uv * size.xy) * 16.0f + size.zw;
 	float2 m = p * (1.0f / 16.0f);
 	float2 fraction = frac(m); // f / 16, exact
 	float4 t[4];
-	tex2D_gather4(tex, (m - fraction) * step + step, t);
+	tex2D_gather4(tex, (m - fraction) * texelStep + texelStep, t);
 	float4 top = FLOOR((t[0] + (t[1] - t[0]) * fraction.x) * 255.0f + (1.0f / 32.0f));
 	float4 bottom = FLOOR((t[2] + (t[3] - t[2]) * fraction.x) * 255.0f + (1.0f / 32.0f));
 	return FLOOR(top + (bottom - top) * fraction.y);
@@ -313,12 +314,12 @@ float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
 // textures are mostly wide copies, U16x4, whose gather is not tested).
 float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
 {
-	float2 step = 1.0f / size.xy;
+	float2 texelStep = 1.0f / size.xy;
 	float2 p = FLOOR(uv * size.xy) * 16.0f + size.zw;
 	float2 m = p * (1.0f / 16.0f);
 	float2 fraction = frac(m); // f / 16, exact
-	float2 at = (m - fraction + 0.5f) * step;
-	float2 next = at + step;
+	float2 at = (m - fraction + 0.5f) * texelStep;
+	float2 next = at + texelStep;
 	float4 a = tex2D<float4>(tex, at);
 	float4 b = tex2D<float4>(tex, float2(next.x, at.y));
 	float4 c = tex2D<float4>(tex, float2(at.x, next.y));
@@ -435,8 +436,8 @@ __nativecolor __regformat unsigned char4 main(
 #ifdef PSP_DEPTH
 	float2 depthAt = vDepth * overW;
 	float2 toCentre = 1.0f - 2.0f * frac(vPosition.xy * 0.5f);
-	float distance = depthAt.x + ddx(depthAt.x) * toCentre.x + ddy(depthAt.x) * toCentre.y;
-	depth = 0.5f + floor((depthAt.y > 0.0f ? 65535.0f - distance : distance) + 0.01f) * (0.5f / 65535.0f);
+	float centreDepth = depthAt.x + ddx(depthAt.x) * toCentre.x + ddy(depthAt.x) * toCentre.y;
+	depth = 0.5f + floor((depthAt.y > 0.0f ? 65535.0f - centreDepth : centreDepth) + 0.01f) * (0.5f / 65535.0f);
 #endif
 	// The separate specular colour after texturing, then the doubling (PPSSPP:
 	// v = p * t + s, then the colour doubling, clamped), then fog.

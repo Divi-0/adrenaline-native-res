@@ -293,8 +293,8 @@ float GdProduct24(float a, float b)
 	// beyond the true product; one float step back (a step of the sum's own
 	// size: still inside the 16-bit cell before it) gives the right top 16 bits.
 	float error = low - (sum - high);
-	float step = GdUnit(sum) * (1.0f / 8388608.0f);
-	float back = error * sum < 0.0f ? step : 0.0f;
+	float ulp = GdUnit(sum) * (1.0f / 8388608.0f);
+	float back = error * sum < 0.0f ? ulp : 0.0f;
 	return GdTruncate24(sum - back);
 }
 
@@ -487,19 +487,19 @@ void main(
 	float4 model = float4(position, 1.0f);
 	float4 world = float4(dot(uWorld[0], model), dot(uWorld[1], model), dot(uWorld[2], model), 1.0f);
 	float4 view = float4(dot(uView[0], world), dot(uView[1], world), dot(uView[2], world), 1.0f);
-	float4 clip = float4(dot(uProj[0], view), dot(uProj[1], view), dot(uProj[2], view), dot(uProj[3], view));
+	float4 clipPos = float4(dot(uProj[0], view), dot(uProj[1], view), dot(uProj[2], view), dot(uProj[3], view));
 	// As nativeres_3d_v.cg's screen position times w (linear in clip space).
-	float2 screenTimesW = uViewport.xy * clip.w + uViewport.zw * clip.xy;
-	vPosition = mul(float4(screenTimesW, 0.0f, clip.w), wvp);
-	vPosition.z = 0.5f * (clip.z - clip.w);
+	float2 screenTimesW = uViewport.xy * clipPos.w + uViewport.zw * clipPos.xy;
+	vPosition = mul(float4(screenTimesW, 0.0f, clipPos.w), wvp);
+	vPosition.z = 0.5f * (clipPos.z - clipPos.w);
 	vTexcoord = (aTexcoord * uRawUv.xy + uRawUv.zw) * uUvScale;
 	// Colour, specular and fog times w (screen-linear, see nativeres_3d_v.cg).
-	vFog = float2((view.z * uFog.x + uFog.y) * uFog.z, 1.0f) * clip.w;
+	vFog = float2((view.z * uFog.x + uFog.y) * uFog.z, 1.0f) * clipPos.w;
 	// The PSP depth (nativeres_3d_v.cg vDepth; uDepth: RawCamera::depth). Behind the camera
 	// (w <= 0, the GPU clips the triangle there) any finite value.
 #ifdef PSP_DEPTH
 	float farSide = uDepth.y >= 0.0f ? 1.0f : -1.0f;
-	float pspDepth = floor(saturate(uDepth.x + uDepth.y * clip.z / max(clip.w, 1.0e-6f)) * 65535.0f);
+	float pspDepth = floor(saturate(uDepth.x + uDepth.y * clipPos.z / max(clipPos.w, 1.0e-6f)) * 65535.0f);
 #ifdef GE_DEPTH
 	// The GE's own depth of the model position (GE_DEPTH above); where the
 	// GE gives none, the float depth stands in.
@@ -518,7 +518,7 @@ void main(
 	float2 geDepth = GdScreenZ(position, uGeZ, uGeW, uGeDepth);
 	pspDepth = geDepth.y > 0.5f ? geDepth.x : pspDepth;
 #endif
-	vDepth = float2(farSide > 0.0f ? 65535.0f - pspDepth : pspDepth, farSide) * clip.w;
+	vDepth = float2(farSide > 0.0f ? 65535.0f - pspDepth : pspDepth, farSide) * clipPos.w;
 #endif
 
 	// The colour: raw_vertex.rs RawColors::color.
@@ -546,8 +546,8 @@ void main(
 #endif
 		// Lit with directional lights: nativeres_3d_v.cg's lighting.
 		float4 base = color * (1.0f / 255.0f);
-		float sign = 1.0f - 2.0f * uLights[21].w;
-		float3 n = sign * float3(dot(uWorld[0].xyz, normal), dot(uWorld[1].xyz, normal), dot(uWorld[2].xyz, normal));
+		float normalSign = 1.0f - 2.0f * uLights[21].w;
+		float3 n = normalSign * float3(dot(uWorld[0].xyz, normal), dot(uWorld[1].xyz, normal), dot(uWorld[2].xyz, normal));
 		float length2 = dot(n, n);
 		// (Selected, not jumped over: "No per-vertex jumps".)
 		float3 unitNormal = n * rsqrt(length2);
@@ -607,16 +607,16 @@ void main(
 				specularSum += lightDot >= 0.0f ? specularPart : float3(0.0f, 0.0f, 0.0f);
 			}
 		}
-		float4 lit;
+		float4 litColor;
 		if (uLights[20].a > 0.5f) {
 			// Separate specular: after texturing (vSpecular).
-			vSpecular = min(specularSum, 255.0f) * (1.0f / 255.0f) * clip.w;
+			vSpecular = min(specularSum, 255.0f) * (1.0f / 255.0f) * clipPos.w;
 		} else {
 			sum += specularSum;
 		}
-		lit.rgb = min(sum, 255.0f) * (1.0f / 255.0f);
+		litColor.rgb = min(sum, 255.0f) * (1.0f / 255.0f);
 		float ambientAlpha = GeProduct(Ge8(uLights[16].aaa), Ge8(ambientColor.aaa)).x;
-		lit.a = uLights[19].a > 0.5f ? 1.0f : ambientAlpha * (1.0f / 255.0f);
+		litColor.a = uLights[19].a > 0.5f ? 1.0f : ambientAlpha * (1.0f / 255.0f);
 #else
 		float3 diffuse = float3(0.0f, 0.0f, 0.0f);
 		float3 specular = float3(0.0f, 0.0f, 0.0f);
@@ -672,23 +672,23 @@ void main(
 		}
 #endif
 #endif
-		float4 lit;
+		float4 litColor;
 		float3 specularPart = specular * specularColor;
 		if (uLights[20].a > 0.5f) {
 			// Separate specular: after texturing (vSpecular).
-			vSpecular = saturate(specularPart) * clip.w;
+			vSpecular = saturate(specularPart) * clipPos.w;
 			specularPart = float3(0.0f, 0.0f, 0.0f);
 		}
 #ifdef RAW_POINT_LIGHTS
-		lit.rgb = saturate(uLights[17].rgb + (uLights[16].rgb + pointAmbient) * ambientColor.rgb + diffuse * diffuseColor + specularPart);
+		litColor.rgb = saturate(uLights[17].rgb + (uLights[16].rgb + pointAmbient) * ambientColor.rgb + diffuse * diffuseColor + specularPart);
 #else
-		lit.rgb = saturate(uLights[17].rgb + uLights[16].rgb * ambientColor.rgb + diffuse * diffuseColor + specularPart);
+		litColor.rgb = saturate(uLights[17].rgb + uLights[16].rgb * ambientColor.rgb + diffuse * diffuseColor + specularPart);
 #endif
-		lit.a = uLights[19].a > 0.5f ? 1.0f : saturate(uLights[16].a * ambientColor.a);
+		litColor.a = uLights[19].a > 0.5f ? 1.0f : saturate(uLights[16].a * ambientColor.a);
 #endif
 		if (uColors.y > 0.5f)
-			lit.a = 1.0f;
-		vColor = lit * clip.w;
+			litColor.a = 1.0f;
+		vColor = litColor * clipPos.w;
 		return;
 	}
 #endif
@@ -710,6 +710,6 @@ void main(
 		color.rgb = float3(255.0f, 255.0f, 255.0f);
 	if (uScale.w > 0.5f)
 		color.rgb = floor((color.rgb * uScale.rgb + 0.5f) * (1.0f / 255.0f));
-	vColor = color * (clip.w * (1.0f / 255.0f));
+	vColor = color * (clipPos.w * (1.0f / 255.0f));
 #endif
 }
