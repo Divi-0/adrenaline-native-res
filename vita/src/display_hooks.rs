@@ -310,9 +310,13 @@ unsafe extern "C" fn begin_scene_hooked(
         frame_loop::leave_game();
         crate::options_screen::left_game();
     }
+    let drawn_early = DRAWN_EARLY.swap(false, Relaxed);
     let ours = if !display_loop::ours_to_draw(screen) {
         frame_loop::clear_held_for_textures();
         false
+    } else if drawn_early && RENDER_AT_PUBLISH.load(Relaxed) {
+        // Drawn during the LCD-sync wait: shown now as it is.
+        true
     } else {
         let ours = frame_loop::render_frame();
         if !ours {
@@ -423,10 +427,29 @@ unsafe extern "C" fn display_queue_add_entry_hooked(old: *mut gxm::SyncObject, n
     result
 }
 
+/// A frame the capture publishes while the loop sleeps toward the next LCD
+/// sync is drawn at once (true, default; debug `renderatpublish 0|1`), not
+/// at the next pass's sceGxmBeginScene. A pass that draws a new frame takes
+/// longer than one PSP refresh when the CPU render is long (MHF's quest:
+/// ~15.6 ms), so its LCD sync waits for the refresh after next and the
+/// passes run on every other refresh: a frame published just after one
+/// began waited ~20 ms. Such a late pass now sleeps toward the next refresh
+/// still ahead (the stock sync polled for it on the CPU) and draws a
+/// published frame meanwhile; the next pass shows it. MHF quest, 3 + 3 live
+/// runs (2026-11-30): 5.47 -> 4.32 refreshes behind Sony's picture (91 ->
+/// 72 ms), fewer 1/3-refresh wobbles, no frame skipped; FF1's field, God
+/// of War's gameplay and MTX's title unchanged.
+pub static RENDER_AT_PUBLISH: AtomicBool = AtomicBool::new(true);
+/// A frame was drawn during the LCD-sync wait and not shown yet.
+static DRAWN_EARLY: AtomicBool = AtomicBool::new(false);
+
 /// The PSP's LCD refreshes at 59.94 Hz; sleep until this long before the
 /// next one is due, then let sceCompatLCDCSync wait the rest.
 const PSP_LCD_PERIOD_US: u64 = 16_683;
 const LCD_SYNC_MARGIN_US: u64 = 2_500;
+/// How many refreshes after the last sync a late pass still steps to the
+/// next one (`RENDER_AT_PUBLISH`); later (a pause), the stock sync waits.
+const LATE_PASS_STEPS: u64 = 4;
 
 type LcdcSync = unsafe extern "C" fn() -> i32;
 
@@ -447,9 +470,38 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
     COPIED_EARLY.store(false, Relaxed);
     let last = LAST_LCD_SYNC_US.load(Relaxed);
     let before = now();
-    let due = last + PSP_LCD_PERIOD_US;
+    let mut due = last + PSP_LCD_PERIOD_US;
+    let at_publish = RENDER_AT_PUBLISH.load(Relaxed);
+    if at_publish && last != 0 && due <= before && before - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US {
+        // A late pass (a new frame's takes longer than one refresh): the
+        // sync returns at the next refresh still ahead, which the stock
+        // sync polls for; sleep (and draw a published frame) until then.
+        // Only a few refreshes on from the last sync, so the period's
+        // rounding can't add up to a refresh slept through.
+        due += (before - due) / PSP_LCD_PERIOD_US * PSP_LCD_PERIOD_US + PSP_LCD_PERIOD_US;
+    }
     if last != 0 && due > before + LCD_SYNC_MARGIN_US {
-        sys::sceKernelDelayThread((due - before - LCD_SYNC_MARGIN_US) as u32);
+        let wake = due - LCD_SYNC_MARGIN_US;
+        // Our frame drawn as soon as it is published (`RENDER_AT_PUBLISH`):
+        // in a scene of its own, before the display's, as at BeginScene.
+        if at_publish
+            && !CONTEXT.load(Relaxed).is_null()
+            && !not_ours_to_draw()
+            && crate::frames::wait_for_frame((wake - before) as u32) == 1
+        {
+            let drawn_before = frame_loop::RENDER_END_US.load(Relaxed);
+            let ours = frame_loop::render_frame();
+            // Drawn: the next pass shows it, never a newer one in its place
+            // (a frame drawn just past a refresh waited for the next, and the
+            // pass then drew the frame published meanwhile over it).
+            if ours && frame_loop::RENDER_END_US.load(Relaxed) != drawn_before {
+                DRAWN_EARLY.store(true, Relaxed);
+            }
+        }
+        let now = now();
+        if wake > now {
+            sys::sceKernelDelayThread((wake - now) as u32);
+        }
     }
     let result = next();
     let synced = now();
