@@ -616,6 +616,14 @@ pub static LOWEST_UNTESTED: AtomicI32 = AtomicI32::new(1);
 /// maths; the same picture). 1 = on (default), 0 = the normal one.
 pub static INVISIBLE_SOURCES: AtomicI32 = AtomicI32::new(1);
 
+/// Untextured dithered normal alpha blends into 5551 whose vertices are all
+/// white with alphas of at most 15 get the white-source frame-read program
+/// (core frame.rs `ReadWay::NormalWhite`: the same picture without the
+/// source's floors; Monster Hunter Freedom's full-screen haze in its quest
+/// fields, 33 -> 26 instructions a pixel). 1 = on (default), 0 = the
+/// normal one. Debug `whitesource`.
+pub static WHITE_SOURCES: AtomicI32 = AtomicI32::new(1);
+
 /// A GXM blend factor (core blend.rs `Factor` numbers) as the frame-read
 /// program's coefficients: k0 + k1 s + k2 s.a + k3 d + k4 d.a, returned as
 /// (k0, [k1, k2, k3, k4]).
@@ -3234,6 +3242,18 @@ impl Draws {
         // is (`ReadWay::Invisible`, MHF's full-screen fade quad).
         if INVISIBLE_SOURCES.load(Ordering::Relaxed) != 0 && vertices.iter().all(|vertex| vertex.color >> 24 == 0) {
             choice = choice.map(ReadVariant::for_invisible_source);
+        }
+        // White with low alphas at every vertex (`ReadWay::NormalWhite`,
+        // MHF's quest haze), only with its program made (else the normal one).
+        if WHITE_SOURCES.load(Ordering::Relaxed) != 0
+            && matches!(choice, Some(ReadVariant::Fast { way: ReadWay::Normal, dither: true, green6: false, wide: false, .. }))
+            && nativeres_core::frame::white_source(vertices)
+        {
+            let white = choice.map(ReadVariant::for_white_source);
+            if white.is_some_and(|variant| self.programs.read_program(false, false, variant).is_some()) {
+                choice = white;
+                stats().white_draws += 1;
+            }
         }
         let (stencil_state, stencil_way) = self.stencil_way(frame, draw, false, &mut choice, true);
         let read_variant = choice.unwrap_or(ReadVariant::Generic);

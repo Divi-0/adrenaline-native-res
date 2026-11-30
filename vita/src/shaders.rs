@@ -419,6 +419,10 @@ embed_gxp!(nativeres_color_read_invisible_f);
 embed_gxp!(nativeres_color_read_invisiblekeep_f);
 embed_gxp!(nativeres_color_read_invisibledither_f);
 embed_gxp!(nativeres_color_read_invisiblekeepdither_f);
+// Untextured dithered 5551 normal blends of a white source with low alphas
+// (core frame.rs `ReadWay::NormalWhite`).
+embed_gxp!(nativeres_color_read_normalwhitedither_f);
+embed_gxp!(nativeres_color_read_normalwhitekeepdither_f);
 // 8-bit targets (core frame.rs `wide_variant`): the GE's normal / additive
 // blend without a cut, the target's alpha kept.
 embed_twin!(nativeres_textured_read_normalwidekeep_f, nativeres_textured_read_normalwidekeep_pspdepth_f);

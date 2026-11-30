@@ -296,6 +296,20 @@ pub enum ReadWay {
     /// 255 is the colour itself (`ge_blend_term`), so the GE's blend is
     /// max(d - s, 0), as the generic program works it out.
     Subtract,
+    /// Normal alpha blending of an untextured white source whose vertex
+    /// alphas are all at most `WHITE_SOURCE_MAX_ALPHA`, dithered, into
+    /// 5551 (`ReadVariant::for_white_source`, `white_source`): the source's
+    /// terms need no floor (`ge_blend_term(255, a)` is a, and
+    /// `ge_blend_term(a, a)` is 0 for such alphas), so the program blends
+    /// with three multiply-adds and adds the dither without its floor and
+    /// clamp. The same picture as `Normal` in fewer instructions: Monster
+    /// Hunter Freedom's quest fields draw a full-screen white haze of
+    /// vertex alphas 4, 0 and 13 every frame (~4.6 ms of GPU time with the
+    /// normal program). Dithered programs only: a frame-read program
+    /// without any iterated input hung the Vita's GPU (an undithered one
+    /// would still read the colour, but stays out until a lab says which
+    /// shape hangs).
+    NormalWhite,
     /// 8-bit targets only (`wide_variant`): source factor one, destination
     /// FIX B (through the alpha, `BLEND_FIX_B_ALPHA`), add, the source
     /// premultiplied as its BLEND_FIX says; with the stencil test, no
@@ -333,6 +347,19 @@ pub enum ReadVariant {
 }
 
 impl ReadVariant {
+    /// The variant for an untextured draw whose vertices are all white
+    /// with low alphas (`white_source`): a dithered normal alpha blend into
+    /// 5551 becomes `ReadWay::NormalWhite` (the same picture), anything
+    /// else stays as it is.
+    pub fn for_white_source(self) -> ReadVariant {
+        match self {
+            ReadVariant::Fast { way: ReadWay::Normal, keep_alpha, dither: true, green6: false, fogless, wide: false } => {
+                ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, dither: true, green6: false, fogless, wide: false }
+            }
+            other => other,
+        }
+    }
+
     /// The variant for an untextured draw whose vertex alphas are all 0
     /// (so is every fragment's alpha: interpolated zeros): a normal alpha
     /// blend becomes `ReadWay::Invisible` (the same picture), anything
@@ -345,6 +372,19 @@ impl ReadVariant {
             other => other,
         }
     }
+}
+
+/// The highest vertex alpha `ReadWay::NormalWhite` takes: up to 15 the
+/// alpha lane's source term t(a, a) = ((2a + 1)^2) >> 10 is 0 (31^2 =
+/// 961), from 16 on it is not.
+pub const WHITE_SOURCE_MAX_ALPHA: u32 = 15;
+
+/// True if every vertex is white (rgb 255) with an alpha of at most
+/// `WHITE_SOURCE_MAX_ALPHA`: an untextured draw whose fragments are then
+/// white too, their alphas interpolated between the vertices' (no higher).
+pub fn white_source(vertices: &[FrameVertex]) -> bool {
+    !vertices.is_empty()
+        && vertices.iter().all(|vertex| vertex.color & 0x00FF_FFFF == 0x00FF_FFFF && vertex.color >> 24 <= WHITE_SOURCE_MAX_ALPHA)
 }
 
 /// The frame-read program for a draw into a 16-bit target with `flags`
@@ -3212,6 +3252,91 @@ mod tests {
         }
         // Not so for alpha 1: a target of 255 comes back as 254.
         assert_eq!(ge_blend_term(0, 1) + ge_blend_term(255, 254), 254);
+    }
+
+    #[test]
+    fn only_dithered_normal_5551_blends_take_the_white_program() {
+        let fast = |way, keep_alpha, dither, green6, wide| ReadVariant::Fast { way, keep_alpha, dither, green6, fogless: false, wide };
+        for keep_alpha in [false, true] {
+            assert_eq!(fast(ReadWay::Normal, keep_alpha, true, false, false).for_white_source(), fast(ReadWay::NormalWhite, keep_alpha, true, false, false));
+            for unchanged in [
+                fast(ReadWay::Normal, keep_alpha, false, false, false),
+                fast(ReadWay::Normal, keep_alpha, true, true, false),
+                fast(ReadWay::Normal, keep_alpha, false, false, true),
+                fast(ReadWay::Add, keep_alpha, true, false, false),
+                fast(ReadWay::Invisible, keep_alpha, true, false, false),
+                fast(ReadWay::Off, keep_alpha, true, false, false),
+            ] {
+                assert_eq!(unchanged.for_white_source(), unchanged);
+            }
+        }
+        assert_eq!(ReadVariant::Generic.for_white_source(), ReadVariant::Generic);
+    }
+
+    #[test]
+    fn white_sources_are_white_with_low_alphas() {
+        let vertex = |color: u32| FrameVertex { x: 0.0, y: 0.0, z: 0.0, w: 1.0, u: 0.0, v: 0.0, color, fog: 1.0 };
+        // MHF's quest haze.
+        assert!(white_source(&[vertex(0x04FF_FFFF), vertex(0x00FF_FFFF), vertex(0x0DFF_FFFF)]));
+        assert!(!white_source(&[vertex(0x04FF_FFFF), vertex(0x10FF_FFFF)]), "alpha 16");
+        assert!(!white_source(&[vertex(0x04FF_FFFF), vertex(0x04FF_FFFE)]), "not white");
+        assert!(!white_source(&[]));
+        // Why 15: the alpha lane's source term.
+        assert_eq!(ge_blend_term(15, 15), 0);
+        assert_eq!(ge_blend_term(16, 16), 1);
+        // Why white: its term is the alpha itself, for every alpha.
+        for alpha in 0..=255 {
+            assert_eq!(ge_blend_term(255, alpha), alpha);
+        }
+    }
+
+    /// `ReadWay::NormalWhite` (nativeres_textured_read_f.cg READ_WHITE)
+    /// against the GE, for every alpha it takes, every target byte and every
+    /// dither value: ky = a (-1/256) + 511/512, the offsets a (511/512 for
+    /// rgb, -1/512 for alpha) - 1/1024 (rgb - 8 more: the dither texture
+    /// holds the value + 8), value = d ky + offset (+ the sample x 255 on
+    /// rgb, within 1e-4 of its byte), rounded to the nearest byte with
+    /// saturation (the conversion; measured on the Vita from -256 to 768),
+    /// cut to 5 bits. Also with the target read 1/4096 off and each step's
+    /// rounding separate or fused.
+    #[test]
+    fn the_white_normal_blend_is_the_ges_blend() {
+        fn to_byte(value: f32) -> u32 {
+            value.round_ties_even().clamp(0.0, 255.0) as u32
+        }
+        let mut checked = 0u64;
+        for alpha in 0..=WHITE_SOURCE_MAX_ALPHA {
+            let a = alpha as f32;
+            let ky = a.mul_add(-1.0 / 256.0, 511.0 / 512.0);
+            assert_eq!(ky, a * (-1.0 / 256.0) + 511.0 / 512.0, "exact");
+            let rgb_offset = a.mul_add(511.0 / 512.0, -1.0 / 1024.0 - 8.0);
+            let alpha_offset = a.mul_add(-1.0 / 512.0, -1.0 / 1024.0);
+            assert_eq!(rgb_offset, a * (511.0 / 512.0) + (-1.0 / 1024.0 - 8.0), "exact");
+            for target in 0..=255u32 {
+                let rgb_blend = (ge_blend_term(255, alpha) + ge_blend_term(target, 255 - alpha)) as i32;
+                let alpha_blend = (ge_blend_term(alpha, alpha) + ge_blend_term(target, 255 - alpha)) as i32;
+                for d in [target as f32, target as f32 - 1.0 / 4096.0, target as f32 + 1.0 / 4096.0] {
+                    // The alpha lane: undithered.
+                    let value = d.mul_add(ky, alpha_offset);
+                    if d == target as f32 {
+                        assert_eq!(value, d * ky + alpha_offset, "exact");
+                    }
+                    assert_eq!(cut_to_5_bits(to_byte(value) as u8) as u32, quantize_like_the_ge(alpha_blend, 0, 5), "alpha {alpha}, target {target}");
+                    for dither in -8..=7 {
+                        let expected = quantize_like_the_ge(rgb_blend, dither, 5);
+                        let base = d.mul_add(ky, rgb_offset);
+                        let sample = (dither + 8) as f32;
+                        for read in [sample, sample - 1e-4, sample + 1e-4] {
+                            for value in [read.mul_add(1.0, base), base + read] {
+                                assert_eq!(cut_to_5_bits(to_byte(value) as u8) as u32, expected, "alpha {alpha}, target {target}, dither {dither}");
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 500_000, "{checked}");
     }
 
     #[test]

@@ -38,6 +38,9 @@
 #                                   UNTEXTURED READ_SUBTRACT READ_565 (one, one, reverse subtract)
 #   nativeres_color_read_invisible[keep][dither]_f.cg
 #                                   UNTEXTURED READ_INVISIBLE (normal blends of alpha 0)
+#   nativeres_color_read_normalwhite[keep]dither_f.cg
+#                                   UNTEXTURED READ_WHITE READ_DITHER (5551 dithered normal blends of
+#                                   a white source with vertex alphas <= 15)
 #   nativeres_textured_read_{normal[keep],off}[test][dither]snap_f.cg
 #                                   the 5551 normal and off ways + TEXEL_SNAP (sprites and triangles on the texel grid)
 #   nativeres_textured_read_<way>widekeep[nofog][test][snap]_f.cg, nativeres_color_read_<way>widekeep_f.cg
@@ -119,6 +122,11 @@ for dither in "" dither; do
   # Untextured only: normal blending of alpha 0 (ReadWay::Invisible).
   variant nativeres_textured_read_f "UNTEXTURED READ_INVISIBLE $DITHER" nativeres_color_read_invisible${dither}_f
   variant nativeres_textured_read_f "UNTEXTURED READ_INVISIBLE READ_KEEP_ALPHA $DITHER" nativeres_color_read_invisiblekeep${dither}_f
+  # Untextured 5551, dithered only: white sources of low alpha (ReadWay::NormalWhite).
+  if [ -n "$dither" ]; then
+    variant nativeres_textured_read_f "UNTEXTURED READ_WHITE $DITHER" nativeres_color_read_normalwhite${dither}_f
+    variant nativeres_textured_read_f "UNTEXTURED READ_WHITE READ_KEEP_ALPHA $DITHER" nativeres_color_read_normalwhitekeep${dither}_f
+  fi
 done
 # PSP-depth twins last (they copy the variants above): each program in
 # psp_depth_twins.txt again with PSP_DEPTH (the PSP's whole-unit depth written

@@ -121,10 +121,23 @@
 // scripts/shader-variants.sh): the interpolated colour alone, as
 // nativeres_color_f.cg.
 //
+// READ_WHITE (untextured, 5551, dithered only: nativeres_color_read_normalwhite
+// [keep]dither_f.cg; core frame.rs `ReadWay::NormalWhite`): the normal blend
+// of a white source whose vertex alphas are at most 15. The source's terms
+// need no floor there: t(255, a) = a for every alpha, t(a, a) = 0 up to 15.
+// The one-floor normal blend below becomes value = d ky + offset with
+// ky = 1 - K = a (-1/256) + 511/512 and the offsets a (511/512 per rgb,
+// -1/512 for alpha) - 1/1024, rgb - 8 more for the dither texture's value
+// + 8, which is added as it is sampled (k / 255 x 255 lies within 1e-4 of
+// k; the value is at least 1/1024 from a rounding edge); the clamp is left
+// to the conversion, which rounds and saturates above 255; below 0 a max
+// (see there). Every step a multiple of 1/1024 below 2^9: exact. Core test
+// `the_white_normal_blend_is_the_ges_blend`.
+//
 // Needs the compiler's Vita extensions (shadercompiler: on by a hook).
 // Compiled on the Vita with the shader compiler app (README.md "Shaders").
 
-#if defined(READ_NORMAL) || defined(READ_ADD) || defined(READ_OFF) || defined(READ_INVISIBLE) || defined(READ_SUBTRACT) || defined(READ_FIXB)
+#if defined(READ_NORMAL) || defined(READ_ADD) || defined(READ_OFF) || defined(READ_INVISIBLE) || defined(READ_SUBTRACT) || defined(READ_FIXB) || defined(READ_WHITE)
 #define READ_FAST 1
 #endif
 // The fast ones take no draws with a separate specular colour (draw.rs
@@ -499,6 +512,18 @@ __nativecolor __regformat unsigned char4 main(
 	float fixB = floor(uBlendFix.w * 255.0f + 0.5f);
 	float2 kf = fixB * float2(1.0f / 256.0f, 1.0f / 512.0f) + float2(1.0f / 512.0f, 1.0f / 1024.0f - 0.5f);
 	float4 value = (d * kf.x + kf.y) + s;
+#elif defined(READ_WHITE)
+	// The white source's blend (READ_WHITE above): only its alpha, rounded
+	// as c's, matters.
+	float a = FLOOR(saturate(color.a) * 255.0f + 0.5f);
+	float ky = a * (-1.0f / 256.0f) + (511.0f / 512.0f);
+#ifdef READ_DITHER
+	float4 offset = a * float4(511.0f / 512.0f, 511.0f / 512.0f, 511.0f / 512.0f, -1.0f / 512.0f)
+		+ float4(-1.0f / 1024.0f - 8.0f, -1.0f / 1024.0f - 8.0f, -1.0f / 1024.0f - 8.0f, -1.0f / 1024.0f);
+#else
+	float4 offset = a * float4(511.0f / 512.0f, 511.0f / 512.0f, 511.0f / 512.0f, -1.0f / 512.0f) - (1.0f / 1024.0f);
+#endif
+	float4 value = (float4)target * ky + offset;
 #elif defined(READ_NORMAL)
 	// One floor instead of two (2026-11-26;
 	// 6 instructions less). A term t(v, f) = (2v + 1)(2f + 1) / 1024 has an odd
@@ -561,7 +586,16 @@ __nativecolor __regformat unsigned char4 main(
 #else
 	float4 value = c;
 #endif
-#ifdef READ_DITHER
+#if defined(READ_DITHER) && defined(READ_WHITE)
+	// The dither texture's value + 8 as it is (its - 8 is in the offset), the
+	// clamp left to the conversion (READ_WHITE above; alpha not dithered).
+	value += tex2D(uDitherTexture, vPosition.xy * (1.0f / 16.0f)).xxxx * float4(255.0f, 255.0f, 255.0f, 0.0f);
+	// Clamped at 0 before the conversion, as every other frame-read program
+	// keeps its value at -1/2 or above: the same program without this max
+	// hung the Vita's GPU within seconds (2026-11-30; the conversion itself
+	// rounds negative values right in a lab, so the cause is not proven).
+	value = max(value, 0.0f);
+#elif defined(READ_DITHER)
 	// The dither after the blend, clamped (alpha not dithered).
 	float dither = FLOOR(tex2D(uDitherTexture, vPosition.xy * (1.0f / 16.0f)).x * 255.0f + 0.5f) - 8.0f;
 	value.rgb = clamp(value.rgb + dither, 0.0f, 255.0f);

@@ -845,7 +845,12 @@ fn wide_way(way: ReadWay) -> usize {
 /// textured the same, the fast ones also with and without the alpha test
 /// (`ReadWay::Invisible` is untextured only, its textured slots stay
 /// unused; most ways have programs for some targets only).
-const READ_PROGRAMS: usize = READ_TEXTURED + 1 + 2 * READ_FAST_SLOTS;
+const READ_PROGRAMS: usize = READ_TEXTURED + 1 + 2 * READ_FAST_SLOTS + READ_WHITE_SLOTS;
+
+/// `ReadWay::NormalWhite`: untextured, 5551, dithered only (alpha kept or
+/// not), after all others in `read_index` (outside the ways' grid, which
+/// would give it slots for every target and texturedness).
+const READ_WHITE_SLOTS: usize = 2;
 
 /// The first textured one in `read_index` (the textured generic program).
 const READ_TEXTURED: usize = 1 + READ_FAST_SLOTS;
@@ -865,6 +870,12 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
         }
     };
     match (textured, variant) {
+        // Untextured dithered 5551 only (`ReadVariant::for_white_source`);
+        // a textured one takes the normal program's slot (`read_gxp`).
+        (false, ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, .. }) => READ_PROGRAMS - READ_WHITE_SLOTS + keep_alpha as usize,
+        (true, ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, dither, green6, fogless, wide }) => {
+            read_index(true, tested, ReadVariant::Fast { way: ReadWay::Normal, keep_alpha, dither, green6, fogless, wide })
+        }
         (false, ReadVariant::Generic) => 0,
         (false, ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide }) => {
             1 + fast(way, keep_alpha, dither, green6, fogless, wide)
@@ -937,11 +948,19 @@ fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Progr
 }
 
 fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::Program {
-    use ReadWay::{Add, FixB, Invisible, Normal, Off, Precut, Subtract};
+    use ReadWay::{Add, FixB, Invisible, Normal, NormalWhite, Off, Precut, Subtract};
     use shaders::*;
     let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide } = variant else {
         return if textured { gxp(&nativeres_textured_read_f) } else { gxp(&nativeres_color_read_f) };
     };
+    // `ReadWay::NormalWhite`: untextured dithered 5551 only
+    // (`for_white_source` gives it no other draw); null otherwise.
+    if way == NormalWhite {
+        if textured || wide || green6 || !dither {
+            return null();
+        }
+        return if keep_alpha { gxp(&nativeres_color_read_normalwhitekeepdither_f) } else { gxp(&nativeres_color_read_normalwhitedither_f) };
+    }
     // 8-bit targets (core `wide_variant`): the normal and add ways without
     // a cut, keeping the target's alpha; nothing else.
     if wide {
@@ -985,7 +1004,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Off | Precut, true, false) => gxp(&nativeres_textured_read_off565nofogtest_f),
             (Off | Precut, false, true) => gxp(&nativeres_textured_read_off565nofogdither_f),
             (Off | Precut, true, true) => gxp(&nativeres_textured_read_off565nofogtestdither_f),
-            (Subtract | FixB, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if green6 {
@@ -1011,7 +1030,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (true, Off | Precut, true, false) => gxp(&nativeres_textured_read_off565test_f),
             (true, Off | Precut, false, true) => gxp(&nativeres_textured_read_off565dither_f),
             (true, Off | Precut, true, true) => gxp(&nativeres_textured_read_off565testdither_f),
-            (_, Subtract | FixB, _, _) => null(), // above; FixB: 8-bit targets only
+            (_, Subtract | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if !textured {
@@ -1030,7 +1049,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Invisible, true, false) => gxp(&nativeres_color_read_invisiblekeep_f),
             (Invisible, false, true) => gxp(&nativeres_color_read_invisibledither_f),
             (Invisible, true, true) => gxp(&nativeres_color_read_invisiblekeepdither_f),
-            (Subtract | FixB, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     // `ReadWay::Invisible` is untextured only (a textured draw never gets
@@ -1056,7 +1075,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
         (Add, true, true, true) => gxp(&nativeres_textured_read_addkeeptestdither_f),
         (Off | Precut, _, false, true) => gxp(&nativeres_textured_read_offdither_f),
         (Off | Precut, _, true, true) => gxp(&nativeres_textured_read_offtestdither_f),
-        (Subtract | FixB, _, _, _) => null(), // above; FixB: 8-bit targets only
+        (Subtract | FixB | NormalWhite, _, _, _) => null(), // above; FixB: 8-bit targets only
     }
 }
 
