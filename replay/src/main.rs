@@ -88,6 +88,12 @@ fn main() -> ExitCode {
     if let Some(mode) = args.iter().find_map(|arg| arg.strip_prefix("--curve-split=")).and_then(|mode| mode.parse().ok()) {
         nativeres_core::patch::SPLIT.store(mode, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-raw-curve-tiles`: curve jobs' tiles transformed and lit on the
+    // CPU (core `patch::RAW_TILES`, debug `curverawtiles 0`); curve jobs need
+    // `--curve-split=2`.
+    if args.iter().any(|arg| arg == "--no-raw-curve-tiles") {
+        nativeres_core::patch::RAW_TILES.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-curve-neon`: curves evaluated along u without NEON (core
     // `patch::NEON_EVAL`, debug `curveneon 0`; only ARM builds use NEON).
     if args.iter().any(|arg| arg == "--no-curve-neon") {

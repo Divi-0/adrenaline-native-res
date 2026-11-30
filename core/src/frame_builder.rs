@@ -65,7 +65,7 @@ const MAX_ORDER: usize = 2 * MAX_SEGMENTS + 1;
 
 /// VERTEX_TYPE's index format bits (11-12): raw draws' vertices are read as
 /// plain vertices (their indices converted).
-const INDEX_FORMAT_BITS: u32 = 3 << 11;
+pub(crate) const INDEX_FORMAT_BITS: u32 = 3 << 11;
 
 /// Runs `work` in the profile phase `phase` (one of `DIRECT`'s parts), then
 /// goes back to the phase before.
@@ -342,6 +342,52 @@ impl FrameBuilder {
     /// and 3D rectangles as raw sprites. `Err(reason)` (`recorder::fallback`)
     /// if not: nothing is written then (but arena room or table entries
     /// that may stay unused) and the caller queues the draw as a job.
+    /// Raw room for a curve the recorder thread tessellates
+    /// (`recorder::queue_curve_job`): the draws' table entries (transform,
+    /// colours, bones), worked out here where the tables are written, and
+    /// `bytes` of the arena in one window, `stride` bytes per vertex, which
+    /// the recorder fills with the curve's tiles before the frame is drawn
+    /// (`recorder::record_curve_job`). `None`: not active, or no room.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn curve_room(
+        &mut self,
+        frame: *mut Frame,
+        stream: &mut DrawStream,
+        memory: &mut impl PspMemory,
+        format: VertexFormat,
+        inputs: &TransformInputs,
+        colors: &RawColors,
+        (bytes, stride): (u32, u32),
+    ) -> Option<crate::patch::CurveRaw> {
+        if !self.active {
+            return None;
+        }
+        let (Some(lists), Some(raw)) = (self.lists.as_deref_mut(), self.raw.as_mut()) else {
+            return None;
+        };
+        let DirectLists { draws, indices, gather, .. } = lists;
+        // Safe: while active the raw tables are this thread's
+        // (`DrawStream::set_raw_tables_with_consumer`).
+        let tables = unsafe { Frame::raw_tables_raw(frame) };
+        let mut geometry = Geometry::of_lists(&mut self.counts, draws, indices, Some(tables));
+        let mut out = Writer {
+            geometry: &mut geometry,
+            raw,
+            stream,
+            memory,
+            stats: &mut self.stats,
+            gather,
+            gather_count: &mut self.gather_count,
+            last_entries: &mut self.last_entries,
+            last_run: &mut self.last_run,
+            lights: &mut self.lights,
+        };
+        let (transform, colors, bones) = out.entries(format, inputs, colors).ok()?;
+        let (placed, _) = out.raw.reserve(bytes, stride)?;
+        let base = out.raw.base();
+        Some(crate::patch::CurveRaw { base, offset: placed.offset, window: placed.window, transform, colors, bones })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_record(
         &mut self,

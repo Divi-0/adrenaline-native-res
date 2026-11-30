@@ -194,6 +194,13 @@ impl RawArena {
         }
     }
 
+    /// The arena's first byte: the recorder thread writes the tiles of curve
+    /// jobs into room the capture thread reserved for them
+    /// (`FrameBuilder::curve_room`, `recorder::record_curve_job`).
+    pub fn base(&mut self) -> *mut u8 {
+        self.bytes.as_mut_ptr()
+    }
+
     /// Gives the newest reservation's room back (its run couldn't be read:
     /// `frame_builder`). Nothing if there was none since the last undo.
     pub fn undo_last(&mut self) {

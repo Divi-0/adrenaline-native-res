@@ -226,10 +226,14 @@ impl Sampled {
 pub static SPLIT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 /// `SPLIT` 1: how many queued jobs the recorder may still have to do for a
 /// curve to go to it (debug `curvesplit 1 <jobs>`). Vita, the Menchi Beam
-/// frame (2026-11-30): 0 jobs frame 39.7 ms, 2: 38.3, 4: 37.7 / 37.8 (walk
-/// 26.2, recorder 24.2), 8: 38.3, 16 and more: every curve to the recorder,
-/// 46.5; all on the walk 40.2 / 41.1.
-pub static SPLIT_WAITING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(4);
+/// frame, with the jobs' tiles drawn raw (`RAW_TILES`, 2026-11-30): every
+/// threshold holds the game's 30 fps; 4 jobs walk 21.3 ms, recorder 20.6,
+/// frames up to 37.9 / 42.5 ms; 8: walk 15.1, recorder 21.8, frames up to
+/// 33.6; 16 (all to the recorder): walk 9.2, recorder 23.6, up to 33.6. The
+/// word mini-game (budget 18,000): longest frames 37.6 / 40.3 ms (8), 41.1 /
+/// 40.4 (16), 45.0 / 43.2 (4). 8 keeps a busy recorder from taking more.
+/// (Before raw tiles: 4 was best, 37.7 ms a beam frame.)
+pub static SPLIT_WAITING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(8);
 
 /// Whether the next curve goes to the recorder thread (`SPLIT`), with
 /// `waiting` jobs queued for it; never without a recorder thread of its own
@@ -241,6 +245,64 @@ pub fn to_recorder(waiting: u32, consumer_thread: bool) -> bool {
         1 => consumer_thread && waiting <= SPLIT_WAITING.load(Relaxed),
         _ => true,
     }
+}
+
+/// Curve jobs' tiles drawn raw (on by default; debug `curverawtiles 0`,
+/// replay `--no-raw-curve-tiles` turn it off): the capture thread reserves
+/// their room in the raw arena and their table entries
+/// (`FrameBuilder::curve_room`), the recorder thread writes the tiles there
+/// and the GPU transforms and lights them, as a PRIM's raw vertices; off:
+/// transformed and lit on the CPU (as the curves the walk tessellates). The
+/// two differ by one level in a few pixels (float transform and lighting on
+/// the GPU), neither closer to the PSP; raw takes the per-vertex work off the
+/// recorder thread.
+pub static RAW_TILES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Where a curve job's tiles go raw (`RAW_TILES`): `bytes` of the raw arena
+/// at `offset` (inside the window at `window`, from `base`, the arena's
+/// first byte) and the draws' table entries. Travels with the job as its
+/// second call (`to_call`).
+#[derive(Clone, Copy, Debug)]
+pub struct CurveRaw {
+    pub base: *mut u8,
+    pub offset: u32,
+    pub window: u32,
+    pub transform: u32,
+    pub colors: u32,
+    pub bones: u32,
+}
+
+impl CurveRaw {
+    /// The job's second call: the room's offset and window, the transform
+    /// and colour entries; the bones' entry in the colours' high half
+    /// (curves have no weights: 0). The base goes to the recorder through the
+    /// stream (`DrawStream::set_curve_arena`). `None` if an entry doesn't fit.
+    pub(crate) fn to_call(&self) -> Option<crate::recorder::PrimCall> {
+        (self.colors < 0x1_0000 && self.bones < 0x1_0000).then_some(crate::recorder::PrimCall {
+            primitive_type: self.transform,
+            count: self.colors | self.bones << 16,
+            vertex_address: self.offset,
+            index_address: self.window,
+        })
+    }
+
+    pub(crate) fn from_call(call: crate::recorder::PrimCall, base: *mut u8) -> CurveRaw {
+        CurveRaw {
+            base,
+            offset: call.vertex_address,
+            window: call.index_address,
+            transform: call.primitive_type,
+            colors: call.count & 0xFFFF,
+            bones: call.count >> 16,
+        }
+    }
+}
+
+/// The bytes of a curve's tiles in `curve_format(sampled)` (`tiles`: rows at
+/// tile borders twice).
+pub fn tile_bytes(surface: &Surface, sampled: Sampled) -> u32 {
+    let vertices: u32 = tiles(surface).map(|tile| tile.vertex_count() as u32).sum();
+    vertices.saturating_mul(4 * vertex_words(sampled) as u32)
 }
 
 /// A curve as the capture thread queues it for the recorder thread, which
@@ -915,6 +977,9 @@ impl<M: PspMemory> PspMemory for CurveMemory<'_, M> {
 /// draw stream for the recorder thread (too big for its stack). Zero bytes are a
 /// valid value (`Capture::init_zeroed`).
 pub struct CurveScratch {
+    /// The raw arena's first byte (`CurveRaw::base`), as the recorder last
+    /// took it from the stream.
+    pub arena: *mut u8,
     pub points: [ControlPoint; MAX_POINTS],
     pub vertices: [u32; TILE_VERTICES * MAX_VERTEX_WORDS],
     /// 16-bit indices, two to a word (`indices_mut`).
@@ -924,6 +989,7 @@ pub struct CurveScratch {
 impl CurveScratch {
     pub const fn new() -> Self {
         CurveScratch {
+            arena: core::ptr::null_mut(),
             points: [ControlPoint::ZERO; MAX_POINTS],
             vertices: [0; TILE_VERTICES * MAX_VERTEX_WORDS],
             indices: [0; TILE_INDICES / 2],

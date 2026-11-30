@@ -142,6 +142,8 @@ pub struct FrameStats {
     pub curve_corners_shared: u32,
     /// Curves queued for the recorder thread to tessellate (`patch::SPLIT`).
     pub curves_to_recorder: u32,
+    /// Curve jobs' tiles drawn raw (`patch::RAW_TILES`).
+    pub curve_raw_tiles: u32,
     /// Curves left out: through mode, skinned, or more control points than
     /// `patch::MAX_POINTS` (lines and points count in `skipped_point_line_draws`).
     pub curves_skipped: u32,
@@ -278,6 +280,7 @@ impl FrameStats {
             curve_draws: 0,
             curve_corners_shared: 0,
             curves_to_recorder: 0,
+            curve_raw_tiles: 0,
             curves_skipped: 0,
             curve_cost: 0,
             curves_over_budget: 0,

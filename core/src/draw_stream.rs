@@ -452,6 +452,9 @@ pub struct DrawStream {
     /// Tessellates the curve jobs; used by whoever records the jobs (as
     /// `vertex_cache`).
     curve_scratch: UnsafeCell<crate::patch::CurveScratch>,
+    /// The raw arena's first byte, for curve jobs' raw tiles
+    /// (`patch::CurveRaw`): set by the producer before it queues one.
+    curve_arena: AtomicPtr<u8>,
     /// Whether whoever records the jobs owns the frame's raw tables
     /// (`Frame::geometry_raw`); false while the capture thread records the
     /// raw draws itself (`frame_builder`). Changed only while idle.
@@ -499,6 +502,7 @@ impl DrawStream {
             vertex_cache: UnsafeCell::new(None),
             transform_builder: UnsafeCell::new(TransformBuilder::new()),
             curve_scratch: UnsafeCell::new(crate::patch::CurveScratch::new()),
+            curve_arena: AtomicPtr::new(core::ptr::null_mut()),
             raw_tables_with_consumer: true,
             segment_starts: UnsafeCell::new([0; MAX_SEGMENTS]),
             tasks: CopyTasks::new(),
@@ -1015,6 +1019,8 @@ impl DrawStream {
                 &mut *self.curve_scratch.get(),
             )
         };
+        // Published before the jobs that use it (their publish is a release).
+        curves.arena = self.curve_arena.load(Ordering::Acquire);
         if self.discard_jobs.load(Ordering::Relaxed) {
             self.recorded.store(published, Ordering::Release);
             return true;
@@ -1053,6 +1059,12 @@ impl DrawStream {
         }
         crate::phase::recorder::leave(recording);
         true
+    }
+
+    /// The raw arena's first byte for curve jobs' raw tiles (published with
+    /// the next job).
+    pub(crate) fn set_curve_arena(&self, base: *mut u8) {
+        self.curve_arena.store(base, Ordering::Relaxed);
     }
 
     /// Published jobs the consumer hasn't recorded yet.
@@ -1102,6 +1114,7 @@ impl DrawStream {
         stats.frame_overflows += consumer.frame_overflows;
         stats.curve_corners_shared += core::mem::take(&mut consumer.curve_corners_shared);
         stats.curve_draws += core::mem::take(&mut consumer.curve_draws);
+        stats.curve_raw_tiles += core::mem::take(&mut consumer.curve_raw_tiles);
         consumer.unreadable_draws = 0;
         consumer.frame_overflows = 0;
         for reason in 0..crate::recorder::fallback::COUNT {

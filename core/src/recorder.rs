@@ -1003,14 +1003,38 @@ fn queue_curve_job(
         });
         [(ge.index_address, count * index_format.size()), vertices]
     };
-    let calls = [PrimCall { primitive_type: primitive::TRIANGLES, count, vertex_address: ge.vertex_address, index_address: ge.index_address }];
+    let curve = crate::patch::CurveJob::new(spline, data, division, sampled, format);
+    let transform = draw_states.transforms.get_with_generation(curve_ge, tile_format);
+    // The tiles raw (`patch::RAW_TILES`): their room in the raw arena and
+    // their table entries, taken here where both are written.
+    let points_call = PrimCall { primitive_type: primitive::TRIANGLES, count, vertex_address: ge.vertex_address, index_address: ge.index_address };
+    let mut calls = [points_call; 2];
+    let mut call_count = 1;
+    if crate::patch::RAW_TILES.load(core::sync::atomic::Ordering::Relaxed) {
+        let room = (|| {
+            let surface = curve.surface()?;
+            let colors = raw_colors_if_enabled(&prepared, ge.material_color(), transform.0.lighting(), tile_format)?;
+            let bytes = crate::patch::tile_bytes(&surface, sampled);
+            let stride = 4 * crate::patch::vertex_words(sampled) as u32;
+            if bytes > crate::raw_arena::WINDOW_BYTES {
+                return None;
+            }
+            let builder = queues.builder.as_deref_mut()?;
+            builder.curve_room(frame, &mut *queues.stream, &mut *memory, tile_format, transform.0, &colors, (bytes, stride))
+        })();
+        if let Some((room, call)) = room.and_then(|room| room.to_call().map(|call| (room, call))) {
+            queues.stream.set_curve_arena(room.base);
+            calls[1] = call;
+            call_count = 2;
+        }
+    }
     let draw = QueuedDraw {
-        kind: JobKind::Curve(crate::patch::CurveJob::new(spline, data, division, sampled, format)),
+        kind: JobKind::Curve(curve),
         prepared,
         material_color: ge.material_color(),
         format: tile_format.0,
-        calls: &calls,
-        transform: Some(draw_states.transforms.get_with_generation(curve_ge, tile_format)),
+        calls: &calls[..call_count],
+        transform: Some(transform),
         memory: memory_ranges,
         hash_vertices: false,
         zero_copy_vertices: false,
@@ -1073,8 +1097,7 @@ fn record_curve_job(
     geometry: &mut Geometry,
     stats: &mut FrameStats,
     job: &Job,
-    curve: crate::patch::CurveJob,
-    call: PrimCall,
+    (curve, call, raw): (crate::patch::CurveJob, PrimCall, Option<crate::patch::CurveRaw>),
     mut transform: Option<JobTransform>,
     memory: &mut impl PspMemory,
     (mut cache, scratch): (Option<&mut VertexCache>, &mut CurveScratch),
@@ -1084,7 +1107,7 @@ fn record_curve_job(
         return;
     };
     let count = (call.count as usize).min(MAX_POINTS);
-    let CurveScratch { points, vertices, indices } = scratch;
+    let CurveScratch { points, vertices, indices, .. } = scratch;
     let points = &mut points[..count];
     if !read_control_points(curve.points_format(), call.vertex_address, call.index_address, memory, points) {
         stats.unreadable_draws += 1;
@@ -1094,6 +1117,41 @@ fn record_curve_job(
     let sampled = curve.sampled();
     let words = vertex_words(sampled);
     let format = VertexFormat(job.format);
+    if let Some(room) = raw {
+        // The tiles into the room the capture thread reserved, each drawn
+        // raw as a triangle list of its vertices' numbers in the window
+        // (`FrameBuilder::curve_room`, as `frame_builder::Writer::indexed`).
+        let stride = 4 * words as u32;
+        let mut at = room.offset;
+        for tile in tiles(&surface) {
+            let (vertex_count, index_count) = evaluate(&surface, points, sampled, &tile, vertices, halves(indices));
+            let bytes = (vertex_count * words * 4) as u32;
+            // Safe: the room is this job's, reserved in this frame's arena for
+            // all its tiles (`patch::tile_bytes`), written by nothing else.
+            unsafe { core::ptr::copy_nonoverlapping(vertices.as_ptr() as *const u8, room.base.add(at as usize), bytes as usize) };
+            let first = (at - room.window) / stride;
+            let draw = Draw { first_index: geometry.index_count(), ..job.prepared.draw };
+            let Some(out) = geometry.reserve_indices(index_count) else {
+                stats.frame_overflows += 1;
+                return;
+            };
+            for (out, &index) in out.iter_mut().zip(halves(indices).iter()) {
+                *out = first as u16 + index;
+            }
+            let draw = Draw {
+                transform: room.transform,
+                raw_colors: room.colors,
+                bones: room.bones,
+                vertex_format: format.0 & !crate::frame_builder::INDEX_FORMAT_BITS,
+                ..draw
+            };
+            geometry.finish_raw_listed_draw(draw, room.window, false);
+            at += bytes;
+            stats.curve_raw_tiles += 1;
+            stats.curve_draws += 1;
+        }
+        return;
+    }
     let layout = format.layout();
     for tile in tiles(&surface) {
         let (vertex_count, index_count) = evaluate(&surface, points, sampled, &tile, vertices, halves(indices));
@@ -1302,12 +1360,13 @@ fn run_job_now(
         return;
     }
     if let (JobKind::Curve(curve), Some(&call)) = (job.kind, calls.first()) {
+        let raw = calls.get(1).map(|&room| crate::patch::CurveRaw::from_call(room, curves.arena)).filter(|room| !room.base.is_null());
         // Curve jobs come only from the queue (`record_curve` never sends one
         // down `DrawStream::queue`'s synchronous path: a few KB of control
         // points), so only its copies need the tessellation built.
         if records_curve_jobs(memory) {
             let previous = crate::phase::recorder::enter(crate::phase::recorder::CPU_DECODE);
-            record_curve_job(geometry, stats, job, curve, call, transform, memory, (cache, curves));
+            record_curve_job(geometry, stats, job, (curve, call, raw), transform, memory, (cache, curves));
             crate::phase::recorder::leave(previous);
         } else {
             debug_assert!(false, "a curve job recorded from the producer's memory");
