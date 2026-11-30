@@ -37,6 +37,37 @@ pub static ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicB
 /// 2026-11-09: 10-30 words), are copied as before (`ZERO_COPY_MIN_BYTES`).
 pub static ZERO_COPY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Whether raw draws whose vertices lie in PSP VRAM are drawn by the GPU
+/// straight from the PSP plugin's copy of VRAM (`psp_link::VRAM_COPY_ADDRESS`,
+/// which already holds those bytes: the capture reads them there) instead of
+/// being copied out of it into this arena by the copier (plan A4).
+/// Monster Hunter Freedom keeps its models in VRAM: ~560 copy
+/// tasks, ~1 MiB, a frame (the copier ~12.5 ms of a core, the capture's
+/// hand-over ~1.6-2 ms of the walk). The GPU reads the copy up to ~70 ms
+/// later, so this is exact only while the plugin doesn't put new bytes there
+/// in between (debug `vramwatch`: MHF's quest 0 changed blocks in 2 minutes;
+/// MTX's race changes its VRAM lists every frame: not for MTX). Drawn as
+/// `draw_flags::RAW_PSP_RAM` at the copy's PSP address. Needs the copy's
+/// memory mapped for the GPU (`VRAM_COPY_GPU`). Debug `vramdirect`.
+pub static VRAM_DIRECT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Set by the display once the memory of the plugin's VRAM copy is mapped
+/// for the GPU.
+pub static VRAM_COPY_GPU: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Where the GPU reads `bytes` of VRAM at `address` (any VRAM segment or
+/// mirror) under `VRAM_DIRECT`: the same offset in the plugin's copy, as a
+/// physical PSP address; None if off, or not all inside VRAM.
+pub fn vram_copy_place(address: u32, bytes: u32) -> Option<u32> {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !(VRAM_DIRECT.load(Relaxed) && VRAM_COPY_GPU.load(Relaxed)) || bytes == 0 {
+        return None;
+    }
+    let vram = crate::memory::fold_vram_mirror(crate::memory::physical(address));
+    let end = vram.checked_add(bytes)?;
+    ((crate::memory::VRAM_START..crate::memory::VRAM_END).contains(&vram) && end <= crate::memory::VRAM_END)
+        .then(|| crate::psp_link::VRAM_COPY_PHYSICAL + (vram - crate::memory::VRAM_START))
+}
+
 /// Whether indexed PRIMs keep their indices as raw draws
 /// (`recorder::record_raw_converted`: the vertex span copied once, the
 /// indices converted into a triangle list) instead of having every corner's
@@ -493,6 +524,31 @@ impl RawArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VRAM_DIRECT`: a VRAM span maps to the same offset in the plugin's
+    /// copy (any segment, the 0x04200000.. mirrors folded), only whole spans
+    /// inside VRAM, nothing while off or unmapped. One test: the statics are
+    /// shared by the tests' threads.
+    #[test]
+    fn vram_spans_map_into_the_plugins_copy() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let copy = crate::psp_link::VRAM_COPY_PHYSICAL;
+        assert_eq!(copy, 0x0BE0_0000);
+        VRAM_DIRECT.store(false, Relaxed);
+        VRAM_COPY_GPU.store(true, Relaxed);
+        assert_eq!(vram_copy_place(0x0410_0000, 64), None, "off");
+        VRAM_DIRECT.store(true, Relaxed);
+        assert_eq!(vram_copy_place(0x0410_0000, 64), Some(copy + 0x10_0000));
+        assert_eq!(vram_copy_place(0x4410_0002, 64), Some(copy + 0x10_0002), "uncached segment, odd start");
+        assert_eq!(vram_copy_place(0x0460_0000, 16), Some(copy), "mirror 0x04600000 folded to VRAM's start");
+        assert_eq!(vram_copy_place(0x041F_FFF0, 16), Some(copy + 0x1F_FFF0), "up to VRAM's end");
+        assert_eq!(vram_copy_place(0x041F_FFF0, 17), None, "past VRAM's end");
+        assert_eq!(vram_copy_place(0x0890_0000, 4096), None, "main RAM");
+        assert_eq!(vram_copy_place(0x0410_0000, 0), None, "empty");
+        VRAM_COPY_GPU.store(false, Relaxed);
+        assert_eq!(vram_copy_place(0x0410_0000, 64), None, "not mapped");
+        VRAM_DIRECT.store(false, Relaxed);
+    }
 
     #[test]
     fn zero_copy_suits_big_runs_in_main_ram() {

@@ -74,6 +74,67 @@ pub static PSP_RAM_FOR_GPU: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut()
 pub static PSP_RAM_FOR_GPU_BYTES: AtomicU32 = AtomicU32::new(0);
 const PSP_RAM_GPU_BASE: u32 = 0x0800_0000;
 
+/// The PSP plugin's VRAM copy (PSP 0x0BE00000, 2 MiB, core `psp_link`) as the
+/// GPU sees it, null until mapped (`map_vram_copy_for_gpu`): draws under
+/// `nativeres_core::raw_arena::VRAM_DIRECT` read their vertices there.
+pub static VRAM_COPY_FOR_GPU: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+const VRAM_COPY_BYTES: u32 = nativeres_core::vram_requests::VRAM_SIZE;
+
+/// Where the GPU reads PSP address `address` of a `draw_flags::RAW_PSP_RAM`
+/// draw: (that place, the start of the mapped region it lies in, the
+/// region's bytes), main RAM or the plugin's VRAM copy; None if that isn't
+/// mapped.
+pub fn psp_ram_for_gpu(address: u32) -> Option<(usize, usize, u32)> {
+    let physical = address & 0x1FFF_FFFF;
+    let ram = PSP_RAM_FOR_GPU.load(Ordering::Acquire);
+    let ram_bytes = PSP_RAM_FOR_GPU_BYTES.load(Ordering::Acquire);
+    let offset = physical.wrapping_sub(PSP_RAM_GPU_BASE);
+    if !ram.is_null() && offset < ram_bytes {
+        return Some((ram as usize + offset as usize, ram as usize, ram_bytes));
+    }
+    let copy = VRAM_COPY_FOR_GPU.load(Ordering::Acquire);
+    let offset = physical.wrapping_sub(nativeres_core::psp_link::VRAM_COPY_PHYSICAL);
+    (!copy.is_null() && offset < VRAM_COPY_BYTES).then(|| (copy as usize + offset as usize, copy as usize, VRAM_COPY_BYTES))
+}
+
+/// Maps the memory block holding the plugin's VRAM copy (the emulator's,
+/// Vita 0x73000000, 16 MiB, uncached like the main-RAM block) for the GPU to
+/// read (once, and kept), for `raw_arena::VRAM_DIRECT`. 1 if mapped.
+pub fn map_vram_copy_for_gpu() -> i32 {
+    if !VRAM_COPY_FOR_GPU.load(Ordering::Acquire).is_null() {
+        return 1;
+    }
+    let copy = sys::psp_to_vita(nativeres_core::psp_link::VRAM_COPY_PHYSICAL) as *mut c_void;
+    let mut info = sys::SceKernelMemBlockInfo {
+        size: core::mem::size_of::<sys::SceKernelMemBlockInfo>() as u32,
+        mapped_base: core::ptr::null_mut(),
+        mapped_size: 0,
+        memory_type: 0,
+        access: 0,
+        block_type: 0,
+    };
+    // Safe: plain system calls with a sized struct; the block is the
+    // emulator's, which lives as long as we do.
+    unsafe {
+        if sys::sceKernelGetMemBlockInfoByAddr(copy, &mut info) < 0 {
+            render_log::line(format_args!("vram direct: the VRAM copy's block not found\n"));
+            return 0;
+        }
+        let (base, end) = (info.mapped_base as usize, info.mapped_base as usize + info.mapped_size as usize);
+        if (copy as usize) < base || copy as usize + VRAM_COPY_BYTES as usize > end {
+            render_log::line(format_args!("vram direct: the VRAM copy crosses its block\n"));
+            return 0;
+        }
+        if gxm::sceGxmMapMemory(info.mapped_base, info.mapped_size, gxm::MEMORY_ATTRIB_READ) < 0 {
+            render_log::line(format_args!("vram direct: the VRAM copy not mapped for the GPU\n"));
+            return 0;
+        }
+    }
+    VRAM_COPY_FOR_GPU.store(copy as *mut u8, Ordering::Release);
+    render_log::line(format_args!("vram direct: the VRAM copy mapped for the GPU ({} KiB block)\n", info.mapped_size / 1024));
+    1
+}
+
 /// A block of `block_type` mapped for the GPU to read, or the error to log.
 fn mapped_block(name: &'static [u8], block_type: u32, bytes: usize) -> Result<*mut u8, &'static str> {
     // Safe: plain system calls; the block is ours alone.

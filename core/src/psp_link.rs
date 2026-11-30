@@ -49,6 +49,9 @@ pub const VRAM_REQUESTS_ADDRESS: u32 = 0xABCD_FD00;
 pub const VRAM_COPY_ADDRESS: u32 = 0xABE0_0000;
 /// The same through the cached kernel address (kseg0).
 pub const VRAM_COPY_CACHED_ADDRESS: u32 = VRAM_COPY_ADDRESS - 0xA000_0000;
+/// The copy's physical PSP address (what `draw_flags::RAW_PSP_RAM` draws
+/// hold, `raw_arena::vram_copy_place`).
+pub const VRAM_COPY_PHYSICAL: u32 = VRAM_COPY_ADDRESS & 0x1FFF_FFFF;
 /// PSP VRAM through its uncached (0x44000000) and cached (0x04000000)
 /// addresses.
 pub const VRAM_UNCACHED: u32 = 0x4400_0000;

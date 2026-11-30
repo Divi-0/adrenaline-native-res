@@ -51,8 +51,6 @@ const SCALE: f32 = 2.0;
 /// Our own passes (unswizzle, target copies, presenting): no blending, all
 /// four channels written as they are.
 const COPY_BLEND: u32 = BLEND_WRITES_ALPHA;
-/// PSP RAM's first address as the GPU sees it (zero copy).
-const PSP_RAM_GPU_BASE: u32 = 0x0800_0000;
 /// The PSP's primitive types in index runs (frame.rs run_indices).
 const PRIM_TRIANGLES: u16 = 3;
 const PRIM_TRIANGLE_STRIP: u16 = 4;
@@ -499,13 +497,9 @@ fn samples_opaque_rows(frame: &Frame, draw: &Draw, rows: u16) -> bool {
 /// if that isn't there.
 fn raw_window(frame: &Frame, draw: &Draw) -> Option<(usize, usize)> {
     if draw.flags & draw_flags::RAW_PSP_RAM != 0 {
-        let ram = arenas::PSP_RAM_FOR_GPU.load(Ordering::Acquire);
-        let ram_bytes = arenas::PSP_RAM_FOR_GPU_BYTES.load(Ordering::Acquire) as usize;
-        let offset = (draw.first_vertex & 0x1FFF_FFFF).wrapping_sub(PSP_RAM_GPU_BASE) as usize;
-        if ram.is_null() || offset >= ram_bytes {
-            return None;
-        }
-        Some((ram as usize + offset, ram as usize + ram_bytes))
+        // Main RAM, or the plugin's VRAM copy (`raw_arena::VRAM_DIRECT`).
+        let (place, region, region_bytes) = arenas::psp_ram_for_gpu(draw.first_vertex)?;
+        Some((place, region + region_bytes as usize))
     } else {
         let arena = RAW_ARENA.load(Ordering::Relaxed) as usize;
         let arena_bytes = RAW_ARENA_BYTES.load(Ordering::Relaxed) as usize;
@@ -2962,17 +2956,14 @@ impl Draws {
                 return; // can't happen (as above)
             }
             if in_psp_ram {
-                // Zero copy: the game's own vertices in PSP RAM.
-                let ram = arenas::PSP_RAM_FOR_GPU.load(Ordering::Acquire);
-                let ram_bytes = arenas::PSP_RAM_FOR_GPU_BYTES.load(Ordering::Acquire);
-                let offset = (draw.first_vertex & 0x1FFF_FFFF).wrapping_sub(PSP_RAM_GPU_BASE);
-                if ram.is_null() || offset >= ram_bytes {
+                // Zero copy: the game's own vertices in PSP RAM, or the
+                // plugin's VRAM copy (`raw_arena::VRAM_DIRECT`).
+                let Some((place, region, region_bytes)) = arenas::psp_ram_for_gpu(draw.first_vertex) else {
                     return; // can't happen: only recorded with zero copy on, after the mapping
-                }
-                // Safe: inside the mapped block (checked).
-                out = unsafe { ram.add(offset as usize) } as *const c_void;
-                check_region = ram;
-                check_region_bytes = ram_bytes;
+                };
+                out = place as *const c_void;
+                check_region = region as *const u8;
+                check_region_bytes = region_bytes;
             } else {
                 // Safe: inside the raw arena (checked against its length).
                 out = unsafe { frame.raw_vertices.add(draw.first_vertex as usize) } as *const c_void;
@@ -4194,6 +4185,8 @@ pub fn make_arenas(phycont: bool) {
                 && draws.programs.raw_set(RawVariant::Lit4Point, RawColor::Any).ready();
             nativeres_core::lighting::POINT_LIGHTS_GPU.store(point, Ordering::Relaxed);
             crate::capture::set_zero_copy(arenas::map_psp_ram_for_gpu() as u32);
+            // The plugin's VRAM copy too, for `raw_arena::VRAM_DIRECT`.
+            nativeres_core::raw_arena::VRAM_COPY_GPU.store(arenas::map_vram_copy_for_gpu() != 0, Ordering::Relaxed);
         }
     }
     arenas::make_vertex_arena(phycont as i32);

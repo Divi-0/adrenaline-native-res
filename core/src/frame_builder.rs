@@ -738,7 +738,10 @@ impl<M: PspMemory> Writer<'_, '_, M> {
     fn zero_copy(&mut self, address: u32, bytes: u32, format: VertexFormat) -> Option<u32> {
         let plain = crate::raw_arena::zero_copy_wanted(address, bytes, format);
         let memory = &mut *self.memory;
-        in_phase(crate::phase::DIRECT_COPY, || zero_copy_place(memory, address, bytes, plain, crate::raw_arena::zero_copy_upload_wanted))
+        in_phase(crate::phase::DIRECT_COPY, || {
+            zero_copy_place(memory, address, bytes, plain, crate::raw_arena::zero_copy_upload_wanted)
+                .or_else(|| vram_copy_place(memory, address, bytes))
+        })
     }
 
     /// 3D lists, strips and fans without indices as one raw draw with index
@@ -1118,6 +1121,15 @@ fn zero_copy_place<M: PspMemory>(memory: &mut M, address: u32, bytes: u32, plain
     }
     let source = memory.redirect_source(address, bytes)?;
     (upload(source, bytes) && deferrable(memory, source)).then_some(source)
+}
+
+/// `raw_arena::vram_copy_place` for a span the plugin's copy holds now
+/// (`PspMemory::defer`: every block of it copied, no GE transfer writing it
+/// this frame), the GPU then reading the very bytes a copy task would have
+/// copied.
+fn vram_copy_place<M: PspMemory>(memory: &mut M, address: u32, bytes: u32) -> Option<u32> {
+    let place = crate::raw_arena::vram_copy_place(address, bytes)?;
+    memory.defer(address & !3, (bytes + (address & 3)).next_multiple_of(4)).then_some(place)
 }
 
 #[cfg(test)]
