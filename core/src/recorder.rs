@@ -3635,69 +3635,86 @@ pub(crate) fn convert_indices<const SIZE: usize>(
 /// the largest value per triangle, ~22 instructions per triangle (MHF's
 /// intro: ~7,600 five-index strips per frame, ~1.1M cycles). False only if
 /// `indices` or `out` are too short for `calls`.
+///
+/// One pointer walk over the whole draw: each PRIM costs two end checks
+/// (its indices, its corners) and the type test, nothing else on entry. MHF's
+/// quest draws are ~15 strips of ~4.8 indices each (9,451 strips a frame),
+/// so the entry dominated: the slice form before (re-slice, `split_at`, two
+/// chunk iterators and the remainder per PRIM) cost ~2.45 ms of the walk
+/// for 80,874 corners (2026-11-30).
 pub(crate) fn convert_indices_in_bounds<const SIZE: usize>(indices: &[u8], calls: &[PrimCall], lowest: u32, first: u32, out: &mut [u16]) -> bool {
     let delta = first.wrapping_sub(lowest) as u16;
-    // The index's low 16 bits (all of a 1- or 2-byte one) plus `delta`.
+    // The index at `at`: its low 16 bits (all of a 1- or 2-byte one, the
+    // first half of a little-endian 4-byte one) plus `delta`.
+    // SAFETY (callers): `at..at + SIZE` lies inside `indices`.
     #[inline(always)]
-    fn corner<const SIZE: usize>(index: &[u8], delta: u16) -> u16 {
-        let low = if SIZE == 1 { index[0] as u16 } else { u16::from_le_bytes([index[0], index[1]]) };
+    unsafe fn corner<const SIZE: usize>(at: *const u8, delta: u16) -> u16 {
+        let low = if SIZE == 1 { *at as u16 } else { u16::from_le(core::ptr::read_unaligned(at as *const u16)) };
         low.wrapping_add(delta)
     }
-    let mut written = 0;
-    let mut start = 0; // the PRIM's first index, counted from the job's first
+    let (source_end, target_end) = (indices.len(), out.len());
+    let mut read = 0; // byte offset of the PRIM's first index
+    let mut written = 0; // the PRIM's first corner
     for call in calls {
         let count = call.count as usize;
-        let triangles = triangle_count(call.primitive_type, call.count) as usize;
-        let Some(source) = indices.get(start * SIZE..(start + count) * SIZE) else {
+        let strip_triangles = count.saturating_sub(2);
+        let triangles = if call.primitive_type == primitive::TRIANGLES { count / 3 } else { strip_triangles };
+        let (next_read, next_written) = (read + count * SIZE, written + 3 * triangles);
+        if next_read > source_end || next_written > target_end {
             return false;
-        };
-        start += count;
-        let Some(target) = out.get_mut(written..written + 3 * triangles) else {
-            return false;
-        };
-        written += 3 * triangles;
-        if triangles == 0 {
-            continue;
         }
-        match call.primitive_type {
-            primitive::TRIANGLES => {
-                for (out, index) in target.iter_mut().zip(source.chunks_exact(SIZE)) {
-                    *out = corner::<SIZE>(index, delta);
+        // SAFETY: `read..next_read` lies inside `indices` and
+        // `written..next_written` inside `out` (checked just above); every
+        // read and write below stays within them (counted per type).
+        unsafe {
+            let source = indices.as_ptr().add(read);
+            let mut target = out.as_mut_ptr().add(written);
+            if call.primitive_type == primitive::TRIANGLES {
+                for t in 0..3 * triangles {
+                    *target.add(t) = corner::<SIZE>(source.add(t * SIZE), delta);
                 }
-            }
-            primitive::TRIANGLE_STRIP => {
-                // Triangles 2k and 2k + 1 of indices a b c d: a b c, c b d.
-                let (head, rest) = source.split_at(2 * SIZE);
-                let mut a = corner::<SIZE>(&head[..SIZE], delta);
-                let mut b = corner::<SIZE>(&head[SIZE..], delta);
-                let mut pairs = target.chunks_exact_mut(6);
-                let mut next = rest.chunks_exact(2 * SIZE);
-                for (six, cd) in (&mut pairs).zip(&mut next) {
-                    let c = corner::<SIZE>(&cd[..SIZE], delta);
-                    let d = corner::<SIZE>(&cd[SIZE..], delta);
-                    six.copy_from_slice(&[a, b, c, c, b, d]);
-                    a = c;
-                    b = d;
-                }
-                // An odd count of triangles: the last one, even, a b c.
-                let last = pairs.into_remainder();
-                if !last.is_empty() {
-                    let at = rest.len() - next.remainder().len();
-                    last.copy_from_slice(&[a, b, corner::<SIZE>(&rest[at..at + SIZE], delta)]);
-                }
-            }
-            _ => {
-                // Fans: triangle t is (0, t + 1, t + 2).
-                let (head, rest) = source.split_at(2 * SIZE);
-                let a = corner::<SIZE>(&head[..SIZE], delta);
-                let mut b = corner::<SIZE>(&head[SIZE..], delta);
-                for (three, index) in target.chunks_exact_mut(3).zip(rest.chunks_exact(SIZE)) {
-                    let c = corner::<SIZE>(index, delta);
-                    three.copy_from_slice(&[a, b, c]);
-                    b = c;
+            } else if strip_triangles > 0 {
+                let mut a = corner::<SIZE>(source, delta);
+                let mut b = corner::<SIZE>(source.add(SIZE), delta);
+                let mut at = source.add(2 * SIZE);
+                if call.primitive_type == primitive::TRIANGLE_STRIP {
+                    // Triangles 2k and 2k + 1 of indices a b c d: a b c, c b d.
+                    let mut left = strip_triangles;
+                    while left >= 2 {
+                        let c = corner::<SIZE>(at, delta);
+                        let d = corner::<SIZE>(at.add(SIZE), delta);
+                        *target = a;
+                        *target.add(1) = b;
+                        *target.add(2) = c;
+                        *target.add(3) = c;
+                        *target.add(4) = b;
+                        *target.add(5) = d;
+                        (a, b) = (c, d);
+                        at = at.add(2 * SIZE);
+                        target = target.add(6);
+                        left -= 2;
+                    }
+                    // An odd count of triangles: the last one, even, a b c.
+                    if left == 1 {
+                        *target = a;
+                        *target.add(1) = b;
+                        *target.add(2) = corner::<SIZE>(at, delta);
+                    }
+                } else {
+                    // Fans: triangle t is (0, t + 1, t + 2).
+                    for _ in 0..strip_triangles {
+                        let c = corner::<SIZE>(at, delta);
+                        *target = a;
+                        *target.add(1) = b;
+                        *target.add(2) = c;
+                        b = c;
+                        at = at.add(SIZE);
+                        target = target.add(3);
+                    }
                 }
             }
         }
+        (read, written) = (next_read, next_written);
     }
     true
 }
@@ -6129,6 +6146,70 @@ mod tests {
     /// record them (a list, a strip and a fan using different parts of one
     /// buffer, for each index size): the corners name the same vertices in
     /// the same order. Float positions, x = the vertex's number.
+    /// `convert_indices_in_bounds` as it was until 2026-11-30 (slices and
+    /// chunk iterators per PRIM): the reference the pointer walk must match.
+    fn convert_indices_in_bounds_sliced<const SIZE: usize>(indices: &[u8], calls: &[PrimCall], lowest: u32, first: u32, out: &mut [u16]) -> bool {
+        let delta = first.wrapping_sub(lowest) as u16;
+        fn corner<const SIZE: usize>(index: &[u8], delta: u16) -> u16 {
+            let low = if SIZE == 1 { index[0] as u16 } else { u16::from_le_bytes([index[0], index[1]]) };
+            low.wrapping_add(delta)
+        }
+        let mut written = 0;
+        let mut start = 0;
+        for call in calls {
+            let count = call.count as usize;
+            let triangles = triangle_count(call.primitive_type, call.count) as usize;
+            let Some(source) = indices.get(start * SIZE..(start + count) * SIZE) else {
+                return false;
+            };
+            start += count;
+            let Some(target) = out.get_mut(written..written + 3 * triangles) else {
+                return false;
+            };
+            written += 3 * triangles;
+            if triangles == 0 {
+                continue;
+            }
+            match call.primitive_type {
+                primitive::TRIANGLES => {
+                    for (out, index) in target.iter_mut().zip(source.chunks_exact(SIZE)) {
+                        *out = corner::<SIZE>(index, delta);
+                    }
+                }
+                primitive::TRIANGLE_STRIP => {
+                    let (head, rest) = source.split_at(2 * SIZE);
+                    let mut a = corner::<SIZE>(&head[..SIZE], delta);
+                    let mut b = corner::<SIZE>(&head[SIZE..], delta);
+                    let mut pairs = target.chunks_exact_mut(6);
+                    let mut next = rest.chunks_exact(2 * SIZE);
+                    for (six, cd) in (&mut pairs).zip(&mut next) {
+                        let c = corner::<SIZE>(&cd[..SIZE], delta);
+                        let d = corner::<SIZE>(&cd[SIZE..], delta);
+                        six.copy_from_slice(&[a, b, c, c, b, d]);
+                        a = c;
+                        b = d;
+                    }
+                    let last = pairs.into_remainder();
+                    if !last.is_empty() {
+                        let at = rest.len() - next.remainder().len();
+                        last.copy_from_slice(&[a, b, corner::<SIZE>(&rest[at..at + SIZE], delta)]);
+                    }
+                }
+                _ => {
+                    let (head, rest) = source.split_at(2 * SIZE);
+                    let a = corner::<SIZE>(&head[..SIZE], delta);
+                    let mut b = corner::<SIZE>(&head[SIZE..], delta);
+                    for (three, index) in target.chunks_exact_mut(3).zip(rest.chunks_exact(SIZE)) {
+                        let c = corner::<SIZE>(index, delta);
+                        three.copy_from_slice(&[a, b, c]);
+                        b = c;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// `convert_indices` as it was until 2026-11-19 (corner by corner): the
     /// reference the per-PRIM version must match.
     fn convert_indices_corner_by_corner<const SIZE: usize>(
@@ -6258,6 +6339,17 @@ mod tests {
                 assert!(convert_indices::<SIZE>(&bytes, &calls, (lowest, highest), first, &mut wanted), "size {SIZE} round {round}");
                 assert!(convert_indices_in_bounds::<SIZE>(&bytes, &calls, lowest, first, &mut got), "size {SIZE} round {round}");
                 assert_eq!(got, wanted, "size {SIZE} round {round}");
+                let mut sliced = vec![0x5555u16; corners as usize];
+                assert!(convert_indices_in_bounds_sliced::<SIZE>(&bytes, &calls, lowest, first, &mut sliced));
+                assert_eq!(got, sliced, "size {SIZE} round {round}: against the slice form");
+                // Odd starts (a 2-byte index buffer after one byte): unaligned reads.
+                if SIZE > 1 {
+                    let mut shifted = vec![0u8; bytes.len() + 1];
+                    shifted[1..].copy_from_slice(&bytes);
+                    let mut odd = vec![0x3333u16; corners as usize];
+                    assert!(convert_indices_in_bounds::<SIZE>(&shifted[1..], &calls, lowest, first, &mut odd));
+                    assert_eq!(odd, wanted, "size {SIZE} round {round}: odd start");
+                }
                 // Too little room: refused, not a panic.
                 if corners > 0 {
                     let mut short = vec![0u16; corners as usize - 1];
