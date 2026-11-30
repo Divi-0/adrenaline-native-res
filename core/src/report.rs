@@ -174,6 +174,7 @@ pub fn write_frame(out: &mut impl Write, stats: &FrameStats) -> fmt::Result {
         ("skip_lines", stats.skipped_point_line_draws),
         ("curve_draws", stats.curve_draws),
         ("curve_shared", stats.curve_corners_shared),
+        ("curve_jobs", stats.curves_to_recorder),
         ("curves_skipped", stats.curves_skipped),
         ("curve_cost", stats.curve_cost),
         ("curves_over_budget", stats.curves_over_budget),

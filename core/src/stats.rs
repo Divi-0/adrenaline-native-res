@@ -140,6 +140,8 @@ pub struct FrameStats {
     /// Corners of curve tiles that took a vertex already made for an earlier
     /// triangle of the tile (`patch::SHARED_CORNERS`).
     pub curve_corners_shared: u32,
+    /// Curves queued for the recorder thread to tessellate (`patch::SPLIT`).
+    pub curves_to_recorder: u32,
     /// Curves left out: through mode, skinned, or more control points than
     /// `patch::MAX_POINTS` (lines and points count in `skipped_point_line_draws`).
     pub curves_skipped: u32,
@@ -275,6 +277,7 @@ impl FrameStats {
             curves: 0,
             curve_draws: 0,
             curve_corners_shared: 0,
+            curves_to_recorder: 0,
             curves_skipped: 0,
             curve_cost: 0,
             curves_over_budget: 0,

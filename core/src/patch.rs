@@ -12,10 +12,12 @@
 //! lighting, vertex normals or environment mapping) are the cross product of
 //! the two tangents the de Casteljau leaves, summed as the matrix unit does.
 //!
-//! The recorder (`recorder::record_curve`) reads the control points, has a
-//! tile of the grid evaluated at a time (`tiles`, `evaluate`) into a vertex
-//! buffer of its own format (`curve_format`) and records it as an indexed
-//! triangle list read through `CurveMemory`, like any PRIM.
+//! The capture thread queues a curve as one job (`recorder::record_curve`,
+//! `CurveJob`) with its control points' memory; the recorder thread reads
+//! the control points, has a tile of the grid evaluated at a time (`tiles`,
+//! `evaluate`) into a vertex buffer of its own format (`curve_format`) and
+//! records it as an indexed triangle list read through `CurveMemory`, like
+//! any PRIM (`recorder::record_curve_job`).
 
 use crate::memory::PspMemory;
 use crate::vertex::VertexFormat;
@@ -202,6 +204,76 @@ pub struct Sampled {
     pub texcoords: bool,
     /// PATCH_FACING bit 0: the normals point the other way.
     pub facing: bool,
+}
+
+impl Sampled {
+    fn bits(self) -> u32 {
+        self.normals as u32 | (self.colors as u32) << 1 | (self.texcoords as u32) << 2 | (self.facing as u32) << 3
+    }
+
+    fn of_bits(bits: u32) -> Sampled {
+        Sampled { normals: bits & 1 != 0, colors: bits & 2 != 0, texcoords: bits & 4 != 0, facing: bits & 8 != 0 }
+    }
+}
+
+/// Which thread tessellates a curve (debug `curvesplit`): 0 the capture
+/// thread (the walk), as before 2026-11-30; 1 the recorder thread when it has
+/// nearly caught up with the queue (at most `SPLIT_WAITING` jobs waiting),
+/// else the walk: the two share the work of a frame with many curves (Kenka
+/// Bancho's Menchi Beam: walk ~29 ms, recorder ~20 ms with all on the walk;
+/// all on the recorder makes it the limit, ~39 ms busy); 2 always the
+/// recorder thread.
+pub static SPLIT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+/// `SPLIT` 1: how many queued jobs the recorder may still have to do for a
+/// curve to go to it (debug `curvesplit 1 <jobs>`). Vita, the Menchi Beam
+/// frame (2026-11-30): 0 jobs frame 39.7 ms, 2: 38.3, 4: 37.7 / 37.8 (walk
+/// 26.2, recorder 24.2), 8: 38.3, 16 and more: every curve to the recorder,
+/// 46.5; all on the walk 40.2 / 41.1.
+pub static SPLIT_WAITING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(4);
+
+/// Whether the next curve goes to the recorder thread (`SPLIT`), with
+/// `waiting` jobs queued for it; never without a recorder thread of its own
+/// (`consumer_thread`: the replay records the queue on its one thread).
+pub fn to_recorder(waiting: u32, consumer_thread: bool) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    match SPLIT.load(Relaxed) {
+        0 => false,
+        1 => consumer_thread && waiting <= SPLIT_WAITING.load(Relaxed),
+        _ => true,
+    }
+}
+
+/// A curve as the capture thread queues it for the recorder thread, which
+/// reads its control points and tessellates it (`recorder::record_curve_job`):
+/// the command (BEZIER or SPLINE, its data), PATCH_DIVISION, what the
+/// tessellation takes from the control points, and their vertex format.
+/// Three words: it is part of every job in the queue (`JobKind::Curve`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurveJob {
+    /// The command's data (20 bits), bit 20: SPLINE, bits 21-24: `Sampled`.
+    word: u32,
+    division: u32,
+    points_format: u32,
+}
+
+impl CurveJob {
+    pub fn new(spline: bool, data: u32, division: u32, sampled: Sampled, points_format: VertexFormat) -> CurveJob {
+        CurveJob { word: (data & 0xF_FFFF) | (spline as u32) << 20 | sampled.bits() << 21, division, points_format: points_format.0 }
+    }
+
+    /// The grid (`Surface::of`; the capture thread checked it draws).
+    pub fn surface(&self) -> Option<Surface> {
+        Surface::of(self.word & (1 << 20) != 0, self.word & 0xF_FFFF, self.division)
+    }
+
+    pub fn sampled(&self) -> Sampled {
+        Sampled::of_bits(self.word >> 21)
+    }
+
+    /// The control points' VERTEX_TYPE.
+    pub fn points_format(&self) -> VertexFormat {
+        VertexFormat(self.points_format)
+    }
 }
 
 /// The vertex format a tile is recorded in: float texture coordinates
@@ -839,8 +911,8 @@ impl<M: PspMemory> PspMemory for CurveMemory<'_, M> {
     }
 }
 
-/// A curve's working memory (`recorder::record_curve`), kept with the
-/// capture (it is too big for the capture thread's stack). Zero bytes are a
+/// A curve's working memory (`recorder::record_curve_job`), kept with the
+/// draw stream for the recorder thread (too big for its stack). Zero bytes are a
 /// valid value (`Capture::init_zeroed`).
 pub struct CurveScratch {
     pub points: [ControlPoint; MAX_POINTS],

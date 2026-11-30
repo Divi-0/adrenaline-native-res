@@ -82,6 +82,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-shared-corners") {
         nativeres_core::patch::SHARED_CORNERS.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--curve-split=<0|1|2>`: which thread tessellates curves (core
+    // `patch::SPLIT`, debug `curvesplit`); the replay has no recorder thread,
+    // so 1 keeps them on the walk and 2 queues them all as curve jobs.
+    if let Some(mode) = args.iter().find_map(|arg| arg.strip_prefix("--curve-split=")).and_then(|mode| mode.parse().ok()) {
+        nativeres_core::patch::SPLIT.store(mode, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-curve-neon`: curves evaluated along u without NEON (core
     // `patch::NEON_EVAL`, debug `curveneon 0`; only ARM builds use NEON).
     if args.iter().any(|arg| arg == "--no-curve-neon") {

@@ -15,6 +15,14 @@ pub const VRAM_END: u32 = 0x0420_0000;
 /// Reads PSP memory. Returns `None` for addresses that are not readable.
 /// The PSP is little-endian, like the Vita.
 pub trait PspMemory {
+    /// Whether curve jobs (`draw_stream::JobKind::Curve`) are recorded from
+    /// this memory: only the queue's copies (`draw_stream::CopiedMemory`),
+    /// which is all the recorder thread reads. For the other memory types
+    /// the tessellation code isn't built (~50 KB of code otherwise: the
+    /// walk's tiles reach the queue's synchronous path in a memory type of
+    /// their own, `patch::CurveMemory`).
+    const RECORDS_CURVE_JOBS: bool = false;
+
     /// Reads an aligned 32-bit word.
     fn read_u32(&mut self, address: u32) -> Option<u32>;
 

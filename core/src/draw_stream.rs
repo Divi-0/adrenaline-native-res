@@ -207,12 +207,15 @@ pub const WAIT_IDLE: usize = 4;
 
 /// Whether a job is one PRIM or a batch (`recorder::record_batch_vertices`),
 /// or only stores a palette (for a draw the capture thread wrote itself,
-/// `frame_builder`: the recorder stores and hashes the frame's palettes).
+/// `frame_builder`: the recorder stores and hashes the frame's palettes),
+/// or is a curve whose control points the recorder tessellates
+/// (`recorder::record_curve_job`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum JobKind {
     Single,
     Batch,
     Palette,
+    Curve(crate::patch::CurveJob),
 }
 
 /// Fallback segments a frame can have (`frame_builder`): stretches of
@@ -446,6 +449,9 @@ pub struct DrawStream {
     /// Works the jobs' transforms out of their inputs; used by whoever
     /// records the jobs (as `vertex_cache`).
     transform_builder: UnsafeCell<TransformBuilder>,
+    /// Tessellates the curve jobs; used by whoever records the jobs (as
+    /// `vertex_cache`).
+    curve_scratch: UnsafeCell<crate::patch::CurveScratch>,
     /// Whether whoever records the jobs owns the frame's raw tables
     /// (`Frame::geometry_raw`); false while the capture thread records the
     /// raw draws itself (`frame_builder`). Changed only while idle.
@@ -492,6 +498,7 @@ impl DrawStream {
             discard_jobs: AtomicBool::new(false),
             vertex_cache: UnsafeCell::new(None),
             transform_builder: UnsafeCell::new(TransformBuilder::new()),
+            curve_scratch: UnsafeCell::new(crate::patch::CurveScratch::new()),
             raw_tables_with_consumer: true,
             segment_starts: UnsafeCell::new([0; MAX_SEGMENTS]),
             tasks: CopyTasks::new(),
@@ -856,10 +863,11 @@ impl DrawStream {
                 self.start_segment(&mut geometry, draw.segment);
             }
             let cache = unsafe { (*self.vertex_cache.get()).as_deref_mut() };
+            let curves = unsafe { &mut *self.curve_scratch.get() };
             // Worked out on its own (rare): the consumer's builder stays as it is.
             let mut builder = TransformBuilder::new();
             let transform = draw.transform.map(|(inputs, _)| recorder::JobTransform::new(inputs, &mut builder, draw.refused));
-            recorder::run_job(&mut geometry, stats, &job, draw.calls, transform, memory, cache);
+            recorder::run_job(&mut geometry, stats, &job, draw.calls, transform, memory, (cache, curves));
             return;
         }
         let mut recorded = self.known_recorded;
@@ -999,11 +1007,12 @@ impl DrawStream {
         // records (and touches the geometry and `consumer_stats`) while jobs
         // are published and not recorded.
         let rings = self.rings.get();
-        let (mut geometry, stats, mut cache) = unsafe {
+        let (mut geometry, stats, mut cache, curves) = unsafe {
             (
                 Frame::geometry_raw(frame, self.raw_tables_with_consumer),
                 &mut *self.consumer_stats.get(),
                 (*self.vertex_cache.get()).as_deref_mut(),
+                &mut *self.curve_scratch.get(),
             )
         };
         if self.discard_jobs.load(Ordering::Relaxed) {
@@ -1038,12 +1047,23 @@ impl DrawStream {
             let transform = job
                 .transform
                 .map(|position| recorder::JobTransform::new(&rings.transforms[position as usize % MAX_TRANSFORMS], builder, job.refused));
-            recorder::run_job(&mut geometry, stats, job, calls, transform, &mut memory, cache.as_deref_mut());
+            recorder::run_job(&mut geometry, stats, job, calls, transform, &mut memory, (cache.as_deref_mut(), &mut *curves));
             recorded = recorded.wrapping_add(1);
             self.recorded.store(recorded, Ordering::Release);
         }
         crate::phase::recorder::leave(recording);
         true
+    }
+
+    /// Published jobs the consumer hasn't recorded yet.
+    pub(crate) fn jobs_waiting(&self) -> u32 {
+        self.published.load(Ordering::Relaxed).wrapping_sub(self.recorded.load(Ordering::Acquire))
+    }
+
+    /// Whether a thread of its own records the jobs (`hooks`); without, the
+    /// producer records them itself when the queue is full or the frame ends.
+    pub(crate) fn has_consumer_thread(&self) -> bool {
+        self.hooks.is_some()
     }
 
     /// True if no published job waits for the consumer.
@@ -1081,6 +1101,7 @@ impl DrawStream {
         }
         stats.frame_overflows += consumer.frame_overflows;
         stats.curve_corners_shared += core::mem::take(&mut consumer.curve_corners_shared);
+        stats.curve_draws += core::mem::take(&mut consumer.curve_draws);
         consumer.unreadable_draws = 0;
         consumer.frame_overflows = 0;
         for reason in 0..crate::recorder::fallback::COUNT {
@@ -1248,6 +1269,8 @@ impl CopiedMemory<'_> {
 }
 
 impl PspMemory for CopiedMemory<'_> {
+    const RECORDS_CURVE_JOBS: bool = true;
+
     fn read_u32(&mut self, address: u32) -> Option<u32> {
         let (which, offset) = self.find(address, 1)?;
         let range = self.ranges[which];

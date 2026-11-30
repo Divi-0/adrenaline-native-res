@@ -437,8 +437,8 @@ pub struct Recorder<'a> {
     /// (`frame_builder`), while recording into a frame; `None`: all go to
     /// the stream.
     pub builder: Option<&'a mut FrameBuilder>,
-    /// Where curves are tessellated (`record_curve`); `None`: they aren't
-    /// drawn.
+    /// Where curves are tessellated on this thread (`record_curve`; the
+    /// recorder thread has its own); `None`: they aren't drawn.
     pub curves: Option<&'a mut CurveScratch>,
 }
 
@@ -869,16 +869,18 @@ fn queue_draw(
     crate::phase::leave(previous);
 }
 
-/// A BEZIER or SPLINE command (`patch`): its control points read, its grid
-/// tessellated as the GE does it, a tile at a time, each tile recorded as an
-/// indexed triangle list in a vertex format of its own (`patch::curve_format`)
-/// with the curve's state and queued like a PRIM, read through
-/// `patch::CurveMemory` (its memory is copied into the job at once: the
-/// memory's `defer` is false for it, so no other thread reads it later).
-/// Kenka Bancho's yard barrier, the orange glow at the gate, is six of them
-/// (2026-11-28): left out before; PPSSPP's SubmitCurve draws them.
-/// Lines and points (PATCH_PRIMITIVE) aren't drawn, as for PRIMs; through
-/// mode and skinned curves are left out (PPSSPP calls those unusual).
+/// A BEZIER or SPLINE command (`patch`), on the capture thread: checked,
+/// counted against the frame's budget, its control points read, then
+/// tessellated here or by the recorder thread (`patch::SPLIT`): here, a
+/// tile at a time (`patch::tiles`, `patch::evaluate`), each tile queued as
+/// an indexed triangle list in the tiles' vertex format
+/// (`patch::curve_format`) read through `patch::CurveMemory`; there, queued
+/// as one job with its state and its control points' memory
+/// (`record_curve_job`). The same draws either way. Kenka Bancho's yard
+/// barrier, the orange glow at the gate, is six of them (2026-11-28): left
+/// out before; PPSSPP's SubmitCurve draws them. Lines and points
+/// (PATCH_PRIMITIVE) aren't drawn, as for PRIMs; through mode and skinned
+/// curves are left out (PPSSPP calls those unusual).
 #[allow(clippy::too_many_arguments)]
 fn record_curve(
     frame: *mut Frame,
@@ -895,7 +897,9 @@ fn record_curve(
     if !crate::patch::CURVES.load(core::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let Some(surface) = Surface::of(command.opcode() == op::SPLINE, command.data(), ge.register(op::PATCH_DIVISION)) else {
+    let spline = command.opcode() == op::SPLINE;
+    let division = ge.register(op::PATCH_DIVISION);
+    let Some(surface) = Surface::of(spline, command.data(), division) else {
         return;
     };
     if ge.register(op::PATCH_PRIMITIVE) & 3 != 0 {
@@ -913,8 +917,8 @@ fn record_curve(
         return;
     }
     // A curve that would take the frame's tessellation past the budget is
-    // left out whole (`patch::BUDGET`: a walk too slow for the game's GE
-    // sync drops every frame, the picture stands still).
+    // left out whole (`patch::BUDGET`: a frame recorded too slowly for the
+    // game's GE sync is dropped, the picture stands still).
     let cost = surface.cost();
     let budget = crate::patch::BUDGET.load(core::sync::atomic::Ordering::Relaxed);
     if budget != 0 && stats.curve_cost.saturating_add(cost) > budget {
@@ -922,7 +926,9 @@ fn record_curve(
         return;
     }
     stats.curve_cost += cost;
-    if !read_control_points(ge, memory, &mut scratch.points[..count]) {
+    // Read here whoever tessellates: an unreadable curve is left out before
+    // its state is worked out (the frame's catalog as without the split).
+    if !read_control_points(format, ge.vertex_address, ge.index_address, memory, &mut scratch.points[..count]) {
         stats.unreadable_draws += 1;
         stats.last_unreadable_address = ge.vertex_address;
         return;
@@ -933,55 +939,88 @@ fn record_curve(
         texcoords: ge.vertex_layout().texcoord_offset.is_some(),
         facing: ge.register(op::PATCH_FACING) & 1 != 0,
     };
-    let words = vertex_words(sampled);
+    // The draws' state: the GE's with the tiles' vertex format.
+    let tile_format = curve_format(sampled);
     let mut curve_ge = ge.clone();
-    curve_ge.set_register(Command(((op::VERTEX_TYPE as u32) << 24) | curve_format(sampled).0));
+    curve_ge.set_register(Command(((op::VERTEX_TYPE as u32) << 24) | tile_format.0));
     curve_ge.vertex_address = VERTEX_BASE;
     curve_ge.index_address = INDEX_BASE;
-    for tile in tiles(&surface) {
-        let (vertex_count, index_count) =
-            evaluate(&surface, &scratch.points[..count], sampled, &tile, &mut scratch.vertices, halves(&mut scratch.indices));
-        let mut curve_memory = CurveMemory {
-            inner: &mut *memory,
-            vertices: &scratch.vertices[..vertex_count * words],
-            indices: &scratch.indices[..index_count.div_ceil(2)],
-        };
-        let call = PrimCall { primitive_type: primitive::TRIANGLES, count: index_count as u32, vertex_address: VERTEX_BASE, index_address: INDEX_BASE };
-        let tile_states = (&mut *palette, &mut *draw_states);
-        record_curve_tile(frame, catalog, stats, tile_states, &curve_ge, &mut curve_memory, call, vertex_count as u32, queues);
-        stats.curve_draws += 1;
+    if crate::patch::to_recorder(queues.stream.jobs_waiting(), queues.stream.has_consumer_thread()) {
+        stats.curves_to_recorder += 1;
+        queue_curve_job(frame, catalog, stats, (palette, draw_states), (ge, &curve_ge), memory, (spline, command.data(), division, sampled), queues);
+    } else {
+        let words = vertex_words(sampled);
+        for tile in tiles(&surface) {
+            let (vertex_count, index_count) =
+                evaluate(&surface, &scratch.points[..count], sampled, &tile, &mut scratch.vertices, halves(&mut scratch.indices));
+            let mut curve_memory = CurveMemory {
+                inner: &mut *memory,
+                vertices: &scratch.vertices[..vertex_count * words],
+                indices: &scratch.indices[..index_count.div_ceil(2)],
+            };
+            let call = PrimCall { primitive_type: primitive::TRIANGLES, count: index_count as u32, vertex_address: VERTEX_BASE, index_address: INDEX_BASE };
+            let tile_states = (&mut *palette, &mut *draw_states);
+            record_curve_tile(frame, catalog, stats, tile_states, &curve_ge, &mut curve_memory, call, vertex_count as u32, queues);
+            stats.curve_draws += 1;
+        }
     }
     // The state worked out with the curve's own vertex format isn't the
     // next PRIM's, whatever the state counter says.
     draw_states.forget();
 }
 
-/// The control points of a curve command into `points` (as the GE reads
-/// them: through the index buffer if the format has one), scaled to the
-/// GE's numbers. False if one can't be read.
-fn read_control_points(ge: &GeState, memory: &mut impl PspMemory, points: &mut [crate::patch::ControlPoint]) -> bool {
+/// `record_curve` for the recorder thread: the curve queued as one job
+/// (`JobKind::Curve`) with its state (`curve_ge`: the GE's with the tiles'
+/// vertex format) and the memory of its control points (and their indices),
+/// as an indexed PRIM's (`queue_draw`); `record_curve_job` tessellates it.
+#[allow(clippy::too_many_arguments)]
+fn queue_curve_job(
+    frame: *mut Frame,
+    catalog: &mut Catalog,
+    stats: &mut FrameStats,
+    (palette, draw_states): (&mut LoadedPalette, &mut DrawStateCache),
+    (ge, curve_ge): (&GeState, &GeState),
+    memory: &mut impl PspMemory,
+    (spline, data, division, sampled): (bool, u32, u32, crate::patch::Sampled),
+    queues: &mut Queues,
+) {
+    let Some(prepared) = prepare(catalog, stats, palette, draw_states, curve_ge) else {
+        return;
+    };
+    count_approximations(stats, prepared.approximations, 1);
+    sample_texture(catalog, stats, memory, &mut *queues.stream, &prepared);
     let format = ge.vertex_format();
-    let layout = ge.vertex_layout();
-    let (position_scale, texcoord_scale) = (format.position_scale(), format.texcoord_scale());
-    for (n, point) in points.iter_mut().enumerate() {
-        let n = n as u32;
-        let index = match format.index_format() {
-            IndexFormat::None => Some(n),
-            IndexFormat::U8 => memory.read_u8(ge.index_address.wrapping_add(n)).map(u32::from),
-            IndexFormat::U16 => memory.read_u16(ge.index_address.wrapping_add(2 * n)).map(u32::from),
-            IndexFormat::U32 => memory.read_u32(ge.index_address.wrapping_add(4 * n)),
-        };
-        let address = |index: u32| ge.vertex_address.wrapping_add(index.wrapping_mul(layout.size));
-        let Some(vertex) = index.and_then(|index| format.read(memory, address(index), layout)) else {
-            return false;
-        };
-        *point = crate::patch::ControlPoint {
-            position: [vertex.x * position_scale, vertex.y * position_scale, vertex.z * position_scale],
-            texcoord: [vertex.u * texcoord_scale, vertex.v * texcoord_scale],
-            color: vertex.color.unwrap_or(0).to_le_bytes(),
-        };
-    }
-    true
+    let tile_format = curve_ge.vertex_format();
+    let count = (data & 0xFF) * ((data >> 8) & 0xFF);
+    let vertex_size = ge.vertex_layout().size;
+    let index_format = format.index_format();
+    let memory_ranges = if index_format == IndexFormat::None {
+        [(ge.vertex_address, count * vertex_size), (0, 0)]
+    } else {
+        let bounds = index_bounds(memory, index_format, ge.index_address, count);
+        let vertices = bounds.map_or((ge.vertex_address, 0), |(lowest, highest)| {
+            (ge.vertex_address.wrapping_add(lowest.saturating_mul(vertex_size)), (highest - lowest + 1).saturating_mul(vertex_size))
+        });
+        [(ge.index_address, count * index_format.size()), vertices]
+    };
+    let calls = [PrimCall { primitive_type: primitive::TRIANGLES, count, vertex_address: ge.vertex_address, index_address: ge.index_address }];
+    let draw = QueuedDraw {
+        kind: JobKind::Curve(crate::patch::CurveJob::new(spline, data, division, sampled, format)),
+        prepared,
+        material_color: ge.material_color(),
+        format: tile_format.0,
+        calls: &calls,
+        transform: Some(draw_states.transforms.get_with_generation(curve_ge, tile_format)),
+        memory: memory_ranges,
+        hash_vertices: false,
+        zero_copy_vertices: false,
+        index_bounds: None,
+        palette: palette.take_unstored_in(frame, stats),
+        given_palette: palette.given_words(),
+        segment: queues.builder.as_deref_mut().map_or(0, |builder| builder.fallback_segment()),
+        refused: None,
+    };
+    queues.stream.queue(frame, stats, memory, draw);
 }
 
 /// One tile of a curve (`record_curve`): `queue_draw`'s work for an indexed
@@ -1022,6 +1061,92 @@ fn record_curve_tile(
         refused: None,
     };
     queues.stream.queue(frame, stats, memory, draw);
+}
+
+/// A curve job (`record_curve`), on the recorder thread: its control points
+/// read from the job's memory (`call`: their count and addresses), its grid
+/// evaluated a tile at a time as the GE does it (`patch::tiles`,
+/// `patch::evaluate`), each tile recorded as an indexed triangle list in the
+/// tiles' vertex format (the job's), read through `patch::CurveMemory`.
+#[allow(clippy::too_many_arguments)]
+fn record_curve_job(
+    geometry: &mut Geometry,
+    stats: &mut FrameStats,
+    job: &Job,
+    curve: crate::patch::CurveJob,
+    call: PrimCall,
+    mut transform: Option<JobTransform>,
+    memory: &mut impl PspMemory,
+    (mut cache, scratch): (Option<&mut VertexCache>, &mut CurveScratch),
+) {
+    use crate::patch::{evaluate, halves, tiles, vertex_words, CurveMemory, INDEX_BASE, MAX_POINTS, VERTEX_BASE};
+    let Some(surface) = curve.surface() else {
+        return;
+    };
+    let count = (call.count as usize).min(MAX_POINTS);
+    let CurveScratch { points, vertices, indices } = scratch;
+    let points = &mut points[..count];
+    if !read_control_points(curve.points_format(), call.vertex_address, call.index_address, memory, points) {
+        stats.unreadable_draws += 1;
+        stats.last_unreadable_address = call.vertex_address;
+        return;
+    }
+    let sampled = curve.sampled();
+    let words = vertex_words(sampled);
+    let format = VertexFormat(job.format);
+    let layout = format.layout();
+    for tile in tiles(&surface) {
+        let (vertex_count, index_count) = evaluate(&surface, points, sampled, &tile, vertices, halves(indices));
+        let mut curve_memory = CurveMemory {
+            inner: &mut *memory,
+            vertices: &vertices[..vertex_count * words],
+            indices: &indices[..index_count.div_ceil(2)],
+        };
+        let call = PrimCall { primitive_type: primitive::TRIANGLES, count: index_count as u32, vertex_address: VERTEX_BASE, index_address: INDEX_BASE };
+        let prepared = &job.prepared;
+        record_vertices(geometry, stats, &mut curve_memory, format, &layout, transform.as_mut(), prepared, job.material_color, call, cache.as_deref_mut());
+        stats.curve_draws += 1;
+    }
+}
+
+/// `PspMemory::RECORDS_CURVE_JOBS` of `memory`'s type (a constant: the
+/// branch it decides is compiled away).
+#[inline(always)]
+fn records_curve_jobs<M: PspMemory>(_memory: &M) -> bool {
+    M::RECORDS_CURVE_JOBS
+}
+
+/// The control points of a curve into `points` (as the GE reads them:
+/// through the index buffer if `format` has one), scaled to the GE's
+/// numbers. False if one can't be read.
+fn read_control_points(
+    format: VertexFormat,
+    vertex_address: u32,
+    index_address: u32,
+    memory: &mut impl PspMemory,
+    points: &mut [crate::patch::ControlPoint],
+) -> bool {
+    let layout = format.layout();
+    let (position_scale, texcoord_scale) = (format.position_scale(), format.texcoord_scale());
+    for (n, point) in points.iter_mut().enumerate() {
+        let n = n as u32;
+        let index = match format.index_format() {
+            IndexFormat::None => Some(n),
+            IndexFormat::U8 => memory.read_u8(index_address.wrapping_add(n)).map(u32::from),
+            IndexFormat::U16 => memory.read_u16(index_address.wrapping_add(2 * n)).map(u32::from),
+            IndexFormat::U32 => memory.read_u32(index_address.wrapping_add(4 * n)),
+        };
+        let address = |index: u32| vertex_address.wrapping_add(index.wrapping_mul(layout.size));
+        let Some(vertex) = index.and_then(|index| format.read(memory, address(index), &layout)) else {
+            return false;
+        };
+        *point = crate::patch::ControlPoint {
+            position: [vertex.x * position_scale, vertex.y * position_scale, vertex.z * position_scale],
+            texcoord: [vertex.u * texcoord_scale, vertex.v * texcoord_scale],
+            color: vertex.color.unwrap_or(0).to_le_bytes(),
+        };
+    }
+    true
 }
 
 /// The lowest and highest of the `count` indices at `address` (`None`:
@@ -1152,10 +1277,10 @@ pub(crate) fn run_job(
     calls: &[PrimCall],
     transform: Option<JobTransform>,
     memory: &mut impl PspMemory,
-    cache: Option<&mut VertexCache>,
+    (cache, curves): (Option<&mut VertexCache>, &mut CurveScratch),
 ) {
     let started = crate::cycles::start(crate::cycles::JOBS);
-    run_job_now(geometry, stats, job, calls, transform, memory, cache);
+    run_job_now(geometry, stats, job, calls, transform, memory, (cache, curves));
     crate::cycles::add(crate::cycles::JOBS, started);
 }
 
@@ -1166,7 +1291,7 @@ fn run_job_now(
     calls: &[PrimCall],
     mut transform: Option<JobTransform>,
     memory: &mut impl PspMemory,
-    mut cache: Option<&mut VertexCache>,
+    (mut cache, curves): (Option<&mut VertexCache>, &mut CurveScratch),
 ) {
     if let Some(fill) = job.palette {
         let previous = crate::phase::recorder::enter(crate::phase::recorder::PALETTE);
@@ -1174,6 +1299,19 @@ fn run_job_now(
         crate::phase::recorder::leave(previous);
     }
     if job.kind == JobKind::Palette {
+        return;
+    }
+    if let (JobKind::Curve(curve), Some(&call)) = (job.kind, calls.first()) {
+        // Curve jobs come only from the queue (`record_curve` never sends one
+        // down `DrawStream::queue`'s synchronous path: a few KB of control
+        // points), so only its copies need the tessellation built.
+        if records_curve_jobs(memory) {
+            let previous = crate::phase::recorder::enter(crate::phase::recorder::CPU_DECODE);
+            record_curve_job(geometry, stats, job, curve, call, transform, memory, (cache, curves));
+            crate::phase::recorder::leave(previous);
+        } else {
+            debug_assert!(false, "a curve job recorded from the producer's memory");
+        }
         return;
     }
     let format = VertexFormat(job.format);
