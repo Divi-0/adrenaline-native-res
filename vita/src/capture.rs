@@ -78,6 +78,17 @@ pub fn vram_probe(out: *mut u32) {
     }
 }
 
+/// The capture's per-game choices (core `game_quirks`), once a game's title
+/// ID (from our PSP plugin) is known or changes: VRAM vertices drawn from the
+/// plugin's copy (`raw_arena::VRAM_DIRECT`) for the games listed. A debug
+/// `vramdirect` holds until the next game.
+fn apply_game_quirks(title_words: [u32; 2]) {
+    let Some(title) = event_ring::unpack_title_id(title_words) else {
+        return;
+    };
+    nativeres_core::raw_arena::VRAM_DIRECT.store(nativeres_core::game_quirks::vram_direct(&title), Ordering::Relaxed);
+}
+
 fn vram_table() -> *mut VramRequestTable {
     sys::psp_to_vita(VRAM_REQUESTS_ADDRESS) as *mut VramRequestTable
 }
@@ -1596,6 +1607,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut timing = FrameTiming::default();
     let mut vertex_cache_tried = false;
     let mut ring_version_reported = false;
+    // The title whose game quirks were applied last (`apply_game_quirks`).
+    let mut quirks_title = [0u32; 2];
 
 
     loop {
@@ -1656,6 +1669,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
         if header.magic == event_ring::MAGIC {
             GAME_TITLE[0].store(header.title_id[0], Ordering::Relaxed);
             GAME_TITLE[1].store(header.title_id[1], Ordering::Relaxed);
+            if header.title_id != quirks_title {
+                quirks_title = header.title_id;
+                apply_game_quirks(header.title_id);
+            }
         }
         if header.magic != event_ring::MAGIC || header.version != event_ring::VERSION {
             if header.magic == event_ring::MAGIC && !ring_version_reported {

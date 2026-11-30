@@ -40,9 +40,39 @@ pub fn psp_depth(title_id: &[u8]) -> bool {
     PSP_DEPTH_GAMES.contains(&&title_id[..length])
 }
 
+/// Games whose raw draws with vertices in PSP VRAM are drawn by the GPU
+/// straight from the PSP plugin's VRAM copy (`raw_arena::VRAM_DIRECT`, plan
+/// A4), not copied out of it. Only for games whose VRAM content stays put
+/// while frames are on their way to the GPU (debug `vramwatch`): the copy is
+/// read up to ~70 ms after the frame was recorded, and new bytes there would
+/// reach those frames early.
+///
+/// - Monster Hunter Freedom: its models live in VRAM (~1 MiB of copy tasks a
+///   frame). Quest field: 0 changed blocks in 2 minutes; walk 19.0 -> ~15 ms,
+///   the copier 14.7 -> 0.5 ms a frame, GPU 31.9 -> 29.5 ms (2026-11-30;
+///   ULES00318, Europe, the version tested).
+/// - Not MTX: its race rewrites display lists in VRAM every frame.
+const VRAM_DIRECT_GAMES: &[&[u8]] = &[b"ULES00318"];
+
+/// Whether the game `title_id` (NUL-terminated or not) draws VRAM vertices
+/// from the plugin's copy (`VRAM_DIRECT_GAMES`).
+pub fn vram_direct(title_id: &[u8]) -> bool {
+    let length = title_id.iter().position(|&byte| byte == 0).unwrap_or(title_id.len());
+    VRAM_DIRECT_GAMES.contains(&&title_id[..length])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_listed_games_draw_vram_from_the_copy() {
+        assert!(vram_direct(b"ULES00318\0"));
+        assert!(vram_direct(b"ULES00318"));
+        for other in [&b"ULES00581\0"[..], b"UCES00842", b"ULES00986", b"ULES01213", b"ULUS10442", b"\0", b""] {
+            assert!(!vram_direct(other), "{:?}", other);
+        }
+    }
 
     #[test]
     fn only_listed_games_get_the_psp_depth() {
