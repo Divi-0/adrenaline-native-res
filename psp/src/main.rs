@@ -578,6 +578,12 @@ fn init_ring() {
     set!(changes, 0);
     set!(sync_checks, 0);
     set!(last_sync_check_us, 0);
+    // Per-block stability: nothing placed until the Vita side says so.
+    set!(unstable_blocks, 0);
+    set!(free_writes, 0);
+    set!(stable_only, 0);
+    set!(placed, [0; nativeres_core::psp_copy::STABILITY_WORDS]);
+    copy::publish_stability();
 
     header_set(header!(magic), MAGIC);
 }

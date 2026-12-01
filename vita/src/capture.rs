@@ -686,14 +686,19 @@ unsafe fn set_table_word(field: *mut u32, value: u32) {
 fn note_copy_reads(published: Option<u32>) {
     let reads = nativeres_core::raw_arena::COPY_READS.swap(false, Ordering::Relaxed);
     let table = vram_table();
-    let active = COPY_HOLD.load(Ordering::Relaxed) && nativeres_core::raw_arena::vram_direct_active();
-    // Safe: fields of the mapped table.
+    // The hold only protects blocks frames in flight draw from the copy:
+    // none placed (God of War, Kenka Bancho: their VRAM data isn't drawn from
+    // it), no hold, and the plugin's whole copies need not compare first.
+    let placed = publish_placed(true);
+    let active = COPY_HOLD.load(Ordering::Relaxed) && nativeres_core::raw_arena::vram_direct_active() && placed;
+    // Safe: fields of the mapped table. `hold_active` first: no moment
+    // where a published frame that read the copy isn't held for.
     unsafe {
+        set_table_word(addr_of_mut!((*table).hold_active), active as u32);
         if let (true, Some(frame)) = (reads, published) {
             set_table_word(addr_of_mut!((*table).reads_frame), frame);
         }
         set_table_word(addr_of_mut!((*table).walk_reads), 0);
-        set_table_word(addr_of_mut!((*table).hold_active), active as u32);
     }
 }
 
@@ -702,8 +707,79 @@ fn note_copy_reads(published: Option<u32>) {
 /// bytes it writes meanwhile).
 fn note_walk_reads() {
     if nativeres_core::raw_arena::COPY_READS.load(Ordering::Relaxed) {
-        // Safe: a field of the mapped table.
-        unsafe { set_table_word(addr_of_mut!((*vram_table()).walk_reads), 1) };
+        publish_placed(false);
+        let active = COPY_HOLD.load(Ordering::Relaxed) && nativeres_core::raw_arena::vram_direct_active();
+        // Safe: fields of the mapped table.
+        unsafe {
+            if active {
+                set_table_word(addr_of_mut!((*vram_table()).hold_active), 1);
+            }
+            set_table_word(addr_of_mut!((*vram_table()).walk_reads), 1);
+        }
+    }
+}
+
+/// The blocks drawn from the plugin's copy by the frames of this epoch and
+/// the last (core `psp_copy::PlacedBlocks`; capture thread only).
+static PLACED: SingleThreaded<nativeres_core::psp_copy::PlacedBlocks> = SingleThreaded::new(nativeres_core::psp_copy::PlacedBlocks::new());
+
+/// The plugin's `placed` bitmap brought up to date with the blocks the frame
+/// being walked drew from the copy so far (`raw_arena::PLACED_FRAME`), before
+/// the plugin goes on: at each handled event while the frame reads the copy,
+/// and at the frame's end (`frame_end`: the frame's blocks taken, the epoch
+/// counted on, before `reads_frame` names the frame). Whether any block is
+/// placed.
+fn publish_placed(frame_end: bool) -> bool {
+    use nativeres_core::psp_copy::STABILITY_WORDS;
+    use nativeres_core::raw_arena::PLACED_FRAME;
+    // Safe: capture thread only.
+    let placed = unsafe { PLACED.get() };
+    let table = vram_table();
+    // Safe: fields of the mapped table; set_table_word writes only words
+    // that changed (new bits are rare after the first frames). Between frame
+    // ends only the words with blocks of this frame are looked at.
+    unsafe {
+        let words = addr_of_mut!((*table).placed) as *mut u32;
+        for (index, word) in PLACED_FRAME.iter().enumerate().take(STABILITY_WORDS) {
+            let bits = if frame_end { word.swap(0, Ordering::Relaxed) } else { word.load(Ordering::Relaxed) };
+            placed.place_word(index, bits);
+            if frame_end {
+                continue;
+            }
+            if bits != 0 {
+                set_table_word(words.add(index), placed.word(index));
+            }
+        }
+        if frame_end {
+            placed.frame_end();
+            for index in 0..STABILITY_WORDS {
+                set_table_word(words.add(index), placed.word(index));
+            }
+        }
+        set_table_word(addr_of_mut!((*table).stable_only), nativeres_core::raw_arena::STABLE_ONLY.load(Ordering::Relaxed) as u32);
+    }
+    (0..STABILITY_WORDS).any(|index| placed.word(index) != 0)
+}
+
+/// At a list's enqueue, before its walk: the plugin's unstable blocks
+/// (`raw_arena::UNSTABLE`; it marked what it changed at this enqueue before
+/// we heard of it). All stable with a plugin that has none (a savestate's).
+fn snapshot_unstable() {
+    use nativeres_core::raw_arena::UNSTABLE;
+    if !nativeres_core::raw_arena::vram_direct_active() {
+        return;
+    }
+    // Safe: a field of the mapped table.
+    let address = unsafe { read_volatile(addr_of!((*vram_table()).unstable_address)) };
+    // An older plugin (a savestate's) never wrote the word: only an address
+    // in PSP main RAM counts (the plugin's own statics lie in kernel RAM).
+    let physical = address & 0x1FFF_FFFF;
+    let known = address & 3 == 0 && (0x0800_0000..0x0C00_0000 - 256).contains(&physical);
+    let bits = sys::psp_to_vita(address) as *const u32;
+    for (index, word) in UNSTABLE.iter().enumerate() {
+        // Safe: the plugin's bitmap of STABILITY_WORDS words in PSP main RAM.
+        let value = if known { unsafe { read_volatile(bits.add(index)) } } else { 0 };
+        word.store(value, Ordering::Relaxed);
     }
 }
 
@@ -1607,7 +1683,7 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
         // found changed by the refresh / new ranges.
         let table = vram_table();
         // Safe: the table is mapped PSP memory; volatile reads.
-        let (active, holds, hold_us, timeouts, walk, diffs) = unsafe {
+        let (active, holds, hold_us, timeouts, walk, diffs, free, unstable) = unsafe {
             (
                 read_volatile(addr_of!((*table).hold_active)),
                 read_volatile(addr_of!((*table).holds)),
@@ -1615,10 +1691,14 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
                 read_volatile(addr_of!((*table).hold_timeouts)),
                 read_volatile(addr_of!((*table).walk_writes)),
                 read_volatile(addr_of!((*table).held_diffs)),
+                read_volatile(addr_of!((*table).free_writes)),
+                read_volatile(addr_of!((*table).unstable_blocks)),
             )
         };
+        // ... then writes that needed no hold (block not drawn from the
+        // copy, or unstable) and the plugin's unstable blocks now.
         if active != 0 || holds != 0 {
-            let _ = write!(text, " hold={}/{}ms/{}/{}/{}", holds, hold_us / 1000, timeouts, walk, diffs);
+            let _ = write!(text, " hold={}/{}ms/{}/{}/{}/{}/{}", holds, hold_us / 1000, timeouts, walk, diffs, free, unstable);
         }
     }
     let length = text.len();
@@ -1856,6 +1936,9 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             let handle_start = sys::now_us();
             let stream_waited_before = recorder_thread::producer_waited_us();
             let missing_before = state.vram.missing();
+            if matches!(event.event_type, event_ring::EVENT_LIST_ENQUEUE | event_ring::EVENT_LIST_ENQUEUE_HEAD) {
+                snapshot_unstable();
+            }
             let completed = state.handle(&event, frame, Some(&ring));
             if state.capture.waiting_for_vram().is_some() {
                 state.settle_vram_waits(&ring, recording, missing_before);

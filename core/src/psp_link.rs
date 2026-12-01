@@ -100,7 +100,7 @@ pub mod copy_method {
 /// The shared VRAM request table (was NativeResVramRequests), at
 /// [`VRAM_REQUESTS_ADDRESS`]. "Vita" fields are written by the Vita side,
 /// "plugin" fields by the PSP plugin.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct VramRequestTable {
     /// Vita: entries in `ranges`.
@@ -195,9 +195,26 @@ pub struct VramRequestTable {
     /// Plugin: rolling-refresh pieces and new-range blocks that differed
     /// from VRAM under the hold (the others are left as they are).
     pub held_diffs: u32,
+    /// **Per-block stability** (`psp_copy::STABLE_FLIPS`). Plugin: the PSP
+    /// address (uncached) of its `psp_copy::BlockStability::bits`, the
+    /// blocks it wrote changed bytes into within the last flips (0: a
+    /// plugin without them; the Vita side then takes every block as stable).
+    pub unstable_address: u32,
+    /// Plugin: unstable blocks after the last flip, and changed-byte writes
+    /// that needed no hold (no frame in flight may draw the block from the
+    /// copy).
+    pub unstable_blocks: u32,
+    pub free_writes: u32,
+    /// Vita: 1 when it draws only stable blocks from the copy (the plugin
+    /// then needn't hold before writing an unstable one; 0: holds before
+    /// every placed block).
+    pub stable_only: u32,
+    /// Vita: bit per `psp_copy::CHECK_BLOCK_BYTES` block of VRAM that frames
+    /// in flight may draw from the copy (`psp_copy::PlacedBlocks`).
+    pub placed: [u32; crate::psp_copy::STABILITY_WORDS],
 }
 
-const _: () = assert!(core::mem::size_of::<VramRequestTable>() == 432);
+const _: () = assert!(core::mem::size_of::<VramRequestTable>() == 704);
 // The ring fits before the table, the table into the page.
 const _: () = assert!(
     core::mem::size_of::<RingHeader>() + CAPACITY as usize * core::mem::size_of::<RawEvent>()
@@ -228,6 +245,8 @@ mod tests {
         // savestate's) ignores them.
         assert_eq!(offset_of!(VramRequestTable, hold_active), 396);
         assert_eq!(offset_of!(VramRequestTable, held_diffs), 428);
+        assert_eq!(offset_of!(VramRequestTable, unstable_address), 432);
+        assert_eq!(offset_of!(VramRequestTable, placed), 448);
         assert_eq!(offset_of!(RingHeader, vita_sync_events), 40);
     }
 

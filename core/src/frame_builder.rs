@@ -1133,8 +1133,10 @@ fn vram_copy_place<M: PspMemory>(memory: &mut M, address: u32, bytes: u32) -> Op
         return None;
     }
     // The GPU reads the copy for this frame: the plugin holds back changes
-    // until it is done (`raw_arena::COPY_READS`).
+    // of these blocks until it is done (`raw_arena::COPY_READS`,
+    // `PLACED_FRAME`).
     crate::raw_arena::COPY_READS.store(true, core::sync::atomic::Ordering::Relaxed);
+    crate::raw_arena::note_placed(place, bytes);
     Some(place)
 }
 

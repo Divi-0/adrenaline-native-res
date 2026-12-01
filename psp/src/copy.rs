@@ -42,15 +42,18 @@
 //! (`hold_for_gpu`); identical bytes are never rewritten (the refresh, the
 //! whole copies at the enqueue and new ranges over known blocks compare
 //! first). The frame being walked can't be waited for: such writes are
-//! counted (`walk_writes`).
+//! counted (`walk_writes`). Only blocks the Vita side may draw from hold
+//! (core `psp_copy::hold_needed`): it draws only blocks that got no changed
+//! bytes for `STABLE_FLIPS` flips (`STABILITY`), so a block the game
+//! rewrites every frame (MTX's race lists) is copied and never holds.
 
 use core::ffi::c_void;
 use core::ptr::{addr_of, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use nativeres_core::psp_copy::{
-    best_method, cache_line_span, copy_pieces, copy_span, reached, CACHE_LINE_BYTES, ge_probe_list, CopyHold, KnownRanges, Refresh, CHECK_BLOCK_BYTES,
-    GE_PROBE_LIST_WORDS, HOLD_TIMEOUT_US, REFRESH_BYTES_PER_FRAME,
+    best_method, cache_line_span, copy_pieces, copy_span, ge_probe_list, hold_needed, reached, BlockStability, CopyHold, KnownRanges, Refresh,
+    CACHE_LINE_BYTES, CHECK_BLOCK_BYTES, GE_PROBE_LIST_WORDS, HOLD_TIMEOUT_US, REFRESH_BYTES_PER_FRAME,
 };
 use nativeres_core::psp_link::{copy_method, VRAM_CACHED, VRAM_COPY_ADDRESS, VRAM_COPY_CACHED_ADDRESS, VRAM_UNCACHED};
 use nativeres_core::vram_requests::{VramRange, MAX_RANGES, VRAM_SIZE};
@@ -398,14 +401,67 @@ fn hold_active() -> bool {
     get!(hold_active) != 0
 }
 
-/// Before changed bytes go into the copy while the GPU draws from it: waits
-/// until the display reports every frame that drew from the copy finished
-/// (`done_frame` reaching `reads_frame`), at most `HOLD_TIMEOUT_US`. The
-/// frame being walked can't be waited for (its walk needs the game to go
-/// on); writes while it has drawn from the copy are counted (`walk_writes`).
-/// Identical bytes need no hold: the GPU reads the same either way.
-fn hold_for_gpu() {
+/// The blocks that got changed bytes lately (core `psp_copy::
+/// BlockStability`, `STABLE_FLIPS`), at a fixed address the Vita side reads
+/// (`VramRequestTable::unstable_address`). Changed by the game's threads (at
+/// enqueues and syncs) and the copy thread, always with interrupts off.
+static STABILITY: Global<BlockStability> = Global::new(BlockStability::new());
+
+/// `STABILITY` through its uncached address, as the Vita side reads it.
+fn stability() -> *mut BlockStability {
+    ((STABILITY.0.get() as u32 & 0x1FFF_FFFF) | 0xA000_0000) as *mut BlockStability
+}
+
+/// Publishes where the stability bits are (module start).
+pub fn publish_stability() {
+    // Safe: the uncached view of our own static.
+    let bits = unsafe { core::ptr::addr_of!((*stability()).bits) } as u32;
+    set!(unstable_address, bits);
+}
+
+/// Changed bytes went into `size` bytes of the copy at `offset`: its blocks
+/// are unstable for `STABLE_FLIPS` flips (the Vita side copies them meanwhile
+/// instead of drawing them from the copy).
+fn mark_changed(offset: u32, size: u32) {
+    // Safe: our static, interrupts off (see `STABILITY`).
+    without_interrupts(|| unsafe { (*stability()).mark_changed(offset, size) });
+}
+
+/// A flip: blocks unchanged for `STABLE_FLIPS` flips are stable again.
+fn stability_tick() {
+    // Safe: as `mark_changed`.
+    let unstable = without_interrupts(|| unsafe { (*stability()).tick() });
+    set!(unstable_blocks, unstable);
+}
+
+/// Word `index` of the Vita side's placed-blocks bitmap.
+fn placed_word(index: usize) -> u32 {
+    // Safe: the table is fixed, mapped PSP memory; index < STABILITY_WORDS.
+    unsafe { read_volatile((addr_of!((*table()).placed) as *const u32).add(index)) }
+}
+
+/// Word `index` of our unstable bits.
+fn unstable_word(index: usize) -> u32 {
+    // Safe: our static (uncached view); a racing change only makes a block
+    // look stable, which can only add a hold.
+    unsafe { read_volatile((addr_of!((*stability()).bits) as *const u32).add(index)) }
+}
+
+/// Before changed bytes go into `size` bytes of the copy at `offset` while
+/// the GPU draws from it: if a frame in flight may draw one of those blocks
+/// from the copy (core `psp_copy::hold_needed`: placed by the Vita side and
+/// stable), waits until the display reports every frame that drew from the
+/// copy finished (`done_frame` reaching `reads_frame`), at most
+/// `HOLD_TIMEOUT_US`. The frame being walked can't be waited for (its walk
+/// needs the game to go on); writes while it has drawn from the copy are
+/// counted (`walk_writes`). Identical bytes need no hold: the GPU reads the
+/// same either way. The caller marks the blocks changed after its write.
+fn hold_for_gpu(offset: u32, size: u32) {
     if !hold_active() {
+        return;
+    }
+    if !hold_needed(placed_word, unstable_word, get!(stable_only) != 0, offset, size) {
+        add!(free_writes, 1);
         return;
     }
     if get!(walk_reads) != 0 {
@@ -456,7 +512,10 @@ fn refresh_piece(offset: u32, size: u32) {
             return;
         }
         add!(held_diffs, 1);
-        hold_for_gpu();
+        hold_for_gpu(offset, size);
+        copy_vram(offset, size);
+        mark_changed(offset, size);
+        return;
     }
     copy_vram(offset, size);
 }
@@ -480,8 +539,9 @@ fn copy_new_range(offset: u32, size: u32) {
             }
             if copy_differs(at, next - at) {
                 add!(held_diffs, 1);
-                hold_for_gpu();
+                hold_for_gpu(at, next - at);
                 copy_vram(at, next - at);
+                mark_changed(at, next - at);
             }
             run = next;
         }
@@ -527,8 +587,9 @@ fn check_ranges_for_changes(recent_mask: u32, recent: bool) {
             read_volatile(vram.add(index)) != read_volatile(copy.add(index))
         },
         |block| {
-            hold_for_gpu();
-            copy_vram(block, CHECK_BLOCK_BYTES)
+            hold_for_gpu(block, CHECK_BLOCK_BYTES);
+            copy_vram(block, CHECK_BLOCK_BYTES);
+            mark_changed(block, CHECK_BLOCK_BYTES);
         },
     );
     if changed != 0 {
@@ -559,8 +620,9 @@ pub fn refresh_before_walk() {
             for (offset, size) in copy_pieces(offset, size) {
                 if copy_differs(offset, size) {
                     add!(held_diffs, 1);
-                    hold_for_gpu();
+                    hold_for_gpu(offset, size);
                     copy_vram(offset, size);
+                    mark_changed(offset, size);
                 }
             }
         })
@@ -624,6 +686,7 @@ pub fn copy_requested_vram() {
     check_for_changes(false);
     // Safe: copy thread only (or the flip hook without one).
     unsafe { REFRESH.get() }.step(known(), REFRESH_BYTES_PER_FRAME, refresh_piece);
+    stability_tick();
     set!(last_copy_us, now_us().wrapping_sub(start));
 }
 

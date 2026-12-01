@@ -267,6 +267,178 @@ pub const HOLD_TIMEOUT_US: u32 = 200_000;
 /// change.
 pub type CopyHold = SyncStall;
 
+/// **Per-block stability** (`raw_arena::VRAM_DIRECT` for every game). The
+/// copy hold makes drawing from the plugin's copy exact, but a game that
+/// changes some VRAM every frame (MTX's race: two 1 KiB blocks of display
+/// lists at each enqueue) would hold the game's thread at every change
+/// (30 -> 20 fps). So the plugin marks each block it writes changed
+/// bytes into as *unstable* for [`STABLE_FLIPS`] flips; the Vita side draws a
+/// span from the copy only while all its blocks are stable (and copies the
+/// rest as before), and tells the plugin which blocks frames in flight may
+/// draw from (`psp_link::VramRequestTable::placed`). The plugin holds only
+/// before writing a block that is placed and stable ([`hold_needed`]).
+///
+/// Why that is enough: the Vita side reads the plugin's unstable bits after
+/// the plugin set them (at an enqueue, which it hears of only afterwards),
+/// and a bit goes from set to clear only by flips without a change. If the
+/// Vita side found a block stable and placed it, any later change of it sees
+/// it stable too (nothing set the bit in between but a change, which then
+/// held itself) and holds until the frames that drew from it are done. The
+/// stability is only a guess at which blocks will change again; exactness
+/// comes from the hold.
+pub const STABLE_FLIPS: u16 = 8;
+/// One bit per [`CHECK_BLOCK_BYTES`] block of VRAM.
+pub const STABILITY_BLOCKS: usize = (VRAM_SIZE / CHECK_BLOCK_BYTES) as usize;
+pub const STABILITY_WORDS: usize = STABILITY_BLOCKS / 32;
+const _: () = assert!(STABILITY_BLOCKS.is_power_of_two() && STABILITY_WORDS.is_power_of_two());
+
+/// The plugin's per-block record of recent changes: the flip count of each
+/// block's last change and the unstable bits (the Vita side reads `bits`).
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct BlockStability {
+    /// Bit `block % 32` of word `block / 32`: changed within the last
+    /// [`STABLE_FLIPS`] flips.
+    pub bits: [u32; STABILITY_WORDS],
+    /// Flips counted so far (wraps; only compared for blocks whose bit is
+    /// set, which `tick` clears long before a wrap).
+    pub clock: u16,
+    /// The clock at each block's last change.
+    pub stamps: [u16; STABILITY_BLOCKS],
+}
+
+impl Default for BlockStability {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BlockStability {
+    pub const fn new() -> Self {
+        BlockStability { bits: [0; STABILITY_WORDS], clock: 0, stamps: [0; STABILITY_BLOCKS] }
+    }
+
+    /// The blocks of `size` bytes at VRAM `offset` got changed bytes.
+    pub fn mark_changed(&mut self, offset: u32, size: u32) {
+        // Masked indices: `blocks_of` stays inside VRAM, and the PSP plugin
+        // links no panic path.
+        for block in blocks_of(offset, size) {
+            self.stamps[block & (STABILITY_BLOCKS - 1)] = self.clock;
+            self.bits[(block / 32) & (STABILITY_WORDS - 1)] |= 1 << (block % 32);
+        }
+    }
+
+    /// A flip: blocks unchanged for [`STABLE_FLIPS`] flips are stable again.
+    /// Returns how many blocks are still unstable.
+    pub fn tick(&mut self) -> u32 {
+        self.clock = self.clock.wrapping_add(1);
+        let mut unstable = 0;
+        for (word_index, word) in self.bits.iter_mut().enumerate() {
+            let mut rest = *word;
+            while rest != 0 {
+                let bit = rest.trailing_zeros();
+                rest &= rest - 1;
+                let block = (word_index * 32 + bit as usize) & (STABILITY_BLOCKS - 1);
+                if self.clock.wrapping_sub(self.stamps[block]) >= STABLE_FLIPS {
+                    *word &= !(1 << bit);
+                } else {
+                    unstable += 1;
+                }
+            }
+        }
+        unstable
+    }
+}
+
+/// The block indices covering `size` bytes at VRAM `offset` (clipped to
+/// VRAM).
+pub fn blocks_of(offset: u32, size: u32) -> core::ops::Range<usize> {
+    let end = offset.saturating_add(size).min(VRAM_SIZE);
+    if size == 0 || offset >= end {
+        return 0..0;
+    }
+    (offset / CHECK_BLOCK_BYTES) as usize..end.div_ceil(CHECK_BLOCK_BYTES) as usize
+}
+
+/// Whether bit `block` is set in a per-block bitmap read by `word(index)`.
+fn block_bit(word: &impl Fn(usize) -> u32, block: usize) -> bool {
+    word(block / 32) & (1 << (block % 32)) != 0
+}
+
+/// Whether all blocks of `size` bytes at VRAM `offset` are stable in the
+/// unstable bitmap read by `unstable(word)` (Vita side, before placing).
+pub fn all_stable(unstable: impl Fn(usize) -> u32, offset: u32, size: u32) -> bool {
+    blocks_of(offset, size).all(|block| !block_bit(&unstable, block))
+}
+
+/// Plugin side, before writing changed bytes into `size` bytes at `offset`:
+/// whether a frame in flight may draw one of those blocks from the copy:
+/// placed by the Vita side (`placed(word)`) and stable now (an unstable block
+/// isn't placed by any frame walked since it changed, see `STABLE_FLIPS`).
+/// With `stable_only` 0 (a Vita side that places unstable blocks too) every
+/// placed block counts.
+pub fn hold_needed(placed: impl Fn(usize) -> u32, unstable: impl Fn(usize) -> u32, stable_only: bool, offset: u32, size: u32) -> bool {
+    blocks_of(offset, size).any(|block| block_bit(&placed, block) && !(stable_only && block_bit(&unstable, block)))
+}
+
+/// The Vita side's `placed` bitmap: the blocks drawn from the copy by the
+/// frames of this epoch and the one before. Bits of blocks no frame drew
+/// from for a whole epoch are dropped (so a block that once held vertices
+/// and now holds a texture stops holding the game), which is safe while an
+/// epoch is longer than the frames in flight (~3).
+#[derive(Clone, Copy, Debug)]
+pub struct PlacedBlocks {
+    previous: [u32; STABILITY_WORDS],
+    current: [u32; STABILITY_WORDS],
+    frames: u32,
+}
+
+impl Default for PlacedBlocks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Frames per epoch of [`PlacedBlocks`].
+pub const PLACED_EPOCH_FRAMES: u32 = 64;
+
+impl PlacedBlocks {
+    pub const fn new() -> Self {
+        PlacedBlocks { previous: [0; STABILITY_WORDS], current: [0; STABILITY_WORDS], frames: 0 }
+    }
+
+    /// Blocks of `size` bytes at VRAM `offset` drawn from the copy.
+    pub fn place(&mut self, offset: u32, size: u32) {
+        for block in blocks_of(offset, size) {
+            self.current[(block / 32) & (STABILITY_WORDS - 1)] |= 1 << (block % 32);
+        }
+    }
+
+    /// The blocks of word `index` drawn from the copy (`bits`).
+    pub fn place_word(&mut self, index: usize, bits: u32) {
+        if let Some(word) = self.current.get_mut(index) {
+            *word |= bits;
+        }
+    }
+
+    /// Word `index` of the bitmap to publish.
+    pub fn word(&self, index: usize) -> u32 {
+        let index = index & (STABILITY_WORDS - 1);
+        self.previous[index] | self.current[index]
+    }
+
+    /// A recorded frame ended: every [`PLACED_EPOCH_FRAMES`] the epoch moves
+    /// on (the oldest epoch's bits go).
+    pub fn frame_end(&mut self) {
+        self.frames += 1;
+        if self.frames >= PLACED_EPOCH_FRAMES {
+            self.frames = 0;
+            self.previous = self.current;
+            self.current = [0; STABILITY_WORDS];
+        }
+    }
+}
+
 /// Whether the count `handled` has reached `target` (wrapping counts).
 pub fn reached(handled: u32, target: u32) -> bool {
     handled.wrapping_sub(target) as i32 >= 0
@@ -383,6 +555,85 @@ pub fn plugins_txt_with(existing: &[u8], out: &mut [u8], entry: &PluginsTxtEntry
 mod tests {
     use super::*;
     use crate::psp_link::copy_method;
+
+    #[test]
+    fn blocks_of_spans() {
+        assert_eq!(blocks_of(0, 1), 0..1);
+        assert_eq!(blocks_of(1023, 2), 0..2, "across a block edge");
+        assert_eq!(blocks_of(0x15_4400, 0x800), 0x551..0x553, "MTX's two list blocks");
+        assert_eq!(blocks_of(0, 0), 0..0, "empty");
+        assert_eq!(blocks_of(VRAM_SIZE - 4, 100), STABILITY_BLOCKS - 1..STABILITY_BLOCKS, "clipped to VRAM");
+        assert_eq!(blocks_of(VRAM_SIZE, 4), 0..0, "past VRAM");
+        assert_eq!(blocks_of(u32::MAX - 2, 8), 0..0, "no overflow");
+    }
+
+    #[test]
+    fn a_changed_block_is_unstable_for_stable_flips() {
+        let mut s = BlockStability::new();
+        s.mark_changed(0x15_4400, 0x400);
+        let bits = |s: &BlockStability| s.bits;
+        assert!(!all_stable(|w| bits(&s)[w], 0x15_4400, 4));
+        assert!(all_stable(|w| bits(&s)[w], 0x15_4800, 0x400), "the neighbour");
+        for flip in 1..STABLE_FLIPS {
+            assert_eq!(s.tick(), 1, "flip {flip}");
+        }
+        assert_eq!(s.tick(), 0, "stable after STABLE_FLIPS flips");
+        assert!(all_stable(|w| bits(&s)[w], 0x15_4400, 4));
+        // Changed every frame: never stable.
+        for _ in 0..100 {
+            s.mark_changed(0x15_4400, 4);
+            assert_eq!(s.tick(), 1);
+        }
+        // Wrapping clock: a block changed at the wrap still waits its flips.
+        s.clock = u16::MAX - 2;
+        s.mark_changed(0, 4);
+        for _ in 1..STABLE_FLIPS {
+            s.tick();
+            assert!(!all_stable(|w| bits(&s)[w], 0, 4));
+        }
+        s.tick();
+        assert!(all_stable(|w| bits(&s)[w], 0, 4));
+    }
+
+    #[test]
+    fn holds_only_for_placed_stable_blocks() {
+        let mut s = BlockStability::new();
+        let mut placed = PlacedBlocks::new();
+        placed.place(0x10_0000, 0x900); // blocks 0x400..0x403
+        let p = |w: usize| placed.word(w);
+        assert!(hold_needed(p, |w| s.bits[w], true, 0x10_0800, 4), "placed, stable");
+        assert!(!hold_needed(p, |w| s.bits[w], true, 0x10_0C00, 4), "not placed");
+        s.mark_changed(0x10_0800, 4);
+        assert!(!hold_needed(p, |w| s.bits[w], true, 0x10_0800, 4), "unstable: no frame since drew it");
+        assert!(hold_needed(p, |w| s.bits[w], false, 0x10_0800, 4), "a Vita side placing unstable blocks too");
+        assert!(hold_needed(p, |w| s.bits[w], true, 0x10_0000, 0x1000), "any block of the span");
+    }
+
+    #[test]
+    fn placed_blocks_last_one_to_two_epochs() {
+        let mut placed = PlacedBlocks::new();
+        placed.place(0x400, 4); // block 1
+        for _ in 0..PLACED_EPOCH_FRAMES {
+            assert_eq!(placed.word(0), 2);
+            placed.frame_end();
+        }
+        // Into the previous epoch: still there for a whole epoch.
+        for _ in 0..PLACED_EPOCH_FRAMES {
+            assert_eq!(placed.word(0), 2);
+            placed.frame_end();
+        }
+        assert_eq!(placed.word(0), 0, "dropped after a whole epoch without a draw");
+        // Placed in the last frame of an epoch: kept through the next one.
+        for _ in 0..PLACED_EPOCH_FRAMES - 1 {
+            placed.frame_end();
+        }
+        placed.place(0x800, 4);
+        placed.frame_end();
+        for _ in 0..PLACED_EPOCH_FRAMES {
+            assert_eq!(placed.word(0), 4);
+            placed.frame_end();
+        }
+    }
 
     /// MHF's streak (2026-11-20), modelled: a copy loop reads 64 bytes into
     /// registers, then stores them. `game_at` is the point where the game's

@@ -20,6 +20,8 @@
 //! cache protects its runs. If the ring would overwrite them the run goes the
 //! old way (counted in `RawStats::full`).
 
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
 /// Whether 3D runs go to the GPU as raw PSP vertices. On by default since
 /// 2026-11-09 (after the live checks: MTX
 /// race start ~27.4 fps raw vs ~21.8 the old way, 5-minute soak clean).
@@ -62,21 +64,55 @@ pub static COPY_READS: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 
 /// Whether VRAM spans are drawn from the plugin's copy now.
 pub fn vram_direct_active() -> bool {
-    use core::sync::atomic::Ordering::Relaxed;
     VRAM_DIRECT.load(Relaxed) && VRAM_COPY_GPU.load(Relaxed)
 }
 
+/// Whether only stable VRAM blocks are drawn from the plugin's copy
+/// (`psp_copy::STABLE_FLIPS`): blocks the plugin wrote changed bytes into
+/// lately are copied as without `VRAM_DIRECT`, so the plugin never holds the
+/// game for them (MTX rewrites two blocks of lists every frame). Debug
+/// `stableonly`; off: every block placed, the plugin holds before each.
+pub static STABLE_ONLY: AtomicBool = AtomicBool::new(true);
+
+/// The plugin's unstable bits (`psp_copy::BlockStability::bits`), copied
+/// by the capture when it hears of a list's enqueue (the plugin marks the
+/// blocks it changes at the enqueue before that).
+pub static UNSTABLE: [AtomicU32; crate::psp_copy::STABILITY_WORDS] = [const { AtomicU32::new(0) }; crate::psp_copy::STABILITY_WORDS];
+
+/// The VRAM blocks the frame being recorded draws from the copy (bit per
+/// `psp_copy::CHECK_BLOCK_BYTES`); the capture takes them at the frame's
+/// end for the plugin (`psp_link::VramRequestTable::placed`). Capture thread
+/// only.
+pub static PLACED_FRAME: [AtomicU32; crate::psp_copy::STABILITY_WORDS] = [const { AtomicU32::new(0) }; crate::psp_copy::STABILITY_WORDS];
+
 /// Where the GPU reads `bytes` of VRAM at `address` (any VRAM segment or
 /// mirror) under `VRAM_DIRECT`: the same offset in the plugin's copy, as a
-/// physical PSP address; None if off, or not all inside VRAM.
+/// physical PSP address; None if off, not all inside VRAM, or (with
+/// `STABLE_ONLY`) a block of it changed lately.
 pub fn vram_copy_place(address: u32, bytes: u32) -> Option<u32> {
     if !vram_direct_active() || bytes == 0 {
         return None;
     }
     let vram = crate::memory::fold_vram_mirror(crate::memory::physical(address));
     let end = vram.checked_add(bytes)?;
-    ((crate::memory::VRAM_START..crate::memory::VRAM_END).contains(&vram) && end <= crate::memory::VRAM_END)
-        .then(|| crate::psp_link::VRAM_COPY_PHYSICAL + (vram - crate::memory::VRAM_START))
+    if !(crate::memory::VRAM_START..crate::memory::VRAM_END).contains(&vram) || end > crate::memory::VRAM_END {
+        return None;
+    }
+    let offset = vram - crate::memory::VRAM_START;
+    if STABLE_ONLY.load(Relaxed) && !crate::psp_copy::all_stable(|word| UNSTABLE[word].load(Relaxed), offset, bytes) {
+        return None;
+    }
+    Some(crate::psp_link::VRAM_COPY_PHYSICAL + offset)
+}
+
+/// A span placed by `vram_copy_place` is drawn from the copy: its blocks
+/// into `PLACED_FRAME`.
+pub fn note_placed(place: u32, bytes: u32) {
+    for block in crate::psp_copy::blocks_of(place - crate::psp_link::VRAM_COPY_PHYSICAL, bytes) {
+        let word = &PLACED_FRAME[block / 32];
+        // Capture thread only: a plain read and write.
+        word.store(word.load(Relaxed) | 1 << (block % 32), Relaxed);
+    }
 }
 
 /// Whether indexed PRIMs keep their indices as raw draws
@@ -574,6 +610,19 @@ mod tests {
         assert_eq!(vram_copy_place(0x041F_FFF0, 17), None, "past VRAM's end");
         assert_eq!(vram_copy_place(0x0890_0000, 4096), None, "main RAM");
         assert_eq!(vram_copy_place(0x0410_0000, 0), None, "empty");
+        // Per-block stability: a span with an unstable block is copied.
+        let block = 0x10_0400 / crate::psp_copy::CHECK_BLOCK_BYTES as usize;
+        UNSTABLE[block / 32].store(1 << (block % 32), Relaxed);
+        assert_eq!(vram_copy_place(0x0410_0000, 0x400), Some(copy + 0x10_0000), "the block before");
+        assert_eq!(vram_copy_place(0x0410_03FC, 8), None, "reaches the unstable block");
+        STABLE_ONLY.store(false, Relaxed);
+        assert_eq!(vram_copy_place(0x0410_03FC, 8), Some(copy + 0x10_03FC), "stableonly 0");
+        STABLE_ONLY.store(true, Relaxed);
+        UNSTABLE[block / 32].store(0, Relaxed);
+        // Placed blocks of the frame.
+        note_placed(copy + 0x10_03FC, 8);
+        assert_eq!(PLACED_FRAME[block / 32].load(Relaxed), 3 << (block % 32 - 1));
+        PLACED_FRAME[block / 32].store(0, Relaxed);
         VRAM_COPY_GPU.store(false, Relaxed);
         assert_eq!(vram_copy_place(0x0410_0000, 64), None, "not mapped");
         VRAM_DIRECT.store(false, Relaxed);
