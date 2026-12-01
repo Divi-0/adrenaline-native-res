@@ -122,6 +122,16 @@ pub struct RenderStats {
     /// Flat draws of one vertex colour through the constant-colour program
     /// (draw.rs `CONST_COLOR`).
     pub const_draws: u32,
+    /// Default uniform buffers reserved: vertex, fragment (draw.rs).
+    pub vertex_reserves: u32,
+    pub fragment_reserves: u32,
+    /// Frame-read draws that kept the fragment uniform buffer of the draw
+    /// before (draw.rs `UNIFORM_REUSE`), and vertex reserves left out at a
+    /// program switch whose caller reserves its own.
+    pub fragment_kept: u32,
+    pub vertex_reserves_saved: u32,
+    /// Default uniform buffer reserves GXM refused (its ring full).
+    pub reserve_failures: u32,
     /// Untextured dithered normal blends of a white source with low alphas
     /// through their own frame-read program (draw.rs `WHITE_SOURCES`).
     pub white_draws: u32,
@@ -276,6 +286,11 @@ impl RenderStats {
         hidden_us: 0,
         flat_draws: 0,
         const_draws: 0,
+        vertex_reserves: 0,
+        fragment_reserves: 0,
+        fragment_kept: 0,
+        vertex_reserves_saved: 0,
+        reserve_failures: 0,
         white_draws: 0,
         nodepth_draws: 0,
         slope_draws: 0,
@@ -494,6 +509,15 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.masked_alpha_tests / frames,
         s.mask_test_draws / frames,
         s.nospec_draws / frames
+    );
+    let _ = write!(
+        text,
+        " vertex_reserves={} fragment_reserves={} fragment_kept={} vertex_reserves_saved={} reserve_failures={}",
+        s.vertex_reserves / frames,
+        s.fragment_reserves / frames,
+        s.fragment_kept / frames,
+        s.vertex_reserves_saved / frames,
+        s.reserve_failures
     );
     let _ = write!(text, " ");
     crate::heap::report(&mut text);

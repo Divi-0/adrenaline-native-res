@@ -31,6 +31,7 @@ use nativeres_core::frame::{
 use nativeres_core::texture;
 use nativeres_core::opaque_source::{
     alpha_test_is_one_sided, alpha_test_lets_255_pass, for_opaque_source, lowest_vertex_alpha, raw_vertex_span, samples_only_rows, used_alphas_reach,
+
     alpha_test_passes_from, vertex_alpha_needed,
 };
 use nativeres_core::texture::ALL_ROWS_OPAQUE;
@@ -63,6 +64,71 @@ const PRIM_SPRITES: u16 = 6;
 /// nothing per draw (the last two in frame_loop.rs). Only set while the
 /// bench runs (pictures are wrong then).
 pub static REDRAW_SKIP: AtomicU32 = AtomicU32::new(0);
+
+/// Debug `uniformreuse 0|1` (1, default): a frame-read draw keeps the
+/// fragment uniform buffer of the read draw before it when its program and
+/// every value it would write are the same (`ReadUniforms`), and a vertex
+/// program switch reserves no buffer of its own when its caller reserves
+/// and fills one right after (`use_transform`, `use_raw_transform`). The
+/// GPU reads the same values either way. 0: a fresh buffer every time, as
+/// before.
+pub static UNIFORM_REUSE: AtomicU8 = AtomicU8::new(1);
+
+/// Fragment default uniform buffers reserved so far (display thread;
+/// wraps): a read draw's kept buffer must still be the one in use.
+static FRAGMENT_RESERVES: AtomicU32 = AtomicU32::new(0);
+
+/// The most uniforms a frame-read program gets (`read_fragment_uniforms`:
+/// stencil test 1, cut 9, dither 4, stencil 2, fog, alpha test, slope,
+/// blend fix, texture size 1 each = 21).
+const READ_UNIFORMS_MOST: usize = 24;
+const _: () = assert!(1 + 9 + 4 + 2 + 5 <= READ_UNIFORMS_MOST);
+
+/// What `read_fragment_uniforms` writes into a fragment uniform buffer:
+/// each parameter with its four floats (as bits, in the order written).
+#[derive(Clone, Copy)]
+struct ReadUniforms {
+    count: usize,
+    values: [(*const ProgramParameter, [u32; 4]); READ_UNIFORMS_MOST],
+}
+
+impl ReadUniforms {
+    const EMPTY: Self = Self { count: 0, values: [(null(), [0; 4]); READ_UNIFORMS_MOST] };
+
+    /// One uniform of four floats; none for a parameter the program lacks
+    /// (as `set_uniform`). The list never fills up (the assertion on
+    /// `READ_UNIFORMS_MOST`).
+    fn push(&mut self, parameter: *const ProgramParameter, values: &[f32; 4]) {
+        if parameter.is_null() {
+            return;
+        }
+        if let Some(slot) = self.values.get_mut(self.count) {
+            *slot = (parameter, bits(values));
+            self.count += 1;
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.count == other.count
+            && self.values[..self.count].iter().zip(&other.values[..other.count]).all(|(a, b)| a.0 == b.0 && same_words(&a.1, &b.1))
+    }
+
+    fn write(&self, buffer: *mut c_void) {
+        for (parameter, values) in &self.values[..self.count] {
+            // Floats as bits: the same four words.
+            set_uniform(buffer, *parameter, 4, values.as_ptr() as *const f32);
+        }
+    }
+}
+
+/// The read uniforms as last written: for which fragment program, into the
+/// buffer of which reserve (`FRAGMENT_RESERVES` after it).
+#[derive(Clone, Copy)]
+struct KeptReadUniforms {
+    program: *const gxm::FragmentProgram,
+    reserve: u32,
+    uniforms: ReadUniforms,
+}
 
 /// Measuring only (0 = off): each textured draw is issued this many times
 /// more (pictures are wrong then), to see what the GPU's geometry work
@@ -586,6 +652,7 @@ fn vertices_reach(frame: &Frame, draw: &Draw, target: u8) -> bool {
     used_alphas_reach(format, window, stored, draw.flags & draw_flags::INDEX_RUNS != 0, (first, end), least, seen)
 }
 
+
 /// The opaque-source check of a raw draw reads only the vertices it uses
 /// (core `used_alphas_reach`), not its whole span: Kenka Bancho's train
 /// draws ~100 vertices of a ~1,800-vertex model buffer per draw, and the
@@ -1011,6 +1078,9 @@ struct GxmState {
     dither_matrix: Option<u64>,
     /// The textured program's uDepthFar as set (0: not yet).
     textured_far: f32,
+    /// The frame-read uniforms in the fragment buffer in use, if a read
+    /// draw reserved it (`UNIFORM_REUSE`).
+    read_uniforms: Option<KeptReadUniforms>,
 }
 
 const FORGOTTEN: GxmState = GxmState {
@@ -1030,6 +1100,7 @@ const FORGOTTEN: GxmState = GxmState {
     raw_viewport: None,
     dither_matrix: None,
     textured_far: 0.0,
+    read_uniforms: None,
 };
 
 const ALPHA_LOG_KINDS: usize = 32;
@@ -1180,24 +1251,32 @@ pub fn set_uniform(buffer: *mut c_void, parameter: *const ProgramParameter, coun
     if parameter.is_null() {
         return; // a uniform this program doesn't have (the compiler dropped it)
     }
-    // Safe: a reserved buffer, a parameter of the program in use, `count`
-    // floats readable at `data`.
-    unsafe { gxm::sceGxmSetUniformDataF(buffer, parameter, 0, count, data) };
+    crate::uniforms::set(buffer, parameter, count, data);
 }
 
 /// A fresh default vertex uniform buffer for the next draw.
 pub fn reserve_vertex_uniforms() -> *mut c_void {
     let mut buffer = null_mut();
+    stats().vertex_reserves += 1;
     // Safe: the display thread's context.
-    unsafe { gxm::sceGxmReserveVertexDefaultUniformBuffer(context(), &mut buffer) };
+    if unsafe { gxm::sceGxmReserveVertexDefaultUniformBuffer(context(), &mut buffer) } < 0 {
+        // (GXM's ring full: no buffer; `set_uniform` then writes nothing.)
+        stats().reserve_failures += 1;
+        buffer = null_mut();
+    }
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::VertexUniforms, buffer as u32, 0);
     buffer
 }
 
 fn reserve_fragment_uniforms() -> *mut c_void {
     let mut buffer = null_mut();
+    stats().fragment_reserves += 1;
+    FRAGMENT_RESERVES.store(FRAGMENT_RESERVES.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
     // Safe: the display thread's context.
-    unsafe { gxm::sceGxmReserveFragmentDefaultUniformBuffer(context(), &mut buffer) };
+    if unsafe { gxm::sceGxmReserveFragmentDefaultUniformBuffer(context(), &mut buffer) } < 0 {
+        stats().reserve_failures += 1;
+        buffer = null_mut();
+    }
     buffer
 }
 
@@ -1354,6 +1433,14 @@ impl Draws {
     }
 
     pub fn use_programs(&mut self, vertex: *const c_void, wvp: *const ProgramParameter, matrix: *const f32, fragment: *const c_void) {
+        self.set_programs(vertex, wvp, matrix, fragment, true);
+    }
+
+    /// `use_programs`; `reserve` false: a vertex program switch leaves the
+    /// uniform buffer to the caller, which reserves and fills its own right
+    /// after (with `UNIFORM_REUSE`; the buffer reserved here would never be
+    /// drawn with).
+    fn set_programs(&mut self, vertex: *const c_void, wvp: *const ProgramParameter, matrix: *const f32, fragment: *const c_void, reserve: bool) {
         if vertex != self.state.vertex_program {
             // A debugging tool may draw with another program in its place.
             let set = match nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::VertexSet, vertex as u32, 0) {
@@ -1362,13 +1449,17 @@ impl Draws {
             };
             // Safe: programs made by the patcher, the display's context.
             unsafe { gxm::sceGxmSetVertexProgram(context(), set) };
-            let buffer = reserve_vertex_uniforms();
-            set_uniform(buffer, wvp, 16, matrix);
-            // PSP-depth programs only (the float ones have no uDepthFar).
-            if !self.programs.textured.depth_far.is_null() && vertex == self.programs.textured.vertex as *const c_void {
-                let far = if self.state.textured_far == 0.0 { 1.0 } else { self.state.textured_far };
-                self.state.textured_far = far;
-                set_uniform(buffer, self.programs.textured.depth_far, 1, &far);
+            if reserve || UNIFORM_REUSE.load(Ordering::Relaxed) == 0 {
+                let buffer = reserve_vertex_uniforms();
+                set_uniform(buffer, wvp, 16, matrix);
+                // PSP-depth programs only (the float ones have no uDepthFar).
+                if !self.programs.textured.depth_far.is_null() && vertex == self.programs.textured.vertex as *const c_void {
+                    let far = if self.state.textured_far == 0.0 { 1.0 } else { self.state.textured_far };
+                    self.state.textured_far = far;
+                    set_uniform(buffer, self.programs.textured.depth_far, 1, &far);
+                }
+            } else {
+                stats().vertex_reserves_saved += 1;
             }
             self.state.vertex_program = vertex;
         }
@@ -1382,6 +1473,7 @@ impl Draws {
             unsafe { gxm::sceGxmSetFragmentProgram(context(), set) };
             self.state.fragment_program = fragment;
             self.state.tint = None; // its uniforms are set anew for the new program
+            self.state.read_uniforms = None;
         }
     }
 
@@ -1868,24 +1960,26 @@ impl Draws {
         let writes_alpha = blend & BLEND_WRITES_ALPHA != 0;
         let alpha_only = writes_alpha && blend & BLEND_ALPHA_ONLY != 0;
         let dither_flag = draw.flags & draw_flags::DITHER != 0;
-        let buffer = reserve_fragment_uniforms();
+        // What goes into the buffer, gathered first: the buffer in use may
+        // hold it already (`UNIFORM_REUSE`).
+        let mut list = ReadUniforms::EMPTY;
         if !program.stencil_test.is_null() {
             // The FIX B program's stencil test (all pass without a state).
             let uniforms = blend::stencil_uniforms(stencil);
-            set_uniform(buffer, program.stencil_test, 4, uniforms[0].as_ptr());
+            list.push(program.stencil_test, &uniforms[0]);
         }
         if generic {
             let cut = cut_uniforms(blend, enabled && !alpha_only, bits, !alpha_only, writes_alpha, dither_flag);
             let generic_uniforms = self.programs.generic_uniforms(textured.is_some());
             for (parameter, values) in generic_uniforms.cut.iter().zip(&cut) {
-                set_uniform(buffer, *parameter, 4, values.as_ptr());
+                list.push(*parameter, values);
             }
             // The GE's matrix (zeros for an undithered draw).
             let rows: [[f32; 4]; 4] = core::array::from_fn(|y| {
                 core::array::from_fn(|x| if dither_flag { nativeres_core::frame::dither_value(frame.dither_matrix, x, y) as f32 } else { 0.0 })
             });
             for (parameter, row) in generic_uniforms.dither.iter().zip(&rows) {
-                set_uniform(buffer, *parameter, 4, row.as_ptr());
+                list.push(*parameter, row);
             }
             // The stencil test and value (all pass, alpha as blended
             // without); the value stored as the target's bits keep it.
@@ -1895,7 +1989,7 @@ impl Draws {
                     uniforms[1][0] = nativeres_core::frame::quantize_like_the_ge(uniforms[1][0] as i32, 0, bits[3]) as f32;
                 }
                 for (parameter, values) in generic_uniforms.stencil.iter().zip(&uniforms) {
-                    set_uniform(buffer, *parameter, 4, values.as_ptr());
+                    list.push(*parameter, values);
                 }
             }
         }
@@ -1911,22 +2005,34 @@ impl Draws {
             } else {
                 [1.0, 0.0, 0.0, 0.0]
             };
-            set_uniform(buffer, program.fog_and_scale, 4, fog_and_scale.as_ptr());
-            if !program.alpha_test.is_null() {
-                set_uniform(buffer, program.alpha_test, 4, alpha_range.as_ptr());
-            }
+            list.push(program.fog_and_scale, &fog_and_scale);
+            list.push(program.alpha_test, &alpha_range);
             // A TEXEL_SNAP twin's uTexSize (`Programs::read_snap_program`), last.
             if let Some((parameter, values)) = self.slope_uniform.take() {
-                set_uniform(buffer, parameter, 4, values.as_ptr());
+                list.push(parameter, &values);
             }
-            if !program.blend_fix.is_null() {
-                set_uniform(buffer, program.blend_fix, 4, fix.as_ptr());
-            }
+            list.push(program.blend_fix, &fix);
             if let Some(size) = ge_size {
-                set_uniform(buffer, program.tex_size, 4, size.as_ptr());
+                list.push(program.tex_size, &size);
             }
         }
         self.state.tint = None; // the cached default buffer is no longer the one in use
+        let reuse = UNIFORM_REUSE.load(Ordering::Relaxed) != 0;
+        let program_set = self.state.fragment_program;
+        if reuse
+            && self.state.read_uniforms.as_ref().is_some_and(|kept| {
+                kept.program == program_set && kept.reserve == FRAGMENT_RESERVES.load(Ordering::Relaxed) && kept.uniforms.same(&list)
+            })
+        {
+            // The buffer in use holds these values for this program.
+            stats().fragment_kept += 1;
+            return;
+        }
+        let buffer = reserve_fragment_uniforms();
+        list.write(buffer);
+        // (No buffer: nothing in use holds these values.)
+        self.state.read_uniforms =
+            (reuse && !buffer.is_null()).then(|| KeptReadUniforms { program: program_set, reserve: FRAGMENT_RESERVES.load(Ordering::Relaxed), uniforms: list });
     }
 
     /// The 3D program with `transform` (a draw in model space) and
@@ -1939,7 +2045,8 @@ impl Draws {
         let switched = textured_vertex_3d as *const c_void != self.state.vertex_program;
         let wvp_3d = self.programs.textured.wvp_3d;
         let matrix = self.native_matrix();
-        self.use_programs(textured_vertex_3d, wvp_3d, matrix, fragment);
+        // A switch reserves below (`switched`).
+        self.set_programs(textured_vertex_3d, wvp_3d, matrix, fragment, false);
         if switched || !core::ptr::eq(transform, self.state.transform) || uv_scale != self.state.uv_scale {
             let textured = &self.programs.textured;
             let buffer = reserve_vertex_uniforms();
@@ -2016,7 +2123,8 @@ impl Draws {
         };
         let switched = program as *const c_void != self.state.vertex_program;
         let matrix = self.native_matrix();
-        self.use_programs(program, uniforms.wvp, matrix, fragment);
+        // A switch reserves below (`switched`).
+        self.set_programs(program, uniforms.wvp, matrix, fragment, false);
         let bones_changed = set != RawSetChoice::Sprites && draw.bones != self.state.bones;
         if switched
             || !core::ptr::eq(transform, self.state.raw_transform)

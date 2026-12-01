@@ -294,7 +294,10 @@ pub fn register(program: *const gxm::Program) -> Option<PatcherId> {
 pub fn parameter(program: *const gxm::Program, name: &[u8]) -> *const ProgramParameter {
     debug_assert!(name.last() == Some(&0));
     // Safe: a checked program and a NUL-terminated name.
-    unsafe { gxm::sceGxmProgramFindParameterByName(program, name.as_ptr()) }
+    let parameter = unsafe { gxm::sceGxmProgramFindParameterByName(program, name.as_ptr()) };
+    // A uniform written directly is checked against the library first.
+    crate::uniforms::check(parameter);
+    parameter
 }
 
 /// The register a vertex attribute goes to (0 for a missing parameter).

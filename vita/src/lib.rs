@@ -93,6 +93,7 @@ pub mod taihen;
 pub mod targets;
 pub mod textures;
 pub mod threads;
+pub mod uniforms;
 pub mod unswizzle;
 pub mod user_log;
 pub mod wide_targets;

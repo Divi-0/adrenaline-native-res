@@ -83,6 +83,7 @@ pub mod texture;
 pub mod texture_cache;
 pub mod transform;
 pub mod triple_buffer;
+pub mod uniform_layout;
 pub mod vertex;
 pub mod vertex_cache;
 pub mod vram_requests;
