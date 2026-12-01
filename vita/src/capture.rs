@@ -80,7 +80,7 @@ pub fn vram_probe(out: *mut u32) {
 
 /// The capture's per-game choices (core `game_quirks`), once a game's title
 /// ID (from our PSP plugin) is known or changes: VRAM vertices drawn from the
-/// plugin's copy (`raw_arena::VRAM_DIRECT`) for the games listed. A debug
+/// plugin's copy (`raw_arena::VRAM_DIRECT`) unless the game is excluded. A debug
 /// `vramdirect` holds until the next game.
 fn apply_game_quirks(title_words: [u32; 2]) {
     let Some(title) = event_ring::unpack_title_id(title_words) else {

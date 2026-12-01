@@ -46,11 +46,13 @@ pub static ZERO_COPY: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 /// Monster Hunter Freedom keeps its models in VRAM: ~560 copy
 /// tasks, ~1 MiB, a frame (the copier ~12.5 ms of a core, the capture's
 /// hand-over ~1.6-2 ms of the walk). The GPU reads the copy up to ~70 ms
-/// later, so this is exact only while the plugin doesn't put new bytes there
-/// in between (debug `vramwatch`: MHF's quest 0 changed blocks in 2 minutes;
-/// MTX's race changes its VRAM lists every frame: not for MTX). Drawn as
-/// `draw_flags::RAW_PSP_RAM` at the copy's PSP address. Needs the copy's
-/// memory mapped for the GPU (`VRAM_COPY_GPU`). Debug `vramdirect`.
+/// later; the plugin's copy hold keeps that exact (it holds changed bytes of
+/// blocks drawn from the copy until the GPU is done with them, and only
+/// blocks unchanged for `psp_copy::STABLE_FLIPS` flips are drawn from it:
+/// MTX's race rewrites its VRAM lists every frame, those stay copied). On
+/// for every game once its title is known (`game_quirks::vram_direct`).
+/// Drawn as `draw_flags::RAW_PSP_RAM` at the copy's PSP address. Needs the
+/// copy's memory mapped for the GPU (`VRAM_COPY_GPU`). Debug `vramdirect`.
 pub static VRAM_DIRECT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Set by the display once the memory of the plugin's VRAM copy is mapped
 /// for the GPU.
