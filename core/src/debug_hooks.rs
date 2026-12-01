@@ -26,6 +26,7 @@
 //! | `VertexUniforms` | display thread, a default uniform buffer was reserved for the vertex program that is set (`draw.rs`); the renderer writes all of that program's uniforms right after | the buffer | 0 | - |
 //! | `DepthState` | display thread, a frame draw's scissor, depth test and culling were just set (`draw::draw_state`); a tool may change the GXM depth state for it | address of the `Draw` | 0 | - |
 //! | `RingEvent` | capture thread, an event read from the PSP plugin's ring, before it is handled | its type (`event_ring::EVENT_*`) \| for a flip, the number the frame it ends gets (`Frame::frame_number`) << 8 | its PSP time (`RawEvent::psp_time_us`) | - |
+//! | `LcdSync` | display thread, Sony's own `sceCompatLCDCSync` (the rest of the LCD-sync wait after our sleep, `display_hooks`) | `BEGIN`/`END` | 0 / begin's value | begin: a token |
 //!
 //! Times are the process time in us (low 32 bits). A hook on `PartStart` /
 //! `PartEnd` takes over the `cycles` parts that are measured
@@ -49,9 +50,10 @@ pub enum Point {
     VertexUniforms,
     DepthState,
     RingEvent,
+    LcdSync,
 }
 
-pub const POINTS: usize = 14;
+pub const POINTS: usize = 15;
 /// `a` of a `span` point at its begin and end.
 pub const BEGIN: u32 = 0;
 pub const END: u32 = 1;

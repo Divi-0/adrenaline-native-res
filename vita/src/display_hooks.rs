@@ -450,6 +450,16 @@ const LCD_SYNC_MARGIN_US: u64 = 2_500;
 /// How many refreshes after the last sync a late pass still steps to the
 /// next one (`RENDER_AT_PUBLISH`); later (a pause), the stock sync waits.
 const LATE_PASS_STEPS: u64 = 4;
+/// A frame drawn during the LCD-sync sleep that ends this long past the
+/// refresh it slept toward: sleep toward the next refresh instead of the
+/// stock sync polling for it (`SLEEP_AFTER_LATE_RENDER`). Within it the
+/// refresh may not have come yet (the period's estimate), so the stock
+/// sync waits as before.
+const LATE_RENDER_GUARD_US: u64 = 1_000;
+/// Sleep toward the next refresh after an early render that ran late
+/// (default) instead of letting the stock sync poll for it (false, before
+/// 2026-12-01).
+pub static SLEEP_AFTER_LATE_RENDER: AtomicBool = AtomicBool::new(true);
 
 type LcdcSync = unsafe extern "C" fn() -> i32;
 
@@ -499,11 +509,25 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
             }
         }
         let now = now();
+        let mut wake = wake;
+        // The early render ran past the refresh it slept toward: the stock
+        // sync would poll for the next one, a whole refresh of busy CPU
+        // (MHF quest: 13.5 ms of every game frame, 40 % of a core). Sleep
+        // toward that refresh too; the sync returns at the same moment.
+        // Only once the refresh is surely past (`LATE_RENDER_GUARD_US`):
+        // closer to it the stock sync may still return at it.
+        if at_publish && SLEEP_AFTER_LATE_RENDER.load(Relaxed) && now > due + LATE_RENDER_GUARD_US && now - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US {
+            let next_due = due + ((now - due) / PSP_LCD_PERIOD_US + 1) * PSP_LCD_PERIOD_US;
+            wake = next_due - LCD_SYNC_MARGIN_US;
+        }
         if wake > now {
             sys::sceKernelDelayThread((wake - now) as u32);
         }
     }
-    let result = next();
+    let result = {
+        let _hook = nativeres_core::debug_hooks::span(nativeres_core::debug_hooks::Point::LcdSync);
+        next()
+    };
     let synced = now();
     LAST_LCD_SYNC_US.store(synced, Relaxed);
 
