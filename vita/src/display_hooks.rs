@@ -458,6 +458,14 @@ pub static LCD_SYNC_MARGIN_US: AtomicU32 = AtomicU32::new(1_500);
 /// How many refreshes after the last sync a late pass still steps to the
 /// next one (`RENDER_AT_PUBLISH`); later (a pause), the stock sync waits.
 const LATE_PASS_STEPS: u64 = 4;
+/// A pass later than `LATE_PASS_STEPS` but within this many refreshes of
+/// the last sync (a long render: God of War's title, ~190 ms) sleeps
+/// toward the next refresh too, without drawing early (its frames are
+/// shown as before); later (a pause) the stock sync waits.
+const LONG_PASS_STEPS: u64 = 60;
+/// Sleep before the stock sync after a long pass (default) instead of
+/// letting it poll (false, before 2026-12-01; debug `longsleep 0|1`).
+pub static SLEEP_AFTER_LONG_PASS: AtomicBool = AtomicBool::new(true);
 /// A frame drawn during the LCD-sync sleep that ends this long past the
 /// refresh it slept toward: sleep toward the next refresh instead of the
 /// stock sync polling for it (`SLEEP_AFTER_LATE_RENDER`). Within it the
@@ -493,12 +501,18 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
     let mut due = last + PSP_LCD_PERIOD_US;
     let at_publish = RENDER_AT_PUBLISH.load(Relaxed);
     let margin = LCD_SYNC_MARGIN_US.load(Relaxed) as u64;
-    if at_publish && last != 0 && due <= before && before - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US {
+    let late_pass = at_publish && last != 0 && due <= before && before - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US;
+    let long_pass = !late_pass
+        && last != 0
+        && due <= before
+        && before - last < LONG_PASS_STEPS * PSP_LCD_PERIOD_US
+        && SLEEP_AFTER_LONG_PASS.load(Relaxed);
+    if late_pass || long_pass {
         // A late pass (a new frame's takes longer than one refresh): the
         // sync returns at the next refresh still ahead, which the stock
-        // sync polls for; sleep (and draw a published frame) until then.
-        // Only a few refreshes on from the last sync, so the period's
-        // rounding can't add up to a refresh slept through.
+        // sync polls for; sleep (and, a few refreshes on, draw a published
+        // frame) until then. The period's estimate stays within the margin
+        // over `LONG_PASS_STEPS` (measured 2026-12-01: debug `lcdsync`).
         due += (before - due) / PSP_LCD_PERIOD_US * PSP_LCD_PERIOD_US + PSP_LCD_PERIOD_US;
     }
     if last != 0 && due > before + margin {
@@ -506,6 +520,7 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
         // Our frame drawn as soon as it is published (`RENDER_AT_PUBLISH`):
         // in a scene of its own, before the display's, as at BeginScene.
         if at_publish
+            && !long_pass
             && !CONTEXT.load(Relaxed).is_null()
             && !not_ours_to_draw()
             && crate::frames::wait_for_frame((wake - before) as u32) == 1
