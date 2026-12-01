@@ -517,11 +517,16 @@ unsafe extern "C" fn display_set_frame_buf_hook(address: u32, width: i32, format
     let original: FrameBufFn = core::mem::transmute(original(&ORIGINAL_SET_FRAME_BUF));
     CHECK_AT_FLIP.store(!SYNCED_SINCE_FLIP.load(Relaxed), Relaxed);
     SYNCED_SINCE_FLIP.store(false, Relaxed);
-    if !wake_copier() {
+    let woke = wake_copier();
+    if !woke {
         copy::copy_requested_vram();
     }
     push_event(EVENT_FRAMEBUFFER_FLIP, [address, width as u32, format as u32, sync as u32]);
-    original(address, width, format, sync)
+    let result = original(address, width, format, sync);
+    if woke {
+        copy::hurry_for_waiting_walk();
+    }
+    result
 }
 
 /// Wakes the copy thread; false if there is none.

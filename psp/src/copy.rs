@@ -49,7 +49,7 @@
 
 use core::ffi::c_void;
 use core::ptr::{addr_of, read_volatile, write_volatile};
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use nativeres_core::psp_copy::{
     best_method, cache_line_span, copy_pieces, copy_span, ge_probe_list, hold_needed, reached, BlockStability, CopyHold, KnownRanges, Refresh,
@@ -930,6 +930,77 @@ pub fn probe_ge_at_sync() {
 /// PSP: a higher number is a lower priority.
 const COPY_THREAD_PRIORITY: i32 = 0x70;
 const COPY_THREAD_STACK_SIZE: i32 = 0x1000;
+/// The copy thread (-1: none).
+static COPY_THREAD: AtomicI32 = AtomicI32::new(-1);
+/// ThreadManForKernel's sceKernelChangeThreadPriority (`id` 0 = the calling
+/// thread) and sceKernelGetThreadCurrentPriority, looked up at the thread's
+/// start rather than imported: if the kernel lacks them, the plugin still
+/// loads and the copy is just never raised (0 = not found).
+static CHANGE_PRIORITY: AtomicUsize = AtomicUsize::new(0);
+static CURRENT_PRIORITY: AtomicUsize = AtomicUsize::new(0);
+type ChangePriorityFn = unsafe extern "C" fn(thread: SceUID, priority: i32) -> i32;
+type CurrentPriorityFn = unsafe extern "C" fn() -> i32;
+const NID_CHANGE_THREAD_PRIORITY: u32 = 0x71BC_9871;
+const NID_GET_THREAD_CURRENT_PRIORITY: u32 = 0x94AA_61EE;
+
+/// The two priority functions, if both were found.
+fn priority_functions() -> Option<(ChangePriorityFn, CurrentPriorityFn)> {
+    let (change, current) = (CHANGE_PRIORITY.load(Relaxed), CURRENT_PRIORITY.load(Relaxed));
+    // Safe: kernel functions of these types, found by NID.
+    (change != 0 && current != 0).then(|| unsafe {
+        (core::mem::transmute::<usize, ChangePriorityFn>(change), core::mem::transmute::<usize, CurrentPriorityFn>(current))
+    })
+}
+
+/// The copy thread runs above the game's thread (`hurry_for_waiting_walk`)
+/// while the walk waits (`walk_waits`), and since when (`now_us`).
+static BOOSTED: AtomicBool = AtomicBool::new(false);
+static BOOSTED_AT: AtomicU32 = AtomicU32::new(0);
+/// Raised at most this long per flip, whatever `walk_waits` says (the
+/// capture's own wait gives up after 30 ms).
+const BOOST_LIMIT_US: u32 = 40_000;
+/// While raised with nothing to copy: how often it looks for the walk's
+/// next request (each look costs the game's thread a few us).
+const BOOST_POLL_US: u32 = 100;
+
+/// After the game's flip call (its frame is handed over, so a copy now
+/// can't make it miss its vblank): if the Vita side's walk waits for VRAM
+/// copies in this frame (`walk_waits`), the copy thread, already woken by
+/// the flip, is raised just above the game's thread, so it copies now
+/// instead of when the game next idles, and stays raised while
+/// `walk_waits` is set, copying each further request as it comes (the
+/// Vita side keeps it set for the request being waited for, for the rest
+/// of the frame's walk, or from the frame's first list where that pays:
+/// debug `flipcopy 1|2|3`). In MHF's quest field
+/// the walk reads the scene list after the frame's only GE sync; the copy
+/// came ~23 ms after the request and the game then waited 14-17 ms in its
+/// next sync for our walk. The copy is the one the thread makes anyway
+/// (same ranges, same time window: after the flip, before the game's next
+/// GE sync); it only costs the game's next frame those few ms earlier.
+pub fn hurry_for_waiting_walk() {
+    let thread = COPY_THREAD.load(Relaxed);
+    let Some((change_priority, current_priority)) = priority_functions() else {
+        return;
+    };
+    if thread < 0 || get!(walk_waits) == 0 || BOOSTED.load(Relaxed) {
+        return;
+    }
+    // In the game's system call k1 still says "user-mode caller": the
+    // kernel would refuse our (kernel) thread.
+    let k1 = set_k1(0);
+    // Safe: plain kernel calls on our own thread.
+    unsafe {
+        let game = current_priority();
+        BOOSTED_AT.store(now_us(), Relaxed);
+        BOOSTED.store(true, Relaxed);
+        if game > 1 && change_priority(thread, game - 1) >= 0 {
+            add!(copy_boosts, 1);
+        } else {
+            BOOSTED.store(false, Relaxed);
+        }
+    }
+    set_k1(k1);
+}
 
 unsafe extern "C" fn copy_thread(_args: u32, _argp: *mut c_void) -> i32 {
     probe_copy_methods();
@@ -944,11 +1015,34 @@ unsafe extern "C" fn copy_thread(_args: u32, _argp: *mut c_void) -> i32 {
             has_title = crate::note_title_id();
             title_tries += 1;
         }
-        let result = sceKernelWaitSema(COPY_WAKEUP.load(Relaxed), 1, core::ptr::null_mut());
-        if result < 0 {
-            set!(copy_thread_error, result as u32);
-            COPY_WAKEUP.store(-1, Relaxed); // the flip hook copies from now on
-            return 0;
+        // Raised: a request published since the last run is copied
+        // straight away (the walk waits for it); with none, look again
+        // shortly while the walk still waits, else back to normal.
+        let raised_with_work = BOOSTED.load(Relaxed) && get!(generation) != get!(copied_generation);
+        if !raised_with_work {
+            if BOOSTED.load(Relaxed) {
+                let raised_for = now_us().wrapping_sub(BOOSTED_AT.load(Relaxed));
+                if get!(walk_waits) != 0 {
+                    if raised_for < BOOST_LIMIT_US {
+                        sceKernelDelayThread(BOOST_POLL_US);
+                        continue;
+                    }
+                    // A Vita side that stopped clearing it would make every
+                    // flip poll for the whole limit: cleared here, it sets
+                    // it again at its next wait.
+                    set!(walk_waits, 0);
+                }
+                BOOSTED.store(false, Relaxed);
+                if let Some((change_priority, _)) = priority_functions() {
+                    change_priority(0, COPY_THREAD_PRIORITY);
+                }
+            }
+            let result = sceKernelWaitSema(COPY_WAKEUP.load(Relaxed), 1, core::ptr::null_mut());
+            if result < 0 {
+                set!(copy_thread_error, result as u32);
+                COPY_WAKEUP.store(-1, Relaxed); // the flip hook copies from now on
+                return 0;
+            }
         }
         copy_requested_vram();
         probe_ge_on_request();
@@ -976,6 +1070,13 @@ pub fn start_thread() {
             core::ptr::null_mut(),
         );
         let result = if thread < 0 { thread } else { sceKernelStartThread(thread, 0, core::ptr::null_mut()) };
+        if result >= 0 {
+            const THREADS: &[u8] = b"sceThreadManager\0";
+            const LIBRARY: &[u8] = b"ThreadManForKernel\0";
+            CHANGE_PRIORITY.store(sctrlHENFindFunction(THREADS.as_ptr(), LIBRARY.as_ptr(), NID_CHANGE_THREAD_PRIORITY) as usize, Relaxed);
+            CURRENT_PRIORITY.store(sctrlHENFindFunction(THREADS.as_ptr(), LIBRARY.as_ptr(), NID_GET_THREAD_CURRENT_PRIORITY) as usize, Relaxed);
+            COPY_THREAD.store(thread, Relaxed);
+        }
         if result < 0 {
             set!(copy_thread_error, result as u32);
             COPY_WAKEUP.store(-1, Relaxed);

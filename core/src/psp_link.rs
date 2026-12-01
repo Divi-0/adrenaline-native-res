@@ -212,9 +212,20 @@ pub struct VramRequestTable {
     /// Vita: bit per `psp_copy::CHECK_BLOCK_BYTES` block of VRAM that frames
     /// in flight may draw from the copy (`psp_copy::PlacedBlocks`).
     pub placed: [u32; crate::psp_copy::STABILITY_WORDS],
+    /// Vita (capture): 1 while a walk waits in the middle of a frame for
+    /// the copy of a published request, or from its first such wait to the
+    /// end of the frame's walk. At the game's flip the plugin then raises
+    /// its copy thread above the game's thread once the flip call is done,
+    /// and keeps it raised (copying each new request at once) while this
+    /// stays set, at most 40 ms: the copies come right after the flip
+    /// instead of whenever the game next idles (MHF's quest field: ~23 ms
+    /// walk waits).
+    pub walk_waits: u32,
+    /// Plugin: copy runs so raised, so far.
+    pub copy_boosts: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<VramRequestTable>() == 704);
+const _: () = assert!(core::mem::size_of::<VramRequestTable>() == 712);
 // The ring fits before the table, the table into the page.
 const _: () = assert!(
     core::mem::size_of::<RingHeader>() + CAPACITY as usize * core::mem::size_of::<RawEvent>()

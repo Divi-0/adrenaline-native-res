@@ -1270,19 +1270,72 @@ fn wait_for_vram_copy(vram: &mut VramRequests, ring: &SharedRing, first_stop: u6
         return false;
     };
     vram.published(generation);
-    loop {
+    // The plugin raises its copy thread after the game's next flip while
+    // this is set (`VramRequestTable::walk_waits`, debug `flipcopy`).
+    let mode = FLIP_COPY.load(Ordering::Relaxed);
+    if mode != 0 {
+        begin_walk_waits();
+    }
+    let copied = loop {
         // Safe: as above.
         let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
         let game_moved_on = ring.header().sync_timeouts != timeouts;
         if game_moved_on || sys::now_us() - first_stop >= VRAM_WAIT_LIMIT_US {
-            return false;
+            break false;
         }
         if vram.note_copied(copied) {
-            return true;
+            break true;
         }
         // Safe: a plain kernel call.
         unsafe { sys::sceKernelDelayThread(50) };
+    };
+    if mode == 1 {
+        end_walk_waits();
     }
+    copied
+}
+
+/// Debug `flipcopy 0|1|2|3`: while a walk waits for a VRAM copy mid-frame,
+/// the plugin raises its copy thread after the game's next flip, for the
+/// request being waited for (1) or for the rest of the frame's walk (2:
+/// every later request of the frame is copied at once too); 3, default: as
+/// 2, and also whenever the frame's walk is still running at the game's
+/// flip (from its first list to its end) after a walk that ended before the
+/// game's next event, in games whose walk keeps many VRAM blocks of its own
+/// (`STANDBY_CAPTURE_BLOCKS`), so a request made after the flip is copied
+/// within ~0.1 ms too (MHF's walk of the scene list ends ~4.5 ms after the flip;
+/// a block near its end was hit after the flip, and 2 never raised); 0: the
+/// copies come when the game next idles, as before. Capture log
+/// `vplans=.../.../<raised runs>`.
+pub static FLIP_COPY: AtomicU32 = AtomicU32::new(3);
+/// `flipcopy 3` stands by only while the capture keeps more VRAM blocks
+/// (1 KiB) of its own than this (lists, vertices, palettes in VRAM).
+const STANDBY_CAPTURE_BLOCKS: u32 = 64;
+/// `walk_waits` is set in the shared table.
+static WALK_WAITS_SET: AtomicBool = AtomicBool::new(false);
+
+/// Sets `walk_waits` if not set yet.
+fn begin_walk_waits() {
+    if !WALK_WAITS_SET.swap(true, Ordering::Relaxed) {
+        // Safe: the mapped table.
+        unsafe { set_walk_waits(vram_table(), 1) };
+    }
+}
+
+/// Clears `walk_waits` if set: after the wait (`flipcopy 1`) or when the
+/// frame's walk is done (2).
+fn end_walk_waits() {
+    if WALK_WAITS_SET.swap(false, Ordering::Relaxed) {
+        // Safe: the mapped table.
+        unsafe { set_walk_waits(vram_table(), 0) };
+    }
+}
+
+/// # Safety
+/// `table` must point to the mapped request table.
+unsafe fn set_walk_waits(table: *mut VramRequestTable, value: u32) {
+    write_volatile(addr_of_mut!((*table).walk_waits), value);
+    crate::adrenaline::writeback(addr_of_mut!((*table).walk_waits) as *mut c_void, 4);
 }
 
 /// Writes `plan` to the shared table if it differs; returns the new
@@ -1486,7 +1539,8 @@ static VRAM_DATA_WAIT_US: AtomicU32 = AtomicU32::new(0);
 /// game frame) with the same bytes read (no copy ahead found a difference).
 pub static PRE_REFRESH_FRAMES: AtomicU32 = AtomicU32::new(8);
 /// Capture log `vplans=<plans published>/<blocks marked for a copy ahead>`
-/// since the last log line.
+/// since the last log line, then the plugin's raised copy runs so far
+/// (`FLIP_COPY`).
 static VRAM_PLANS: AtomicU32 = AtomicU32::new(0);
 static VRAM_AHEAD_BLOCKS: AtomicU32 = AtomicU32::new(0);
 
@@ -1537,7 +1591,7 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
     let method = copy_method::name(method);
     let _ = write!(
         text,
-        "frame={} rec={} dt={}.{}ms cpu={}us run={}us copy={}us/{}x/{}direct/{}k stream={}waited/{}busy waits={}/{}/{}/{}/{} badread={}@{:08x}+{:x} vram={}x/{}k/{}us/{} sync={}/{}us enq={}/{}us changes={} thread={}/{:08x} vramlist={}k/{}missing@{:08x} vdata={}/{}us vplans={}/{} free={}k ours={}k wakes={} copier={}us/{}/{}/{} helped={}/{}/{}/{}/{} gesync={}/{}ms/{} behind={}.{}ms ",
+        "frame={} rec={} dt={}.{}ms cpu={}us run={}us copy={}us/{}x/{}direct/{}k stream={}waited/{}busy waits={}/{}/{}/{}/{} badread={}@{:08x}+{:x} vram={}x/{}k/{}us/{} sync={}/{}us enq={}/{}us changes={} thread={}/{:08x} vramlist={}k/{}missing@{:08x} vdata={}/{}us vplans={}/{}/{} free={}k ours={}k wakes={} copier={}us/{}/{}/{} helped={}/{}/{}/{}/{} gesync={}/{}ms/{} behind={}.{}ms ",
         timing.frame_number,
         recorded as u8,
         frame_time / 1000,
@@ -1578,6 +1632,8 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
         VRAM_DATA_WAIT_US.swap(0, Ordering::Relaxed),
         VRAM_PLANS.swap(0, Ordering::Relaxed),
         VRAM_AHEAD_BLOCKS.swap(0, Ordering::Relaxed),
+        // Safe: the mapped table, a volatile read.
+        unsafe { read_volatile(addr_of!((*table).copy_boosts)) },
         crate::blocks::free_user_memory().max(0) / 1024,
         crate::blocks::our_memory() / 1024,
         crate::recorder_thread::WAKES.load(Ordering::Relaxed),
@@ -1958,6 +2014,21 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             let missing_before = state.vram.missing();
             if matches!(event.event_type, event_ring::EVENT_LIST_ENQUEUE | event_ring::EVENT_LIST_ENQUEUE_HEAD) {
                 snapshot_unstable();
+                // Stand by only where it can pay and costs nothing: the walk
+                // reads much VRAM of its own (a model back in view can make
+                // it wait: MHF's quest keeps 384-448 KiB of capture blocks,
+                // God of War ~5 KiB), and the last walk ended before the
+                // game's next event (`behind` 0: MHF's quest, every frame).
+                // Each poll preempts game work running meanwhile: the
+                // plugin's enqueue check, which runs before its event
+                // reaches the ring, took +0.7-1 ms in God of War (gameplay
+                // with `behind` ~4 ms, a cutscene with `behind` 0).
+                if FLIP_COPY.load(Ordering::Relaxed) == 3
+                    && timing.behind_us == 0
+                    && state.vram.capture_blocks() > STANDBY_CAPTURE_BLOCKS
+                {
+                    begin_walk_waits();
+                }
             }
             let completed = state.handle(&event, frame, Some(&ring));
             if state.capture.waiting_for_vram().is_some() {
@@ -2075,6 +2146,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 state.vram.take_missing();
                 state.request_vram(None);
             }
+            // The frame's walk is done: no more waits for the plugin to hurry.
+            end_walk_waits();
             log_frame(state, &mut timing, &event, recording, &ring.header(), vram_counts);
             // The walk missed commands the GE ran: get the GE's registers.
             // (Again if an earlier request went unanswered past its limit.)
