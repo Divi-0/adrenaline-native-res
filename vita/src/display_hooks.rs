@@ -470,7 +470,8 @@ pub static SLEEP_AFTER_LONG_PASS: AtomicBool = AtomicBool::new(true);
 /// refresh it slept toward: sleep toward the next refresh instead of the
 /// stock sync polling for it (`SLEEP_AFTER_LATE_RENDER`). Within it the
 /// refresh may not have come yet (the period's estimate, within +-262 us),
-/// so the stock sync waits as before (debug `lcdguard <us>`; 1000 before
+/// so the stock sync waits as before (the most, see `FIT_REFRESH`; debug
+/// `lcdguard <us>`; 1000 before
 /// 2026-12-01: MHF's quest polled a whole refresh after 4-11 % of its
 /// passes).
 pub static LATE_RENDER_GUARD_US: AtomicU32 = AtomicU32::new(500);
@@ -478,6 +479,44 @@ pub static LATE_RENDER_GUARD_US: AtomicU32 = AtomicU32::new(500);
 /// (default) instead of letting the stock sync poll for it (false, before
 /// 2026-12-01).
 pub static SLEEP_AFTER_LATE_RENDER: AtomicBool = AtomicBool::new(true);
+/// The refresh placed by the earliest sync returns (true, default; debug
+/// `refreshfit 0|1`) instead of by the last return: a return comes 0-47 us
+/// after the refresh in MHF and MTX but up to 235 us in FF1's 60 fps movie
+/// (never more than ~15 us before it; measured 2026-12-01). The late-render
+/// guard then follows how late the recent returns came (+ `GUARD_PAD_US`,
+/// at most `LATE_RENDER_GUARD_US`): ~100 us in MHF's quest, where an early
+/// render ending 100-500 us past the refresh let the stock sync poll a
+/// whole refresh in up to 40 of 240 passes.
+pub static FIT_REFRESH: AtomicBool = AtomicBool::new(true);
+/// A PSP refresh in thirds of a us: 16683.333 us (59.94 Hz, measured).
+const PSP_LCD_PERIOD_THIRDS: u64 = 50_050;
+/// The latest refresh as the earliest returns place it, thirds of a us
+/// (0: none yet).
+static REFRESH_THIRDS: AtomicU64 = AtomicU64::new(0);
+/// How late the recent returns came after it (us), a maximum that decays
+/// by 1/256 + 1 us a return (from 500 to ~100 in ~5 s at 60 returns/s).
+pub static RETURN_LATE_US: AtomicU32 = AtomicU32::new(0);
+const GUARD_PAD_US: u64 = 60;
+
+/// A sync return at `synced` (us): the refresh estimate moves down to it
+/// at once if it came earlier than expected, else up by 1/16 of its
+/// lateness; the lateness feeds `RETURN_LATE_US`.
+fn track_refresh(synced: u64) {
+    let now = synced * 3;
+    let refresh = REFRESH_THIRDS.load(Relaxed);
+    if refresh == 0 || now < refresh || now - refresh > LONG_PASS_STEPS * PSP_LCD_PERIOD_THIRDS {
+        REFRESH_THIRDS.store(now, Relaxed);
+        RETURN_LATE_US.store(LATE_RENDER_GUARD_US.load(Relaxed), Relaxed);
+        return;
+    }
+    let steps = (now - refresh + PSP_LCD_PERIOD_THIRDS / 2) / PSP_LCD_PERIOD_THIRDS;
+    let predicted = refresh + steps * PSP_LCD_PERIOD_THIRDS;
+    let late = now as i64 - predicted as i64;
+    REFRESH_THIRDS.store(if late < 0 { now } else { predicted + late as u64 / 16 }, Relaxed);
+    let late_us = (late.max(0) / 3) as u32;
+    let old = RETURN_LATE_US.load(Relaxed);
+    RETURN_LATE_US.store(late_us.max(old.saturating_sub(old / 256 + 1)), Relaxed);
+}
 
 type LcdcSync = unsafe extern "C" fn() -> i32;
 
@@ -498,7 +537,9 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
     COPIED_EARLY.store(false, Relaxed);
     let last = LAST_LCD_SYNC_US.load(Relaxed);
     let before = now();
-    let mut due = last + PSP_LCD_PERIOD_US;
+    let fit = FIT_REFRESH.load(Relaxed);
+    let refresh = REFRESH_THIRDS.load(Relaxed);
+    let mut due = if fit && refresh != 0 { (refresh + PSP_LCD_PERIOD_THIRDS) / 3 } else { last + PSP_LCD_PERIOD_US };
     let at_publish = RENDER_AT_PUBLISH.load(Relaxed);
     let margin = LCD_SYNC_MARGIN_US.load(Relaxed) as u64;
     let late_pass = at_publish && last != 0 && due <= before && before - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US;
@@ -542,7 +583,11 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
         // toward that refresh too; the sync returns at the same moment.
         // Only once the refresh is surely past (`LATE_RENDER_GUARD_US`):
         // closer to it the stock sync may still return at it.
-        if at_publish && SLEEP_AFTER_LATE_RENDER.load(Relaxed) && now > due + LATE_RENDER_GUARD_US.load(Relaxed) as u64 && now - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US {
+        let mut guard = LATE_RENDER_GUARD_US.load(Relaxed) as u64;
+        if fit {
+            guard = guard.min(RETURN_LATE_US.load(Relaxed) as u64 + GUARD_PAD_US);
+        }
+        if at_publish && SLEEP_AFTER_LATE_RENDER.load(Relaxed) && now > due + guard && now - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US {
             let next_due = due + ((now - due) / PSP_LCD_PERIOD_US + 1) * PSP_LCD_PERIOD_US;
             wake = next_due - margin;
         }
@@ -557,6 +602,7 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
     };
     let synced = now();
     LAST_LCD_SYNC_US.store(synced, Relaxed);
+    track_refresh(synced);
 
     let profile = profile();
     if profile.start != 0 && profile.swapped >= profile.drawn && profile.drawn >= profile.rendered {
