@@ -27,6 +27,7 @@
 //! | `DepthState` | display thread, a frame draw's scissor, depth test and culling were just set (`draw::draw_state`); a tool may change the GXM depth state for it | address of the `Draw` | 0 | - |
 //! | `RingEvent` | capture thread, an event read from the PSP plugin's ring, before it is handled | its type (`event_ring::EVENT_*`) \| for a flip, the number the frame it ends gets (`Frame::frame_number`) << 8 | its PSP time (`RawEvent::psp_time_us`) | - |
 //! | `LcdSync` | display thread, Sony's own `sceCompatLCDCSync` (the rest of the LCD-sync wait after our sleep, `display_hooks`) | `BEGIN`/`END` | 0 / begin's value | begin: a token |
+//! | `LcdSleep` | display thread, our sleep toward the LCD refresh just ended (`display_hooks`, before `LcdSync`) | the time it was to end | the time it began | - |
 //!
 //! Times are the process time in us (low 32 bits). A hook on `PartStart` /
 //! `PartEnd` takes over the `cycles` parts that are measured
@@ -51,9 +52,10 @@ pub enum Point {
     DepthState,
     RingEvent,
     LcdSync,
+    LcdSleep,
 }
 
-pub const POINTS: usize = 15;
+pub const POINTS: usize = 16;
 /// `a` of a `span` point at its begin and end.
 pub const BEGIN: u32 = 0;
 pub const END: u32 = 1;

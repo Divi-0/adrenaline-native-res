@@ -443,19 +443,29 @@ pub static RENDER_AT_PUBLISH: AtomicBool = AtomicBool::new(true);
 /// A frame was drawn during the LCD-sync wait and not shown yet.
 static DRAWN_EARLY: AtomicBool = AtomicBool::new(false);
 
-/// The PSP's LCD refreshes at 59.94 Hz; sleep until this long before the
-/// next one is due, then let sceCompatLCDCSync wait the rest.
+/// The PSP's LCD refreshes at 59.94 Hz; sleep until `LCD_SYNC_MARGIN_US`
+/// before the next one is due, then let sceCompatLCDCSync wait the rest.
 const PSP_LCD_PERIOD_US: u64 = 16_683;
-const LCD_SYNC_MARGIN_US: u64 = 2_500;
+/// The rest left to the stock sync, which polls (debug `lcdmargin <us>`).
+/// It has to cover the sleep's wake-up lateness and the refresh estimate's
+/// error: a sync called past the refresh polls for the next one, a whole
+/// refresh late (a frame held one refresh longer). Measured 2026-12-01
+/// (MHF quest, MTX race, FF1 title; ~3,000 sleeps): lateness median
+/// 250 us, worst 863 us; refresh estimate within +-262 us. 2500 before:
+/// the polling took 6.7-13.2 % of a core, 3.6-7.2 % at 1500; 500 missed
+/// refreshes.
+pub static LCD_SYNC_MARGIN_US: AtomicU32 = AtomicU32::new(1_500);
 /// How many refreshes after the last sync a late pass still steps to the
 /// next one (`RENDER_AT_PUBLISH`); later (a pause), the stock sync waits.
 const LATE_PASS_STEPS: u64 = 4;
 /// A frame drawn during the LCD-sync sleep that ends this long past the
 /// refresh it slept toward: sleep toward the next refresh instead of the
 /// stock sync polling for it (`SLEEP_AFTER_LATE_RENDER`). Within it the
-/// refresh may not have come yet (the period's estimate), so the stock
-/// sync waits as before.
-const LATE_RENDER_GUARD_US: u64 = 1_000;
+/// refresh may not have come yet (the period's estimate, within +-262 us),
+/// so the stock sync waits as before (debug `lcdguard <us>`; 1000 before
+/// 2026-12-01: MHF's quest polled a whole refresh after 4-11 % of its
+/// passes).
+pub static LATE_RENDER_GUARD_US: AtomicU32 = AtomicU32::new(500);
 /// Sleep toward the next refresh after an early render that ran late
 /// (default) instead of letting the stock sync poll for it (false, before
 /// 2026-12-01).
@@ -482,6 +492,7 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
     let before = now();
     let mut due = last + PSP_LCD_PERIOD_US;
     let at_publish = RENDER_AT_PUBLISH.load(Relaxed);
+    let margin = LCD_SYNC_MARGIN_US.load(Relaxed) as u64;
     if at_publish && last != 0 && due <= before && before - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US {
         // A late pass (a new frame's takes longer than one refresh): the
         // sync returns at the next refresh still ahead, which the stock
@@ -490,8 +501,8 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
         // rounding can't add up to a refresh slept through.
         due += (before - due) / PSP_LCD_PERIOD_US * PSP_LCD_PERIOD_US + PSP_LCD_PERIOD_US;
     }
-    if last != 0 && due > before + LCD_SYNC_MARGIN_US {
-        let wake = due - LCD_SYNC_MARGIN_US;
+    if last != 0 && due > before + margin {
+        let wake = due - margin;
         // Our frame drawn as soon as it is published (`RENDER_AT_PUBLISH`):
         // in a scene of its own, before the display's, as at BeginScene.
         if at_publish
@@ -516,12 +527,13 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
         // toward that refresh too; the sync returns at the same moment.
         // Only once the refresh is surely past (`LATE_RENDER_GUARD_US`):
         // closer to it the stock sync may still return at it.
-        if at_publish && SLEEP_AFTER_LATE_RENDER.load(Relaxed) && now > due + LATE_RENDER_GUARD_US && now - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US {
+        if at_publish && SLEEP_AFTER_LATE_RENDER.load(Relaxed) && now > due + LATE_RENDER_GUARD_US.load(Relaxed) as u64 && now - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US {
             let next_due = due + ((now - due) / PSP_LCD_PERIOD_US + 1) * PSP_LCD_PERIOD_US;
-            wake = next_due - LCD_SYNC_MARGIN_US;
+            wake = next_due - margin;
         }
         if wake > now {
             sys::sceKernelDelayThread((wake - now) as u32);
+            nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::LcdSleep, wake as u32, now as u32);
         }
     }
     let result = {
