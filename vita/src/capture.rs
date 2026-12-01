@@ -1154,6 +1154,7 @@ impl CaptureState {
     /// After each frame: updates the plugin's VRAM copy requests for the
     /// recorded `frame` (None when not recording: nothing is requested).
     fn request_vram(&mut self, frame: Option<&Frame>) {
+        self.vram.set_pre_refresh(PRE_REFRESH_FRAMES.load(Ordering::Relaxed));
         let table = vram_table();
         // Safe: the table is mapped PSP memory the plugin also uses; all
         // accesses are volatile.
@@ -1186,6 +1187,7 @@ impl CaptureState {
     /// no texture ranges added (the requested ones age out as usual), the
     /// blocks the walk read stay requested.
     fn request_vram_keeping_ranges(&mut self) {
+        self.vram.set_pre_refresh(PRE_REFRESH_FRAMES.load(Ordering::Relaxed));
         // Safe: as in request_vram.
         let copied = unsafe { read_volatile(addr_of!((*vram_table()).copied_generation)) };
         let plan = if VRAM_REQUESTS_WANTED.load(Ordering::Relaxed) {
@@ -1250,7 +1252,9 @@ impl CaptureState {
         // Safe: the table is mapped PSP memory the plugin also uses.
         if let Some(generation) = unsafe { publish_vram_plan(table, plan) } {
             self.vram.published(generation);
+            VRAM_PLANS.fetch_add(1, Ordering::Relaxed);
         }
+        VRAM_AHEAD_BLOCKS.fetch_add(self.vram.take_pre_refreshed(), Ordering::Relaxed);
     }
 }
 
@@ -1474,6 +1478,18 @@ pub static VRAM_DATA_WAIT: AtomicBool = AtomicBool::new(true);
 static VRAM_DATA_WAITS: AtomicU32 = AtomicU32::new(0);
 static VRAM_DATA_WAIT_US: AtomicU32 = AtomicU32::new(0);
 
+/// Debug `prerefresh <frames>`: kept VRAM blocks the walk hasn't read for
+/// this many frames are copied again in full before they turn stale, so a
+/// model back in view is read at once instead of waiting for its copy
+/// mid-walk (`VramRequests::set_pre_refresh`; 0 = off). Default 8: MHF's
+/// quest field lost its 23-25 ms walk waits (3-4 per 90 s, each a 44-50 ms
+/// game frame) with the same bytes read (no copy ahead found a difference).
+pub static PRE_REFRESH_FRAMES: AtomicU32 = AtomicU32::new(8);
+/// Capture log `vplans=<plans published>/<blocks marked for a copy ahead>`
+/// since the last log line.
+static VRAM_PLANS: AtomicU32 = AtomicU32::new(0);
+static VRAM_AHEAD_BLOCKS: AtomicU32 = AtomicU32::new(0);
+
 /// Debug `gestate`: asks the plugin for the GE's state in a running game
 /// (no new session). It replaces ours; the log line's `gestate_regdiff=` /
 /// `gestate_mtxdiff=` say how far our walk was from it (0 / 0 = exact).
@@ -1521,7 +1537,7 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
     let method = copy_method::name(method);
     let _ = write!(
         text,
-        "frame={} rec={} dt={}.{}ms cpu={}us run={}us copy={}us/{}x/{}direct/{}k stream={}waited/{}busy waits={}/{}/{}/{}/{} badread={}@{:08x}+{:x} vram={}x/{}k/{}us/{} sync={}/{}us enq={}/{}us changes={} thread={}/{:08x} vramlist={}k/{}missing@{:08x} vdata={}/{}us free={}k ours={}k wakes={} copier={}us/{}/{}/{} helped={}/{}/{}/{}/{} gesync={}/{}ms/{} behind={}.{}ms ",
+        "frame={} rec={} dt={}.{}ms cpu={}us run={}us copy={}us/{}x/{}direct/{}k stream={}waited/{}busy waits={}/{}/{}/{}/{} badread={}@{:08x}+{:x} vram={}x/{}k/{}us/{} sync={}/{}us enq={}/{}us changes={} thread={}/{:08x} vramlist={}k/{}missing@{:08x} vdata={}/{}us vplans={}/{} free={}k ours={}k wakes={} copier={}us/{}/{}/{} helped={}/{}/{}/{}/{} gesync={}/{}ms/{} behind={}.{}ms ",
         timing.frame_number,
         recorded as u8,
         frame_time / 1000,
@@ -1560,6 +1576,8 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
         vram_counts.2,
         VRAM_DATA_WAITS.swap(0, Ordering::Relaxed),
         VRAM_DATA_WAIT_US.swap(0, Ordering::Relaxed),
+        VRAM_PLANS.swap(0, Ordering::Relaxed),
+        VRAM_AHEAD_BLOCKS.swap(0, Ordering::Relaxed),
         crate::blocks::free_user_memory().max(0) / 1024,
         crate::blocks::our_memory() / 1024,
         crate::recorder_thread::WAKES.load(Ordering::Relaxed),

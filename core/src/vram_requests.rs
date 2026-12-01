@@ -146,6 +146,11 @@ pub struct VramRequests {
     built: Plan,
     table: Plan,
     previous_table: Plan,
+    /// Frames without a read after which a kept block is copied again in
+    /// full before it turns stale (0 = off), see [`VramRequests::set_pre_refresh`].
+    pre_refresh: u32,
+    /// Blocks marked for a copy ahead since the last `take_pre_refreshed`.
+    pre_refreshed: u32,
 }
 
 impl Default for VramRequests {
@@ -177,14 +182,43 @@ impl VramRequests {
             built: Plan::EMPTY,
             table: Plan::EMPTY,
             previous_table: Plan::EMPTY,
+            pre_refresh: 0,
+            pre_refreshed: 0,
         }
     }
 
     /// Forgets everything (not recording; the next plan is empty).
     pub fn reset(&mut self) {
-        let frame = self.frame;
+        let (frame, pre_refresh) = (self.frame, self.pre_refresh);
         *self = Self::new();
         self.frame = frame;
+        self.pre_refresh = pre_refresh;
+    }
+
+    /// Kept blocks the capture hasn't read for `frames` frames are copied
+    /// again in full (ranges of their own, as a distrusted block's) before
+    /// they turn stale; 0 = off, values from [`STALE_FRAMES`] on do nothing.
+    ///
+    /// Why: a block back after [`STALE_FRAMES`] frames without a read is
+    /// distrusted, and the walk that finds it waits for its copy in full
+    /// (`distrusted`). The plugin makes that copy in its copy thread, which
+    /// gets the PSP's CPU only when the game idles: in Monster Hunter
+    /// Freedom's quest field the walk reads the scene list after the
+    /// frame's only GE sync, so the copy came ~23-25 ms later, once every
+    /// ~6-12 s (a model back in view), and the game then waited 14-17 ms in
+    /// its next sync for our walk (a 46-50 ms game frame). Copied again
+    /// while it is still unread, the block is trusted when it comes back.
+    ///
+    /// Exact by the same rule as today: a block copied in full within
+    /// [`STALE_FRAMES`] frames counts as read (`refreshed_at`), whether that
+    /// copy came from a distrust or ahead of one.
+    pub fn set_pre_refresh(&mut self, frames: u32) {
+        self.pre_refresh = frames;
+    }
+
+    /// Blocks marked for a copy ahead (`set_pre_refresh`) since the last call.
+    pub fn take_pre_refreshed(&mut self) -> u32 {
+        core::mem::take(&mut self.pre_refreshed)
     }
 
     /// The capture is about to read the 1 KiB block at physical `address`
@@ -250,9 +284,7 @@ impl VramRequests {
     /// Neither read nor copied again in full for STALE_FRAMES frames or
     /// more (but read before).
     fn stale(&self, block: usize) -> bool {
-        let since = |mark: u32| if mark == 0 { u32::MAX } else { (self.frame + 1).wrapping_sub(mark) };
-        self.block_last_used[block] != 0
-            && since(self.block_last_used[block]).min(since(self.refreshed_at[block])) >= STALE_FRAMES
+        self.block_last_used[block] != 0 && self.unread_frames(block) >= STALE_FRAMES
     }
 
     /// The block before `block` was read in this frame or the last one: a
@@ -306,7 +338,44 @@ impl VramRequests {
             self.reset();
             return Plan { ranges: [VramRange::default(); MAX_RANGES], count: 0, recent_mask: 0 };
         };
+        self.mark_pre_refresh();
         self.build_plan(textures, copied_generation)
+    }
+
+    /// Frames since the block was last read or copied again in full
+    /// (`u32::MAX`: neither), counted as `stale` counts them.
+    fn unread_frames(&self, block: usize) -> u32 {
+        let since = |mark: u32| if mark == 0 { u32::MAX } else { (self.frame + 1).wrapping_sub(mark) };
+        since(self.block_last_used[block]).min(since(self.refreshed_at[block]))
+    }
+
+    /// `set_pre_refresh`: once a kept block has gone `pre_refresh` frames
+    /// unread, it and every other kept block unread for half as long are
+    /// marked for a copy in full, so they come due together again (two plan
+    /// changes per batch, the copy's range in and out: a changed plan makes
+    /// new VRAM textures wait for its copy, `VramState::copy_pending`). Stale ones are taken along: copied
+    /// in full, they are trusted again too. Looked at every `due / 2` frames
+    /// only (a pass over every block, ~0.1 ms of the capture thread when run
+    /// every frame): a block is then marked after `due` to `due * 3 / 2 - 1`
+    /// frames unread, its copy confirmed a frame or two later, still within
+    /// STALE_FRAMES for every allowed `due` below 11.
+    fn mark_pre_refresh(&mut self) {
+        let due = self.pre_refresh;
+        if due == 0 || due >= STALE_FRAMES || self.frame % due.div_ceil(2) != 0 {
+            return;
+        }
+        let candidate = |requests: &Self, block: usize| {
+            requests.ready[block] && requests.block_used(block) && !requests.refresh_wanted[block] && !requests.block_recent(block)
+        };
+        if !(0..BLOCKS).any(|block| candidate(self, block) && self.unread_frames(block) >= due) {
+            return;
+        }
+        for block in 0..BLOCKS {
+            if candidate(self, block) && self.unread_frames(block) >= due.div_ceil(2) {
+                self.refresh_wanted[block] = true;
+                self.pre_refreshed += 1;
+            }
+        }
     }
 
     /// In the middle of a frame, when the walk stopped at a block never
@@ -798,6 +867,115 @@ mod tests {
         assert!(ranges.iter().enumerate().all(|(i, range)| !ranges[..i].contains(range)), "no extra range: {ranges:?}");
         frame(&mut requests, 3, 3);
         assert!(requests.block_ready(sublist));
+    }
+
+    /// The plugin as the capture meets it: a plan is published (new
+    /// generation) only when it differs from the last one, and the plugin
+    /// has copied it by the next frame. Returns how many plans were published.
+    struct Plugin {
+        generation: u32,
+        copied: u32,
+        table: Option<Plan>,
+        published: u32,
+    }
+
+    impl Plugin {
+        fn new() -> Self {
+            Plugin { generation: 0, copied: 0, table: None, published: 0 }
+        }
+
+        /// One frame end: plan, publish if changed, the plugin copies it.
+        fn frame(&mut self, requests: &mut VramRequests) {
+            let plan = requests.plan(Some(&mut no_textures()), self.copied);
+            if self.table != Some(plan) {
+                self.generation += 1;
+                requests.published(self.generation);
+                self.table = Some(plan);
+                self.published += 1;
+            }
+            self.copied = self.generation;
+        }
+    }
+
+    /// MHF's quest field: a model drawn now and then
+    /// (its vertices in a kept VRAM block) came back after more than
+    /// STALE_FRAMES frames, the block was distrusted, and the walk waited
+    /// ~25 ms for the copy in full. With `set_pre_refresh` the block is
+    /// copied again in full while unread, and is trusted when it comes back.
+    #[test]
+    fn a_kept_block_copied_again_while_unread_is_trusted_when_it_comes_back() {
+        for (pre_refresh, trusted) in [(0, false), (8, true), (4, true), (STALE_FRAMES, false)] {
+            let mut requests = Box::new(VramRequests::new());
+            requests.set_pre_refresh(pre_refresh);
+            let mut plugin = Plugin::new();
+            let model = block_address(0x17F);
+            let every_frame = block_address(0x600);
+            requests.block_ready(model);
+            requests.block_ready(every_frame);
+            plugin.frame(&mut requests);
+            plugin.frame(&mut requests);
+            assert!(requests.block_ready(model));
+            // The model is out of view for 3 x STALE_FRAMES frames (< KEEP_FRAMES).
+            for _ in 0..3 * STALE_FRAMES {
+                assert!(requests.block_ready(every_frame));
+                plugin.frame(&mut requests);
+            }
+            requests.take_missing();
+            assert_eq!(requests.block_ready(model), trusted, "pre_refresh {pre_refresh}");
+            assert_eq!(requests.distrusted(model), !trusted, "pre_refresh {pre_refresh}");
+        }
+    }
+
+    /// The copies ahead come in batches: a plan with the copy's range, then
+    /// one without it, about once per `pre_refresh` frames (a changed plan
+    /// makes new VRAM textures wait for its copy), however many blocks are
+    /// unread, and nothing while every kept block is read. The look-ahead
+    /// blocks of the first misses count as kept and unread (a first read of
+    /// one after STALE_FRAMES is distrusted too) until KEEP_FRAMES.
+    #[test]
+    fn copies_ahead_change_the_plan_in_batches() {
+        let mut requests = Box::new(VramRequests::new());
+        requests.set_pre_refresh(8);
+        let mut plugin = Plugin::new();
+        let blocks: Vec<u32> = (0..12).map(|i| block_address(0x100 + 0x20 * i)).collect();
+        for _ in 0..KEEP_FRAMES + 2 {
+            for &block in &blocks {
+                requests.block_ready(block);
+            }
+            plugin.frame(&mut requests);
+        }
+        assert!(plugin.published > 4, "the look-ahead blocks were copied ahead: {}", plugin.published);
+        let start = plugin.published;
+        for _ in 0..32 {
+            for &block in &blocks {
+                assert!(requests.block_ready(block));
+            }
+            plugin.frame(&mut requests);
+        }
+        assert_eq!(plugin.published, start, "all read every frame: no copies ahead");
+        // Models leave the view one after the other, two frames apart, over
+        // 24 frames; then nothing is read but the copies ahead go on, the
+        // batches merged into one (a batch takes along every block unread
+        // for half the age).
+        let start = plugin.published;
+        let mut settled = 0;
+        for n in 0..96 {
+            for &block in &blocks[(n / 2).min(blocks.len())..] {
+                assert!(requests.block_ready(block));
+            }
+            if n == 56 {
+                settled = plugin.published;
+            }
+            plugin.frame(&mut requests);
+        }
+        let (published, settled) = (plugin.published - start, plugin.published - settled);
+        assert!(published < 96 / 2, "{published} plans in 96 frames");
+        assert!((4..=2 * 40 / 8).contains(&settled), "{settled} plans in the last 40 frames: one batch (2 plans) per ~8 frames");
+        requests.take_missing();
+        for &block in &blocks {
+            assert!(requests.block_ready(block), "every block trusted when it comes back");
+        }
+        assert_eq!(requests.take_missing(), 0);
     }
 
     /// `distrusted` tells a block only distrusted after a pause (in the
