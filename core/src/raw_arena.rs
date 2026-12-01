@@ -81,6 +81,21 @@ pub static STABLE_ONLY: AtomicBool = AtomicBool::new(true);
 /// blocks it changes at the enqueue before that).
 pub static UNSTABLE: [AtomicU32; crate::psp_copy::STABILITY_WORDS] = [const { AtomicU32::new(0) }; crate::psp_copy::STABILITY_WORDS];
 
+/// Bumped by the capture at every frame end with the copy hold off: the
+/// plugin may then write the copy without stamping the blocks it changes
+/// (`psp_copy::BlockStability`). What the display remembers about the copy's
+/// bytes (`opaque_memo::SpanMemo`) is only used within one epoch.
+pub static COPY_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+/// The blocks the capture's request publishes added to the ranges, which
+/// the plugin copies whole without stamping them (`opaque_memo::AddedBlocks`).
+pub static ADDED_BLOCKS: crate::opaque_memo::AddedBlocks = crate::opaque_memo::AddedBlocks::new();
+
+/// The plugin's `BlockStability` record as the Vita reads it (its flip clock
+/// and per-block change stamps, uncached), 0 if not known (a plugin without
+/// one). Set by the capture.
+pub static STABILITY_RECORD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// The VRAM blocks the frame being recorded draws from the copy (bit per
 /// `psp_copy::CHECK_BLOCK_BYTES`); the capture takes them at the frame's
 /// end for the plugin (`psp_link::VramRequestTable::placed`). Capture thread

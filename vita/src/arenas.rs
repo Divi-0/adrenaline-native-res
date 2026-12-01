@@ -97,6 +97,14 @@ pub fn psp_ram_for_gpu(address: u32) -> Option<(usize, usize, u32)> {
     (!copy.is_null() && offset < VRAM_COPY_BYTES).then(|| (copy as usize + offset as usize, copy as usize, VRAM_COPY_BYTES))
 }
 
+/// The offset in the plugin's VRAM copy (= the VRAM offset) of Vita address
+/// `address` and of the `bytes` after it, if all inside the copy.
+pub fn vram_copy_offset(address: usize, bytes: usize) -> Option<u32> {
+    let copy = VRAM_COPY_FOR_GPU.load(Ordering::Acquire) as usize;
+    let offset = address.checked_sub(copy).filter(|_| copy != 0)?;
+    (offset.checked_add(bytes)? <= VRAM_COPY_BYTES as usize).then_some(offset as u32)
+}
+
 /// Maps the memory block holding the plugin's VRAM copy (the emulator's,
 /// Vita 0x73000000, 16 MiB, uncached like the main-RAM block) for the GPU to
 /// read (once, and kept), for `raw_arena::VRAM_DIRECT`. 1 if mapped.

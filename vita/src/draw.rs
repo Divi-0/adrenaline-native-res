@@ -619,6 +619,24 @@ fn vertices_reach(frame: &Frame, draw: &Draw, target: u8) -> bool {
     if stride == 0 || stop > region_end || start > stop {
         return false;
     }
+    // A span in the plugin's VRAM copy whose bytes are unchanged since it
+    // was read: its remembered lowest alpha answers (core `opaque_memo`).
+    // Check mode (2): the used vertices answer, and a memo that said yes
+    // where they say no is counted (`opaque_memo_mismatches`).
+    let memo_mode = OPAQUE_MEMO.load(Ordering::Relaxed);
+    let mut memo_said_yes = false;
+    if draw.flags & draw_flags::RAW_PSP_RAM != 0 && layout.color_offset.is_some() && memo_mode != 0 {
+        if let Some(lowest) = copy_span_lowest(frame, draw, start, stop, format) {
+            if colors.alpha_reaches(Some(lowest), target) {
+                if memo_mode != 2 {
+                    return true;
+                }
+                memo_said_yes = true;
+            } else {
+                stats().opaque_memo_low += 1;
+            }
+        }
+    }
     if OPAQUE_USED_ONLY.load(Ordering::Relaxed) == 0 {
         // Safe: inside the block the GPU reads the draw from (checked above).
         let bytes = unsafe { core::slice::from_raw_parts(start as *const u8, stop - start) };
@@ -649,9 +667,94 @@ fn vertices_reach(frame: &Frame, draw: &Draw, target: u8) -> bool {
     // the GPU reads the draw from (checked above).
     let window = unsafe { core::slice::from_raw_parts(base as *const u8, stop - base) };
     stats().opaque_checked_draws += 1;
-    used_alphas_reach(format, window, stored, draw.flags & draw_flags::INDEX_RUNS != 0, (first, end), least, seen)
+    let reaches = used_alphas_reach(format, window, stored, draw.flags & draw_flags::INDEX_RUNS != 0, (first, end), least, seen);
+    if memo_said_yes && !reaches {
+        stats().opaque_memo_mismatches += 1;
+    }
+    reaches
 }
 
+
+/// The opaque-source check's memo (core `opaque_memo::SpanMemo`): raw
+/// draws from the plugin's VRAM copy take their span's remembered lowest
+/// alpha while the plugin's change stamps show no write into it, instead of
+/// reading every used vertex's alpha from uncached PSP memory again (Monster
+/// Hunter Freedom's quest field: ~7.5 ms of the render). 1 = on (default),
+/// 0 = the check reads every frame, as before (A/B), 2 = check mode: the
+/// check reads as with 0 and counts where the memo would have answered
+/// otherwise (`opaque_memo_mismatches`). Debug `opaquememo`.
+pub static OPAQUE_MEMO: AtomicI32 = AtomicI32::new(1);
+
+/// Display thread only (`vertices_reach`).
+static SPAN_MEMO: SingleThreaded<nativeres_core::opaque_memo::SpanMemo> =
+    SingleThreaded::new(nativeres_core::opaque_memo::SpanMemo::new());
+/// The frame the memo last checked for a savestate operation, + 1.
+static SPAN_MEMO_FRAME: AtomicU32 = AtomicU32::new(0);
+
+/// The lowest alpha of all vertices of raw `draw`'s span `start..stop`
+/// (Vita addresses, `format`) if it lies in the plugin's VRAM copy and the
+/// plugin publishes its change stamps: remembered while no block of it was
+/// written or added to the request ranges since, else read whole (up to
+/// `opaque_memo::MAX_READ_BYTES`) and remembered. None: the caller checks
+/// the used vertices.
+fn copy_span_lowest(frame: &Frame, draw: &Draw, start: usize, stop: usize, format: VertexFormat) -> Option<u8> {
+    use nativeres_core::opaque_memo::{span_lowest_alpha, Clocks, Lookup, CLOCK_OFFSET, MAX_READ_BYTES, STAMPS_OFFSET};
+    use nativeres_core::raw_arena::ADDED_BLOCKS;
+    let bytes = stop - start;
+    let Some(offset) = arenas::vram_copy_offset(start, bytes) else {
+        stats().opaque_memo_outside += 1;
+        return None;
+    };
+    let record = nativeres_core::raw_arena::STABILITY_RECORD.load(Ordering::Relaxed);
+    if record == 0 || bytes == 0 {
+        stats().opaque_memo_outside += 1;
+        return None;
+    }
+    // Safe: display thread only.
+    let memo = unsafe { SPAN_MEMO.get() };
+    // A savestate taken or loaded rewrites the copy and the plugin's record
+    // with the PSP's memory: nothing remembered survives it.
+    let this_frame = frame.frame_number.wrapping_add(1);
+    if SPAN_MEMO_FRAME.swap(this_frame, Ordering::Relaxed) != this_frame && crate::adrenaline::savestate_screen() {
+        memo.flush();
+        stats().opaque_memo_flushes += 1;
+    }
+    // Safe: the plugin's `BlockStability` in PSP RAM (the capture checked
+    // that all of it lies there), read uncached as the plugin writes it.
+    let now = Clocks {
+        copy: unsafe { core::ptr::read_volatile((record + CLOCK_OFFSET) as *const u16) },
+        added: ADDED_BLOCKS.clock(),
+    };
+    if memo.begin(nativeres_core::raw_arena::COPY_EPOCH.load(Ordering::Relaxed), now.copy) {
+        stats().opaque_memo_flushes += 1;
+    }
+    // Safe: as above; `span_blocks` stays inside the record's stamps.
+    let stamps = |block: usize| Clocks {
+        copy: unsafe { core::ptr::read_volatile((record + STAMPS_OFFSET + 2 * block) as *const u16) },
+        added: ADDED_BLOCKS.stamp(block),
+    };
+    match memo.lookup(offset, bytes as u32, draw.vertex_format, now, stamps) {
+        Lookup::Hit(lowest) => {
+            stats().opaque_memo_hits += 1;
+            return Some(lowest);
+        }
+        Lookup::Stale => stats().opaque_memo_stale += 1,
+        Lookup::Miss => {}
+    }
+    // The whole span is read (once per change), also where the draw uses
+    // only some of its vertices, up to a bound.
+    if bytes as u32 > MAX_READ_BYTES {
+        stats().opaque_memo_wide += 1;
+        return None;
+    }
+    // Safe: inside the copy (`vram_copy_offset`), the block the GPU reads
+    // the draw from.
+    let span = unsafe { core::slice::from_raw_parts(start as *const u8, bytes) };
+    let lowest = span_lowest_alpha(format, span)?;
+    memo.store(offset, bytes as u32, draw.vertex_format, now, lowest);
+    stats().opaque_memo_reads += 1;
+    Some(lowest)
+}
 
 /// The opaque-source check of a raw draw reads only the vertices it uses
 /// (core `used_alphas_reach`), not its whole span: Kenka Bancho's train

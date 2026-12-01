@@ -693,6 +693,10 @@ fn note_copy_reads(published: Option<u32>) {
     // it), no hold, and the plugin's whole copies need not compare first.
     let placed = publish_placed(true);
     let active = COPY_HOLD.load(Ordering::Relaxed) && nativeres_core::raw_arena::vram_direct_active() && placed;
+    if !active {
+        // The plugin may now write the copy without stamping what it changes.
+        nativeres_core::raw_arena::COPY_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
     // Safe: fields of the mapped table. `hold_active` first: no moment
     // where a published frame that read the copy isn't held for.
     unsafe {
@@ -778,6 +782,10 @@ fn snapshot_unstable() {
     let physical = address & 0x1FFF_FFFF;
     let known = address & 3 == 0 && (0x0800_0000..0x0C00_0000 - 256).contains(&physical);
     let bits = sys::psp_to_vita(address) as *const u32;
+    // The whole record (flip clock and stamps after the bits) for the
+    // display's opaque-check memo (core `opaque_memo`).
+    let record_fits = known && physical as usize + nativeres_core::opaque_memo::RECORD_BYTES <= 0x0C00_0000;
+    nativeres_core::raw_arena::STABILITY_RECORD.store(if record_fits { bits as usize } else { 0 }, Ordering::Relaxed);
     for (index, word) in UNSTABLE.iter().enumerate() {
         // Safe: the plugin's bitmap of STABILITY_WORDS words in PSP main RAM.
         let value = if known { unsafe { read_volatile(bits.add(index)) } } else { 0 };
@@ -1159,6 +1167,7 @@ impl CaptureState {
         // Safe: the table is mapped PSP memory the plugin also uses; all
         // accesses are volatile.
         let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
+        nativeres_core::raw_arena::ADDED_BLOCKS.settle(copied);
         let frame = frame.filter(|_| VRAM_REQUESTS_WANTED.load(Ordering::Relaxed));
         let plan = match frame {
             Some(frame) => {
@@ -1190,6 +1199,7 @@ impl CaptureState {
         self.vram.set_pre_refresh(PRE_REFRESH_FRAMES.load(Ordering::Relaxed));
         // Safe: as in request_vram.
         let copied = unsafe { read_volatile(addr_of!((*vram_table()).copied_generation)) };
+        nativeres_core::raw_arena::ADDED_BLOCKS.settle(copied);
         let plan = if VRAM_REQUESTS_WANTED.load(Ordering::Relaxed) {
             self.vram.plan(Some(&mut core::iter::empty()), copied)
         } else {
@@ -1338,6 +1348,10 @@ unsafe fn set_walk_waits(table: *mut VramRequestTable, value: u32) {
     crate::adrenaline::writeback(addr_of_mut!((*table).walk_waits) as *mut c_void, 4);
 }
 
+/// The blocks the last published ranges cover (capture thread only).
+static RANGE_COVERAGE: SingleThreaded<nativeres_core::opaque_memo::RangeCoverage> =
+    SingleThreaded::new(nativeres_core::opaque_memo::RangeCoverage::new());
+
 /// Writes `plan` to the shared table if it differs; returns the new
 /// generation then. The list is hidden from the plugin (count 0) while it
 /// is rewritten.
@@ -1372,6 +1386,11 @@ unsafe fn publish_vram_plan(table: *mut VramRequestTable, plan: &Plan) -> Option
         write_volatile(ranges.add(i), *range);
     }
     let generation = read_volatile(addr_of!((*table).generation)).wrapping_add(1);
+    // Blocks new to the ranges are copied whole, unstamped: stamped here
+    // (`raw_arena::ADDED_BLOCKS`, core `opaque_memo::RangeCoverage`).
+    // Safe: capture thread only (publishes come from the capture's walk).
+    let ranges = plan.ranges().iter().map(|range| (range.offset, range.size));
+    nativeres_core::raw_arena::ADDED_BLOCKS.note(RANGE_COVERAGE.get(), ranges, generation);
     write_volatile(addr_of_mut!((*table).generation), generation);
     write_volatile(addr_of_mut!((*table).range_count), plan.count as u32);
     crate::adrenaline::writeback(table as *mut c_void, core::mem::size_of::<VramRequestTable>() as u32);

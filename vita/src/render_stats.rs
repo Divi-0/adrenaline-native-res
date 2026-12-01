@@ -108,6 +108,22 @@ pub struct RenderStats {
     pub opaque_rows_draws: u32,
     /// Raw draws whose used vertices the opaque-source check read (`draw::OPAQUE_USED_ONLY`).
     pub opaque_checked_draws: u32,
+    /// Raw draws from the plugin's VRAM copy whose span's lowest alpha the
+    /// memo knew (`draw::OPAQUE_MEMO`), read and remembered (new or written
+    /// since), and whose remembered lowest didn't reach (the used check then).
+    pub opaque_memo_hits: u32,
+    pub opaque_memo_reads: u32,
+    pub opaque_memo_low: u32,
+    /// Memo lookups: the memo flushed (new copy epoch, clock back), a block
+    /// of a remembered span written since, the span not in the copy (or no
+    /// stamps), the span longer than `opaque_memo::MAX_READ_BYTES`.
+    pub opaque_memo_flushes: u32,
+    pub opaque_memo_stale: u32,
+    pub opaque_memo_outside: u32,
+    pub opaque_memo_wide: u32,
+    /// `opaquememo 2`: draws the memo called opaque enough where their used
+    /// vertices aren't (must stay 0).
+    pub opaque_memo_mismatches: u32,
     /// Alpha-tested draws drawn without the test: it passes every alpha their
     /// fragments can have (`draw::LOWEST_UNTESTED`).
     pub lowest_untested_draws: u32,
@@ -280,6 +296,14 @@ impl RenderStats {
         opaque_untested_draws: 0,
         opaque_rows_draws: 0,
         opaque_checked_draws: 0,
+        opaque_memo_hits: 0,
+        opaque_memo_reads: 0,
+        opaque_memo_low: 0,
+        opaque_memo_flushes: 0,
+        opaque_memo_stale: 0,
+        opaque_memo_outside: 0,
+        opaque_memo_wide: 0,
+        opaque_memo_mismatches: 0,
         lowest_untested_draws: 0,
         hidden_draws: 0,
         depth_only_draws: 0,
@@ -413,7 +437,7 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        "begin={}us loop={}us convert={}us indices={}us pool_kb={} pool_waits={} alpha_tested={} alpha_test_skipped={} ring_draws={} plain_draws={} lit_variant_draws={} flat_light_draws={} point_light_draws={} fixed_color_draws={} fix_b_draws={} cut_draws={} cut_fast_draws={} cut_off_draws={} wide_draws={} opaque_draws={} opaque_untested_draws={} opaque_rows_draws={} opaque_checked_draws={} lowest_untested_draws={} hidden_draws={} depth_only_draws={} hidden={}us flat_draws={} const_draws={} white_draws={} nodepth_draws={} slope_draws={} slope_missed={} ge_filter_draws={} texel_grid_draws={} texel_snap_draws={} texel_snap_parts={} texel_snap_missed={} texel_grid_memo_hits={} ge_wide_draws={} ge_wide_missed={} ge_wide_inexact={} ge_gather_draws={} ge_gather_missed={} wide_target_textures={} wide_copies={} wide_copy_scenes={} black_draws={} black_culled={} black_kept={} black_skipped={} alpha0_draws={} alpha0_culled={} alpha0_kept={} alpha0_skipped={} alpha0_read={} alpha0={}us alpha0_fills={} alpha0_fill_bytes={} texel0_draws={} texel0_culled={} alpha0_as_list={} strip_draws={} strip_indices={} strip_corners={} opaque={}us ",
+        "begin={}us loop={}us convert={}us indices={}us pool_kb={} pool_waits={} alpha_tested={} alpha_test_skipped={} ring_draws={} plain_draws={} lit_variant_draws={} flat_light_draws={} point_light_draws={} fixed_color_draws={} fix_b_draws={} cut_draws={} cut_fast_draws={} cut_off_draws={} wide_draws={} opaque_draws={} opaque_untested_draws={} opaque_rows_draws={} opaque_checked_draws={} opaque_memo_hits={} opaque_memo_reads={} opaque_memo_low={} opaque_memo_flushes={} opaque_memo_stale={} opaque_memo_outside={} opaque_memo_wide={} opaque_memo_mismatches={} lowest_untested_draws={} hidden_draws={} depth_only_draws={} hidden={}us flat_draws={} const_draws={} white_draws={} nodepth_draws={} slope_draws={} slope_missed={} ge_filter_draws={} texel_grid_draws={} texel_snap_draws={} texel_snap_parts={} texel_snap_missed={} texel_grid_memo_hits={} ge_wide_draws={} ge_wide_missed={} ge_wide_inexact={} ge_gather_draws={} ge_gather_missed={} wide_target_textures={} wide_copies={} wide_copy_scenes={} black_draws={} black_culled={} black_kept={} black_skipped={} alpha0_draws={} alpha0_culled={} alpha0_kept={} alpha0_skipped={} alpha0_read={} alpha0={}us alpha0_fills={} alpha0_fill_bytes={} texel0_draws={} texel0_culled={} alpha0_as_list={} strip_draws={} strip_indices={} strip_corners={} opaque={}us ",
         per_frame(s.begin_us),
         per_frame(s.loop_us),
         per_frame(s.convert_us),
@@ -437,6 +461,14 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.opaque_untested_draws / frames,
         s.opaque_rows_draws / frames,
         s.opaque_checked_draws / frames,
+        s.opaque_memo_hits / frames,
+        s.opaque_memo_reads / frames,
+        s.opaque_memo_low / frames,
+        s.opaque_memo_flushes / frames,
+        s.opaque_memo_stale / frames,
+        s.opaque_memo_outside / frames,
+        s.opaque_memo_wide / frames,
+        s.opaque_memo_mismatches,
         s.lowest_untested_draws / frames,
         s.hidden_draws / frames,
         s.depth_only_draws / frames,
