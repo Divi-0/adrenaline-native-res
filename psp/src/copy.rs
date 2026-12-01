@@ -391,6 +391,12 @@ const VERIFY_FORCE_HOLD: u32 = 16;
 /// Debug `copyverify` bit 5: under the hold no whole copies at the enqueue
 /// at all, the change check's samples only (for A/Bs of their timing).
 const VERIFY_NO_WHOLE_UNDER_HOLD: u32 = 32;
+/// Debug `copyverify` bit 6: `copy_differs` compares word by word, the
+/// way before the eight-word compare (for A/Bs of its timing).
+const VERIFY_WORD_COMPARE: u32 = 64;
+/// Debug `copyverify` bit 7: the whole copies under the hold drop the
+/// cached lines per piece (`copy_differs`), not once per range (A/B).
+const VERIFY_PIECE_DROPS: u32 = 128;
 
 /// The copy hold's state (game threads and the copy thread; two words: a
 /// race costs at most one wait more or less).
@@ -493,14 +499,51 @@ fn hold_for_gpu(offset: u32, size: u32) {
 /// Whether the copy of `size` bytes at `offset` differs from VRAM, read
 /// through the cache (both sides' lines dropped first: VRAM changes under
 /// us, and the copy may have been written uncached).
+///
+/// Eight words per step, their differences (XOR) gathered with OR and one
+/// branch per step: the emulator's cost is per instruction as much as per
+/// memory access (as `copy_unrolled`), and under the hold this runs over
+/// every recent range at each list enqueue, in the game's thread. Exact: a
+/// step's OR is 0 only if all its words are equal bit for bit.
 fn copy_differs(offset: u32, size: u32) -> bool {
     let Some((offset, size)) = copy_span(offset, size) else { return false };
-    let (vram, copy) = (cached_vram(offset), cached_copy(offset));
-    // Safe: inside VRAM and the copy area.
+    drop_both_lines(offset, size);
+    lines_differ(offset, size)
+}
+
+/// Both sides' cached lines over `size` bytes at `offset` (a `copy_span`)
+/// dropped, so the next reads through the cache come from memory.
+fn drop_both_lines(offset: u32, size: u32) {
+    // Safe: inside VRAM and the copy area (`copy_span`); cache maintenance only.
     unsafe {
-        drop_cached_lines(vram, size);
-        drop_cached_lines(copy, size);
-        (0..(size / 4) as usize).any(|word| read_volatile(vram.add(word)) != read_volatile(copy.add(word)))
+        drop_cached_lines(cached_vram(offset), size);
+        drop_cached_lines(cached_copy(offset), size);
+    }
+}
+
+/// `copy_differs` without the cache maintenance: the caller dropped both
+/// sides' lines over this span after anything could have read it through
+/// the cache.
+fn lines_differ(offset: u32, size: u32) -> bool {
+    let (vram, copy) = (cached_vram(offset), cached_copy(offset));
+    let words = (size / 4) as usize;
+    // Safe: inside VRAM and the copy area (the caller's `copy_span`).
+    unsafe {
+        if get!(verify_copies) & VERIFY_WORD_COMPARE != 0 {
+            return (0..words).any(|word| read_volatile(vram.add(word)) != read_volatile(copy.add(word)));
+        }
+        let mut word = 0;
+        while word + 8 <= words {
+            let mut difference = 0;
+            for i in 0..8 {
+                difference |= read_volatile(vram.add(word + i)) ^ read_volatile(copy.add(word + i));
+            }
+            if difference != 0 {
+                return true;
+            }
+            word += 8;
+        }
+        (word..words).any(|word| read_volatile(vram.add(word)) != read_volatile(copy.add(word)))
     }
 }
 
@@ -616,13 +659,28 @@ pub fn refresh_before_walk() {
         // Leaving them out frees that time of the game's thread but cost
         // ~10 ms of latency there (GPU-bound; the game's next list
         // then meets our render on the GPU).
+        //
+        // The cached lines are dropped once per range, not per piece (two
+        // kernel calls per 4 KiB before): nothing reads these addresses
+        // through the cache between the drop and the compare's own reads,
+        // except after a piece that differed, whose copy and hold (the game's
+        // other threads run in it) are followed by another drop of the rest.
+        let per_piece = get!(verify_copies) & (VERIFY_PIECE_DROPS | VERIFY_WORD_COMPARE) != 0;
         known().copy_recent_whole(recent, get!(whole_bytes), |offset, size| {
+            let end = offset + size;
+            if !per_piece {
+                drop_both_lines(offset, size);
+            }
             for (offset, size) in copy_pieces(offset, size) {
-                if copy_differs(offset, size) {
+                let differs = if per_piece { copy_differs(offset, size) } else { lines_differ(offset, size) };
+                if differs {
                     add!(held_diffs, 1);
                     hold_for_gpu(offset, size);
                     copy_vram(offset, size);
                     mark_changed(offset, size);
+                    if !per_piece && offset + size < end {
+                        drop_both_lines(offset + size, end - offset - size);
+                    }
                 }
             }
         })

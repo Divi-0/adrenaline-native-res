@@ -648,12 +648,14 @@ pub fn set_vram_whole_bytes(bytes: u32) {
 /// @last bad offset`); bit 1: the old cache maintenance; bit 2: copies in one
 /// interruptible piece (as before); bit 4: under the copy hold every
 /// rolling-refresh piece counts as changed (tests the hold); bit 5: under
-/// the hold no whole copies at the enqueue (A/B of their timing). Off by
+/// the hold no whole copies at the enqueue (A/B of their timing); bit 6:
+/// the plugin compares word by word (the old compare, A/B); bit 7: the
+/// whole copies under the hold drop cached lines per piece (A/B). Off by
 /// default.
 static VRAM_VERIFY: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_copy_verify(on: u32) {
-    VRAM_VERIFY.store(on & 63, Ordering::Relaxed);
+    VRAM_VERIFY.store(on & 255, Ordering::Relaxed);
 }
 
 /// Debug `copyhold 0|1`: while the GPU draws vertices from the plugin's
