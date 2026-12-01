@@ -479,6 +479,25 @@ pub static LATE_RENDER_GUARD_US: AtomicU32 = AtomicU32::new(500);
 /// (default) instead of letting the stock sync poll for it (false, before
 /// 2026-12-01).
 pub static SLEEP_AFTER_LATE_RENDER: AtomicBool = AtomicBool::new(true);
+/// An early render that ran past the refresh it slept toward goes to its
+/// pass at once when a newer frame is already published, or comes while
+/// it would sleep toward the next refresh (true; debug `newerpass 0|1`),
+/// instead of waiting for that refresh (false, before 2026-12-01).
+///
+/// Why: the next frame can only be drawn after the pass that shows the
+/// early-drawn one (drawn before it, its scene would come before that
+/// pass's on the GPU). With a render longer than a refresh (MHF's quest,
+/// ~18 ms) every frame then waited for the previous one's refresh-aligned
+/// pass, and the display stayed in whatever phase it fell into: its frames
+/// were drawn 0, ~9 or ~25 ms after their publish, the same in every frame
+/// of a run (4.0, 4.75, 5.2-6.0 refreshes behind Sony's picture; nothing
+/// brings it back once a slow render pushed it out). The pass needs no
+/// refresh: the frame's flip waits for the GPU and the display queue's
+/// vblank anyway. And it adds no pass: the refresh this render crossed had
+/// none.
+pub static PASS_FOR_NEWER_FRAME: AtomicBool = AtomicBool::new(true);
+/// How often `PASS_FOR_NEWER_FRAME` went to the pass early (debug `newerpass`).
+pub static NEWER_FRAME_PASSES: AtomicU32 = AtomicU32::new(0);
 /// The refresh placed by the earliest sync returns (true, default; debug
 /// `refreshfit 0|1`) instead of by the last return: a return comes 0-47 us
 /// after the refresh in MHF and MTX but up to 235 us in FF1's 60 fps movie
@@ -558,6 +577,7 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
     }
     if last != 0 && due > before + margin {
         let wake = due - margin;
+        let mut drawn_now = false;
         // Our frame drawn as soon as it is published (`RENDER_AT_PUBLISH`):
         // in a scene of its own, before the display's, as at BeginScene.
         if at_publish
@@ -573,6 +593,7 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
             // pass then drew the frame published meanwhile over it).
             if ours && frame_loop::RENDER_END_US.load(Relaxed) != drawn_before {
                 DRAWN_EARLY.store(true, Relaxed);
+                drawn_now = true;
             }
         }
         let now = now();
@@ -587,11 +608,25 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
         if fit {
             guard = guard.min(RETURN_LATE_US.load(Relaxed) as u64 + GUARD_PAD_US);
         }
-        if at_publish && SLEEP_AFTER_LATE_RENDER.load(Relaxed) && now > due + guard && now - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US {
+        let late = at_publish && now > due + guard && now - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US;
+        if late && SLEEP_AFTER_LATE_RENDER.load(Relaxed) {
             let next_due = due + ((now - due) / PSP_LCD_PERIOD_US + 1) * PSP_LCD_PERIOD_US;
             wake = next_due - margin;
         }
-        if wake > now {
+        if drawn_now && late && PASS_FOR_NEWER_FRAME.load(Relaxed) {
+            // Waits like the sleep below, but a newer frame (already there
+            // or published meanwhile) ends it: the pass shows the frame just
+            // drawn now, without the sync, and the next hook draws the newer
+            // one at once (`PASS_FOR_NEWER_FRAME`).
+            // (Adrenaline's loop ignores the sync's result.)
+            if crate::frames::wait_for_frame(wake.saturating_sub(now) as u32) == 1 {
+                NEWER_FRAME_PASSES.fetch_add(1, Relaxed);
+                return 0;
+            }
+            if wake > now {
+                nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::LcdSleep, wake as u32, now as u32);
+            }
+        } else if wake > now {
             sys::sceKernelDelayThread((wake - now) as u32);
             nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::LcdSleep, wake as u32, now as u32);
         }
