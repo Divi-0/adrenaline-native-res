@@ -39,6 +39,7 @@
 
 mod compare;
 mod dump_file;
+mod early_check;
 mod frag_stats;
 mod png;
 mod raster;
@@ -276,13 +277,14 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     // `--copier`: the vertex memory goes through the draw stream's copier
     // (copied before the jobs are recorded, as the Vita's copy_thread.rs).
     if copier() {
-        static COPIER: nativeres_core::draw_stream::CopierHooks = nativeres_core::draw_stream::CopierHooks { wake: || {} };
+        static COPIER: nativeres_core::draw_stream::CopierHooks = nativeres_core::draw_stream::CopierHooks { wake: early_check::copier_wake };
         dump_file::use_for_copier(&dump.memory);
         capture.set_stream_reader(Some(dump_file::COPIER_READER));
         capture.set_stream_copier(Some(&COPIER));
     }
 
     let mut frame = new_frame();
+    early_check::install(&mut capture, &frame);
     let mut stats = None;
     let rounds = if std::env::args().any(|arg| arg == "--twice") { 2 } else { 1 };
     // Traces the round that is drawn (the last).
@@ -304,6 +306,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
                     // A fresh block cache per event, as on the Vita.
                     let mut memory = BlockCache::new(&mut *store, &dump.memory);
                     if let Some(finished) = capture.handle_traced(event, &mut memory, Some(&mut frame), &mut *tracer) {
+                        early_check::frame_done(&frame);
                         stats = Some(finished);
                     }
                 }
@@ -323,6 +326,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         result?;
     }
     let stats = stats.ok_or("the dump contains no complete frame")?;
+    early_check::report();
     if stats.approximated_draws > 0 {
         let reasons: Vec<String> = nativeres_core::recorder::approx::NAMES
             .iter()

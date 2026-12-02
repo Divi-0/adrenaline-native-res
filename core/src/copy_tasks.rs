@@ -476,6 +476,23 @@ impl<const N: usize> CopyTasks<N> {
     pub fn pushed(&self) -> u32 {
         self.position
     }
+
+    /// Any thread: the first task number at or after `from` that is not
+    /// copied yet, looking no further than `until` (every task below the
+    /// result is copied). `from` must be a number whose earlier tasks are
+    /// all copied and that is at most `N` behind the producer: a slot is
+    /// only reused once its task is done, so `done` holding a number past
+    /// the task's own means it is done too.
+    pub fn done_through(&self, mut from: u32, until: u32) -> u32 {
+        while from != until {
+            let done = self.done[from as usize % N].load(Ordering::Acquire);
+            if (done.wrapping_sub(from.wrapping_add(1)) as i32) < 0 {
+                break;
+            }
+            from = from.wrapping_add(1);
+        }
+        from
+    }
 }
 
 impl<const N: usize> Default for CopyTasks<N> {

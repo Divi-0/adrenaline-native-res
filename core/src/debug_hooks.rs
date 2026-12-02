@@ -29,6 +29,7 @@
 //! | `LcdSync` | display thread, Sony's own `sceCompatLCDCSync` (the rest of the LCD-sync wait after our sleep, `display_hooks`) | `BEGIN`/`END` | 0 / begin's value | begin: a token |
 //! | `LcdSleep` | display thread, our sleep toward the LCD refresh just ended (`display_hooks`, before `LcdSync`) | the time it was to end | the time it began | - |
 //! | `DrawAdded` | capture thread (its own raw draws, `frame_builder`) or recorder thread (the frame's), a new draw appended to a draw list (`frame::Geometry`; not when merged into the one before) | the list's draw count after it | the list's draws array (its address) | - |
+//! | `EarlyCheckpoint` | capture thread, a checkpoint of the frame being recorded published for the display (`early_frame::EarlyBoard::checkpoint`, only while `early_frame::ENABLED`) | the board's generation | checkpoints published this frame | - |
 //!
 //! Times are the process time in us (low 32 bits). A hook on `PartStart` /
 //! `PartEnd` takes over the `cycles` parts that are measured
@@ -55,9 +56,10 @@ pub enum Point {
     LcdSync,
     LcdSleep,
     DrawAdded,
+    EarlyCheckpoint,
 }
 
-pub const POINTS: usize = 17;
+pub const POINTS: usize = 18;
 /// `a` of a `span` point at its begin and end.
 pub const BEGIN: u32 = 0;
 pub const END: u32 = 1;

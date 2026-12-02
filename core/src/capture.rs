@@ -298,6 +298,13 @@ impl Capture {
     fn restart_builder(&mut self, wanted: bool) {
         let active = self.builder.begin_frame(wanted, self.stream.vertex_cache_mut());
         self.stream.set_raw_tables_with_consumer(!active);
+        self.builder.begin_early(&mut self.stream);
+    }
+
+    /// Gives the capture thread's builder the board its frames' progress is
+    /// published on for the display (`early_frame`; `None`: none).
+    pub fn set_early_board(&mut self, board: Option<&'static crate::early_frame::EarlyBoard>) {
+        self.builder.set_board(board);
     }
 
     /// Gives the capture thread's builder its lists (`frame_builder`;

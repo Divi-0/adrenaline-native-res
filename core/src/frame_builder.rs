@@ -37,6 +37,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::command::primitive;
 use crate::copy_tasks::{CopyTask, Layout};
 use crate::draw_stream::{DrawStream, MAX_SEGMENTS};
+use crate::early_frame::{Counts, EarlyBoard};
 use crate::frame::{draw_flags, Draw, Frame, Geometry, ListCounts, RawColors, MAX_DRAWS, MAX_INDICES};
 use crate::memory::PspMemory;
 use crate::raw_arena::RawArena;
@@ -60,7 +61,8 @@ pub const INDEX_WORDS: usize = 16 * 1024;
 pub const GATHER_ENTRIES: usize = 16 * 1024;
 
 /// The order list's entries, at most: fallback segments with the direct
-/// stretches between them.
+/// stretches between them (the display's copy, `early_frame`, follows the
+/// first `early_frame::MAX_ORDER`).
 const MAX_ORDER: usize = 2 * MAX_SEGMENTS + 1;
 
 /// VERTEX_TYPE's index format bits (11-12): raw draws' vertices are read as
@@ -227,6 +229,12 @@ pub struct FrameBuilder {
     /// The last light set's lights (kept across frames: it depends on
     /// registers only).
     lights: crate::lighting::GpuLightsCache,
+    /// Where the frame's progress is published for the display
+    /// (`early_frame`), and whether it is this frame (`begin_early`).
+    board: Option<&'static EarlyBoard>,
+    early: bool,
+    /// The direct draw count at the last checkpoint.
+    checkpoint_draws: u32,
     pub stats: DirectStats,
 }
 
@@ -244,7 +252,49 @@ impl FrameBuilder {
             last_entries: None,
             last_run: None,
             lights: crate::lighting::GpuLightsCache::new(),
+            board: None,
+            early: false,
+            checkpoint_draws: 0,
             stats: DirectStats::EMPTY,
+        }
+    }
+
+    /// Gives the builder the board it publishes its frames' progress on
+    /// (`early_frame`; `None`: none).
+    pub fn set_board(&mut self, board: Option<&'static EarlyBoard>) {
+        self.board = board;
+    }
+
+    /// After `begin_frame`, with the stream the frame is recorded with (idle):
+    /// the frame's progress is published for the display if wanted
+    /// (`early_frame::ENABLED`) and the builder is active.
+    pub fn begin_early(&mut self, stream: &mut DrawStream) {
+        stream.begin_segments();
+        self.checkpoint_draws = 0;
+        self.early = false;
+        stream.set_wake_eagerly(false);
+        let (Some(board), Some(lists)) = (self.board, self.lists.as_deref()) else {
+            return;
+        };
+        if !self.active || !crate::early_frame::ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        board.begin(stream, lists.draws.as_ptr(), lists.indices.as_ptr());
+        stream.set_wake_eagerly(true);
+        self.early = true;
+    }
+
+    /// Publishes a checkpoint of the frame for the display (`early_frame`).
+    fn publish_checkpoint(&mut self, stream: &DrawStream) {
+        if let Some(board) = self.board.filter(|_| self.early) {
+            // The copy tasks pushed so far published now, not at the next
+            // batch (`TASK_BATCH`): a task nobody can take yet holds every
+            // draw after it back.
+            stream.publish_tasks();
+            let (_, jobs, ram_tasks, vram_tasks) = stream.queued_counts();
+            let direct_draws = self.counts.draw_count;
+            board.checkpoint(Counts { order_len: self.order_count as u32, direct_draws, jobs, ram_tasks, vram_tasks });
+            self.checkpoint_draws = direct_draws;
         }
     }
 
@@ -323,12 +373,19 @@ impl FrameBuilder {
         match self.order_count.checked_sub(1).map(|last| lists.order[last]) {
             Some(Stretch::Fallback { .. }) => 0,
             last => {
+                let board = self.board.filter(|_| self.early);
                 if let Some(Stretch::Direct { first, .. }) = last {
                     lists.order[self.order_count - 1] = Stretch::Direct { first, end: self.counts.draw_count };
+                    if let Some(board) = board {
+                        board.close_direct(self.order_count - 1, self.counts.draw_count);
+                    }
                 }
                 // `try_record` leaves room for this one.
                 let segment = self.fallback_segments;
                 lists.order[self.order_count] = Stretch::Fallback { segment };
+                if let Some(board) = board {
+                    board.set_fallback(self.order_count, segment);
+                }
                 self.order_count += 1;
                 self.fallback_segments += 1;
                 self.stats.segments += 1;
@@ -423,7 +480,8 @@ impl FrameBuilder {
         };
         // A new direct stretch after a fallback segment: its draws merge
         // with none before.
-        let starts_stretch = !matches!(self.order_count.checked_sub(1).map(|last| lists.order[last]), Some(Stretch::Direct { .. }));
+        let before = self.order_count.checked_sub(1).map(|last| lists.order[last]);
+        let starts_stretch = !matches!(before, Some(Stretch::Direct { .. }));
         if starts_stretch {
             self.counts.merge_floor = self.counts.draw_count;
         }
@@ -466,9 +524,21 @@ impl FrameBuilder {
                 if starts_stretch {
                     let first = self.counts.merge_floor;
                     lists.order[self.order_count] = Stretch::Direct { first, end: first };
+                    if let Some(board) = self.board.filter(|_| self.early) {
+                        // The segment before is complete once the jobs queued
+                        // so far are recorded: later jobs start new segments.
+                        if let Some(Stretch::Fallback { segment }) = before {
+                            board.close_segment(segment, stream.queued_counts().0);
+                            stream.wake_consumer();
+                        }
+                        board.set_direct(self.order_count, first);
+                    }
                     self.order_count += 1;
                 }
                 self.stats.prims += calls.len() as u32;
+                if self.early && (starts_stretch || self.counts.draw_count.wrapping_sub(self.checkpoint_draws) >= crate::early_frame::CHECKPOINT_DRAWS) {
+                    self.publish_checkpoint(stream);
+                }
                 Ok(())
             }
             Err(reason) => Err(Some(reason)),

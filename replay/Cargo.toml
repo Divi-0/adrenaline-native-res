@@ -12,3 +12,8 @@ path = "src/main.rs"
 [dependencies]
 # The measuring hooks on: NATIVERES_EXPERIMENT A/Bs of the same frame.
 nativeres-core = { path = "../core", features = ["instrument"] }
+
+[features]
+# REPLAY_EARLY=1: Stage C's early draws checked against the finished frames
+# (early_check.rs; needs the core's debug hooks).
+early-check = ["nativeres-core/debug-hooks"]

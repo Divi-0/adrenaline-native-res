@@ -420,6 +420,12 @@ pub struct DrawStream {
     transform_position: u32,
     /// `TransformCache::generation` of the transform at `transform_position - 1`.
     last_transform_generation: u32,
+    /// `job_position` after the newest palette job (`JobKind::Palette`: it
+    /// stores words direct draws read; `queued_counts`).
+    input_jobs: u32,
+    /// The consumer woken for every palette job and closed fallback segment
+    /// (`set_wake_eagerly`), not only every 8th job.
+    wake_eagerly: bool,
     hooks: Option<&'static StreamHooks>,
     /// Set: the consumer (or the copier) copies deferrable vertex memory.
     reader: Option<DeferredReader>,
@@ -469,8 +475,17 @@ pub struct DrawStream {
     raw_tables_with_consumer: bool,
     /// Where each fallback segment's draws start in the frame's draw list,
     /// noted by the consumer as it starts the segment's first job
-    /// (`QueuedDraw::segment`); read by the producer once idle.
-    segment_starts: UnsafeCell<[u32; MAX_SEGMENTS]>,
+    /// (`QueuedDraw::segment`); read by the producer once idle, and while
+    /// the frame is recorded by the display (`early_frame`), which first
+    /// checks `segments_begun` (stored after the start, release).
+    segment_starts: [AtomicU32; MAX_SEGMENTS],
+    /// How many fallback segments of the frame have begun (their start
+    /// noted); counted from 0 again at each frame start (`begin_segments`).
+    segments_begun: AtomicU32,
+    /// The frame's draw count as whoever records the jobs left it after the
+    /// last job (release, before `recorded` counts that job): the end of the
+    /// newest fallback segment once all its jobs are recorded (`early_frame`).
+    recorder_draws: AtomicU32,
     /// The copies of draws the capture thread writes itself (`copy_tasks`):
     /// from RAM, and from VRAM (`VRAM_LAG_TASKS`).
     tasks: CopyTasks,
@@ -496,6 +511,8 @@ impl DrawStream {
             word_position: 0,
             transform_position: 0,
             last_transform_generation: 0,
+            input_jobs: 0,
+            wake_eagerly: false,
             hooks: None,
             reader: None,
             copier: None,
@@ -512,7 +529,9 @@ impl DrawStream {
             curve_scratch: UnsafeCell::new(crate::patch::CurveScratch::new()),
             curve_arena: AtomicPtr::new(core::ptr::null_mut()),
             raw_tables_with_consumer: true,
-            segment_starts: UnsafeCell::new([0; MAX_SEGMENTS]),
+            segment_starts: [const { AtomicU32::new(0) }; MAX_SEGMENTS],
+            segments_begun: AtomicU32::new(0),
+            recorder_draws: AtomicU32::new(0),
             tasks: CopyTasks::new(),
             vram_tasks: CopyTasks::new(),
         }
@@ -588,6 +607,13 @@ impl DrawStream {
     }
 
     /// Takes the oldest VRAM copy task nobody has taken yet and copies it.
+    /// Any thread (the display, drawing a frame early while the copier is
+    /// behind, `early_frame`): copies the oldest copy task nobody has taken
+    /// yet, VRAM first. False if there was none.
+    pub fn help_with_tasks(&self) -> bool {
+        self.copy_one_task()
+    }
+
     fn copy_one_vram_task(&self) -> bool {
         match self.reader {
             Some(reader) => self.vram_tasks.copy_one(&mut ReaderSource { copy_bytes: reader.copy_bytes, sample: reader.sample }, VRAM_STABLE),
@@ -762,7 +788,7 @@ impl DrawStream {
     /// Producer: publishes the copy tasks pushed since the last batch
     /// (`copy_task`) and wakes the copier for them. Before anything that
     /// waits for the copies or copies the untaken ones itself.
-    fn publish_tasks(&self) {
+    pub(crate) fn publish_tasks(&self) {
         if self.tasks.publish() | self.vram_tasks.publish() {
             if let Some(copier) = self.copier {
                 (copier.wake)();
@@ -781,9 +807,67 @@ impl DrawStream {
     /// Producer, the consumer idle: where fallback segment `segment` of the
     /// frame starts in its draw list (`QueuedDraw::segment`).
     pub fn segment_start(&self, segment: usize) -> u32 {
-        // Safe: written by the consumer before it counted the job recorded;
-        // the producer reads it only once the consumer is idle.
-        unsafe { (*self.segment_starts.get())[segment] }
+        // Written by the consumer before it counted the job recorded; the
+        // producer reads it only once the consumer is idle.
+        self.segment_starts[segment].load(Ordering::Relaxed)
+    }
+
+    /// A frame starts (the consumer idle): none of its fallback segments has
+    /// begun (`segment_begun`).
+    pub fn begin_segments(&self) {
+        self.segments_begun.store(0, Ordering::Relaxed);
+    }
+
+    /// Any thread, while the frame is recorded: where fallback segment
+    /// `segment` starts in the frame's draw list, if it has begun.
+    pub fn segment_begun(&self, segment: usize) -> Option<u32> {
+        let begun = self.segments_begun.load(Ordering::Acquire) as usize;
+        (segment < begun.min(MAX_SEGMENTS)).then(|| self.segment_starts[segment].load(Ordering::Relaxed))
+    }
+
+    /// Any thread: how many fallback segments of the frame have begun.
+    pub fn segments_begun(&self) -> u32 {
+        self.segments_begun.load(Ordering::Acquire)
+    }
+
+    /// Any thread: jobs recorded so far (counts up for ever, wrapping).
+    pub fn recorded_jobs(&self) -> u32 {
+        self.recorded.load(Ordering::Acquire)
+    }
+
+    /// Any thread: the frame's draw count after the newest recorded job
+    /// (`recorder_draws`).
+    pub fn recorder_draws(&self) -> u32 {
+        self.recorder_draws.load(Ordering::Acquire)
+    }
+
+    /// Producer: jobs queued so far (counts up for ever, wrapping), up to
+    /// and with the newest palette job (whose words direct draws may read),
+    /// and the copy tasks pushed into the RAM and the VRAM ring.
+    pub fn queued_counts(&self) -> (u32, u32, u32, u32) {
+        (self.job_position, self.input_jobs, self.tasks.pushed(), self.vram_tasks.pushed())
+    }
+
+    /// Producer, between frames: whether the consumer is woken at once for
+    /// every palette job and when `wake_consumer` asks (a display drawing the
+    /// frame early waits for those), or only every 8th job (fewer wakes).
+    pub fn set_wake_eagerly(&mut self, eagerly: bool) {
+        self.wake_eagerly = eagerly;
+    }
+
+    /// Producer: wakes the consumer for the jobs published so far, if
+    /// `set_wake_eagerly` (a fallback segment was closed).
+    pub(crate) fn wake_consumer(&self) {
+        if let Some(hooks) = self.hooks.filter(|_| self.wake_eagerly) {
+            (hooks.wake_consumer)();
+        }
+    }
+
+    /// Any thread: the first RAM and VRAM copy task numbers at or after
+    /// `from` that are not copied yet, looking no further than `until`
+    /// (`CopyTasks::done_through`).
+    pub fn tasks_done_through(&self, from: (u32, u32), until: (u32, u32)) -> (u32, u32) {
+        (self.tasks.done_through(from.0, until.0), self.vram_tasks.done_through(from.1, until.1))
     }
 
     /// The producer, after publishing a job: if the copier has fallen
@@ -880,6 +964,7 @@ impl DrawStream {
             let mut builder = TransformBuilder::new();
             let transform = draw.transform.map(|(inputs, _)| recorder::JobTransform::new(inputs, &mut builder, draw.refused));
             recorder::run_job(&mut geometry, stats, &job, draw.calls, transform, memory, (cache, curves));
+            self.recorder_draws.store(geometry.draw_count(), Ordering::Release);
             return;
         }
         let mut recorded = self.known_recorded;
@@ -949,12 +1034,16 @@ impl DrawStream {
         };
         self.job_position = self.job_position.wrapping_add(1);
         self.published.store(self.job_position, Ordering::Release);
+        let palette_job = draw.kind == JobKind::Palette;
+        if palette_job {
+            self.input_jobs = self.job_position;
+        }
         if let Some(copier) = self.copier {
             (copier.wake)();
             self.help_a_lagging_copier();
         }
         if let Some(hooks) = self.hooks {
-            if self.job_position % 8 == 0 {
+            if self.job_position % 8 == 0 || (palette_job && self.wake_eagerly) {
                 (hooks.wake_consumer)();
             }
         }
@@ -989,8 +1078,10 @@ impl DrawStream {
         geometry.seal();
         let index = segment as usize - 1;
         if index < MAX_SEGMENTS {
-            // Safe: the consumer's (see `segment_starts`).
-            unsafe { (*self.segment_starts.get())[index] = geometry.draw_count() };
+            // The consumer's (see `segment_starts`); the start first, then
+            // the count that says it is there.
+            self.segment_starts[index].store(geometry.draw_count(), Ordering::Relaxed);
+            self.segments_begun.store(index as u32 + 1, Ordering::Release);
         }
     }
 
@@ -1063,6 +1154,9 @@ impl DrawStream {
                 .map(|position| recorder::JobTransform::new(&rings.transforms[position as usize % MAX_TRANSFORMS], builder, job.refused));
             recorder::run_job(&mut geometry, stats, job, calls, transform, &mut memory, (cache.as_deref_mut(), &mut *curves));
             recorded = recorded.wrapping_add(1);
+            // Release: a reader that sees this count sees the segment starts
+            // noted before it (`early_frame`).
+            self.recorder_draws.store(geometry.draw_count(), Ordering::Release);
             self.recorded.store(recorded, Ordering::Release);
         }
         crate::phase::recorder::leave(recording);

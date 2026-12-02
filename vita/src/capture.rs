@@ -23,6 +23,7 @@ use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingRea
 use nativeres_core::frame::{Frame, FrameVertex};
 use nativeres_core::memory::{RAM_END, RAM_START};
 use nativeres_core::psp_link::{copy_method, VramRequestTable, VRAM_REQUESTS_ADDRESS};
+use nativeres_core::early_frame::EarlyBoard;
 use nativeres_core::frame_builder::DirectLists;
 use nativeres_core::vertex_cache::VertexCache;
 use nativeres_core::report::{self, TextBuffer};
@@ -570,8 +571,25 @@ const DIRECT_LISTS_BYTES: usize = (core::mem::size_of::<DirectLists>() + 0xF_FFF
 #[allow(non_upper_case_globals)]
 pub static nativeres_plan_phycont_direct_lists: u32 = DIRECT_LISTS_BYTES as u32;
 
+/// The frame being recorded, as far as the display may draw it already
+/// (core `early_frame`, Stage C of the latency plan; published only while
+/// `early_frame::ENABLED`): in the direct lists' block, behind the lists
+/// (the block's whole MiB has room for it), so it costs no memory of its
+/// own. Null until the lists are made.
+static EARLY_BOARD: AtomicPtr<EarlyBoard> = AtomicPtr::new(core::ptr::null_mut());
+/// Where the board starts in the lists' block.
+const EARLY_BOARD_OFFSET: usize = core::mem::size_of::<DirectLists>().next_multiple_of(64);
+const _: () = assert!(EARLY_BOARD_OFFSET + core::mem::size_of::<EarlyBoard>() <= DIRECT_LISTS_BYTES);
+
+/// The board of the frame being recorded (`EARLY_BOARD`), once made.
+pub fn early_board() -> Option<&'static EarlyBoard> {
+    // Safe: set once to a board in a block that is never freed.
+    unsafe { EARLY_BOARD.load(Ordering::Acquire).as_ref() }
+}
+
 /// Capture thread: the builder's lists, or `None` if the memory is missing
-/// (every draw then goes through the job queue, as before step 2).
+/// (every draw then goes through the job queue, as before step 2). The
+/// board (`EARLY_BOARD`) is made behind them.
 fn make_direct_lists() -> Option<&'static mut DirectLists> {
     // Safe: plain system calls; the block is zeroed before use and ours alone.
     unsafe {
@@ -589,6 +607,9 @@ fn make_direct_lists() -> Option<&'static mut DirectLists> {
         core::ptr::write_bytes(base as *mut u8, 0, DIRECT_LISTS_BYTES);
         let place = base as *mut DirectLists;
         DirectLists::init_zeroed(place);
+        // All-zero bytes are an empty board (atomics and null pointers,
+        // `EarlyBoard::new`); inside the block (asserted above).
+        EARLY_BOARD.store((base as *mut u8).add(EARLY_BOARD_OFFSET) as *mut EarlyBoard, Ordering::Release);
         Some(&mut *place)
     }
 }
@@ -1920,6 +1941,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             let lists = make_direct_lists();
             let message: &[u8] = if lists.is_some() { b"direct draws ready\n" } else { b"direct draws: no memory for their lists\n" };
             log::append(message);
+            state.capture.set_early_board(early_board());
             state.capture.set_direct_lists(lists);
         }
         let header = ring.header();
