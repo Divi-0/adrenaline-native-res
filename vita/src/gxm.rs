@@ -15,6 +15,8 @@ pub type ValidRegion = c_void;
 
 /// SceGxmMemoryAttribFlags: what the GPU may do with mapped memory.
 pub const MEMORY_ATTRIB_READ: u32 = 1;
+/// sceGxmMidSceneFlush: reserved default uniform buffers stay valid.
+pub const MIDSCENE_PRESERVE_DEFAULT_UNIFORM_BUFFERS: u32 = 1;
 pub const MEMORY_ATTRIB_WRITE: u32 = 2;
 
 /// SceGxmTextureFormat values we use.
@@ -151,6 +153,12 @@ extern "C" {
     /// Ends the scene; the GPU writes the notifications (null: none) when
     /// it has finished the scene's vertex / fragment work.
     pub fn sceGxmEndScene(context: *mut Context, vertex_notification: *const Notification, fragment_notification: *const Notification) -> i32;
+    /// Hands the scene's draws so far to the GPU's vertex phase without
+    /// ending the scene (the fragment phase still starts at
+    /// sceGxmEndScene). `flags` MIDSCENE_PRESERVE_DEFAULT_UNIFORM_BUFFERS:
+    /// default uniform buffers reserved before the flush stay valid for the
+    /// draws after it.
+    pub fn sceGxmMidSceneFlush(context: *mut Context, flags: u32, vertex_sync_object: *mut c_void, vertex_notification: *const Notification) -> i32;
     pub fn sceGxmColorSurfaceInit(
         surface: *mut ColorSurface,
         format: u32,

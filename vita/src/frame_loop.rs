@@ -13,7 +13,7 @@
 
 use core::ffi::c_void;
 use core::ops::Range;
-use core::ptr::null;
+use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use nativeres_core::black_texels::{self, BlackOutside, TargetContents};
@@ -66,6 +66,23 @@ pub static BLACK_SOURCES: AtomicU8 = AtomicU8::new(1);
 /// the game: the frame is redrawn).
 pub static DRAW_ONLY_FIRST: AtomicU32 = AtomicU32::new(0);
 pub static DRAW_ONLY_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// A scene's draws are handed to the GPU in this many parts (0 or 1: all
+/// at sceGxmEndScene): sceGxmMidSceneFlush after each part but the last, so
+/// the GPU's vertex phase works on the draws so far while the display
+/// thread still records the rest; only the last part's vertex work and the
+/// fragment phase (which needs the whole scene) are left after EndScene.
+/// The same draws in the same order: the same picture.
+///
+/// MHF's quest (frozen frame, ~640 draws): render start ->
+/// GPU done 40.1 ms with none, 37.1 / 36.7 / 36.6 / 36.7 with 1 / 2 / 4 / 9
+/// flushes. Each flush costs the display thread ~130-160 us and live 19
+/// flushes made the GPU ~9 ms slower, hence a few parts per scene (at least
+/// `MID_FLUSH_MIN_DRAWS` draws each) rather than a draw interval. Debug
+/// `midflush <parts>`, stats `mid_flushes`.
+pub static MID_FLUSH_PARTS: AtomicU32 = AtomicU32::new(4);
+/// The fewest draws a part handed over by `MID_FLUSH_PARTS` has.
+const MID_FLUSH_MIN_DRAWS: u32 = 64;
 
 /// Draws into the shown framebuffer that a later draw paints over
 /// completely (core `hidden_draws`: colour, alpha and the depths that
@@ -1130,7 +1147,25 @@ impl FrameLoop {
         let only_count = DRAW_ONLY_COUNT.load(Ordering::Relaxed);
         let texture_count = frame.textures().len();
         let mut alpha_read = false;
+        // `MID_FLUSH_PARTS`: the part's size from the range (draws of other
+        // framebuffers in it make the parts a little shorter); u32::MAX: none.
+        let parts = MID_FLUSH_PARTS.load(Ordering::Relaxed);
+        let part_draws = if parts > 1 { (range.len() as u32).div_ceil(parts).max(MID_FLUSH_MIN_DRAWS) } else { u32::MAX };
+        let mut part_left = part_draws;
         for (i, draw) in frame.draws().iter().enumerate().take(range.end).skip(range.start) {
+            if draw.framebuffer == framebuffer {
+                if part_left == 0 {
+                    part_left = part_draws;
+                    // Safe: the display thread's context, inside the scene;
+                    // the default uniform buffers reserved so far stay valid
+                    // (`uniformreuse` keeps one across draws).
+                    let result = unsafe { gxm::sceGxmMidSceneFlush(gxm::context(), gxm::MIDSCENE_PRESERVE_DEFAULT_UNIFORM_BUFFERS, null_mut(), null()) };
+                    if result >= 0 {
+                        stats().mid_flushes += 1;
+                    }
+                }
+                part_left -= 1;
+            }
             // The target's alpha read: by the blend, or by a stencil test
             // (core `blend::stencil`; God of War's depth-of-field blur).
             if (draw.blend & BLEND_ENABLED != 0 && blend::reads_destination_alpha(draw.blend))
