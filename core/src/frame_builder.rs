@@ -913,7 +913,10 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         draw.vertex_format = format.0 & !INDEX_FORMAT_BITS;
         draw.raw_colors = colors_number;
         draw.bones = bones;
-        in_phase(crate::phase::DIRECT_ARENA, || self.geometry.finish_raw_listed_draw(draw, place, in_psp_ram));
+        // In PSP RAM the indices count from the span's first vertex (`first`
+        // 0): all below `highest - lowest + 1` (their own bounds).
+        let span_end = if in_psp_ram { highest - lowest + 1 } else { 0 };
+        in_phase(crate::phase::DIRECT_ARENA, || self.geometry.finish_raw_listed_draw(draw, place, in_psp_ram, span_end));
         Ok(())
     }
 

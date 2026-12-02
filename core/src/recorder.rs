@@ -1145,7 +1145,7 @@ fn record_curve_job(
                 vertex_format: format.0 & !crate::frame_builder::INDEX_FORMAT_BITS,
                 ..draw
             };
-            geometry.finish_raw_listed_draw(draw, room.window, false);
+            geometry.finish_raw_listed_draw(draw, room.window, false, 0);
             at += bytes;
             stats.curve_raw_tiles += 1;
             stats.curve_draws += 1;
@@ -3102,8 +3102,8 @@ fn record_raw_draw(
             match (placed.window, placed.listed) {
                 (RawPlace::Arena(window), false) => geometry.finish_raw_draw(draw, window),
                 (RawPlace::PspRam(address), false) => geometry.finish_raw_psp_draw(draw, address, layout.size),
-                (RawPlace::Arena(window), true) => geometry.finish_raw_listed_draw(draw, window, false),
-                (RawPlace::PspRam(address), true) => geometry.finish_raw_listed_draw(draw, address, true),
+                (RawPlace::Arena(window), true) => geometry.finish_raw_listed_draw(draw, window, false, 0),
+                (RawPlace::PspRam(address), true) => geometry.finish_raw_listed_draw(draw, address, true, placed.span_end),
             }
             true
         }
@@ -3281,7 +3281,7 @@ fn record_raw_run(
         }
         first += call.count;
     }
-    Some(RawRun { transform: number, colors: colors_number, bones, window, listed: false })
+    Some(RawRun { transform: number, colors: colors_number, bones, window, listed: false, span_end: 0 })
 }
 
 /// A raw draw's transform (`raw_blocks::raw_transform`: its object, camera
@@ -3392,7 +3392,7 @@ fn record_raw_gathered(
     }
     raw.stats.lit += lit as u32;
     raw.stats.gathered += 1;
-    Some(RawRun { transform: number, colors: colors_number, bones, window: RawPlace::Arena(placed.window), listed: false })
+    Some(RawRun { transform: number, colors: colors_number, bones, window: RawPlace::Arena(placed.window), listed: false, span_end: 0 })
 }
 
 /// The lowest and highest index of a job's `count` indices at
@@ -3535,7 +3535,10 @@ fn record_raw_converted(
     let (number, colors_number, bones) = raw_entry(geometry, format, inputs, colors)?;
     raw.stats.lit += lit as u32;
     raw.stats.converted += 1;
-    Some(RawRun { transform: number, colors: colors_number, bones, window: place, listed: true })
+    // In PSP RAM the converted indices count from the span's first vertex
+    // (`first` 0), all inside the bounds (`convert_indices` checked them).
+    let span_end = if in_psp_ram { highest - lowest + 1 } else { 0 };
+    Some(RawRun { transform: number, colors: colors_number, bones, window: place, listed: true, span_end })
 }
 
 /// `record_raw_converted`'s indices: each PRIM's whole triangles from
@@ -3794,6 +3797,9 @@ struct RawRun {
     bones: u32,
     window: RawPlace,
     listed: bool,
+    /// Listed in PSP RAM: one past the highest vertex number of its indices
+    /// (`Geometry::finish_raw_listed_draw`), else 0.
+    span_end: u32,
 }
 
 /// Where a raw run's vertices are.

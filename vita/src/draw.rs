@@ -20,7 +20,7 @@
 
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use nativeres_core::black_texels::BlackOutside;
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
@@ -605,28 +605,55 @@ fn vertices_reach(frame: &Frame, draw: &Draw, target: u8) -> bool {
     }) else {
         return false;
     };
-    let Some((first, end)) = raw_vertex_span(frame, draw) else {
-        return false;
-    };
     let Some((base, region_end)) = raw_window(frame, draw) else {
         return false;
     };
     let format = VertexFormat(draw.vertex_format);
     let layout = format.layout();
     let stride = layout.size as usize;
-    let start = base + first as usize * stride;
-    let stop = base + end as usize * stride;
-    if stride == 0 || stop > region_end || start > stop {
-        return false;
-    }
     // A span in the plugin's VRAM copy whose bytes are unchanged since it
     // was read: its remembered lowest alpha answers (core `opaque_memo`).
     // Check mode (2): the used vertices answer, and a memo that said yes
     // where they say no is counted (`opaque_memo_mismatches`).
     let memo_mode = OPAQUE_MEMO.load(Ordering::Relaxed);
+    let memo_on = draw.flags & draw_flags::RAW_PSP_RAM != 0 && layout.color_offset.is_some() && memo_mode != 0 && stride != 0;
     let mut memo_said_yes = false;
-    if draw.flags & draw_flags::RAW_PSP_RAM != 0 && layout.color_offset.is_some() && memo_mode != 0 {
-        if let Some(lowest) = copy_span_lowest(frame, draw, start, stop, format) {
+    let mut memo_asked = false;
+    // A listed draw carries its span's end from the capture
+    // (`Draw::listed_span_end`): vertices 0..end hold every vertex it uses,
+    // so their lowest alpha bounds the used ones as the scanned span's does,
+    // without reading the draw's indices (MHF's quest: ~0.5 ms a frame for
+    // ~95 draws). Where it doesn't answer yes, the scanned span and the used
+    // vertices answer as before.
+    if memo_on && MEMO_CAPTURE_SPAN.load(Ordering::Relaxed) != 0 {
+        if let Some(end) = draw.listed_span_end() {
+            let stop = base + end as usize * stride;
+            if stop <= region_end {
+                memo_asked = true;
+                stats().opaque_memo_capture_spans += 1;
+                if let Some(lowest) = copy_span_lowest(draw, base, stop, format) {
+                    if colors.alpha_reaches(Some(lowest), target) {
+                        if memo_mode != 2 {
+                            return true;
+                        }
+                        memo_said_yes = true;
+                    } else {
+                        stats().opaque_memo_low += 1;
+                    }
+                }
+            }
+        }
+    }
+    let Some((first, end)) = raw_vertex_span(frame, draw) else {
+        return false;
+    };
+    let start = base + first as usize * stride;
+    let stop = base + end as usize * stride;
+    if stride == 0 || stop > region_end || start > stop {
+        return false;
+    }
+    if memo_on && !memo_asked {
+        if let Some(lowest) = copy_span_lowest(draw, start, stop, format) {
             if colors.alpha_reaches(Some(lowest), target) {
                 if memo_mode != 2 {
                     return true;
@@ -688,8 +715,51 @@ pub static OPAQUE_MEMO: AtomicI32 = AtomicI32::new(1);
 /// Display thread only (`vertices_reach`).
 static SPAN_MEMO: SingleThreaded<nativeres_core::opaque_memo::SpanMemo> =
     SingleThreaded::new(nativeres_core::opaque_memo::SpanMemo::new());
-/// The frame the memo last checked for a savestate operation, + 1.
-static SPAN_MEMO_FRAME: AtomicU32 = AtomicU32::new(0);
+/// Listed raw draws in PSP RAM ask the memo with the span the capture
+/// bounded (`Draw::listed_span_end`) before any index is read; 1 = on
+/// (default), 0 = the span from the indices (`raw_vertex_span`), as before
+/// (A/B). Debug `memospan`.
+pub static MEMO_CAPTURE_SPAN: AtomicI32 = AtomicI32::new(1);
+
+/// Set at each render's start (`opaque_memo_render_started`): its first
+/// memo lookup checks for a savestate operation and takes the stamps.
+static SPAN_MEMO_NEW_RENDER: AtomicBool = AtomicBool::new(true);
+
+/// The memo's lookups read the plugin's flip clock and change stamps from a
+/// copy taken at the render's first lookup (one 4 KiB burst copy, ~30 us)
+/// instead of one uncached load each (the clock, and two per 1 KiB block of
+/// every span: ~1,000-1,500 loads a frame in Monster Hunter Freedom's quest,
+/// 0.6-1 us each while the game runs). The same answers: every span a frame
+/// looks up is drawn from the copy, so the capture placed its blocks before
+/// the publish (`psp_link::VramRequestTable::placed`), and the plugin holds
+/// any write of changed bytes into a placed block until the frames that drew
+/// from it are done (`psp_copy::hold_needed`): from the copy to the render's
+/// last lookup no stamp of such a block changes. The clock may tick in
+/// between, but a newer clock only widens the window by flips without
+/// writes to these blocks. (The hold's timeout, `HOLD_TIMEOUT_US`, is the
+/// same limit as for the bytes the GPU reads.) 1 = on (default), 0 = a
+/// load per stamp, as before (A/B). Debug `memosnap`.
+pub static MEMO_SNAPSHOT: AtomicI32 = AtomicI32::new(1);
+
+/// The plugin's `BlockStability::clock` and `stamps`, back to back as in its
+/// record, copied for one render (`MEMO_SNAPSHOT`); `taken` false: no copy
+/// for this render, the lookups load each stamp.
+#[repr(C, align(16))]
+struct StampSnapshot {
+    clock: u16,
+    stamps: [u16; nativeres_core::psp_copy::STABILITY_BLOCKS],
+    taken: bool,
+}
+
+/// Display thread only (`copy_span_lowest`).
+static STAMP_SNAPSHOT: SingleThreaded<StampSnapshot> =
+    SingleThreaded::new(StampSnapshot { clock: 0, stamps: [0; nativeres_core::psp_copy::STABILITY_BLOCKS], taken: false });
+
+/// Display thread, at the start of every render (`FrameLoop::draw_frame`):
+/// the memo's next lookup is this render's first.
+pub fn opaque_memo_render_started() {
+    SPAN_MEMO_NEW_RENDER.store(true, Ordering::Relaxed);
+}
 
 /// The lowest alpha of all vertices of raw `draw`'s span `start..stop`
 /// (Vita addresses, `format`) if it lies in the plugin's VRAM copy and the
@@ -697,7 +767,7 @@ static SPAN_MEMO_FRAME: AtomicU32 = AtomicU32::new(0);
 /// written or added to the request ranges since, else read whole (up to
 /// `opaque_memo::MAX_READ_BYTES`) and remembered. None: the caller checks
 /// the used vertices.
-fn copy_span_lowest(frame: &Frame, draw: &Draw, start: usize, stop: usize, format: VertexFormat) -> Option<u8> {
+fn copy_span_lowest(draw: &Draw, start: usize, stop: usize, format: VertexFormat) -> Option<u8> {
     use nativeres_core::opaque_memo::{span_lowest_alpha, Clocks, Lookup, CLOCK_OFFSET, MAX_READ_BYTES, STAMPS_OFFSET};
     use nativeres_core::raw_arena::ADDED_BLOCKS;
     let bytes = stop - start;
@@ -712,17 +782,34 @@ fn copy_span_lowest(frame: &Frame, draw: &Draw, start: usize, stop: usize, forma
     }
     // Safe: display thread only.
     let memo = unsafe { SPAN_MEMO.get() };
-    // A savestate taken or loaded rewrites the copy and the plugin's record
-    // with the PSP's memory: nothing remembered survives it.
-    let this_frame = frame.frame_number.wrapping_add(1);
-    if SPAN_MEMO_FRAME.swap(this_frame, Ordering::Relaxed) != this_frame && crate::adrenaline::savestate_screen() {
-        memo.flush();
-        stats().opaque_memo_flushes += 1;
+    // Safe: display thread only.
+    let snapshot = unsafe { STAMP_SNAPSHOT.get() };
+    if SPAN_MEMO_NEW_RENDER.swap(false, Ordering::Relaxed) {
+        // A savestate taken or loaded rewrites the copy and the plugin's
+        // record with the PSP's memory: nothing remembered survives it.
+        if crate::adrenaline::savestate_screen() {
+            memo.flush();
+            stats().opaque_memo_flushes += 1;
+        }
+        snapshot.taken = MEMO_SNAPSHOT.load(Ordering::Relaxed) != 0;
+        if snapshot.taken {
+            // Safe: the record's clock and stamps (the capture checked that
+            // all of it lies in PSP RAM) into ours, as many bytes.
+            unsafe {
+                crate::platform::psp_copy(
+                    snapshot as *mut StampSnapshot as *mut u8,
+                    (record + CLOCK_OFFSET) as *const u8,
+                    (2 + 2 * nativeres_core::psp_copy::STABILITY_BLOCKS) as u32,
+                );
+            }
+            stats().opaque_memo_snapshots += 1;
+        }
     }
+    let taken = snapshot.taken;
     // Safe: the plugin's `BlockStability` in PSP RAM (the capture checked
     // that all of it lies there), read uncached as the plugin writes it.
     let now = Clocks {
-        copy: unsafe { core::ptr::read_volatile((record + CLOCK_OFFSET) as *const u16) },
+        copy: if taken { snapshot.clock } else { unsafe { core::ptr::read_volatile((record + CLOCK_OFFSET) as *const u16) } },
         added: ADDED_BLOCKS.clock(),
     };
     if memo.begin(nativeres_core::raw_arena::COPY_EPOCH.load(Ordering::Relaxed), now.copy) {
@@ -730,7 +817,11 @@ fn copy_span_lowest(frame: &Frame, draw: &Draw, start: usize, stop: usize, forma
     }
     // Safe: as above; `span_blocks` stays inside the record's stamps.
     let stamps = |block: usize| Clocks {
-        copy: unsafe { core::ptr::read_volatile((record + STAMPS_OFFSET + 2 * block) as *const u16) },
+        copy: if taken {
+            snapshot.stamps[block & (nativeres_core::psp_copy::STABILITY_BLOCKS - 1)]
+        } else {
+            unsafe { core::ptr::read_volatile((record + STAMPS_OFFSET + 2 * block) as *const u16) }
+        },
         added: ADDED_BLOCKS.stamp(block),
     };
     match memo.lookup(offset, bytes as u32, draw.vertex_format, now, stamps) {
@@ -2529,7 +2620,9 @@ impl Draws {
             }
         }
         stats.indices_us += draw_clock().wrapping_sub(start);
-        stats.pool_kb += (count * 2 + draw.vertex_count * core::mem::size_of::<FrameVertex>() as u32) / 1024;
+        // (Raw draws' `vertex_count` is no count of vertices of ours.)
+        let own_vertices = if draw.flags & draw_flags::RAW_VERTICES != 0 { 0 } else { draw.vertex_count };
+        stats.pool_kb += (count * 2 + own_vertices * core::mem::size_of::<FrameVertex>() as u32) / 1024;
         (!out.is_null()).then_some((out as *const u16, count))
     }
 

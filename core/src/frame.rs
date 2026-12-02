@@ -134,7 +134,8 @@ pub mod draw_flags {
     /// (`Frame::raw_vertices`, `raw_arena`), in the layout of
     /// `Draw::vertex_format`, read by the GPU as they are
     /// (nativeres_raw_v.cg). `first_vertex` is the byte offset of the
-    /// arena window the indices count vertices from (`vertex_count` 0).
+    /// arena window the indices count vertices from (`vertex_count` 0, but
+    /// see `Draw::listed_span_end`).
     /// The indices are index runs (`INDEX_RUNS`: PRIMs whose vertices follow
     /// each other), or, for indexed PRIMs, a plain triangle list
     /// (`recorder::record_raw_converted`: the PSP's indices converted, each
@@ -943,6 +944,17 @@ impl Draw {
     /// runs for every PSP draw (MTX: ~10,000 per frame). Keep it complete
     /// when `Draw` gets a field (the size check below notices a new one).
     #[inline]
+    /// A listed raw draw in PSP RAM (`draw_flags::RAW_PSP_RAM` without
+    /// `INDEX_RUNS`): one past the highest vertex number its indices can
+    /// hold, as the capture bounded them (`Geometry::finish_raw_listed_draw`),
+    /// if known. Every index lies below it (the lowest may be above 0), so
+    /// vertices `0..end` hold every vertex the draw uses.
+    pub fn listed_span_end(&self) -> Option<u32> {
+        let listed_in_psp_ram = self.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM | draw_flags::INDEX_RUNS)
+            == draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM;
+        (listed_in_psp_ram && self.vertex_count != 0).then_some(self.vertex_count)
+    }
+
     pub fn same_state(&self, other: &Draw) -> bool {
         self.texture == other.texture
             && self.flags == other.flags
@@ -2437,14 +2449,20 @@ impl Geometry<'_> {
     /// (zero copy, `draw_flags::RAW_PSP_RAM`). Joined to the draw before
     /// when that one is the same, listed too and counts from the same place
     /// (the indices then go on as they are).
-    pub fn finish_raw_listed_draw(&mut self, mut draw: Draw, place: u32, in_psp_ram: bool) {
+    ///
+    /// `span_end` (with `in_psp_ram`): one past the highest vertex number
+    /// the indices can hold, the producer's bounds (`highest - lowest + 1`:
+    /// the indices count from the span's first vertex, at `place`), kept in
+    /// `vertex_count` for the display (`Draw::listed_span_end`); a join keeps
+    /// the larger. 0: not known (the display scans the indices).
+    pub fn finish_raw_listed_draw(&mut self, mut draw: Draw, place: u32, in_psp_ram: bool, span_end: u32) {
         draw.flags |= draw_flags::RAW_VERTICES;
         if in_psp_ram {
             draw.flags |= draw_flags::RAW_PSP_RAM;
         }
         draw.flags &= !(draw_flags::CACHED_VERTICES | draw_flags::INDEX_RUNS);
         draw.first_vertex = place;
-        draw.vertex_count = 0;
+        draw.vertex_count = if in_psp_ram { span_end } else { 0 };
         draw.index_count = *self.index_count - draw.first_index;
         if draw.index_count == 0 {
             return;
@@ -2455,6 +2473,13 @@ impl Geometry<'_> {
                 && previous.first_index + previous.index_count == draw.first_index
             {
                 previous.index_count += draw.index_count;
+                // Both parts' indices count from `place`: the larger end
+                // bounds them all; one unknown leaves it unknown.
+                previous.vertex_count = if previous.vertex_count == 0 || draw.vertex_count == 0 {
+                    0
+                } else {
+                    previous.vertex_count.max(draw.vertex_count)
+                };
                 return;
             }
         }
@@ -3458,6 +3483,42 @@ mod tests {
         assert_eq!(frame.draws().len(), 3, "beyond 16-bit vertex numbers: a new draw");
         assert!(frame.draws().iter().all(|draw| draw.flags & draw_flags::RAW_PSP_RAM != 0));
         assert_eq!(frame.screen_corners(&frame.draws()[0]).count(), 0, "the CPU never sees them");
+    }
+
+    /// Listed draws in PSP RAM keep the capture's span end; a join keeps the
+    /// larger, an unknown one (0) leaves it unknown; the end bounds every
+    /// index, as `raw_vertex_span` finds them; arena windows and index runs
+    /// have none.
+    #[test]
+    fn listed_psp_ram_draws_keep_their_span_end() {
+        let mut frame = new_boxed_frame();
+        let add_list = |frame: &mut Frame, place: u32, indices: &[u16], in_psp_ram: bool, end: u32| {
+            let draw = Draw { first_index: frame.index_count, ..Draw::default() };
+            let mut geometry = frame.split().0;
+            geometry.reserve_indices(indices.len()).unwrap().copy_from_slice(indices);
+            geometry.finish_raw_listed_draw(draw, place, in_psp_ram, end);
+        };
+        add_list(&mut frame, 0x0420_0000, &[0, 1, 2, 2, 1, 3], true, 4);
+        assert_eq!(frame.draws()[0].listed_span_end(), Some(4));
+        add_list(&mut frame, 0x0420_0000, &[5, 6, 7], true, 8);
+        assert_eq!(frame.draws().len(), 1, "same place: joined");
+        assert_eq!(frame.draws()[0].listed_span_end(), Some(8), "the larger end");
+        let (first, end) = raw_vertex_span_of(&frame, &frame.draws()[0]);
+        assert!(first == 0 && end <= 8, "every index below the end");
+        add_list(&mut frame, 0x0420_0000, &[1, 2, 3], true, 0);
+        assert_eq!(frame.draws()[0].listed_span_end(), None, "one part unknown");
+        add_list(&mut frame, 0x0430_0000, &[0, 1, 2], false, 3);
+        assert_eq!(frame.draws()[1].listed_span_end(), None, "an arena window: none");
+        assert_eq!(frame.draws()[1].vertex_count, 0);
+        let run = Draw { first_index: frame.index_count, ..Draw::default() };
+        let mut geometry = frame.split().0;
+        geometry.reserve_indices(3).unwrap().copy_from_slice(&[4, 3, 0]);
+        geometry.finish_raw_psp_draw(run, 0x0890_0000, 12);
+        assert_eq!(frame.draws()[2].listed_span_end(), None, "index runs: none");
+    }
+
+    fn raw_vertex_span_of(frame: &Frame, draw: &Draw) -> (u32, u32) {
+        crate::opaque_source::raw_vertex_span(frame, draw).unwrap()
     }
 
     /// The index ring holds each run draw's corners as the display would

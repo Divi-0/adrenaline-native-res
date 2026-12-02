@@ -565,6 +565,7 @@ impl FrameLoop {
         // Until the GPU has finished this display frame, the recorded
         // frame's runs are read (`report_display_use`).
         self.display_use.drawing(render_count, frame.frame_number);
+        crate::draw::opaque_memo_render_started();
         let start = now();
         DRAWN_DRAW_COUNT.store(frame.draw_count, Ordering::Relaxed);
 
