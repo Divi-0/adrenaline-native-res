@@ -28,6 +28,7 @@
 //! | `RingEvent` | capture thread, an event read from the PSP plugin's ring, before it is handled | its type (`event_ring::EVENT_*`) \| for a flip, the number the frame it ends gets (`Frame::frame_number`) << 8 | its PSP time (`RawEvent::psp_time_us`) | - |
 //! | `LcdSync` | display thread, Sony's own `sceCompatLCDCSync` (the rest of the LCD-sync wait after our sleep, `display_hooks`) | `BEGIN`/`END` | 0 / begin's value | begin: a token |
 //! | `LcdSleep` | display thread, our sleep toward the LCD refresh just ended (`display_hooks`, before `LcdSync`) | the time it was to end | the time it began | - |
+//! | `DrawAdded` | capture thread (its own raw draws, `frame_builder`) or recorder thread (the frame's), a new draw appended to a draw list (`frame::Geometry`; not when merged into the one before) | the list's draw count after it | the list's draws array (its address) | - |
 //!
 //! Times are the process time in us (low 32 bits). A hook on `PartStart` /
 //! `PartEnd` takes over the `cycles` parts that are measured
@@ -53,9 +54,10 @@ pub enum Point {
     RingEvent,
     LcdSync,
     LcdSleep,
+    DrawAdded,
 }
 
-pub const POINTS: usize = 16;
+pub const POINTS: usize = 17;
 /// `a` of a `span` point at its begin and end.
 pub const BEGIN: u32 = 0;
 pub const END: u32 = 1;

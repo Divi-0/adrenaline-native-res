@@ -2401,6 +2401,7 @@ impl Geometry<'_> {
         }
         self.draws[*self.draw_count as usize] = draw;
         *self.draw_count += 1;
+        crate::debug_hooks::call(crate::debug_hooks::Point::DrawAdded, *self.draw_count, self.draws.as_ptr() as usize as u32);
     }
 
     /// Finishes a raw draw whose vertices stay in PSP RAM (zero copy,
@@ -2496,6 +2497,7 @@ impl Geometry<'_> {
         }
         self.draws[*self.draw_count as usize] = draw;
         *self.draw_count += 1;
+        crate::debug_hooks::call(crate::debug_hooks::Point::DrawAdded, *self.draw_count, self.draws.as_ptr() as usize as u32);
     }
 
     /// Like `finish_cached_draw`, for a draw of raw PSP vertices
@@ -2647,6 +2649,7 @@ impl Geometry<'_> {
         }
         self.draws[*self.draw_count as usize] = draw;
         *self.draw_count += 1;
+        crate::debug_hooks::call(crate::debug_hooks::Point::DrawAdded, *self.draw_count, self.draws.as_ptr() as usize as u32);
     }
 }
 
