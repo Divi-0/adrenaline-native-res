@@ -1192,7 +1192,7 @@ impl FrameLoop {
             let depth_only = self.depth_only && ((self.hiding && self.hidden.is_depth_only(i)) || hidden_draws::colourless_depth_only(draw));
             if depth_only {
                 stats().depth_only_draws += 1;
-                draw::draw_depth_only(frame, draw, i);
+                draw::draw_depth_only(frame, draw, draw::DrawIndices::of_frame(frame, draw, i));
                 self.note_contents(frame, draw, true);
                 continue;
             }
@@ -1215,11 +1215,11 @@ impl FrameLoop {
                     let black = if screen.is_null() { None } else { self.black_outside(frame, draw, t) };
                     // Safe: textures from the cache, targets or wide copies, alive this frame.
                     if let Some(texture) = unsafe { texture.as_ref() } {
-                        draw::draw_textured(frame, draw, i, texture, self.palettes[t], uv_scale, self.opaque_rows[t], self.lowest_alpha[t], self.from_targets[t], black);
+                        draw::draw_textured(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), texture, self.palettes[t], uv_scale, self.opaque_rows[t], self.lowest_alpha[t], self.from_targets[t], black);
                     }
                 }
             } else {
-                draw::draw_colored(frame, draw, i);
+                draw::draw_colored(frame, draw, draw::DrawIndices::of_frame(frame, draw, i));
             }
             self.note_contents(frame, draw, false);
         }

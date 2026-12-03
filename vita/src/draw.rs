@@ -576,10 +576,44 @@ fn raw_window(frame: &Frame, draw: &Draw) -> Option<(usize, usize)> {
     }
 }
 
+/// Where a draw's indices are, handed to the draw functions with the draw:
+/// its stored indices (`index_count` of them; index runs if the draw has
+/// `INDEX_RUNS`) and its entry in the index ring. A draw of a finished
+/// frame takes both from the frame (`of_frame`). A draw drawn while its
+/// frame is still being recorded (Stage C) has its indices in the capture's
+/// lists and no ring entry yet (`NO_RING_INDICES`: its list is built in the
+/// frame pool).
+#[derive(Clone, Copy)]
+pub struct DrawIndices<'a> {
+    /// None if the draw's indices lie outside the list (the draw is not drawn).
+    stored: Option<&'a [u16]>,
+    /// `Frame::draw_ring_index` of the draw, `NO_RING_INDICES` if none.
+    ring_entry: u32,
+}
+
+impl<'a> DrawIndices<'a> {
+    /// Draw `draw_index` of the finished `frame`.
+    #[inline]
+    pub fn of_frame(frame: &'a Frame, draw: &Draw, draw_index: usize) -> Self {
+        let first = draw.first_index as usize;
+        let stored = first.checked_add(draw.index_count as usize).and_then(|end| frame.indices.get(first..end));
+        // (The table has an entry for each of the `MAX_DRAWS` draws.)
+        let ring_entry = if frame.ring_indices.is_null() { NO_RING_INDICES } else { frame.draw_ring_index.get(draw_index).copied().unwrap_or(NO_RING_INDICES) };
+        Self { stored, ring_entry }
+    }
+
+    /// A draw whose `index_count` stored indices are `stored`, without a
+    /// ring entry.
+    #[inline]
+    pub fn new(stored: &'a [u16]) -> Self {
+        Self { stored: Some(stored), ring_entry: NO_RING_INDICES }
+    }
+}
+
 /// True if every vertex of textured `draw` ends up with alpha 255
 /// (`vertices_reach` 255).
-fn vertices_opaque(frame: &Frame, draw: &Draw) -> bool {
-    vertices_reach(frame, draw, 0xFF)
+fn vertices_opaque(frame: &Frame, draw: &Draw, indices: DrawIndices) -> bool {
+    vertices_reach(frame, draw, indices, 0xFF)
 }
 
 /// True if every vertex of textured `draw` ends up with an alpha of at
@@ -587,7 +621,7 @@ fn vertices_opaque(frame: &Frame, draw: &Draw) -> bool {
 /// screen-space ones as they are. False where that isn't known cheaply
 /// (vertices in model space or in the vertex cache, which the GPU may
 /// light).
-fn vertices_reach(frame: &Frame, draw: &Draw, target: u8) -> bool {
+fn vertices_reach(frame: &Frame, draw: &Draw, indices: DrawIndices, target: u8) -> bool {
     if draw.flags & draw_flags::RAW_VERTICES == 0 {
         if draw.transform != 0 || draw.flags & draw_flags::CACHED_VERTICES != 0 {
             return false;
@@ -678,7 +712,7 @@ fn vertices_reach(frame: &Frame, draw: &Draw, target: u8) -> bool {
     let Some(least) = colors.least_alpha_reaching(target) else {
         return false;
     };
-    let Some(stored) = frame.indices.get(draw.first_index as usize..draw.first_index as usize + draw.index_count as usize) else {
+    let Some(stored) = indices.stored else {
         return false;
     };
     // One bit per vertex of the span, on the stack: indices are 16 bits, so
@@ -2399,7 +2433,7 @@ impl Draws {
     /// `ZERO_ALPHA_MOST_INDICES` indices), no triangle goes, or the strip
     /// without them would be longer than it was
     /// (`zero_alpha::cull_strip_runs`); a count of 0 if they all go.
-    fn cull_zero_alpha(&mut self, frame: &Frame, draw: &Draw, indices: *const u16, index_count: u32) -> Option<(*const u16, u32)> {
+    fn cull_zero_alpha(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, indices: *const u16, index_count: u32) -> Option<(*const u16, u32)> {
         if ZERO_ALPHA.load(Ordering::Relaxed) == 0
             || index_count == 0
             || index_count as usize > ZERO_ALPHA_MOST_INDICES
@@ -2408,7 +2442,7 @@ impl Draws {
             return None;
         }
         let start = draw_clock();
-        let list = self.zero_alpha_list(frame, draw, indices, index_count);
+        let list = self.zero_alpha_list(frame, draw, source, indices, index_count);
         stats().alpha0_us += draw_clock().wrapping_sub(start);
         list
     }
@@ -2416,9 +2450,8 @@ impl Draws {
     /// `cull_zero_alpha` for a draw that keeps the target where its alpha is 0.
     /// Not inlined: its two index lists (16 KiB of stack) exist only while it runs.
     #[inline(never)]
-    fn zero_alpha_list(&mut self, frame: &Frame, draw: &Draw, indices: *const u16, index_count: u32) -> Option<(*const u16, u32)> {
-        let first = draw.first_index as usize;
-        let stored = frame.indices.get(first..first.checked_add(draw.index_count as usize)?)?;
+    fn zero_alpha_list(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, indices: *const u16, index_count: u32) -> Option<(*const u16, u32)> {
+        let stored = source.stored?;
         let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
         let strip = self.index_primitive == gxm::PRIMITIVE_TRIANGLE_STRIP;
         // A raw draw that had too little to leave out waits some frames
@@ -2575,10 +2608,9 @@ impl Draws {
     /// built in the frame pool (index runs written out in the order frame.rs
     /// run_indices gives; plain indices copied). None if the pool is full or
     /// the draw's indices lie outside the frame.
-    fn draw_indices(&mut self, frame: &Frame, draw: &Draw, draw_index: usize, strips: bool) -> Option<(*const u16, u32)> {
+    fn draw_indices(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, strips: bool) -> Option<(*const u16, u32)> {
         let start = draw_clock();
-        let first = draw.first_index as usize;
-        let stored = frame.indices.get(first..first.checked_add(draw.index_count as usize)?)?;
+        let stored = source.stored?;
         let stats = stats();
         let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
         let corners = if runs { run_corners(stored) } else { draw.index_count };
@@ -2599,7 +2631,7 @@ impl Draws {
         }
         // Written out by the capture already (the index ring), if in the
         // form wanted (a frozen frame redrawn with the other `stripdraws`).
-        let marked = if frame.ring_indices.is_null() { NO_RING_INDICES } else { *frame.draw_ring_index.get(draw_index)? };
+        let marked = source.ring_entry;
         let (at, ring_strip) = (marked & !RING_STRIP, marked & RING_STRIP != 0);
         if marked != NO_RING_INDICES && ring_strip == strip.is_some() && at as u64 + count as u64 <= frame.ring_indices_len as u64 {
             stats.ring_draws += 1;
@@ -2704,7 +2736,7 @@ impl Draws {
         &mut self,
         frame: &Frame,
         draw: &Draw,
-        draw_index: usize,
+        source: DrawIndices,
         texture: &TextureObject,
         palette: *const c_void,
         uv_scale: [f32; 2],
@@ -2737,7 +2769,7 @@ impl Draws {
         // order (no strip; no culls, which would drop triangles from it).
         let snap = grid.filter(|grid| !grid.is_nearest());
         let black = black.filter(|_| snap.is_none());
-        let Some((indices, index_count)) = self.draw_indices(frame, draw, draw_index, snap.is_none()) else {
+        let Some((indices, index_count)) = self.draw_indices(frame, draw, source, snap.is_none()) else {
             return; // the frame pool is full
         };
         let snap = snap.filter(|grid| index_count == 3 * grid.triangles as u32 && self.index_primitive == gxm::PRIMITIVE_TRIANGLES);
@@ -2749,7 +2781,7 @@ impl Draws {
         // keeps the target: left out (core zero_alpha). (Not next to the
         // black-texel cull below, which reads the draw's own index list.)
         if black.is_none() && snap.is_none() {
-            if let Some((list, count)) = self.cull_zero_alpha(frame, draw, indices, index_count) {
+            if let Some((list, count)) = self.cull_zero_alpha(frame, draw, source, indices, index_count) {
                 if count == 0 {
                     return; // nothing of the draw is left
                 }
@@ -2810,9 +2842,9 @@ impl Draws {
             // the others as before (their vertices are ours, in cached
             // memory, and the rows test counts what it finds).
             let opaque = if draw.flags & draw_flags::RAW_VERTICES != 0 && OPAQUE_USED_ONLY.load(Ordering::Relaxed) != 0 {
-                samples_opaque_rows(frame, draw, opaque_rows) && vertices_opaque(frame, draw)
+                samples_opaque_rows(frame, draw, opaque_rows) && vertices_opaque(frame, draw, source)
             } else {
-                vertices_opaque(frame, draw) && samples_opaque_rows(frame, draw, opaque_rows)
+                vertices_opaque(frame, draw, source) && samples_opaque_rows(frame, draw, opaque_rows)
             };
             if opaque {
                 if unblend {
@@ -2832,7 +2864,7 @@ impl Draws {
         if tested && !masked && OPAQUE_UNTESTED.load(Ordering::Relaxed) != 0 && LOWEST_UNTESTED.load(Ordering::Relaxed) != 0 {
             let start = draw_clock();
             if let Some(vertex_needed) = alpha_test_passes_from(alpha_range).and_then(|needed| vertex_alpha_needed(lowest_alpha, needed)) {
-                if vertices_reach(frame, draw, vertex_needed) {
+                if vertices_reach(frame, draw, source, vertex_needed) {
                     tested = false;
                     stats().lowest_untested_draws += 1;
                 }
@@ -3326,8 +3358,8 @@ impl Draws {
                 // read by it.
                 if let Some(black) = black.filter(|_| transform.is_none()) {
                     let first = draw.first_vertex as usize;
-                    if let Some(source) = frame.vertices.get(first..first + vertices.len()) {
-                        (indices, index_count) = cull_black_triangles(frame, draw, source, indices, index_count, &black);
+                    if let Some(vertex_source) = frame.vertices.get(first..first + vertices.len()) {
+                        (indices, index_count) = cull_black_triangles(draw, vertex_source, source, indices, index_count, &black);
                     }
                 }
                 if smooth_textures() && draw.flags & draw_flags::RECTANGLES != 0 {
@@ -3499,9 +3531,9 @@ impl Draws {
     }
 
     /// An untextured draw: the basic colour program, per-vertex colour.
-    fn draw_colored(&mut self, frame: &Frame, draw: &Draw, draw_index: usize) {
+    fn draw_colored(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices) {
         let convert_start = draw_clock();
-        let indices = self.draw_indices(frame, draw, draw_index, false);
+        let indices = self.draw_indices(frame, draw, source, false);
         if skip(8) {
             return;
         }
@@ -3581,13 +3613,13 @@ impl Draws {
         }
     }
 
-    /// Draw `draw_index` for its depths alone (core `hidden_draws`
+    /// Draw `draw` for its depths alone (core `hidden_draws`
     /// depth-only: screen-space CPU vertices, no fragment it would
     /// discard): the basic colour program's vertices with the fragment
     /// program disabled, so depth test and writes as set (`draw_state`),
     /// no colour, no alpha, no frame read.
-    fn draw_depth_only(&mut self, frame: &Frame, draw: &Draw, draw_index: usize) {
-        let indices = self.draw_indices(frame, draw, draw_index, false);
+    fn draw_depth_only(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices) {
+        let indices = self.draw_indices(frame, draw, source, false);
         let first = draw.first_vertex as usize;
         let Some(vertices) = first.checked_add(draw.vertex_count as usize).and_then(|end| frame.vertices.get(first..end)) else {
             return;
@@ -4233,9 +4265,9 @@ fn run_corners(runs: &[u16]) -> u32 {
 /// uniforms are already reserved, so it is drawn anyway). All of them if
 /// the pool is full.
 fn cull_black_triangles(
-    frame: &Frame,
     draw: &Draw,
     vertices: &[FrameVertex],
+    source: DrawIndices,
     indices: *const u16,
     index_count: u32,
     black: &BlackOutside,
@@ -4247,8 +4279,7 @@ fn cull_black_triangles(
     // Plain index lists are the frame's own (draw_indices copied them as
     // they are, and the index ring holds only runs and raw draws' lists);
     // index runs as written out.
-    let first = draw.first_index as usize;
-    let stored = frame.indices.get(first..first + index_count as usize).filter(|_| draw.flags & draw_flags::INDEX_RUNS == 0);
+    let stored = source.stored.and_then(|stored| stored.get(..index_count as usize)).filter(|_| draw.flags & draw_flags::INDEX_RUNS == 0);
     // Safe: draw_indices gave `index_count` corners; the pool as many u16s.
     let (list, out) = unsafe {
         (
@@ -4385,13 +4416,13 @@ pub fn draw_state(draw: &Draw) {
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
 }
 
-/// Textured draw `draw_index` of `frame` with `texture` (one of our texture
+/// Textured draw `draw` of `frame` (its indices: `indices`) with `texture` (one of our texture
 /// objects or a render target's), the colour table `palette` (index
 /// textures; else null) and `uv_scale`. Inside a target scene.
 pub fn draw_textured(
     frame: &Frame,
     draw: &Draw,
-    draw_index: usize,
+    indices: DrawIndices,
     texture: &TextureObject,
     palette: *const c_void,
     uv_scale: [f32; 2],
@@ -4400,18 +4431,18 @@ pub fn draw_textured(
     from_target: bool,
     black: Option<BlackOutside>,
 ) {
-    draws().draw_textured(frame, draw, draw_index, texture, palette, uv_scale, opaque_rows, lowest_alpha, from_target, black);
+    draws().draw_textured(frame, draw, indices, texture, palette, uv_scale, opaque_rows, lowest_alpha, from_target, black);
 }
 
-/// Untextured draw `draw_index` of `frame`. Inside a target scene.
-pub fn draw_colored(frame: &Frame, draw: &Draw, draw_index: usize) {
-    draws().draw_colored(frame, draw, draw_index);
+/// Untextured draw `draw` of `frame` (its indices: `indices`). Inside a target scene.
+pub fn draw_colored(frame: &Frame, draw: &Draw, indices: DrawIndices) {
+    draws().draw_colored(frame, draw, indices);
 }
 
-/// Draw `draw_index` of `frame` for its depths alone (core `hidden_draws`
+/// Draw `draw` of `frame` (its indices: `indices`) for its depths alone (core `hidden_draws`
 /// depth-only), after `draw_state`. Inside a target scene.
-pub fn draw_depth_only(frame: &Frame, draw: &Draw, draw_index: usize) {
-    draws().draw_depth_only(frame, draw, draw_index);
+pub fn draw_depth_only(frame: &Frame, draw: &Draw, indices: DrawIndices) {
+    draws().draw_depth_only(frame, draw, indices);
 }
 
 /// After a frame's draws: the GPU tests (index, mip) and the
