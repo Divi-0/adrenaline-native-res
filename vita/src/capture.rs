@@ -15,7 +15,7 @@ use core::fmt::Write;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
-use nativeres_core::block_cache::{BlockCache, BlockSource, BlockStore, BLOCK_SIZE, BLOCK_WORDS, CAPTURE_BLOCKS};
+use nativeres_core::block_cache::{BlockCache, BlockSource, BlockStore, KeepClocks, BLOCK_SIZE, BLOCK_WORDS, CAPTURE_BLOCKS};
 use nativeres_core::capture::{Capture, Event};
 use nativeres_core::debug_hooks;
 use nativeres_core::draw_stream;
@@ -129,6 +129,65 @@ pub static GPU_TRANSFORM_WANTED: AtomicU32 = AtomicU32::new(1);
 /// memory a line (256 bytes) at a time as it is read (1, default) or whole
 /// 1 KiB blocks (0, as before 2026-11-05; for comparing).
 pub static COPY_LINES: AtomicU32 = AtomicU32::new(1);
+
+/// The blocks the walk reads from the plugin's VRAM copy (sub-lists, index
+/// buffers) stay in the capture's block store from one event and frame to
+/// the next while the plugin's change stamps show no write to them (core
+/// block_cache `BlockSource::kept_unchanged`): 1 (default); 0 = every
+/// event reads every block again, as before; 2 = check mode, each kept
+/// block found unchanged is also read again and compared (capture log
+/// `keep=hits/stale/differed`; only in builds with measuring hooks). Debug
+/// `walkkeep`. MHF's quest: walk -1.1 ms, game flip -> publish -0.9 ms.
+/// Read and set through `walk_keep` / `set_walk_keep`:
+/// stored as the mode with its lowest bit flipped, so the default is a zero
+/// (in .bss: main memory is short, and a word more in .data cost a page).
+static KEEP_WALK_BLOCKS: AtomicU32 = AtomicU32::new(0);
+
+/// The `KEEP_WALK_BLOCKS` mode: 0 off, 1 on (default), 2 check mode.
+pub fn walk_keep() -> u32 {
+    KEEP_WALK_BLOCKS.load(Ordering::Relaxed) ^ 1
+}
+
+pub fn set_walk_keep(mode: u32) {
+    KEEP_WALK_BLOCKS.store(mode ^ 1, Ordering::Relaxed);
+}
+
+/// Frame ends in a row with the plugin's copy hold active: the plugin
+/// stamps every write of changed bytes only while it is, so blocks are kept
+/// only from the second such frame end on (until then it may not have read
+/// the table yet, and wrote unstamped). A frame end without it also starts
+/// a new copy epoch, which drops every kept block.
+static HOLD_STEADY_FRAMES: AtomicU32 = AtomicU32::new(0);
+const HOLD_STEADY_MIN: u32 = 2;
+
+/// The plugin's `BlockStability::clock` and `stamps`, back to back as in its
+/// record, copied at a cache's first kept-block check (`taken`); `clock` is
+/// then loaded once more after the copy (see `kept_unchanged`).
+#[repr(C, align(16))]
+struct WalkStamps {
+    clock: u16,
+    stamps: [u16; nativeres_core::psp_copy::STABILITY_BLOCKS],
+    taken: bool,
+    /// Kept blocks since the last log line: found unchanged, read again,
+    /// and (check mode) found different from the copy all the same.
+    kept_hits: u32,
+    kept_stale: u32,
+    kept_differed: u32,
+    /// Check mode: the first differing block of a log line (`kept_checked`).
+    diff: [u32; 9],
+}
+
+/// In the capture's phycont block (`CaptureBox::allocate`; null before);
+/// capture thread only (`VitaBlocks`).
+static WALK_STAMPS: AtomicPtr<WalkStamps> = AtomicPtr::new(core::ptr::null_mut());
+
+/// The walk's stamp snapshot, if the capture's block is made.
+fn walk_stamps() -> Option<&'static mut WalkStamps> {
+    // Safe: set once by `CaptureBox::allocate` to a zeroed `WalkStamps` of
+    // its block (zeroed is valid: nothing taken), used by the capture
+    // thread alone, one reference at a time (`VitaBlocks`' methods).
+    unsafe { WALK_STAMPS.load(Ordering::Relaxed).as_mut() }
+}
 
 /// Whether the recorder thread copies the draws'
 /// vertex memory itself (`DrawStream::set_reader`), instead of the capture
@@ -718,6 +777,8 @@ fn note_copy_reads(published: Option<u32>) {
         // The plugin may now write the copy without stamping what it changes.
         nativeres_core::raw_arena::COPY_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
+    let steady = if active { HOLD_STEADY_FRAMES.load(Ordering::Relaxed).saturating_add(1) } else { 0 };
+    HOLD_STEADY_FRAMES.store(steady, Ordering::Relaxed);
     // Safe: fields of the mapped table. `hold_active` first: no moment
     // where a published frame that read the copy isn't held for.
     unsafe {
@@ -873,8 +934,11 @@ pub struct CaptureBox {
 
 /// Where the store lies in the block: after the capture, on a cache line.
 const STORE_OFFSET: usize = (core::mem::size_of::<Capture>() + 63) & !63;
+/// Where the walk's stamp snapshot (`WalkStamps`) lies: after the store
+/// (main memory is short; the block had the room).
+const WALK_STAMPS_OFFSET: usize = (STORE_OFFSET + core::mem::size_of::<BlockStore<CAPTURE_BLOCKS>>() + 63) & !63;
 /// The block, whole MiB (phycont blocks come in MiB), for the memory plan.
-const CAPTURE_BLOCK_BYTES: usize = (STORE_OFFSET + core::mem::size_of::<BlockStore<CAPTURE_BLOCKS>>() + 0xF_FFFF) & !0xF_FFFF;
+const CAPTURE_BLOCK_BYTES: usize = (WALK_STAMPS_OFFSET + core::mem::size_of::<WalkStamps>() + 0xF_FFFF) & !0xF_FFFF;
 #[no_mangle]
 #[used]
 #[allow(non_upper_case_globals)]
@@ -905,6 +969,8 @@ impl CaptureBox {
             Capture::init_zeroed(base as *mut Capture);
             self.capture = base as *mut Capture;
             self.store = (base as *mut u8).add(STORE_OFFSET) as *mut BlockStore<CAPTURE_BLOCKS>;
+            // Zeroed: none taken.
+            WALK_STAMPS.store((base as *mut u8).add(WALK_STAMPS_OFFSET) as *mut WalkStamps, Ordering::Relaxed);
         }
         true
     }
@@ -1134,6 +1200,139 @@ impl BlockSource for VitaBlocks<'_> {
         self.copies.direct += 1;
         self.copies.direct_bytes += bytes;
         true
+    }
+
+    const KEEPS: bool = true;
+
+    /// Blocks are kept (`KEEP_WALK_BLOCKS`) while the plugin publishes its
+    /// change stamps and has stamped every write for a frame end or two
+    /// (`HOLD_STEADY_FRAMES`); not while a dump runs (it records the blocks
+    /// it reads) or a savestate is taken or loaded (it rewrites the copy and
+    /// the stamps with the PSP's memory; a loaded clock that went back also
+    /// drops them, core `BlockStore::forget`). The clocks are read before
+    /// any byte of this cache.
+    fn keep_clocks(&mut self) -> Option<KeepClocks> {
+        use nativeres_core::opaque_memo::CLOCK_OFFSET;
+        let Some(stamps) = walk_stamps() else {
+            return None;
+        };
+        stamps.taken = false;
+        let record = nativeres_core::raw_arena::STABILITY_RECORD.load(Ordering::Relaxed);
+        if walk_keep() == 0
+            || record == 0
+            || !self.check_vram
+            || self.dump.is_active()
+            || HOLD_STEADY_FRAMES.load(Ordering::Relaxed) < HOLD_STEADY_MIN
+            || crate::adrenaline::savestate_screen()
+        {
+            return None;
+        }
+        // Safe: the plugin's `BlockStability` in PSP RAM (the capture checked
+        // that all of it lies there), read uncached as the plugin writes it.
+        let copy = unsafe { read_volatile((record + CLOCK_OFFSET) as *const u16) };
+        Some(KeepClocks { epoch: nativeres_core::raw_arena::COPY_EPOCH.load(Ordering::Relaxed), copy, added: nativeres_core::raw_arena::ADDED_BLOCKS.clock() })
+    }
+
+    fn may_keep(&self, address: u32) -> bool {
+        (VRAM_START..VRAM_START + VRAM_SIZE).contains(&address)
+    }
+
+    /// Unchanged if the block is ready now without a wait (a block
+    /// distrusted since is read again, after its wait, as any read would
+    /// be), and neither the plugin's stamps nor the capture's added-block
+    /// stamps (`raw_arena::ADDED_BLOCKS`, blocks new to the request ranges,
+    /// which the plugin copies unstamped) show a write since `filled`
+    /// (`opaque_memo::unchanged_since`, the opaque memo's rule).
+    ///
+    /// The stamps are copied once per cache, the clock loaded *after* them:
+    /// every stamp copied is then within the window up to that clock, and a
+    /// write the copy missed lands after this check, as it would have after
+    /// a read of the copy made now.
+    ///
+    /// And only a *stable* block: its last stamp at least `STABLE_FLIPS`
+    /// flips old, the rule A4 draws from the copy by. The walk's reads are
+    /// not held (only the blocks frames draw from are), and check mode found
+    /// kept blocks that differed from the copy in MTX's race, all in its two
+    /// blocks rewritten every frame (0x154400, 0x154800): 7 in 160 s, most
+    /// with a stamp that came during the event, one with none newer than the
+    /// fill. A block left alone for 8 flips has no write in
+    /// flight; MHF's model lists and index buffers never change.
+    fn kept_unchanged(&mut self, address: u32, filled: KeepClocks) -> bool {
+        use nativeres_core::opaque_memo::{unchanged_since, CLOCK_OFFSET};
+        use nativeres_core::psp_copy::{CHECK_BLOCK_BYTES, STABILITY_BLOCKS, STABLE_FLIPS};
+        use nativeres_core::raw_arena::ADDED_BLOCKS;
+        let record = nativeres_core::raw_arena::STABILITY_RECORD.load(Ordering::Relaxed);
+        let stamps = match walk_stamps() {
+            Some(stamps) if record != 0 && self.vram.block_ready(address) => stamps,
+            Some(stamps) => {
+                stamps.kept_stale += 1;
+                return false;
+            }
+            None => return false,
+        };
+        if !stamps.taken {
+            // Safe: the record's clock and stamps into ours, as many bytes
+            // (as the display's opaque memo copies them); then the clock.
+            unsafe {
+                platform::psp_copy(stamps as *mut WalkStamps as *mut u8, (record + CLOCK_OFFSET) as *const u8, (2 + 2 * STABILITY_BLOCKS) as u32);
+                stamps.clock = read_volatile((record + CLOCK_OFFSET) as *const u16);
+            }
+            stamps.taken = true;
+        }
+        let block = ((address - VRAM_START) / CHECK_BLOCK_BYTES) as usize & (STABILITY_BLOCKS - 1);
+        let stamp = stamps.stamps[block];
+        let unchanged = stamps.clock.wrapping_sub(stamp) >= STABLE_FLIPS
+            && unchanged_since(filled.copy, stamps.clock, [stamp])
+            && unchanged_since(filled.added, ADDED_BLOCKS.clock(), [ADDED_BLOCKS.stamp(block)]);
+        if unchanged {
+            stamps.kept_hits += 1;
+        } else {
+            stamps.kept_stale += 1;
+        }
+        unchanged
+    }
+
+    fn check_kept(&self) -> bool {
+        // Check mode only in the builds with measuring hooks (main memory is
+        // short: its compare would cost the normal build a page).
+        nativeres_core::debug_hooks::ENABLED && walk_keep() == 2
+    }
+
+    /// Check mode: counts the blocks that differed, and notes the first of a
+    /// log line's for it (`keepdiff=`): its address, the clocks it was
+    /// filled at, the snapshot's clock and stamp, and its stamp and the
+    /// clock read again now (a stamp that moved since the snapshot: a write
+    /// that came during the event; one that didn't: a write without a stamp).
+    fn kept_checked(&mut self, address: u32, filled: KeepClocks, differed: bool) {
+        use nativeres_core::opaque_memo::{CLOCK_OFFSET, STAMPS_OFFSET};
+        use nativeres_core::psp_copy::{CHECK_BLOCK_BYTES, STABILITY_BLOCKS};
+        use nativeres_core::raw_arena::ADDED_BLOCKS;
+        let Some(stamps) = walk_stamps() else {
+            return;
+        };
+        if !differed {
+            return;
+        }
+        stamps.kept_differed += 1;
+        let record = nativeres_core::raw_arena::STABILITY_RECORD.load(Ordering::Relaxed);
+        if stamps.kept_differed > 1 || record == 0 {
+            return;
+        }
+        let block = ((address - VRAM_START) / CHECK_BLOCK_BYTES) as usize & (STABILITY_BLOCKS - 1);
+        // Safe: the plugin's record in PSP RAM, as in `kept_unchanged`.
+        let (live_stamp, live_clock) =
+            unsafe { (read_volatile((record + STAMPS_OFFSET + 2 * block) as *const u16), read_volatile((record + CLOCK_OFFSET) as *const u16)) };
+        stamps.diff = [
+            address,
+            filled.copy as u32,
+            stamps.clock as u32,
+            stamps.stamps[block] as u32,
+            live_stamp as u32,
+            live_clock as u32,
+            filled.added as u32,
+            ADDED_BLOCKS.stamp(block) as u32,
+            ADDED_BLOCKS.clock() as u32,
+        ];
     }
 }
 
@@ -1694,6 +1893,16 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
         timing.behind_us / 1000,
         (timing.behind_us % 1000) / 100,
     );
+    // Kept VRAM blocks (`KEEP_WALK_BLOCKS`): found unchanged / read again /
+    // check mode: differed all the same (must stay 0).
+    if let Some(stamps) = walk_stamps() {
+        let _ = write!(text, "keep={}/{}/{} ", stamps.kept_hits, stamps.kept_stale, stamps.kept_differed);
+        if stamps.kept_differed > 0 {
+            let d = stamps.diff;
+            let _ = write!(text, "keepdiff={:08x}/{}/{}/{}/{}/{}/{}/{}/{} ", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8]);
+        }
+        (stamps.kept_hits, stamps.kept_stale, stamps.kept_differed) = (0, 0, 0);
+    }
     // The game's GE syncs this frame: count / ms waiting for the GE / ms
     // waiting for us / ms from the first enqueue to the last sync's start /
     // ms from its end to the flip.

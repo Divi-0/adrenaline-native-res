@@ -13,6 +13,13 @@
 //! (the capture thread's is ~130 KiB, more than its stack: on the Vita it
 //! lies in the capture's phycont block).
 //!
+//! Blocks whose source can tell that they did not change (the PSP
+//! plugin's VRAM copy, stamped per 1 KiB block when it writes changed bytes:
+//! `BlockSource::kept_unchanged`) stay in the store from one cache to the
+//! next: MHF's quest reads its model sub-lists and index buffers, ~128 KiB a
+//! frame, from VRAM that never changes, and copying them out of uncached PSP
+//! memory again every frame cost the walk ~1.1 ms.
+//!
 //! The cache lives here rather than in the Vita crate so the PC replay tool
 //! runs the very same code: `replay --bench` then measures the capture as
 //! the Vita runs it and counts the block copies it would make.
@@ -29,7 +36,11 @@ pub const BLOCK_WORDS: usize = BLOCK_SIZE as usize / 4;
 /// several times): with 16 blocks the capture thread copied 409 KiB per
 /// frame out of uncached memory, with 128 blocks 266 KiB (256: 253 KiB;
 /// PC replay of tests/dumps/mhf_ULES00318/intro.bin with the copier, 2026-11-19).
-pub const CAPTURE_BLOCKS: usize = 128;
+/// 512 since blocks are kept from frame to frame (`BlockSource::
+/// kept_unchanged`): MHF's quest reads ~280 VRAM blocks a frame (sub-lists
+/// and index buffers). The store shares the capture's phycont block, which
+/// had the room (the Vita crate's `CAPTURE_BLOCK_BYTES`, whole MiB).
+pub const CAPTURE_BLOCKS: usize = 512;
 
 /// Blocks in a store that lives on a thread's stack or in the module's data
 /// (main memory, which is short).
@@ -89,6 +100,53 @@ pub trait BlockSource {
             .zip(out.iter_mut())
             .all(|(&position, word)| self.copy_words(address + 4 * position as u32, core::slice::from_mut(word)))
     }
+
+    /// Whether this source keeps blocks at all (the methods below): sources
+    /// that don't get none of the code for it (main memory is short).
+    const KEEPS: bool = false;
+
+    /// Whether blocks may stay in the store for later caches, asked when a
+    /// cache starts: `Some(clocks)`, the source's change clocks now (noted
+    /// for the blocks filled from here on, before any of their bytes is
+    /// read), or None: nothing is kept, every block is read again (the
+    /// default: dumps, the replay).
+    fn keep_clocks(&mut self) -> Option<KeepClocks> {
+        None
+    }
+
+    /// Whether the block at `address` is one that can be kept (asked only
+    /// while `keep_clocks` gave clocks). Default: none.
+    fn may_keep(&self, _address: u32) -> bool {
+        false
+    }
+
+    /// A kept block's first use in a cache: true if the block at `address`,
+    /// whose bytes were read after its clocks showed `filled`, still holds
+    /// the same bytes in the source and may be read now (as a read from the
+    /// source now would be allowed). False: it is read again.
+    fn kept_unchanged(&mut self, _address: u32, _filled: KeepClocks) -> bool {
+        false
+    }
+
+    /// Check mode: compare each kept block found unchanged with a fresh
+    /// read of its lines (`kept_checked` gets the answer).
+    fn check_kept(&self) -> bool {
+        false
+    }
+
+    /// Check mode's answer for one kept block: whether its lines differed
+    /// from the source's (they are then replaced by the fresh ones).
+    fn kept_checked(&mut self, _address: u32, _filled: KeepClocks, _differed: bool) {}
+}
+
+/// A source's change clocks (`BlockSource::keep_clocks`): `epoch` changes
+/// when the source may have changed without stamping (everything kept is
+/// dropped); `copy` and `added` are the clocks its stamps count in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeepClocks {
+    pub epoch: u32,
+    pub copy: u16,
+    pub added: u16,
 }
 
 /// No block starts here (blocks are `BLOCK_SIZE`-aligned): a slot holding
@@ -98,7 +156,8 @@ const EMPTY: u32 = u32::MAX;
 /// The blocks a `BlockCache` holds: `BLOCKS` slots in sets of `WAYS`, the
 /// set picked by the block's address, the least recently used slot of the
 /// set replaced. Kept from one cache to the next; each cache empties it
-/// first. All zeros (zeroed memory) is a store too.
+/// first, all but the blocks its source lets it keep (`may_keep`). All
+/// zeros (zeroed memory) is a store too.
 pub struct BlockStore<const BLOCKS: usize> {
     /// The block address each slot holds, or `EMPTY`.
     addresses: [u32; BLOCKS],
@@ -107,6 +166,19 @@ pub struct BlockStore<const BLOCKS: usize> {
     /// When each slot was last used (`clock`): the set's oldest is replaced.
     last_used: [u32; BLOCKS],
     clock: u32,
+    /// Slots that stay for the next cache (`BlockSource::may_keep`).
+    keepable: [bool; BLOCKS],
+    /// The source's clocks before each slot's first line was read.
+    filled: [KeepClocks; BLOCKS],
+    /// The cache (`generation`) that last checked or filled each slot: a
+    /// kept slot from an older one is checked at its first use.
+    checked: [u32; BLOCKS],
+    generation: u32,
+    /// Whether the last cache kept blocks, and its clocks (a new epoch or a
+    /// copy clock that went back, i.e. a savestate load, drops every kept
+    /// block).
+    keeping: bool,
+    keep_clocks: KeepClocks,
     blocks: [[u32; BLOCK_WORDS]; BLOCKS],
 }
 
@@ -124,15 +196,44 @@ impl<const BLOCKS: usize> BlockStore<BLOCKS> {
             lines: [0; BLOCKS],
             last_used: [0; BLOCKS],
             clock: 0,
+            keepable: [false; BLOCKS],
+            filled: [KeepClocks { epoch: 0, copy: 0, added: 0 }; BLOCKS],
+            checked: [0; BLOCKS],
+            generation: 0,
+            keeping: false,
+            keep_clocks: KeepClocks { epoch: 0, copy: 0, added: 0 },
             blocks: [[0; BLOCK_WORDS]; BLOCKS],
         }
     }
 
-    /// Holds nothing any more; the block data stays as it is (never read
-    /// before its lines are filled again).
-    fn forget(&mut self) {
-        self.addresses = [EMPTY; BLOCKS];
-        self.lines = [0; BLOCKS];
+    /// Starts a new cache: holds nothing any more but the keepable blocks,
+    /// and those only if `keep` gives clocks of the last cache's epoch whose
+    /// copy clock didn't go back. The block data stays as it is (never read
+    /// before its lines are filled again or a kept block is checked).
+    #[inline(never)]
+    fn forget(&mut self, keep: Option<KeepClocks>) {
+        // Never 0: the slots of a zeroed store don't count as checked.
+        self.generation = self.generation.wrapping_add(1).max(1);
+        let goes_on = match keep {
+            Some(now) => self.keeping && now.epoch == self.keep_clocks.epoch && now.copy.wrapping_sub(self.keep_clocks.copy) < 0x8000,
+            None => false,
+        };
+        if goes_on {
+            for slot in 0..BLOCKS {
+                if !self.keepable[slot] {
+                    self.addresses[slot] = EMPTY;
+                    self.lines[slot] = 0;
+                }
+            }
+        } else {
+            self.addresses = [EMPTY; BLOCKS];
+            self.lines = [0; BLOCKS];
+            self.keepable = [false; BLOCKS];
+        }
+        self.keeping = keep.is_some();
+        if let Some(now) = keep {
+            self.keep_clocks = now;
+        }
     }
 
     /// The first slot of the set the block at `block_address` belongs to.
@@ -172,21 +273,71 @@ pub struct BlockCache<'s, S: BlockSource, const BLOCKS: usize> {
     pub whole_blocks: bool,
     /// Pieces of blocks read straight from the source (`read_words`).
     pub direct_reads: u32,
+    /// Kept blocks found unchanged at their first use / read again.
+    pub kept_hits: u32,
+    pub kept_stale: u32,
     pub source: S,
 }
 
 impl<'s, S: BlockSource, const BLOCKS: usize> BlockCache<'s, S, BLOCKS> {
     /// A cache reading `source` through `store`, which it empties first.
-    pub fn new(store: &'s mut BlockStore<BLOCKS>, source: S) -> Self {
-        store.forget();
-        BlockCache { store, last: 0, copies: 0, line_copies: 0, whole_blocks: false, direct_reads: 0, source }
+    pub fn new(store: &'s mut BlockStore<BLOCKS>, mut source: S) -> Self {
+        store.forget(if S::KEEPS { source.keep_clocks() } else { None });
+        BlockCache { store, last: 0, copies: 0, line_copies: 0, whole_blocks: false, direct_reads: 0, kept_hits: 0, kept_stale: 0, source }
     }
 
     /// Empties the cache (for reading memory that may have changed), as
     /// `new` does: for a cache kept across many short uses.
     pub fn forget(&mut self) {
-        self.store.forget();
+        self.store.forget(if S::KEEPS { self.source.keep_clocks() } else { None });
         self.last = 0;
+    }
+
+    /// A slot found holding its block: a block kept from an earlier cache
+    /// is checked at its first use in this one (`kept_unchanged`) and read
+    /// again (lines emptied, clocks of now) if it may have changed.
+    #[inline(always)]
+    fn checked(&mut self, slot: usize) {
+        if S::KEEPS && self.store.checked[slot] != self.store.generation {
+            self.check_kept(slot);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_kept(&mut self, slot: usize) {
+        let store = &mut *self.store;
+        store.checked[slot] = store.generation;
+        let address = store.addresses[slot];
+        if self.source.kept_unchanged(address, store.filled[slot]) {
+            self.kept_hits += 1;
+            if self.source.check_kept() {
+                let mut fresh = [0u32; LINE_WORDS];
+                let mut differed = false;
+                for line in 0..LINES_PER_BLOCK {
+                    if store.lines[slot] & (1 << line) == 0 || !self.source.copy_words(address + line as u32 * LINE_SIZE, &mut fresh) {
+                        continue;
+                    }
+                    let words = &mut store.blocks[slot][line * LINE_WORDS..(line + 1) * LINE_WORDS];
+                    if fresh[..] != words[..] {
+                        differed = true;
+                        words.copy_from_slice(&fresh);
+                    }
+                }
+                self.source.kept_checked(address, store.filled[slot], differed);
+            }
+        } else {
+            self.kept_stale += 1;
+            store.lines[slot] = 0;
+            store.filled[slot] = store.keep_clocks;
+        }
+    }
+
+    /// Whether the block at `block_address` stays in the store for later
+    /// caches (then it is read through the store, never straight).
+    #[inline]
+    fn keeps(&self, block_address: u32) -> bool {
+        S::KEEPS && self.store.keeping && self.source.may_keep(block_address)
     }
 
     /// Reads every filled line again from the source and compares
@@ -225,8 +376,9 @@ impl<'s, S: BlockSource, const BLOCKS: usize> BlockCache<'s, S, BLOCKS> {
     /// needed. `None` if the block isn't readable.
     #[inline]
     fn slot_for(&mut self, block_address: u32) -> Option<usize> {
-        if self.store.addresses[self.last] == block_address {
-            return Some(self.last);
+        let last = self.last;
+        if self.store.addresses[last] == block_address && (!S::KEEPS || self.store.checked[last] == self.store.generation) {
+            return Some(last);
         }
         self.slot_for_other(block_address)
     }
@@ -239,14 +391,17 @@ impl<'s, S: BlockSource, const BLOCKS: usize> BlockCache<'s, S, BLOCKS> {
         self.store.find(block_address)
     }
 
+    #[inline(never)]
     fn slot_for_other(&mut self, block_address: u32) -> Option<usize> {
-        let store = &mut *self.store;
-        store.clock = store.clock.wrapping_add(1);
-        if let Some(slot) = store.find(block_address) {
+        self.store.clock = self.store.clock.wrapping_add(1);
+        if let Some(slot) = self.store.find(block_address) {
+            self.checked(slot);
             self.last = slot;
-            store.last_used[slot] = store.clock;
+            self.store.last_used[slot] = self.store.clock;
             return Some(slot);
         }
+        let keepable = self.keeps(block_address);
+        let store = &mut *self.store;
 
         // RAM and VRAM start and end on block boundaries, so checking the
         // whole block here covers every word read from it.
@@ -263,6 +418,11 @@ impl<'s, S: BlockSource, const BLOCKS: usize> BlockCache<'s, S, BLOCKS> {
         store.lines[slot] = 0;
         store.last_used[slot] = store.clock;
         store.addresses[slot] = block_address;
+        if S::KEEPS {
+            store.keepable[slot] = keepable;
+            store.filled[slot] = store.keep_clocks;
+            store.checked[slot] = store.generation;
+        }
         self.last = slot;
         Some(slot)
     }
@@ -399,7 +559,9 @@ impl<S: BlockSource, const BLOCKS: usize> PspMemory for BlockCache<'_, S, BLOCKS
             let first = ((address - block_address) / 4) as usize;
             let count = (BLOCK_WORDS - first).min(out.len() - done);
             let piece = &mut out[done..done + count];
-            let direct = 4 * count >= DIRECT_READ_MIN_BYTES && self.cached_slot(block_address).is_none();
+            // Kept blocks are read through the store: the next frame finds
+            // them there (MHF's index buffers, read in ~115-byte pieces).
+            let direct = 4 * count >= DIRECT_READ_MIN_BYTES && !self.keeps(block_address) && self.cached_slot(block_address).is_none();
             if direct && self.source.copy_words(address, piece) {
                 self.direct_reads += 1;
             } else {
@@ -661,5 +823,127 @@ mod tests {
             }
         }
         assert_eq!(cache.copies, SMALL_BLOCKS as u32);
+    }
+
+    const VRAM: u32 = memory::VRAM_START + 0x1_0400;
+
+    /// Words are their address + `delta`; VRAM blocks can be kept, their
+    /// change stamps set by the test (`changed`), the copy clock and epoch
+    /// too; counts the line copies.
+    struct KeepingSource {
+        delta: u32,
+        keep: Option<KeepClocks>,
+        changed: bool,
+        check: bool,
+        asked: u32,
+        reads: u32,
+        differed: u32,
+    }
+
+    impl KeepingSource {
+        fn new() -> Self {
+            KeepingSource { delta: 0, keep: Some(KeepClocks::default()), changed: false, check: false, asked: 0, reads: 0, differed: 0 }
+        }
+    }
+
+    impl BlockSource for KeepingSource {
+        const KEEPS: bool = true;
+
+        fn copy_block(&mut self, address: u32, out: &mut [u32; BLOCK_WORDS]) -> bool {
+            self.copy_words(address, out)
+        }
+
+        fn copy_words(&mut self, address: u32, out: &mut [u32]) -> bool {
+            self.reads += 1;
+            for (index, word) in out.iter_mut().enumerate() {
+                *word = address + 4 * index as u32 + self.delta;
+            }
+            true
+        }
+
+        fn keep_clocks(&mut self) -> Option<KeepClocks> {
+            self.keep
+        }
+
+        fn may_keep(&self, address: u32) -> bool {
+            (memory::VRAM_START..memory::VRAM_END).contains(&address)
+        }
+
+        fn kept_unchanged(&mut self, _address: u32, _filled: KeepClocks) -> bool {
+            self.asked += 1;
+            !self.changed
+        }
+
+        fn check_kept(&self) -> bool {
+            self.check
+        }
+
+        fn kept_checked(&mut self, _address: u32, _filled: KeepClocks, differed: bool) {
+            self.differed += differed as u32;
+        }
+    }
+
+    /// One cache's reads of a VRAM index buffer (two lines, read as words)
+    /// and a RAM list line; the words read.
+    fn read_frame(store: &mut Store, source: KeepingSource) -> (KeepingSource, [u32; 3], u32, u32) {
+        let mut cache = BlockCache::new(store, source);
+        let mut indices = [0u32; 80];
+        cache.read_words(VRAM, &mut indices).unwrap();
+        let list = cache.read_u32(RAM + 4).unwrap();
+        let words = [indices[0], indices[79], list];
+        let (hits, stale) = (cache.kept_hits, cache.kept_stale);
+        (cache.source, words, hits, stale)
+    }
+
+    /// MHF's quest: unchanged VRAM blocks are read once, later frames find
+    /// them in the store; RAM blocks are read again by every cache.
+    #[test]
+    fn unchanged_vram_blocks_are_kept() {
+        let mut store = Box::new(Store::new());
+        let (source, words, ..) = read_frame(&mut store, KeepingSource::new());
+        assert_eq!(words, [VRAM, VRAM + 4 * 79, RAM + 4]);
+        // Kept blocks go through the store (their two lines in one copy).
+        assert_eq!(source.reads, 1 + 1);
+        let (source, words, hits, stale) = read_frame(&mut store, KeepingSource { reads: 0, ..source });
+        assert_eq!(words, [VRAM, VRAM + 4 * 79, RAM + 4]);
+        assert_eq!((source.reads, source.asked, hits, stale), (1, 1, 1, 0), "only the RAM line read again, the kept block checked once");
+    }
+
+    /// A kept block whose stamps show a write is read again, with the new
+    /// bytes; so is everything after a new epoch, a clock that went back
+    /// (savestate) or a cache that keeps nothing (a dump runs).
+    #[test]
+    fn changed_or_unkept_blocks_are_read_again() {
+        let mut store = Box::new(Store::new());
+        let (source, ..) = read_frame(&mut store, KeepingSource::new());
+        let (source, words, hits, stale) = read_frame(&mut store, KeepingSource { delta: 1, changed: true, reads: 0, ..source });
+        assert_eq!(words, [VRAM + 1, VRAM + 4 * 79 + 1, RAM + 5]);
+        assert_eq!((source.reads, hits, stale), (2, 0, 1));
+
+        for keep in [
+            Some(KeepClocks { epoch: 1, copy: 0, added: 0 }),
+            Some(KeepClocks { epoch: 0, copy: 0xFFF0, added: 0 }),
+            None,
+        ] {
+            let (source, ..) = read_frame(&mut store, KeepingSource::new());
+            let (source, words, hits, _) = read_frame(&mut store, KeepingSource { delta: 2, keep, reads: 0, asked: 0, ..source });
+            assert_eq!(words, [VRAM + 2, VRAM + 4 * 79 + 2, RAM + 6], "{keep:?}");
+            assert_eq!((source.asked, hits), (0, 0), "{keep:?}: nothing kept to ask about");
+            // Back to the default clocks: the next round starts afresh.
+            read_frame(&mut store, KeepingSource { keep: None, ..KeepingSource::new() });
+        }
+    }
+
+    /// Check mode: a kept block that differs from the source is counted
+    /// and replaced by the source's bytes.
+    #[test]
+    fn check_mode_finds_kept_blocks_that_differ() {
+        let mut store = Box::new(Store::new());
+        let (source, ..) = read_frame(&mut store, KeepingSource { check: true, ..KeepingSource::new() });
+        let (source, words, hits, _) = read_frame(&mut store, KeepingSource { differed: 0, ..source });
+        assert_eq!((source.differed, hits, words[0]), (0, 1, VRAM));
+        // Changed without a stamp (what check mode is there to catch).
+        let (source, words, ..) = read_frame(&mut store, KeepingSource { delta: 3, ..source });
+        assert_eq!((source.differed, words[0], words[1]), (1, VRAM + 3, VRAM + 4 * 79 + 3));
     }
 }
