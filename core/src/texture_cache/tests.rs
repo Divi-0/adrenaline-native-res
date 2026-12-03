@@ -1457,3 +1457,55 @@ fn a_texture_used_every_frame_keeps_its_texel_mask_while_others_come_and_go() {
     test.use_texture(&small_texture(RAM_START + 0x4000));
     assert_eq!(last_mask(&test), None);
 }
+
+/// Stage C (early frames): textures looked up one at a time while the frame
+/// is still recorded (`look_up_one`), the rest once it is complete
+/// (`look_up_rest`), give what one `textures_for_frame` gives: the same
+/// lookups, opaque rows and masks, every texture looked up once.
+#[test]
+fn textures_looked_up_early_and_the_rest_later_match_one_pass() {
+    let framebuffer = VRAM_START + 0x8_8000;
+    let wanted = [
+        small_texture(RAM_START),
+        texture(framebuffer, 512, 512, format::ABGR8888),
+        small_texture(RAM_START + 0x1_0000),
+        texture(RAM_START + 0x2_0000, 64, 64, format::BGR5650),
+        small_texture(RAM_START + 0x3_0000),
+    ];
+    let mut frame = crate::frame::new_boxed_frame();
+    for texture in wanted {
+        frame.add_texture(texture);
+    }
+    let run = |early: &[usize]| {
+        let mut test = Test::new();
+        let start = FrameStart {
+            frame_number: 1,
+            render_count: 1,
+            loop_start_us: test.host.now as u32,
+            render_targets: [framebuffer, 0, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let mut out = [Lookup::Unavailable; MAX_TEXTURES];
+        if early.is_empty() {
+            test.cache.textures_for_frame(&mut test.host, &mut test.staging, &frame, start, &mut out);
+        } else {
+            test.cache.begin_lookups(&mut test.host, start);
+            for &index in early {
+                let textures = frame.textures();
+                out[index] = test.cache.look_up_one(&mut test.host, &mut test.staging, &[], textures, &textures[index], frame.texture_levels(index), 0, index, &start);
+            }
+            test.cache.look_up_rest(&mut test.host, &mut test.staging, &frame, &start, &mut out);
+        }
+        let kinds: Vec<_> = out[..wanted.len()].iter().map(|lookup| core::mem::discriminant(lookup)).collect();
+        let rows: Vec<_> = (0..wanted.len()).map(|index| test.cache.opaque_rows(index)).collect();
+        let masks: Vec<_> = (0..wanted.len()).map(|index| test.cache.texel_mask(index).is_some()).collect();
+        let stats = test.cache.take_stats();
+        (kinds, rows, masks, test.host.decodes, stats.finds, stats.decodes)
+    };
+    let one_pass = run(&[]);
+    assert_eq!(one_pass.0[1], core::mem::discriminant(&Lookup::RenderTarget));
+    assert_eq!(one_pass.3, 4, "four textures decoded");
+    for early in [&[3usize][..], &[4, 0], &[1, 2, 3], &[0, 1, 2, 3, 4]] {
+        assert_eq!(run(early), one_pass, "early {early:?}");
+    }
+}

@@ -1201,6 +1201,20 @@ const _: () = assert!(core::mem::size_of::<RawTransform>() == 64);
 const _: () = assert!(core::mem::size_of::<FramePalette>() == 12);
 const _: () = assert!(core::mem::size_of::<TextureLevels>() == 56);
 
+/// `texture` with its palette hash as `Frame::resolve_palette_hashes` gives
+/// it: a palette texture's `palette_hash` holds its palette's index while
+/// the frame is recorded, the hash of that palette's words (in
+/// `palette_hashes`, the frame's stored palettes) once it is finished, 0 if
+/// there is no such palette. A texture drawn before its frame is finished
+/// (Stage C) is looked up with this copy.
+pub fn resolved_palette_hash(texture: &TextureDescriptor, palette_hashes: &[u32]) -> TextureDescriptor {
+    let mut resolved = *texture;
+    if crate::texture::is_palette_format(texture.format) {
+        resolved.palette_hash = palette_hashes.get(texture.palette_hash as usize).copied().unwrap_or(0);
+    }
+    resolved
+}
+
 impl Frame {
     /// Empties the frame so it can be filled again.
     pub fn clear(&mut self) {
@@ -1471,10 +1485,10 @@ impl Frame {
     /// tells palettes and textures apart by their contents.
     pub fn resolve_palette_hashes(&mut self) {
         let palette_count = self.palette_count as usize;
+        let hashes = &self.palette_hashes[..palette_count.min(MAX_FRAME_PALETTES)];
         for texture in &mut self.textures[..self.texture_count as usize] {
             if crate::texture::is_palette_format(texture.format) {
-                let index = texture.palette_hash as usize;
-                texture.palette_hash = if index < palette_count { self.palette_hashes[index] } else { 0 };
+                texture.palette_hash = hashes.get(texture.palette_hash as usize).copied().unwrap_or(0);
             }
         }
     }
@@ -3645,13 +3659,19 @@ mod tests {
         assert_eq!(frame.palette_words[..8], [1, 2, 3, 4, 5, 6, 0, 0]);
         let clut8 = |palette: u32| TextureDescriptor { address: 0x0910_0000, format: 5, palette_hash: palette, ..Default::default() };
         let direct = TextureDescriptor { address: 0x0920_0000, format: 3, palette_hash: 1, ..Default::default() };
-        for texture in [clut8(1), clut8(0), direct] {
+        let missing = clut8(7);
+        for texture in [clut8(1), clut8(0), direct, missing] {
             frame.add_texture(texture).unwrap();
         }
+        // Stage C: a copy resolved while the frame is recorded is what the
+        // frame's end makes of it.
+        let early: Vec<TextureDescriptor> =
+            frame.textures().iter().map(|texture| resolved_palette_hash(texture, &frame.palette_hashes[..frame.palette_count as usize])).collect();
         frame.resolve_palette_hashes();
         let hashes: Vec<u32> = frame.textures().iter().map(|texture| texture.palette_hash).collect();
         let hash = crate::texture::hash_words;
-        assert_eq!(hashes, [hash(&[5, 6, 0, 0]), hash(&[1, 2, 3, 4]), 1], "direct colour textures keep theirs");
+        assert_eq!(hashes, [hash(&[5, 6, 0, 0]), hash(&[1, 2, 3, 4]), 1, 0], "direct colour textures keep theirs, no palette: 0");
+        assert_eq!(early, frame.textures());
     }
 
     #[test]

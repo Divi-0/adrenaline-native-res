@@ -460,6 +460,9 @@ pub struct TextureCache {
     pub lookup_sample: u32,
     /// See `moved_on`.
     moved_on: u32,
+    /// Textures of the frame being looked up that `look_up_one` has done
+    /// already (one bit per index), so `look_up_rest` skips them.
+    looked_up: [u32; MAX_TEXTURES / 32],
     /// Per texture of the last `textures_for_frame`: `opaque_rows`.
     frame_opaque_rows: [u16; MAX_TEXTURES],
     /// The `opaque_rows` of the entry the last `look_up` returned
@@ -509,6 +512,7 @@ impl TextureCache {
             lookup_levels: crate::frame::TextureLevels { address: [0; 8], buffer_width: [0; 8], log2_size: [0; 8] },
             lookup_sample: 0,
             moved_on: 0,
+            looked_up: [0; MAX_TEXTURES / 32],
             frame_opaque_rows: [0; MAX_TEXTURES],
             last_opaque_rows: 0,
             masks: [MaskSlot { owner: 0, texture: None, mask: texture::TexelMask::EMPTY }; MASK_SLOTS],
@@ -545,33 +549,78 @@ impl TextureCache {
         start: FrameStart,
         out: &mut [Lookup; MAX_TEXTURES],
     ) {
+        self.begin_lookups(host, start);
+        self.look_up_rest(host, staging, frame, &start, out);
+    }
+
+    /// A frame's lookups begin: `begin_frame`, no texture looked up yet.
+    /// Then `look_up_one` for textures wanted before the frame is complete
+    /// (Stage C: draws drawn while the capture still records the frame),
+    /// and `look_up_rest` for the others once it is.
+    pub fn begin_lookups<H: Host>(&mut self, host: &mut H, start: FrameStart) {
         self.begin_frame(host, start);
         self.moved_on = 0;
+        self.looked_up = [0; MAX_TEXTURES / 32];
+    }
+
+    /// Every texture of `frame` that `look_up_one` didn't look up since
+    /// `begin_lookups`, into `out`, starting at a different texture each
+    /// frame (see `textures_for_frame`).
+    pub fn look_up_rest<H: Host>(&mut self, host: &mut H, staging: &mut [u8], frame: &Frame, start: &FrameStart, out: &mut [Lookup; MAX_TEXTURES]) {
         let textures = frame.textures();
         let palette_words = &frame.palette_words[..(frame.palette_word_count as usize).min(frame.palette_words.len())];
         let count = textures.len();
         for n in 0..count {
             let index = (n + self.render_count as usize) % count;
-            let texture = &textures[index];
-            self.last_opaque_rows = 0;
-            self.last_mask = NO_MASK;
-            out[index] = if is_render_target(&start, textures, texture) {
-                Lookup::RenderTarget
-            } else {
-                // A texture with mip levels: their table for the lookup.
-                self.lookup_levels = *frame.texture_levels(index);
-                self.lookup_sample = frame.texture_sample(index);
-                let lookup = self.texture_for(host, staging, palette_words, texture);
-                if matches!(lookup, Lookup::Ready(_)) && self.shows_other_pixels(texture) {
-                    self.moved_on += 1;
-                    self.stats.moved_on += 1;
-                }
-                lookup
-            };
-            let ready = matches!(out[index], Lookup::Ready(_));
-            self.frame_opaque_rows[index] = if ready { self.last_opaque_rows } else { 0 };
-            self.frame_masks[index] = if ready { self.last_mask } else { NO_MASK };
+            if self.looked_up[index / 32] & (1 << (index % 32)) != 0 {
+                continue;
+            }
+            out[index] = self.look_up_one(host, staging, palette_words, textures, &textures[index], frame.texture_levels(index), frame.texture_sample(index), index, start);
         }
+    }
+
+    /// Looks up texture `index` of the frame begun with `begin_lookups`:
+    /// `texture` (its palette hash resolved, `Frame::resolve_palette_hashes`),
+    /// with its mip levels and capture-time sample; `palette_words` and
+    /// `textures` are the frame's (as far as recorded: those `texture` uses
+    /// must be in place). Notes its opaque rows, mask and whether the game
+    /// moved on from it, as `textures_for_frame` does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn look_up_one<H: Host>(
+        &mut self,
+        host: &mut H,
+        staging: &mut [u8],
+        palette_words: &[u32],
+        textures: &[TextureDescriptor],
+        texture: &TextureDescriptor,
+        levels: &crate::frame::TextureLevels,
+        sample: u32,
+        index: usize,
+        start: &FrameStart,
+    ) -> Lookup {
+        if index >= MAX_TEXTURES {
+            return Lookup::Unavailable;
+        }
+        self.looked_up[index / 32] |= 1 << (index % 32);
+        self.last_opaque_rows = 0;
+        self.last_mask = NO_MASK;
+        let lookup = if is_render_target(start, textures, texture) {
+            Lookup::RenderTarget
+        } else {
+            // A texture with mip levels: their table for the lookup.
+            self.lookup_levels = *levels;
+            self.lookup_sample = sample;
+            let lookup = self.texture_for(host, staging, palette_words, texture);
+            if matches!(lookup, Lookup::Ready(_)) && self.shows_other_pixels(texture) {
+                self.moved_on += 1;
+                self.stats.moved_on += 1;
+            }
+            lookup
+        };
+        let ready = matches!(lookup, Lookup::Ready(_));
+        self.frame_opaque_rows[index] = if ready { self.last_opaque_rows } else { 0 };
+        self.frame_masks[index] = if ready { self.last_mask } else { NO_MASK };
+        lookup
     }
 
     /// How many rows from the top of the last `textures_for_frame`'s

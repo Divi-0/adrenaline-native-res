@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use nativeres_core::black_texels::{self, BlackOutside, TargetContents};
 use nativeres_core::blend::{self, BLEND_ENABLED};
 use nativeres_core::display_loop::AfterQuit;
-use nativeres_core::frame::{draw_flags, Frame, MAX_TEXTURES};
+use nativeres_core::frame::{draw_flags, Frame, TextureDescriptor, MAX_TEXTURES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
 use nativeres_core::opaque_source::{palette_texture_lowest_alpha, palette_texture_opaque};
@@ -630,7 +630,7 @@ impl FrameLoop {
             *slot = target.psp_address;
         }
         self.wide_frame = info.wide;
-        textures::for_frame(frame, &info, &mut self.textures, &mut self.waiting);
+        textures::for_frame(frame, &info, &mut self.textures, &mut self.waiting, false);
         let palette_start = now();
         let parts = textures::frame_times();
         {
@@ -1033,34 +1033,42 @@ impl FrameLoop {
     /// before: if the palette changes, a frame still on the GPU may see the
     /// new one).
     fn find_palettes(&mut self, frame: &Frame, render_count: u32) {
+        let words = palettes::frame_palette_words(frame);
         for (i, descriptor) in frame.textures().iter().enumerate() {
-            self.palettes[i] = null();
-            self.opaque_rows[i] = 0;
-            self.lowest_alpha[i] = 0;
-            // Safe: textures from the cache or targets, alive this frame.
-            let Some(texture) = (unsafe { self.textures[i].as_ref() }) else {
-                continue;
-            };
-            // Safe: a texture description of ours.
-            if unsafe { gxm::sceGxmTextureGetFormat(&texture.gxm) } != gxm::TEXTURE_FORMAT_P8_ABGR {
-                // Direct colour (and DXT): the cache knows from the source
-                // (core texture::opaque_rows: 5650, ignored alpha, DXT1/5
-                // rows without transparent texels); wide palette textures
-                // from their palette (worked out when decoded).
-                self.opaque_rows[i] = textures::opaque_rows(i);
-                self.lowest_alpha[i] = if self.opaque_rows[i] == ALL_ROWS_OPAQUE { 0xFF } else { 0 };
-                continue;
-            }
-            let (table, mut opaque_entries, mut lowest) = palettes::palette_for(frame, descriptor, render_count);
-            self.palettes[i] = table;
-            if table.is_null() {
-                // Safe: a palette texture of ours has its 256-word table.
-                let own = unsafe { &mut *(gxm::sceGxmTextureGetPalette(&texture.gxm) as *mut [u32; 256]) };
-                (opaque_entries, lowest) = palettes::fill_table(frame, descriptor, own);
-            }
-            self.opaque_rows[i] = if palette_texture_opaque(descriptor.format, opaque_entries) { ALL_ROWS_OPAQUE } else { 0 };
-            self.lowest_alpha[i] = palette_texture_lowest_alpha(descriptor.format, lowest);
+            self.find_palette(words, descriptor, i, render_count);
         }
+    }
+
+    /// `find_palettes` for the frame's texture `i`, `descriptor` (its
+    /// palette hash resolved), whose palette is in `words` (the frame's
+    /// palette words so far): after its lookup (`textures`).
+    fn find_palette(&mut self, words: &[u32], descriptor: &TextureDescriptor, i: usize, render_count: u32) {
+        self.palettes[i] = null();
+        self.opaque_rows[i] = 0;
+        self.lowest_alpha[i] = 0;
+        // Safe: textures from the cache or targets, alive this frame.
+        let Some(texture) = (unsafe { self.textures[i].as_ref() }) else {
+            return;
+        };
+        // Safe: a texture description of ours.
+        if unsafe { gxm::sceGxmTextureGetFormat(&texture.gxm) } != gxm::TEXTURE_FORMAT_P8_ABGR {
+            // Direct colour (and DXT): the cache knows from the source
+            // (core texture::opaque_rows: 5650, ignored alpha, DXT1/5
+            // rows without transparent texels); wide palette textures
+            // from their palette (worked out when decoded).
+            self.opaque_rows[i] = textures::opaque_rows(i);
+            self.lowest_alpha[i] = if self.opaque_rows[i] == ALL_ROWS_OPAQUE { 0xFF } else { 0 };
+            return;
+        }
+        let (table, mut opaque_entries, mut lowest) = palettes::palette_for(words, descriptor, render_count);
+        self.palettes[i] = table;
+        if table.is_null() {
+            // Safe: a palette texture of ours has its 256-word table.
+            let own = unsafe { &mut *(gxm::sceGxmTextureGetPalette(&texture.gxm) as *mut [u32; 256]) };
+            (opaque_entries, lowest) = palettes::fill_table(words, descriptor, own);
+        }
+        self.opaque_rows[i] = if palette_texture_opaque(descriptor.format, opaque_entries) { ALL_ROWS_OPAQUE } else { 0 };
+        self.lowest_alpha[i] = palette_texture_lowest_alpha(descriptor.format, lowest);
     }
 
     /// Draws whose texture we don't have. A new VRAM texture arrives one

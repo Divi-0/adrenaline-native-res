@@ -45,11 +45,11 @@ static STATE: SingleThreaded<State> = SingleThreaded::new(State {
 });
 
 /// Fills `table` (GPU memory: written once, never read back) with the 256
-/// colours of index texture `texture` of `frame`; returns which entries are
-/// opaque (`opaque_table_entries`) and their lowest alphas
+/// colours of index texture `texture`, whose palette is in `words` (the
+/// frame's palette words, `frame_palette_words`); returns which entries
+/// are opaque (`opaque_table_entries`) and their lowest alphas
 /// (`table_lowest_alphas`).
-pub fn fill_table(frame: &Frame, texture: &TextureDescriptor, table: &mut [u32; 256]) -> (u8, [u8; 2]) {
-    let words = &frame.palette_words[..(frame.palette_word_count as usize).min(frame.palette_words.len())];
+pub fn fill_table(words: &[u32], texture: &TextureDescriptor, table: &mut [u32; 256]) -> (u8, [u8; 2]) {
     let mut colors = [0u32; 256];
     crate::texture_palette(texture, words, &mut colors);
     *table = colors;
@@ -60,15 +60,20 @@ pub fn fill_table(frame: &Frame, texture: &TextureDescriptor, table: &mut [u32; 
 /// palettes=).
 static FILLED: AtomicU32 = AtomicU32::new(0);
 
-/// The 256-colour table for index texture `texture` of `frame` in display
-/// frame `now`, which of its entries are opaque (`opaque_table_entries`)
+/// The frame's palette words, as far as it has them.
+pub fn frame_palette_words(frame: &Frame) -> &[u32] {
+    &frame.palette_words[..(frame.palette_word_count as usize).min(frame.palette_words.len())]
+}
+
+/// The 256-colour table for index texture `texture` (its palette in
+/// `words`, as for `fill_table`) in display frame `now`, which of its entries are opaque (`opaque_table_entries`)
 /// and their lowest alphas (`table_lowest_alphas`),
 /// or null if there is no table memory or every table is in use by this
 /// frame or one still on its way through the GPU; the caller then fills the
 /// texture's own table (`fill_table`).
 ///
 /// Display thread only.
-pub fn palette_for(frame: &Frame, texture: &TextureDescriptor, now: u32) -> (*const c_void, u8, [u8; 2]) {
+pub fn palette_for(words: &[u32], texture: &TextureDescriptor, now: u32) -> (*const c_void, u8, [u8; 2]) {
     // Safe: display thread only; the reference ends in this function.
     let state = unsafe { STATE.get() };
     if state.memory.is_null() {
@@ -88,7 +93,7 @@ pub fn palette_for(frame: &Frame, texture: &TextureDescriptor, now: u32) -> (*co
         PaletteLookup::Fill(index) => {
             // Safe: table `index` of the tables' memory, ours to fill now.
             let table = unsafe { &mut *(state.memory.add(index * TABLE_BYTES / 4) as *mut [u32; 256]) };
-            (state.opaque[index], state.lowest[index]) = fill_table(frame, texture, table);
+            (state.opaque[index], state.lowest[index]) = fill_table(words, texture, table);
             FILLED.fetch_add(1, Ordering::Relaxed);
             index
         }

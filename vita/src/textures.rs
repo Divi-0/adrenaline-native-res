@@ -18,7 +18,7 @@ use core::fmt;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
-use nativeres_core::frame::{Frame, TextureDescriptor, MAX_TEXTURES};
+use nativeres_core::frame::{Frame, TextureDescriptor, TextureLevels, MAX_TEXTURES};
 use nativeres_core::texture::{self, DecodeError};
 use nativeres_core::texture_cache::gpu::{GpuFormat, GpuTexture, TextureShape};
 use nativeres_core::texture_cache::refresh::{run_refresh, RefreshJob, RefreshResult};
@@ -128,12 +128,15 @@ pub struct FrameInfo {
 /// Display thread, once `ready` said true: looks up (decoding where needed)
 /// every texture of `frame`. Writes the GPU texture for each to `textures`,
 /// or null; `waiting` is 1 where it is null only for now (the texture's VRAM
-/// copy hasn't arrived, or the texture work deadline passed).
+/// copy hasn't arrived, or the texture work deadline passed). `continued`:
+/// the frame's lookups began early (`begin_early`, `info` was given there):
+/// only the textures `texture_early` didn't look up are looked up now.
 pub fn for_frame(
     frame: &Frame,
     info: &FrameInfo,
     textures: &mut [*const gpu_textures::TextureObject; MAX_TEXTURES],
     waiting: &mut [u8; MAX_TEXTURES],
+    continued: bool,
 ) {
     // Safe: only the display thread calls this; the reference ends here.
     let display = unsafe { DISPLAY.get() };
@@ -142,25 +145,82 @@ pub fn for_frame(
     }
     // Safe: the staging buffer holds STAGING_SIZE bytes, used only here.
     let staging = unsafe { core::slice::from_raw_parts_mut(display.staging, STAGING_SIZE) };
-    let start = FrameStart {
-        frame_number: frame.frame_number,
+    match display.last_start.filter(|start| continued && start.frame_number == frame.frame_number) {
+        Some(start) => display.cache.look_up_rest(&mut VitaHost, staging, frame, &start, &mut display.lookups),
+        None => {
+            let start = frame_start(frame.frame_number, info);
+            display.cache.textures_for_frame(&mut VitaHost, staging, frame, start, &mut display.lookups);
+            display.last_start = Some(start);
+        }
+    }
+    for (index, lookup) in display.lookups.iter().enumerate().take(frame.textures().len()) {
+        textures[index] = object_of(lookup);
+        waiting[index] = (*lookup == Lookup::Waiting) as u8;
+    }
+    STATS.add(&display.cache.take_stats());
+}
+
+/// The cache's `FrameStart` for frame `frame_number`.
+fn frame_start(frame_number: u32, info: &FrameInfo) -> FrameStart {
+    FrameStart {
+        frame_number,
         render_count: info.render_count,
         smooth: info.smooth,
         wide: info.wide,
         trace_address: info.trace_address,
         loop_start_us: info.loop_start_us,
         render_targets: info.render_targets,
-    };
-    display.cache.textures_for_frame(&mut VitaHost, staging, frame, start, &mut display.lookups);
-    display.last_start = Some(start);
-    for (index, lookup) in display.lookups.iter().enumerate().take(frame.textures().len()) {
-        textures[index] = match lookup {
-            Lookup::Ready(texture) => texture.handle as *const gpu_textures::TextureObject,
-            _ => core::ptr::null(),
-        };
-        waiting[index] = (*lookup == Lookup::Waiting) as u8;
     }
-    STATS.add(&display.cache.take_stats());
+}
+
+/// The GPU texture a lookup gave, null if none.
+pub fn object_of(lookup: &Lookup) -> *const gpu_textures::TextureObject {
+    match lookup {
+        Lookup::Ready(texture) => texture.handle as *const gpu_textures::TextureObject,
+        _ => core::ptr::null(),
+    }
+}
+
+/// Display thread, once `ready` said true (Stage C): frame `frame_number`'s
+/// textures will be looked up while the capture still records it, starting
+/// now (`texture_early` per texture, `for_frame` with `continued` for the
+/// rest). False without a staging buffer.
+pub fn begin_early(frame_number: u32, info: &FrameInfo) -> bool {
+    // Safe: only the display thread calls this; the reference ends here.
+    let display = unsafe { DISPLAY.get() };
+    if display.staging.is_null() {
+        return false;
+    }
+    let start = frame_start(frame_number, info);
+    display.cache.begin_lookups(&mut VitaHost, start);
+    display.last_start = Some(start);
+    true
+}
+
+/// Display thread, after `begin_early`: looks up texture `index` of that
+/// frame, `texture` (its palette hash resolved), with its mip levels and
+/// capture-time sample; `palette_words` and `textures` as far as the frame
+/// has them (with everything `texture` uses). `Lookup::Unavailable` if no
+/// frame began early.
+#[allow(clippy::too_many_arguments)]
+pub fn texture_early(
+    palette_words: &[u32],
+    textures: &[TextureDescriptor],
+    texture: &TextureDescriptor,
+    levels: &TextureLevels,
+    sample: u32,
+    index: usize,
+) -> Lookup {
+    // Safe: only the display thread calls this; the reference ends here.
+    let display = unsafe { DISPLAY.get() };
+    let Some(start) = display.last_start.filter(|_| !display.staging.is_null() && index < MAX_TEXTURES) else {
+        return Lookup::Unavailable;
+    };
+    // Safe: the staging buffer holds STAGING_SIZE bytes, used only here.
+    let staging = unsafe { core::slice::from_raw_parts_mut(display.staging, STAGING_SIZE) };
+    let lookup = display.cache.look_up_one(&mut VitaHost, staging, palette_words, textures, texture, levels, sample, index, &start);
+    display.lookups[index] = lookup;
+    lookup
 }
 
 /// Display thread, after `for_frame`: how many rows from the top of the
