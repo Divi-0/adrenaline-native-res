@@ -12,6 +12,16 @@ pub const RAM_END: u32 = 0x0C00_0000;
 pub const VRAM_START: u32 = 0x0400_0000;
 pub const VRAM_END: u32 = 0x0420_0000;
 
+/// Where bytes in kept blocks were read from (`PspMemory::kept_fill`): the
+/// slots of the (at most two) blocks and their fill numbers; the second
+/// number 0 for one block (fill numbers are never 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct KeptFill {
+    pub fills: [u32; 2],
+    pub slots: [u16; 2],
+}
+
 /// Reads PSP memory. Returns `None` for addresses that are not readable.
 /// The PSP is little-endian, like the Vita.
 pub trait PspMemory {
@@ -22,6 +32,11 @@ pub trait PspMemory {
     /// walk's tiles reach the queue's synchronous path in a memory type of
     /// their own, `patch::CurveMemory`).
     const RECORDS_CURVE_JOBS: bool = false;
+
+    /// Whether this memory keeps blocks from frame to frame (`kept_fill`
+    /// can answer): only then is the index memo's code built for it (the
+    /// live capture's; ~4 KB of code less for each other memory type).
+    const KEEPS_BLOCKS: bool = false;
 
     /// Reads an aligned 32-bit word.
     fn read_u32(&mut self, address: u32) -> Option<u32>;
@@ -83,6 +98,27 @@ pub trait PspMemory {
     /// same bytes. Default: none.
     fn redirect_source(&mut self, _address: u32, _bytes: u32) -> Option<u32> {
         None
+    }
+
+    /// Which fills of kept blocks hold the `bytes` bytes at `address`
+    /// (`block_cache::BlockCache`: a block of the walk kept from frame to
+    /// frame while its source shows no write, `BlockSource::kept_unchanged`):
+    /// at most two blocks, each with its slot and fill number, the number
+    /// changed whenever the slot is filled anew, emptied or found changed.
+    /// The same numbers later (`still_kept`) mean the same bytes, so
+    /// whatever was worked out from them still holds (`index_memo`). `None`
+    /// if the bytes are not all in kept blocks, already read, of this
+    /// memory. Default: none.
+    fn kept_fill(&mut self, _address: u32, _bytes: u32) -> Option<KeptFill> {
+        None
+    }
+
+    /// Whether the `bytes` bytes at `address`, which a `kept_fill` answered
+    /// with `kept`, are still those bytes: each slot still at its number
+    /// (after this frame's check of the block). Counts as a read of the
+    /// blocks. Default: no.
+    fn still_kept(&mut self, _address: u32, _bytes: u32, _kept: &KeptFill) -> bool {
+        false
     }
 
     /// Whether the `bytes` bytes at `address` are left in PSP RAM for the GPU

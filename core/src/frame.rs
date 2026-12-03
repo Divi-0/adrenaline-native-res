@@ -1108,6 +1108,12 @@ pub struct Frame {
     /// indices), or `NO_RING_INDICES` (no runs, or the ring was full: the
     /// display builds the list as before). Only meaningful with a ring.
     pub draw_ring_index: [u32; MAX_DRAWS],
+    /// The index memo's corners (`index_memo`, kept from frame to frame):
+    /// draws whose `first_index` has `MEMO_INDICES` have their triangle list
+    /// there, at `first_index & !MEMO_INDICES`, and nothing in `indices`.
+    /// Null without a memo. GPU memory on the Vita. Length in indices.
+    pub memo_indices_len: u32,
+    pub memo_indices: *const u16,
     /// Per texture: `texture::quick_sample` of its data, taken by the
     /// capture at the texture's first use in the frame, while the GE sync
     /// holds the game at this frame; 0 = not sampled (VRAM, unreadable).
@@ -1171,9 +1177,27 @@ fn u16_bytes(words: &[u16]) -> &[u8] {
 /// `Frame::draw_ring_index` of a draw whose list isn't in the ring.
 pub const NO_RING_INDICES: u32 = u32::MAX;
 
+/// The ring entry of a draw with `MEMO_INDICES`: its place in
+/// `Frame::memo_indices`.
+#[inline]
+fn memo_ring_entry(draw: &Draw) -> u32 {
+    (draw.first_index & !MEMO_INDICES) | RING_MEMO
+}
+
 /// `Frame::draw_ring_index` bit: the draw's ring entry is one triangle strip
 /// (`stitched_strip`), not a triangle list.
 pub const RING_STRIP: u32 = 1 << 31;
+
+/// `Frame::draw_ring_index` bit: the entry is in `Frame::memo_indices`, not
+/// in the ring (a draw with `MEMO_INDICES`).
+pub const RING_MEMO: u32 = 1 << 30;
+
+/// `Draw::first_index` bit: the draw's triangle list is in the index memo
+/// (`Frame::memo_indices`, from `first_index & !MEMO_INDICES`), not in
+/// `Frame::indices` (raw draws of indexed PRIMs left in place whose
+/// converted indices the memo held: the GPU reads them there, nothing is
+/// copied). Index offsets in a frame stay far below it.
+pub const MEMO_INDICES: u32 = 1 << 31;
 
 /// Raw draws whose index runs are all triangle strips go to the GPU as one
 /// triangle strip (`stitched_strip`; debug `stripdraws`, default on): the
@@ -1253,6 +1277,8 @@ impl Frame {
         self.raw_vertices = core::ptr::null();
         self.ring_indices_len = 0;
         self.ring_indices = core::ptr::null();
+        self.memo_indices_len = 0;
+        self.memo_indices = core::ptr::null();
         self.raw_colors_count = 0;
         self.stencil_state_count = 0;
         self.bone_float_count = 0;
@@ -1582,6 +1608,11 @@ impl Frame {
             }
             let draw = self.draws[i];
             self.draw_ring_index[i] = NO_RING_INDICES;
+            if draw.first_index & MEMO_INDICES != 0 {
+                // Read where they are (`memo_indices`): nothing to write.
+                self.draw_ring_index[i] = memo_ring_entry(&draw);
+                continue;
+            }
             let plain_raw = draw.flags & (draw_flags::INDEX_RUNS | draw_flags::RAW_VERTICES) == draw_flags::RAW_VERTICES;
             if stretches && plain_raw && draw.index_count != 0 {
                 match self.write_ring_stretch(ring, i) {
@@ -1655,7 +1686,8 @@ impl Frame {
         while end < count {
             let draw = &self.draws[end];
             let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
-            if !runs && draw.flags & draw_flags::RAW_VERTICES == 0 {
+            // Passed over: no ring indices, or none in `indices` (the memo's).
+            if (!runs && draw.flags & draw_flags::RAW_VERTICES == 0) || draw.first_index & MEMO_INDICES != 0 {
                 end += 1;
                 continue;
             }
@@ -1673,7 +1705,9 @@ impl Frame {
         let base = placed.offset / 2;
         for k in first..end {
             let draw = &self.draws[k];
-            self.draw_ring_index[k] = if draw.flags & draw_flags::RAW_VERTICES != 0 && draw.flags & draw_flags::INDEX_RUNS == 0 {
+            self.draw_ring_index[k] = if draw.first_index & MEMO_INDICES != 0 {
+                memo_ring_entry(draw)
+            } else if draw.flags & draw_flags::RAW_VERTICES != 0 && draw.flags & draw_flags::INDEX_RUNS == 0 {
                 base + (draw.first_index - start as u32)
             } else {
                 NO_RING_INDICES
@@ -1692,10 +1726,26 @@ impl Frame {
         &self.indices[..self.index_count as usize]
     }
 
+    /// A draw's index words as stored: in `indices`, or for a draw with
+    /// `MEMO_INDICES` in the index memo (`memo_indices`). None if they lie
+    /// outside.
+    pub fn stored_indices(&self, draw: &Draw) -> Option<&[u16]> {
+        let (first, count) = ((draw.first_index & !MEMO_INDICES) as usize, draw.index_count as usize);
+        if draw.first_index & MEMO_INDICES == 0 {
+            return self.indices.get(first..first.checked_add(count)?);
+        }
+        if self.memo_indices.is_null() || first.checked_add(count)? > self.memo_indices_len as usize {
+            return None;
+        }
+        // Safe: inside the memo's corners (checked above), which stay put
+        // while a frame that uses them may be read (`index_memo`).
+        Some(unsafe { core::slice::from_raw_parts(self.memo_indices.add(first), count) })
+    }
+
     /// A draw's triangle corners as vertex numbers (three per triangle),
     /// its index runs written out.
     pub fn draw_indices<'a>(&'a self, draw: &Draw) -> impl Iterator<Item = u16> + 'a {
-        let stored = &self.indices[draw.first_index as usize..(draw.first_index + draw.index_count) as usize];
+        let stored = self.stored_indices(draw).unwrap_or(&[]);
         let (plain, runs) = if draw.flags & draw_flags::INDEX_RUNS != 0 { (&[][..], stored) } else { (stored, &[][..]) };
         plain.iter().copied().chain(runs.chunks_exact(3).flat_map(run_indices))
     }
@@ -2576,12 +2626,46 @@ impl Geometry<'_> {
         self.add_raw_draw(draw);
     }
 
+    /// `finish_raw_listed_draw` for a draw left in place (`RAW_PSP_RAM`)
+    /// whose triangle list is the index memo's (`Frame::memo_indices`, from
+    /// `memo_at`, `corners` long): nothing added to the indices. Joined to
+    /// the draw before as listed draws are (only a memo draw whose list ends
+    /// where this one's starts follows on).
+    pub fn finish_raw_memo_draw(&mut self, mut draw: Draw, place: u32, span_end: u32, memo_at: u32, corners: u32) {
+        if corners == 0 || memo_at & MEMO_INDICES != 0 {
+            return;
+        }
+        draw.flags |= draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM;
+        draw.flags &= !(draw_flags::CACHED_VERTICES | draw_flags::INDEX_RUNS);
+        draw.first_vertex = place;
+        draw.vertex_count = span_end;
+        draw.first_index = memo_at | MEMO_INDICES;
+        draw.index_count = corners;
+        if let Some(previous) = mergeable(self.draws, *self.merge_floor, *self.draw_count) {
+            if previous.same_state(&draw)
+                && previous.first_vertex == draw.first_vertex
+                && previous.first_index.wrapping_add(previous.index_count) == draw.first_index
+            {
+                previous.index_count += draw.index_count;
+                previous.vertex_count = if previous.vertex_count == 0 || draw.vertex_count == 0 {
+                    0
+                } else {
+                    previous.vertex_count.max(draw.vertex_count)
+                };
+                return;
+            }
+        }
+        self.add_raw_draw(draw);
+    }
+
     /// Adds a finished raw draw as a new draw (its vertices aren't in
     /// `Frame::vertices`); drops its indices if the draw list is full.
     fn add_raw_draw(&mut self, draw: Draw) {
         if *self.draw_count as usize == self.draws.len() {
             *self.overflowed = 1;
-            *self.index_count = draw.first_index;
+            if draw.first_index & MEMO_INDICES == 0 {
+                *self.index_count = draw.first_index;
+            }
             return;
         }
         self.draws[*self.draw_count as usize] = draw;
@@ -3670,6 +3754,79 @@ mod tests {
                 _ => assert_eq!(words.as_deref(), Some(&frame.indices[d.first_index as usize..][..d.index_count as usize]), "draw {i}"),
             }
         }
+    }
+
+    /// Draws reading the index memo (`MEMO_INDICES`) get ring entries into
+    /// `memo_indices` (nothing written to the ring) and are passed over by
+    /// a stretch, whose other draws keep their words; `stored_indices` and
+    /// `draw_indices` read them there.
+    #[test]
+    fn memo_draws_are_read_where_they_lie() {
+        let mut frame = new_boxed_frame();
+        for (i, word) in frame.indices[..64].iter_mut().enumerate() {
+            *word = (i * 3 + 1) as u16;
+        }
+        let memo: &'static [u16] = Box::leak((0..200u16).map(|i| 1000 + i).collect::<Vec<_>>().into_boxed_slice());
+        frame.memo_indices = memo.as_ptr();
+        frame.memo_indices_len = memo.len() as u32;
+        let raw = draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM;
+        let draw = |first_index: u32, index_count: u32| Draw { first_index, index_count, flags: raw, vertex_count: 3, ..Draw::default() };
+        let draws = [
+            draw(0, 6),
+            draw(MEMO_INDICES | 30, 9), // between two that follow on
+            draw(6, 3),
+            draw(MEMO_INDICES | 195, 6), // past the memo's end: none
+            draw(9, 3),
+        ];
+        frame.draws[..draws.len()].copy_from_slice(&draws);
+        frame.draw_count = draws.len() as u32;
+        frame.index_count = 64;
+        assert_eq!(frame.stored_indices(&draws[1]), Some(&memo[30..39]));
+        assert_eq!(frame.draw_indices(&draws[1]).collect::<Vec<_>>(), memo[30..39].to_vec());
+        assert_eq!(frame.stored_indices(&draws[3]), None);
+        assert_eq!(frame.draw_indices(&draws[3]).count(), 0);
+        for blocks in [0, 1] {
+            FRAME_END_BLOCKS.store(blocks, core::sync::atomic::Ordering::Relaxed);
+            let bytes: &'static mut [u8] = Box::leak(vec![0u8; 2 * crate::raw_arena::WINDOW_BYTES as usize].into_boxed_slice());
+            let mut ring = crate::raw_arena::RawArena::new(bytes);
+            assert_eq!(frame.write_ring_indices(&mut ring), 0);
+            FRAME_END_BLOCKS.store(3, core::sync::atomic::Ordering::Relaxed);
+            assert_eq!(frame.draw_ring_index[1], 30 | RING_MEMO, "blocks {blocks}");
+            assert_eq!(frame.draw_ring_index[3], 195 | RING_MEMO);
+            for i in [0, 2, 4] {
+                let (at, d) = (frame.draw_ring_index[i] as usize, draws[i]);
+                assert_eq!(at as u32 & RING_MEMO, 0);
+                let words: Vec<u16> = ring.bytes()[2 * at..2 * (at + d.index_count as usize)].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                assert_eq!(words, frame.indices[d.first_index as usize..][..d.index_count as usize].to_vec(), "blocks {blocks} draw {i}");
+            }
+        }
+    }
+
+    /// `finish_raw_memo_draw` adds no indices; a memo draw joins only a
+    /// memo draw of the same state and place whose list ends where its own
+    /// starts, never a listed draw; the draw list full, the indices stay.
+    #[test]
+    fn memo_draws_join_only_memo_draws_that_follow_on() {
+        let mut frame = new_boxed_frame();
+        let mut geometry = frame.split().0;
+        let base = Draw { flags: draw_flags::TEXTURED, ..Draw::default() };
+        let first = Draw { first_index: geometry.index_count(), ..base };
+        geometry.reserve_indices(3).unwrap();
+        geometry.finish_raw_listed_draw(first, 0x0880_0000, true, 4);
+        let before = geometry.index_count();
+        // Not after the listed draw, though its indices end at index 3.
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 5, before, 6);
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, before + 6, 3); // follows on
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, 100, 3); // elsewhere
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0400, 7, 103, 3); // another place
+        assert_eq!(geometry.index_count(), before, "no indices added");
+        drop(geometry);
+        let draws = frame.draws();
+        assert_eq!(draws.len(), 4);
+        assert_eq!((draws[1].first_index, draws[1].index_count, draws[1].vertex_count), (MEMO_INDICES | 3, 9, 7));
+        assert_eq!(draws[1].flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM), draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM);
+        assert_eq!(draws[2].first_index, MEMO_INDICES | 100);
+        assert_eq!(draws[3].first_index, MEMO_INDICES | 103);
     }
 
     /// The index ring holds each run draw's corners as the display would

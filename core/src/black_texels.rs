@@ -278,8 +278,7 @@ impl Source<'_> {
             return None;
         }
         let vertices = own_screen_vertices(frame, draw)?;
-        let first = draw.first_index as usize;
-        let indices = frame.indices.get(first..first.checked_add(draw.index_count as usize)?).filter(|_| draw.flags & draw_flags::INDEX_RUNS == 0)?;
+        let indices = frame.stored_indices(draw).filter(|_| draw.flags & draw_flags::INDEX_RUNS == 0)?;
         let texture = frame.textures().get(draw.texture as usize)?;
         // What the texture can reach of the target, and its black part.
         let visible = Rect::new(self.x, 0, self.width, self.height);
@@ -474,7 +473,7 @@ pub fn black_fill(frame: &Frame, draw: &Draw) -> Option<Rect> {
         }
     }
     // The corners: two triangles.
-    let indices = frame.indices.get(draw.first_index as usize..draw.first_index as usize + draw.index_count as usize)?;
+    let indices = frame.stored_indices(draw)?;
     if draw.flags & draw_flags::INDEX_RUNS != 0 || indices.len() != 6 {
         return None;
     }

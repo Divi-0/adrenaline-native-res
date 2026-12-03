@@ -307,6 +307,12 @@ impl Capture {
         self.builder.set_board(board);
     }
 
+    /// Gives the capture thread's builder its index memo (`index_memo`;
+    /// `None`: none, every indexed draw converts its indices).
+    pub fn set_index_memo(&mut self, memo: Option<&'static mut crate::index_memo::IndexMemo>) {
+        self.builder.set_index_memo(memo);
+    }
+
     /// Gives the capture thread's builder its lists (`frame_builder`;
     /// `None`: none, every draw goes through the job queue).
     pub fn set_direct_lists(&mut self, lists: Option<&'static mut crate::frame_builder::DirectLists>) {
@@ -596,6 +602,10 @@ impl Capture {
         if let Some(frame) = frame {
             frame.frame_number = self.frames_completed;
             frame.shown_framebuffer = physical(displayed.address);
+            // Draws taking the index memo's corners in place read them there,
+            // which stay put while this frame may be read (`index_memo`).
+            (frame.memo_indices, frame.memo_indices_len) = self.builder.memo_indices();
+            self.builder.memo_frame_done(self.frames_completed, crate::raw_arena::protection(self.frames_completed));
             // The recorded frame's cached draws read the cache's arena; its
             // runs stay there while this frame may be shown.
             if let Some(cache) = self.stream.vertex_cache_mut() {

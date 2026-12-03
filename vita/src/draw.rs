@@ -26,7 +26,7 @@ use nativeres_core::black_texels::BlackOutside;
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use nativeres_core::frame::{
     draw_flags, read_variant, test_flags, Draw, Frame, DIRECTIONAL_LIGHT_FLOATS, FrameVertex, GpuLights, GpuTransform, RawCamera, RawColors, RawTransform, ReadVariant,
-    ReadWay, NO_RING_INDICES, RING_STRIP, STRIP_RUNS, stitched_strip, stitched_strip_count,
+    ReadWay, NO_RING_INDICES, RING_MEMO, RING_STRIP, STRIP_RUNS, stitched_strip, stitched_strip_count,
 };
 use nativeres_core::texture;
 use nativeres_core::opaque_source::{
@@ -595,8 +595,7 @@ impl<'a> DrawIndices<'a> {
     /// Draw `draw_index` of the finished `frame`.
     #[inline]
     pub fn of_frame(frame: &'a Frame, draw: &Draw, draw_index: usize) -> Self {
-        let first = draw.first_index as usize;
-        let stored = first.checked_add(draw.index_count as usize).and_then(|end| frame.indices.get(first..end));
+        let stored = frame.stored_indices(draw);
         // (The table has an entry for each of the `MAX_DRAWS` draws.)
         let ring_entry = if frame.ring_indices.is_null() { NO_RING_INDICES } else { frame.draw_ring_index.get(draw_index).copied().unwrap_or(NO_RING_INDICES) };
         Self { stored, ring_entry }
@@ -2631,13 +2630,16 @@ impl Draws {
         }
         // Written out by the capture already (the index ring), if in the
         // form wanted (a frozen frame redrawn with the other `stripdraws`).
+        // Or the index memo's list (`RING_MEMO`), read where it lies.
         let marked = source.ring_entry;
-        let (at, ring_strip) = (marked & !RING_STRIP, marked & RING_STRIP != 0);
-        if marked != NO_RING_INDICES && ring_strip == strip.is_some() && at as u64 + count as u64 <= frame.ring_indices_len as u64 {
+        let memo = marked != NO_RING_INDICES && marked & RING_MEMO != 0;
+        let (at, ring_strip) = (marked & !(RING_STRIP | RING_MEMO), marked & RING_STRIP != 0);
+        let (base, len) = if memo { (frame.memo_indices, frame.memo_indices_len) } else { (frame.ring_indices, frame.ring_indices_len) };
+        if marked != NO_RING_INDICES && ring_strip == strip.is_some() && !base.is_null() && at as u64 + count as u64 <= len as u64 {
             stats.ring_draws += 1;
             stats.indices_us += draw_clock().wrapping_sub(start);
-            // Safe: inside the ring (checked above).
-            return Some((unsafe { frame.ring_indices.add(at as usize) }, count));
+            // Safe: inside the ring or the memo (checked above).
+            return Some((unsafe { base.add(at as usize) }, count));
         }
         let out = frame_pool_alloc(count * 2, 2) as *mut u16;
         if !out.is_null() {
@@ -4520,6 +4522,8 @@ pub fn make_arenas(phycont: bool) {
                 && draws.programs.raw_set(RawVariant::Lit4Point, RawColor::Any).ready();
             nativeres_core::lighting::POINT_LIGHTS_GPU.store(point, Ordering::Relaxed);
             crate::capture::set_zero_copy(arenas::map_psp_ram_for_gpu() as u32);
+            // The index memo's corners, read in place (`index_memo`).
+            crate::capture::map_index_memo_for_gpu_when(true);
             // The plugin's VRAM copy too, for `raw_arena::VRAM_DIRECT`.
             nativeres_core::raw_arena::VRAM_COPY_GPU.store(arenas::map_vram_copy_for_gpu() != 0, Ordering::Relaxed);
         }

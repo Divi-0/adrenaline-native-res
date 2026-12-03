@@ -41,6 +41,7 @@ HOT = [
     r"Queues>::write_direct::<",
     r"FrameBuilder>::",
     r"frame_builder::Writer<",
+    r"index_memo::IndexMemo>::find$",
     r"recorder::raw_colors_if_enabled$",
     r"VertexFormat>::layout$",
     r"RawTables>::add_bones$",

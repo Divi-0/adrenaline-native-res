@@ -24,7 +24,7 @@
 //! runs the very same code: `replay --bench` then measures the capture as
 //! the Vita runs it and counts the block copies it would make.
 
-use crate::memory::{self, PspMemory};
+use crate::memory::{self, KeptFill, PspMemory};
 
 /// Bytes per block. Frame dumps record memory in blocks of this size too.
 pub const BLOCK_SIZE: u32 = 1024;
@@ -153,6 +153,12 @@ pub struct KeepClocks {
 /// nothing.
 const EMPTY: u32 = u32::MAX;
 
+/// The blocks' words, on cache-line boundaries (64 bytes): a line copied in
+/// or out touches no more cache lines than it needs, however the fields
+/// before it change.
+#[repr(C, align(64))]
+struct Blocks<const BLOCKS: usize>([[u32; BLOCK_WORDS]; BLOCKS]);
+
 /// The blocks a `BlockCache` holds: `BLOCKS` slots in sets of `WAYS`, the
 /// set picked by the block's address, the least recently used slot of the
 /// set replaced. Kept from one cache to the next; each cache empties it
@@ -174,12 +180,18 @@ pub struct BlockStore<const BLOCKS: usize> {
     /// kept slot from an older one is checked at its first use.
     checked: [u32; BLOCKS],
     generation: u32,
+    /// Each slot's fill number (`PspMemory::kept_fill`): new whenever its
+    /// lines are emptied to be read again (a new block, a kept block found
+    /// changed or corrected), 0 while the slot is empty (0 matches
+    /// nothing); `fill_count` counts them.
+    fills: [u32; BLOCKS],
+    fill_count: u32,
     /// Whether the last cache kept blocks, and its clocks (a new epoch or a
     /// copy clock that went back, i.e. a savestate load, drops every kept
     /// block).
     keeping: bool,
     keep_clocks: KeepClocks,
-    blocks: [[u32; BLOCK_WORDS]; BLOCKS],
+    blocks: Blocks<BLOCKS>,
 }
 
 impl<const BLOCKS: usize> BlockStore<BLOCKS> {
@@ -200,9 +212,11 @@ impl<const BLOCKS: usize> BlockStore<BLOCKS> {
             filled: [KeepClocks { epoch: 0, copy: 0, added: 0 }; BLOCKS],
             checked: [0; BLOCKS],
             generation: 0,
+            fills: [0; BLOCKS],
+            fill_count: 0,
             keeping: false,
             keep_clocks: KeepClocks { epoch: 0, copy: 0, added: 0 },
-            blocks: [[0; BLOCK_WORDS]; BLOCKS],
+            blocks: Blocks([[0; BLOCK_WORDS]; BLOCKS]),
         }
     }
 
@@ -223,12 +237,14 @@ impl<const BLOCKS: usize> BlockStore<BLOCKS> {
                 if !self.keepable[slot] {
                     self.addresses[slot] = EMPTY;
                     self.lines[slot] = 0;
+                    self.fills[slot] = 0;
                 }
             }
         } else {
             self.addresses = [EMPTY; BLOCKS];
             self.lines = [0; BLOCKS];
             self.keepable = [false; BLOCKS];
+            self.fills = [0; BLOCKS];
         }
         self.keeping = keep.is_some();
         if let Some(now) = keep {
@@ -240,6 +256,13 @@ impl<const BLOCKS: usize> BlockStore<BLOCKS> {
     #[inline(always)]
     fn set_of(block_address: u32) -> usize {
         ((block_address / BLOCK_SIZE) as usize & (Self::SETS - 1)) * WAYS
+    }
+
+    /// Gives `slot` a new fill number: its lines are read anew from here on.
+    #[inline(always)]
+    fn new_fill(&mut self, slot: usize) {
+        self.fill_count = self.fill_count.wrapping_add(1).max(1);
+        self.fills[slot] = self.fill_count;
     }
 
     /// The slot holding the block at `block_address`, if any.
@@ -318,18 +341,22 @@ impl<'s, S: BlockSource, const BLOCKS: usize> BlockCache<'s, S, BLOCKS> {
                     if store.lines[slot] & (1 << line) == 0 || !self.source.copy_words(address + line as u32 * LINE_SIZE, &mut fresh) {
                         continue;
                     }
-                    let words = &mut store.blocks[slot][line * LINE_WORDS..(line + 1) * LINE_WORDS];
+                    let words = &mut store.blocks.0[slot][line * LINE_WORDS..(line + 1) * LINE_WORDS];
                     if fresh[..] != words[..] {
                         differed = true;
                         words.copy_from_slice(&fresh);
                     }
                 }
                 self.source.kept_checked(address, store.filled[slot], differed);
+                if differed {
+                    store.new_fill(slot);
+                }
             }
         } else {
             self.kept_stale += 1;
             store.lines[slot] = 0;
             store.filled[slot] = store.keep_clocks;
+            store.new_fill(slot);
         }
     }
 
@@ -361,7 +388,7 @@ impl<'s, S: BlockSource, const BLOCKS: usize> BlockCache<'s, S, BLOCKS> {
                     continue;
                 }
                 checked += 1;
-                if fresh[..] != self.store.blocks[slot][line * LINE_WORDS..(line + 1) * LINE_WORDS] {
+                if fresh[..] != self.store.blocks.0[slot][line * LINE_WORDS..(line + 1) * LINE_WORDS] {
                     if changed == 0 {
                         first = line_address;
                     }
@@ -422,6 +449,13 @@ impl<'s, S: BlockSource, const BLOCKS: usize> BlockCache<'s, S, BLOCKS> {
             store.keepable[slot] = keepable;
             store.filled[slot] = store.keep_clocks;
             store.checked[slot] = store.generation;
+            // Numbers only for blocks that can be kept (`kept_fill` answers
+            // no other): the count then moves only when a kept block is read.
+            if keepable {
+                store.new_fill(slot);
+            } else {
+                store.fills[slot] = 0;
+            }
         }
         self.last = slot;
         Some(slot)
@@ -466,9 +500,9 @@ impl<'s, S: BlockSource, const BLOCKS: usize> BlockCache<'s, S, BLOCKS> {
             while end < LINES_PER_BLOCK && missing & (1 << end) != 0 {
                 end += 1;
             }
-            let words = &mut store.blocks[slot][line * LINE_WORDS..end * LINE_WORDS];
+            let words = &mut store.blocks.0[slot][line * LINE_WORDS..end * LINE_WORDS];
             if !self.source.copy_words(block_address + line as u32 * LINE_SIZE, words) {
-                if !self.source.copy_block(block_address, &mut store.blocks[slot]) {
+                if !self.source.copy_block(block_address, &mut store.blocks.0[slot]) {
                     return None;
                 }
                 self.copies += 1;
@@ -496,6 +530,8 @@ fn capture_address(address: u32) -> u32 {
 }
 
 impl<S: BlockSource, const BLOCKS: usize> PspMemory for BlockCache<'_, S, BLOCKS> {
+    const KEEPS_BLOCKS: bool = S::KEEPS;
+
     fn read_u32(&mut self, address: u32) -> Option<u32> {
         let address = capture_address(address);
         if address % 4 != 0 {
@@ -505,7 +541,7 @@ impl<S: BlockSource, const BLOCKS: usize> PspMemory for BlockCache<'_, S, BLOCKS
         let slot = self.slot_for(block_address)?;
         let index = ((address - block_address) / 4) as usize;
         self.fill(slot, index, 1)?;
-        Some(self.store.blocks[slot][index])
+        Some(self.store.blocks.0[slot][index])
     }
 
     /// Lends the words straight from the cached block when they all lie in
@@ -521,12 +557,88 @@ impl<S: BlockSource, const BLOCKS: usize> PspMemory for BlockCache<'_, S, BLOCKS
         if count > 0 {
             self.fill(slot, first, count)?;
         }
-        Some(&self.store.blocks[slot][first..first + count])
+        Some(&self.store.blocks.0[slot][first..first + count])
     }
 
     fn defer(&mut self, address: u32, bytes: u32) -> bool {
         let address = capture_address(address);
         address % 4 == 0 && memory::is_readable(address, bytes) && self.source.defer(address, bytes)
+    }
+
+    /// The fill numbers of the (at most two) kept blocks holding the bytes,
+    /// each found in the store, checked in this cache (`checked`: a kept
+    /// block that may have changed is emptied and gets a new number then)
+    /// and with the lines of the bytes filled. A slot keeps its number only
+    /// while its lines hold the same bytes, so equal numbers mean the bytes
+    /// read then are the bytes now.
+    fn kept_fill(&mut self, address: u32, bytes: u32) -> Option<KeptFill> {
+        if !S::KEEPS {
+            return None;
+        }
+        let address = capture_address(address);
+        if address % 4 != 0 || bytes == 0 || !memory::is_readable(address, bytes) {
+            return None;
+        }
+        let end = address + bytes;
+        let first_block = address & !(BLOCK_SIZE - 1);
+        let last_block = (end - 1) & !(BLOCK_SIZE - 1);
+        if last_block - first_block > BLOCK_SIZE {
+            return None;
+        }
+        let mut kept = KeptFill::default();
+        let mut block = first_block;
+        for (fill, kept_slot) in kept.fills.iter_mut().zip(kept.slots.iter_mut()) {
+            if !self.keeps(block) {
+                return None;
+            }
+            let slot = self.cached_slot(block)?;
+            self.checked(slot);
+            let first = ((address.max(block) - block) / 4) as usize;
+            let count = ((end.min(block + BLOCK_SIZE) - block) / 4) as usize - first;
+            let first_line = first / LINE_WORDS;
+            let last_line = (first + count - 1) / LINE_WORDS;
+            let needed = (ALL_LINES >> (LINES_PER_BLOCK - 1 - last_line)) & (ALL_LINES << first_line);
+            if !self.store.keepable[slot] || self.store.lines[slot] & needed != needed {
+                return None;
+            }
+            // Used as a read would use it (the set's oldest slot goes first).
+            self.store.clock = self.store.clock.wrapping_add(1);
+            self.store.last_used[slot] = self.store.clock;
+            self.last = slot;
+            *fill = self.store.fills[slot];
+            *kept_slot = slot as u16;
+            if block == last_block {
+                break;
+            }
+            block += BLOCK_SIZE;
+        }
+        Some(kept)
+    }
+
+    /// Each slot still at its fill number: checked first if this cache has
+    /// not yet (a kept block that may have changed gets a new number then).
+    /// A slot emptied or filled anew has another number, so its block and
+    /// lines are the ones `kept_fill` saw.
+    #[inline]
+    fn still_kept(&mut self, _address: u32, _bytes: u32, kept: &KeptFill) -> bool {
+        if !S::KEEPS {
+            return false;
+        }
+        let blocks = if kept.fills[1] == 0 { 1 } else { 2 };
+        for (&fill, &slot) in kept.fills[..blocks].iter().zip(&kept.slots[..blocks]) {
+            let slot = slot as usize;
+            if slot >= BLOCKS || fill == 0 || self.store.fills[slot] != fill {
+                return false;
+            }
+            self.checked(slot);
+            if self.store.fills[slot] != fill {
+                return false;
+            }
+            self.store.clock = self.store.clock.wrapping_add(1);
+            self.store.last_used[slot] = self.store.clock;
+            self.last = slot;
+        }
+        true
     }
 
     /// Straight from the source where it can (single words from uncached
@@ -567,7 +679,7 @@ impl<S: BlockSource, const BLOCKS: usize> PspMemory for BlockCache<'_, S, BLOCKS
             } else {
                 let slot = self.slot_for(block_address)?;
                 self.fill(slot, first, count)?;
-                piece.copy_from_slice(&self.store.blocks[slot][first..first + count]);
+                piece.copy_from_slice(&self.store.blocks.0[slot][first..first + count]);
             }
             done += count;
             address += 4 * count as u32;
@@ -945,5 +1057,85 @@ mod tests {
         // Changed without a stamp (what check mode is there to catch).
         let (source, words, ..) = read_frame(&mut store, KeepingSource { delta: 3, ..source });
         assert_eq!((source.differed, words[0], words[1]), (1, VRAM + 3, VRAM + 4 * 79 + 3));
+    }
+
+    /// The index memo's question (`PspMemory::kept_fill`): the same fill
+    /// numbers while a kept block holds the same bytes, new ones once it is
+    /// read anew (changed, corrected in check mode, or not kept at all);
+    /// none for bytes not read yet, not in kept blocks, or over three blocks.
+    #[test]
+    fn kept_fill_numbers_change_with_the_bytes() {
+        let fills = |store: &mut Store, source: KeepingSource, address: u32, bytes: u32| {
+            let mut cache = BlockCache::new(store, source);
+            let mut words = [0u32; 80];
+            cache.read_words(VRAM, &mut words).unwrap();
+            let fill = cache.kept_fill(address, bytes);
+            (cache.source, fill)
+        };
+        let mut store = Box::new(Store::new());
+        let (source, first) = fills(&mut store, KeepingSource::new(), VRAM, 320);
+        let first = first.expect("read, kept");
+        assert_ne!(first.fills[0], 0);
+        assert_eq!(first.fills[1], 0, "one block");
+        let (source, again) = fills(&mut store, KeepingSource { reads: 0, ..source }, VRAM + 4, 100);
+        assert_eq!(again, Some(first), "the next frame, the same bytes");
+        // Lines not read (the block's last line), RAM, unaligned, three blocks.
+        let mut cache = BlockCache::new(&mut store, KeepingSource { reads: 0, ..source });
+        assert_eq!(cache.kept_fill(VRAM + 0x300, 16), None, "a line not read in this fill");
+        assert_eq!(cache.kept_fill(RAM, 16), None, "RAM is not kept");
+        assert_eq!(cache.kept_fill(VRAM + 2, 16), None);
+        assert_eq!(cache.kept_fill(VRAM, 2 * BLOCK_SIZE + 4), None);
+        // Across two blocks: both read.
+        let mut words = [0u32; 8];
+        cache.read_words(VRAM + BLOCK_SIZE - 16, &mut words).unwrap();
+        let pair = cache.kept_fill(VRAM + BLOCK_SIZE - 16, 32).expect("both kept");
+        assert_eq!((pair.fills[0], pair.slots[0]), (first.fills[0], first.slots[0]));
+        assert!(pair.fills[1] != 0 && pair.fills[1] != first.fills[0]);
+        let source = cache.source;
+        // Changed: read anew, a new number.
+        let (source, changed) = fills(&mut store, KeepingSource { delta: 1, changed: true, ..source }, VRAM, 320);
+        assert!(changed.is_some() && changed != Some(first));
+        // Check mode corrects a block that changed without a stamp: new number.
+        let (source, before) = fills(&mut store, KeepingSource { check: true, changed: false, ..source }, VRAM, 320);
+        let (source, corrected) = fills(&mut store, KeepingSource { delta: 2, ..source }, VRAM, 320);
+        assert_eq!(source.differed, 1);
+        assert!(corrected.is_some() && corrected != before);
+        // Nothing kept (a dump runs): none.
+        let (_, unkept) = fills(&mut store, KeepingSource { keep: None, check: false, ..source }, VRAM, 320);
+        assert_eq!(unkept, None);
+    }
+
+    /// `still_kept`: true while the slots keep their numbers, false once a
+    /// block is read anew (changed) or dropped (nothing kept for a frame),
+    /// without reading the bytes itself.
+    #[test]
+    fn still_kept_follows_the_fill_numbers() {
+        let mut store = Box::new(Store::new());
+        let mut cache = BlockCache::new(&mut *store, KeepingSource::new());
+        let mut words = [0u32; 80];
+        cache.read_words(VRAM, &mut words).unwrap();
+        let kept = cache.kept_fill(VRAM, 320).expect("kept");
+        let source = cache.source;
+        let still = |store: &mut Store, source: KeepingSource| {
+            let mut cache = BlockCache::new(store, source);
+            let still = cache.still_kept(VRAM, 320, &kept);
+            (cache.source, still)
+        };
+        let (source, same) = still(&mut store, KeepingSource { reads: 0, ..source });
+        assert!(same, "the next frame, unchanged");
+        assert_eq!(source.reads, 0, "nothing read");
+        assert_eq!(source.asked, 1, "checked once in that frame");
+        let (source, changed) = still(&mut store, KeepingSource { delta: 1, changed: true, ..source });
+        assert!(!changed, "changed: emptied, a new number");
+        let mut cache = BlockCache::new(&mut *store, KeepingSource { changed: false, ..source });
+        cache.read_words(VRAM, &mut words).unwrap();
+        let kept = cache.kept_fill(VRAM, 320).expect("read again");
+        assert!(cache.still_kept(VRAM, 320, &kept));
+        let source = cache.source;
+        let mut dropped = BlockCache::new(&mut *store, KeepingSource { keep: None, ..source });
+        assert!(!dropped.still_kept(VRAM, 320, &kept), "nothing kept");
+        let source = dropped.source;
+        let mut back = BlockCache::new(&mut *store, KeepingSource { keep: KeepingSource::new().keep, ..source });
+        assert!(!back.still_kept(VRAM, 320, &kept), "dropped once: never the same number again");
     }
 }

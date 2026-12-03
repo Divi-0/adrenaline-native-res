@@ -38,7 +38,8 @@ use crate::command::primitive;
 use crate::copy_tasks::{CopyTask, Layout};
 use crate::draw_stream::{DrawStream, MAX_SEGMENTS};
 use crate::early_frame::{Counts, EarlyBoard};
-use crate::frame::{draw_flags, Draw, Frame, Geometry, ListCounts, RawColors, MAX_DRAWS, MAX_INDICES};
+use crate::frame::{draw_flags, Draw, Frame, Geometry, ListCounts, RawColors, MAX_DRAWS, MAX_INDICES, MEMO_INDICES};
+use crate::index_memo::IndexMemo;
 use crate::memory::PspMemory;
 use crate::raw_arena::RawArena;
 use crate::recorder::{fallback, PrimCall, Prepared};
@@ -172,11 +173,30 @@ pub struct DirectStats {
     /// Calls that extended the previous draw in place (`LastRun`; also
     /// counted in `repeated`).
     pub joined: u32,
+    /// Indexed draws whose corners came from the index memo (`index_memo`),
+    /// draws stored there, and (check mode) found ones whose corners or
+    /// bounds differed from converting them again.
+    pub memo_hits: u32,
+    pub memo_stores: u32,
+    pub memo_differed: u32,
 }
 
 impl DirectStats {
     pub const EMPTY: DirectStats =
-        DirectStats { prims: 0, draws: 0, tasks: 0, task_bytes: 0, gathered: 0, sparse: 0, segments: 0, repeated: 0, joined: 0 };
+        DirectStats {
+            prims: 0,
+            draws: 0,
+            tasks: 0,
+            task_bytes: 0,
+            gathered: 0,
+            sparse: 0,
+            segments: 0,
+            repeated: 0,
+            joined: 0,
+            memo_hits: 0,
+            memo_stores: 0,
+            memo_differed: 0,
+        };
 }
 
 /// The previous call, if it was a plain run (`Writer::run`: no indices, in
@@ -235,6 +255,9 @@ pub struct FrameBuilder {
     early: bool,
     /// The direct draw count at the last checkpoint.
     checkpoint_draws: u32,
+    /// Indexed draws' converted indices from frame to frame (`index_memo`;
+    /// `None`: none).
+    memo: Option<&'static mut IndexMemo>,
     pub stats: DirectStats,
 }
 
@@ -255,8 +278,26 @@ impl FrameBuilder {
             board: None,
             early: false,
             checkpoint_draws: 0,
+            memo: None,
             stats: DirectStats::EMPTY,
         }
+    }
+
+    /// Gives the builder its index memo (`index_memo`; `None`: none).
+    /// The index memo's corners (`Frame::memo_indices`): null without one.
+    pub fn memo_indices(&self) -> (*const u16, u32) {
+        self.memo.as_deref().map_or((core::ptr::null(), 0), IndexMemo::corners_ptr)
+    }
+
+    /// Recorded frame `finished` is done (`IndexMemo::frame_done`).
+    pub fn memo_frame_done(&mut self, finished: u32, protection: crate::raw_arena::Protection) {
+        if let Some(memo) = self.memo.as_deref_mut() {
+            memo.frame_done(finished, protection);
+        }
+    }
+
+    pub fn set_index_memo(&mut self, memo: Option<&'static mut IndexMemo>) {
+        self.memo = memo;
     }
 
     /// Gives the builder the board it publishes its frames' progress on
@@ -346,6 +387,9 @@ impl FrameBuilder {
         self.last_entries = None;
         self.last_run = None;
         self.stats = DirectStats::EMPTY;
+        if let Some(memo) = self.memo.as_deref_mut() {
+            memo.begin_frame();
+        }
         self.active
     }
 
@@ -438,6 +482,7 @@ impl FrameBuilder {
             last_entries: &mut self.last_entries,
             last_run: &mut self.last_run,
             lights: &mut self.lights,
+            memo: self.memo.as_deref_mut(),
         };
         let (transform, colors, bones) = out.entries(format, inputs, colors).ok()?;
         let (placed, _) = out.raw.reserve(bytes, stride)?;
@@ -501,6 +546,7 @@ impl FrameBuilder {
             last_entries: &mut self.last_entries,
             last_run: &mut self.last_run,
             lights: &mut self.lights,
+            memo: self.memo.as_deref_mut(),
         };
         let draw = Draw { first_vertex: 0, first_index: out.geometry.index_count(), ..prepared.draw };
         let all_triangles = calls.iter().all(|call| (primitive::TRIANGLES..=primitive::TRIANGLE_FAN).contains(&call.primitive_type));
@@ -711,11 +757,15 @@ impl FrameBuilder {
                         // One block copy, then the offset (`FRAME_END_BLOCKS`).
                         to.copy_from_slice(from);
                         for draw in to.iter_mut() {
-                            draw.first_index += index_offset as u32;
+                            // (Draws reading the index memo keep their place there.)
+                            if draw.first_index & MEMO_INDICES == 0 {
+                                draw.first_index += index_offset as u32;
+                            }
                         }
                     } else {
                         for (to, from) in to.iter_mut().zip(from) {
-                            *to = Draw { first_index: from.first_index + index_offset as u32, ..*from };
+                            let offset = if from.first_index & MEMO_INDICES == 0 { index_offset as u32 } else { 0 };
+                            *to = Draw { first_index: from.first_index + offset, ..*from };
                         }
                     }
                 }
@@ -755,6 +805,7 @@ struct Writer<'g, 'a, M: PspMemory> {
     last_entries: &'g mut Option<LastEntries>,
     last_run: &'g mut Option<LastRun>,
     lights: &'g mut crate::lighting::GpuLightsCache,
+    memo: Option<&'g mut IndexMemo>,
 }
 
 impl<M: PspMemory> Writer<'_, '_, M> {
@@ -909,7 +960,10 @@ impl<M: PspMemory> Writer<'_, '_, M> {
     /// Indexed lists, strips and fans of one vertex buffer as one raw draw
     /// with a triangle list (`recorder::record_raw_converted`): the indices
     /// read once into `words`, their bounds found and the corners converted
-    /// from there; the vertex span copied by a task or left in PSP RAM.
+    /// from there; the vertex span copied by a task or left in PSP RAM. Or,
+    /// for a span left in place, the bounds and corners from the index memo
+    /// (`index_memo`) when the same PRIMs read the same bytes before: then
+    /// the indices are not read at all.
     #[allow(clippy::too_many_arguments)]
     fn indexed(
         &mut self,
@@ -935,20 +989,20 @@ impl<M: PspMemory> Writer<'_, '_, M> {
             return Err(fallback::REFUSED);
         }
         let words = &mut words[..word_count];
-        let previous = crate::phase::enter(crate::phase::DIRECT_INDICES);
-        if self.memory.read_words(index_start & !3, words).is_none() {
-            crate::phase::leave(previous);
-            return Err(fallback::UNREADABLE);
-        }
-        // Safe to view as bytes: `words` holds every index.
-        let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, 4 * word_count) };
-        let indices = &bytes[skew..skew + (count * size) as usize];
-        let (lowest, highest) = match index_format {
-            IndexFormat::U8 => bounds::<1>(indices),
-            IndexFormat::U16 => bounds::<2>(indices),
-            _ => bounds::<4>(indices),
+        // The words the indices are read from.
+        let (read_at, read_bytes) = (index_start & !3, 4 * word_count as u32);
+        let memo_mode = if M::KEEPS_BLOCKS && self.memo.is_some() { crate::index_memo::mode() } else { 0 };
+        // The memo's work stays out of line (`memo_find`, `write_corners`),
+        // as does `gathered`: the memo inlined here made this hot function
+        // ~1 us a draw slower in MHF's quest even with the memo off.
+        let found = if memo_mode != 0 { self.memo_find(index_start, count, size, calls, read_at, read_bytes) } else { None };
+        // Taken (check mode: converted again anyway and compared).
+        let taken = found.filter(|_| memo_mode == 1 || memo_mode == 3);
+        let (lowest, highest) = match &taken {
+            Some(found) => (found.lowest, found.highest),
+            None => self.read_indices(read_at, skew, count, index_format, words)?,
         };
-        crate::phase::leave(previous);
+        let mut taken = taken.is_some();
         if highest - lowest >= 65_536 {
             return Err(fallback::REFUSED);
         }
@@ -958,6 +1012,16 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         let (number, colors_number, bones) = self.entries(format, inputs, colors)?;
         let place = self.zero_copy(span_start, span_length, format);
         let in_psp_ram = place.is_some();
+        if !in_psp_ram && taken {
+            // The memo's corners are for a span left in place: the indices
+            // are read after all (the same bounds).
+            taken = false;
+            self.read_indices_again(read_at, skew, count, index_format, words)?;
+        }
+        // Safe to view as bytes: `words` holds every index (read unless
+        // `taken`, and then not looked at).
+        let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, 4 * word_count) };
+        let indices = &bytes[skew..skew + (count * size) as usize];
         if !in_psp_ram && (highest - lowest + 1) > crate::recorder::SPARSE_SPAN * corners {
             // Copying the span would move more bytes than its corners need.
             let entries = (number, colors_number, bones);
@@ -975,14 +1039,19 @@ impl<M: PspMemory> Writer<'_, '_, M> {
             let (placed, out) = self.raw.reserve(span_length, stride).ok_or(fallback::ARENA_FULL)?;
             (placed.window, placed.first_vertex(stride), Some(out.as_mut_ptr()))
         };
-        let out = self.geometry.reserve_indices(corners as usize).ok_or(fallback::TABLES_FULL)?;
-        // The bounds are these indices' own: none can lie outside.
-        let converted = in_phase(crate::phase::DIRECT_INDICES, || match index_format {
-            IndexFormat::U8 => crate::recorder::convert_indices_in_bounds::<1>(indices, calls, lowest, first, out),
-            IndexFormat::U16 => crate::recorder::convert_indices_in_bounds::<2>(indices, calls, lowest, first, out),
-            _ => crate::recorder::convert_indices_in_bounds::<4>(indices, calls, lowest, first, out),
-        });
-        debug_assert!(converted, "room for every index and corner");
+        // The memo's corners read where they lie (`index_memo`, left in place
+        // only), else written into the frame's indices.
+        let memo_at = found.as_ref().filter(|found| taken && found.in_place).map(|found| found.corners_at);
+        if memo_at.is_some() {
+            self.took_in_place();
+        } else {
+            let out = self.geometry.reserve_indices(corners as usize).ok_or(fallback::TABLES_FULL)?;
+            // One call either way (the memo's corners, or converted and then
+            // compared or remembered): no branch on the memo below this point.
+            let memo = (self.memo.as_deref_mut(), &mut *self.stats, &mut *self.memory);
+            let note = memo_mode != 0 && in_psp_ram;
+            Self::write_corners(memo, (taken, note, found.as_ref()), (index_start, count, size), calls, (read_at, read_bytes), (indices, index_format), (lowest, highest), first, out);
+        }
         if let Some(destination) = copy {
             if let Err(reason) = self.copy(span_start, span_length, destination, Layout::Plain) {
                 self.geometry.undo_draw(&draw);
@@ -998,8 +1067,106 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         // In PSP RAM the indices count from the span's first vertex (`first`
         // 0): all below `highest - lowest + 1` (their own bounds).
         let span_end = if in_psp_ram { highest - lowest + 1 } else { 0 };
-        in_phase(crate::phase::DIRECT_ARENA, || self.geometry.finish_raw_listed_draw(draw, place, in_psp_ram, span_end));
+        in_phase(crate::phase::DIRECT_ARENA, || match memo_at {
+            Some(at) => self.geometry.finish_raw_memo_draw(draw, place, span_end, at, corners),
+            None => self.geometry.finish_raw_listed_draw(draw, place, in_psp_ram, span_end),
+        });
         Ok(())
+    }
+
+    /// A draw takes a memo entry's corners in place (`indexed`).
+    #[inline(never)]
+    fn took_in_place(&mut self) {
+        if let Some(memo) = self.memo.as_deref_mut() {
+            memo.took_in_place();
+            self.stats.memo_hits += 1;
+        }
+    }
+
+    /// The memo's entry for these indices and PRIMs (`index_memo`), if the
+    /// bytes are still the ones it was made from.
+    #[inline(never)]
+    fn memo_find(&mut self, index_start: u32, count: u32, size: u32, calls: &[PrimCall], read_at: u32, read_bytes: u32) -> Option<crate::index_memo::Found> {
+        let mut found = self.memo.as_deref_mut()?.find(index_start, count, size, calls)?;
+        // In place only where the GPU reads the memo, and not for Stage C's
+        // early draws (they read the lists' indices).
+        found.in_place &= crate::index_memo::mode() == 1
+            && crate::index_memo::GPU_READS.load(Ordering::Relaxed)
+            && !crate::early_frame::ENABLED.load(Ordering::Relaxed);
+        self.memory.still_kept(read_at, read_bytes, &found.kept).then_some(found)
+    }
+
+    /// A draw's triangle list into `out`: the memo's corners if `taken`
+    /// (the same PRIMs over the same bytes, `index_memo`: what converting
+    /// them gives for `first` 0, a span left in place), else the indices
+    /// converted; then, if `note`, compared with what the memo held
+    /// (`found`, check mode) or remembered (indices in kept blocks).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn write_corners(
+        (memo, stats, memory): (Option<&mut IndexMemo>, &mut DirectStats, &mut M),
+        (taken, note, found): (bool, bool, Option<&crate::index_memo::Found>),
+        (index_start, count, size): (u32, u32, u32),
+        calls: &[PrimCall],
+        (read_at, read_bytes): (u32, u32),
+        (indices, index_format): (&[u8], IndexFormat),
+        bounds: (u32, u32),
+        first: u32,
+        out: &mut [u16],
+    ) {
+        if let (true, Some(found), Some(memo)) = (M::KEEPS_BLOCKS && taken, found, memo.as_deref()) {
+            out.copy_from_slice(memo.corners(found));
+            stats.memo_hits += 1;
+            return;
+        }
+        let lowest = bounds.0;
+        // The bounds are these indices' own: none can lie outside.
+        let converted = in_phase(crate::phase::DIRECT_INDICES, || match index_format {
+            IndexFormat::U8 => crate::recorder::convert_indices_in_bounds::<1>(indices, calls, lowest, first, out),
+            IndexFormat::U16 => crate::recorder::convert_indices_in_bounds::<2>(indices, calls, lowest, first, out),
+            _ => crate::recorder::convert_indices_in_bounds::<4>(indices, calls, lowest, first, out),
+        });
+        debug_assert!(converted, "room for every index and corner");
+        let Some(memo) = memo.filter(|_| M::KEEPS_BLOCKS && note) else {
+            return;
+        };
+        if let Some(found) = found {
+            stats.memo_hits += 1;
+            let same = (found.lowest, found.highest) == bounds && memo.corners(found) == &out[..];
+            stats.memo_differed += !same as u32;
+        } else if let Some(kept) = memory.kept_fill(read_at, read_bytes) {
+            memo.store(index_start, count, size, calls, kept, bounds, out);
+            stats.memo_stores += 1;
+        }
+    }
+
+    /// `read_indices` for the rare second read (a memo entry that could not
+    /// be used), kept out of the hot path.
+    #[cold]
+    #[inline(never)]
+    fn read_indices_again(&mut self, read_at: u32, skew: usize, count: u32, index_format: IndexFormat, words: &mut [u32]) -> Result<(u32, u32), usize> {
+        self.read_indices(read_at, skew, count, index_format, words)
+    }
+
+    /// Reads a draw's `count` indices (from the word-aligned `read_at`, the
+    /// first `skew` bytes in) into `words` and returns their bounds.
+    #[inline(always)]
+    fn read_indices(&mut self, read_at: u32, skew: usize, count: u32, index_format: IndexFormat, words: &mut [u32]) -> Result<(u32, u32), usize> {
+        let previous = crate::phase::enter(crate::phase::DIRECT_INDICES);
+        if self.memory.read_words(read_at, words).is_none() {
+            crate::phase::leave(previous);
+            return Err(fallback::UNREADABLE);
+        }
+        // Safe to view as bytes: `words` holds every index.
+        let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, 4 * words.len()) };
+        let indices = &bytes[skew..skew + (count * index_format.size()) as usize];
+        let bounds = match index_format {
+            IndexFormat::U8 => bounds::<1>(indices),
+            IndexFormat::U16 => bounds::<2>(indices),
+            _ => bounds::<4>(indices),
+        };
+        crate::phase::leave(previous);
+        Ok(bounds)
     }
 
     /// Indexed PRIMs whose vertex span is much larger than the corners they
@@ -1007,7 +1174,10 @@ impl<M: PspMemory> Writer<'_, '_, M> {
     /// vertex (each PRIM's whole triangles, in index order) gathered into
     /// the arena by a gather task, drawn with index runs as plain lists,
     /// strips and fans. `Err(None)`: no room for the task's list (nothing
-    /// written; the caller copies the span whole instead).
+    /// written; the caller copies the span whole instead). Out of line:
+    /// inlined into `indexed` (which LLVM chose once `indexed` changed) it
+    /// slowed `indexed`'s common path.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn gathered(
         &mut self,

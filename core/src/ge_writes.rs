@@ -268,6 +268,8 @@ impl<M: PspMemory> Overlaid<'_, M> {
 }
 
 impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
+    const KEEPS_BLOCKS: bool = M::KEEPS_BLOCKS;
+
     fn read_u32(&mut self, address: u32) -> Option<u32> {
         if !self.writes.is_empty() {
             let address = physical(address);
@@ -349,6 +351,18 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
     /// Not where a transfer wrote: PSP memory doesn't hold that yet.
     fn defer(&mut self, address: u32, bytes: u32) -> bool {
         !self.writes.overlaps(physical(address), bytes) && self.inner.defer(address, bytes)
+    }
+
+    /// Not where a transfer wrote: reads there come from the transfer.
+    fn kept_fill(&mut self, address: u32, bytes: u32) -> Option<crate::memory::KeptFill> {
+        if self.writes.overlaps(physical(address), bytes) {
+            return None;
+        }
+        self.inner.kept_fill(address, bytes)
+    }
+
+    fn still_kept(&mut self, address: u32, bytes: u32, kept: &crate::memory::KeptFill) -> bool {
+        !self.writes.overlaps(physical(address), bytes) && self.inner.still_kept(address, bytes, kept)
     }
 
     fn begin_write(&mut self, address: u32, bytes: u32) -> bool {

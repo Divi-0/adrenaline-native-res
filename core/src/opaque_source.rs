@@ -405,8 +405,7 @@ pub fn const_tint(color: u32, scale: f32) -> [f32; 4] {
 /// `first..end` counted from its window (`Draw::first_vertex`): from its
 /// index runs or its triangle list. None without any.
 pub fn raw_vertex_span(frame: &Frame, draw: &Draw) -> Option<(u32, u32)> {
-    let start = draw.first_index as usize;
-    let stored = frame.indices.get(start..start + draw.index_count as usize)?;
+    let stored = frame.stored_indices(draw)?;
     let (mut first, mut end) = (u32::MAX, 0u32);
     if draw.flags & draw_flags::INDEX_RUNS != 0 {
         for run in stored.chunks_exact(3) {

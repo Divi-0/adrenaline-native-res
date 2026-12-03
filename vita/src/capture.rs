@@ -25,6 +25,7 @@ use nativeres_core::memory::{RAM_END, RAM_START};
 use nativeres_core::psp_link::{copy_method, VramRequestTable, VRAM_REQUESTS_ADDRESS};
 use nativeres_core::early_frame::EarlyBoard;
 use nativeres_core::frame_builder::DirectLists;
+use nativeres_core::index_memo::IndexMemo;
 use nativeres_core::vertex_cache::VertexCache;
 use nativeres_core::report::{self, TextBuffer};
 use nativeres_core::stats::FrameStats;
@@ -930,6 +931,8 @@ struct CopyStats {
 pub struct CaptureBox {
     capture: *mut Capture,
     store: *mut BlockStore<CAPTURE_BLOCKS>,
+    /// The capture's index memo (`index_memo`), until given to it.
+    memo: *mut IndexMemo,
 }
 
 /// Where the store lies in the block: after the capture, on a cache line.
@@ -937,15 +940,51 @@ const STORE_OFFSET: usize = (core::mem::size_of::<Capture>() + 63) & !63;
 /// Where the walk's stamp snapshot (`WalkStamps`) lies: after the store
 /// (main memory is short; the block had the room).
 const WALK_STAMPS_OFFSET: usize = (STORE_OFFSET + core::mem::size_of::<BlockStore<CAPTURE_BLOCKS>>() + 63) & !63;
+/// Where the index memo (`IndexMemo`, ~300 KiB) lies: after the stamps (the
+/// block had ~370 KiB to spare; asserted below).
+const INDEX_MEMO_OFFSET: usize = (WALK_STAMPS_OFFSET + core::mem::size_of::<WalkStamps>() + 63) & !63;
 /// The block, whole MiB (phycont blocks come in MiB), for the memory plan.
-const CAPTURE_BLOCK_BYTES: usize = (WALK_STAMPS_OFFSET + core::mem::size_of::<WalkStamps>() + 0xF_FFFF) & !0xF_FFFF;
+const CAPTURE_BLOCK_BYTES: usize = (INDEX_MEMO_OFFSET + core::mem::size_of::<IndexMemo>() + 0xF_FFFF) & !0xF_FFFF;
+// The memo fits the block's spare room: it costs no memory of its own.
+const _: () = assert!(CAPTURE_BLOCK_BYTES == 2 * 1024 * 1024);
 #[no_mangle]
 #[used]
 #[allow(non_upper_case_globals)]
 pub static nativeres_plan_phycont_capture: u32 = CAPTURE_BLOCK_BYTES as u32;
 
+/// The index memo's place (`CaptureBox::allocate`), for `map_index_memo_for_gpu`.
+static INDEX_MEMO_PLACE: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+/// 0: GXM not ready yet; 1: ready (`make_arenas`); 2: the memo mapped (or tried).
+static INDEX_MEMO_MAP: AtomicU32 = AtomicU32::new(0);
+
+/// Maps the index memo for the GPU to read, so draws take its corners in
+/// place (`index_memo::GPU_READS`): once both the memo exists and GXM is up
+/// (`make_arenas` calls this with `gxm_ready`, the capture thread when it
+/// made the memo), whichever comes second. The pages around the memo are
+/// the capture block's own (never freed); the GPU only reads.
+pub fn map_index_memo_for_gpu_when(gxm_ready: bool) {
+    if gxm_ready {
+        let _ = INDEX_MEMO_MAP.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+    }
+    map_index_memo_for_gpu();
+}
+
+fn map_index_memo_for_gpu() {
+    let place = INDEX_MEMO_PLACE.load(Ordering::Acquire);
+    if place.is_null() || INDEX_MEMO_MAP.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    const PAGE: usize = 4096;
+    let start = place as usize & !(PAGE - 1);
+    let end = (place as usize + core::mem::size_of::<IndexMemo>() + PAGE - 1) & !(PAGE - 1);
+    // Safe: whole pages of the capture block, which lives as long as we do.
+    let mapped = unsafe { crate::gxm::sceGxmMapMemory(start as *mut c_void, (end - start) as u32, crate::gxm::MEMORY_ATTRIB_READ) } >= 0;
+    nativeres_core::index_memo::GPU_READS.store(mapped, Ordering::Release);
+    crate::render_log::line(format_args!("index memo: {} for the GPU ({} KiB)\n", if mapped { "mapped" } else { "NOT mapped" }, (end - start) / 1024));
+}
+
 impl CaptureBox {
-    const NONE: CaptureBox = CaptureBox { capture: core::ptr::null_mut(), store: core::ptr::null_mut() };
+    const NONE: CaptureBox = CaptureBox { capture: core::ptr::null_mut(), store: core::ptr::null_mut(), memo: core::ptr::null_mut() };
 
     /// Makes the capture in phycont memory (kept until Adrenaline ends).
     /// False if there was no memory for it.
@@ -971,8 +1010,21 @@ impl CaptureBox {
             self.store = (base as *mut u8).add(STORE_OFFSET) as *mut BlockStore<CAPTURE_BLOCKS>;
             // Zeroed: none taken.
             WALK_STAMPS.store((base as *mut u8).add(WALK_STAMPS_OFFSET) as *mut WalkStamps, Ordering::Relaxed);
+            // Zeroed: an empty memo.
+            self.memo = (base as *mut u8).add(INDEX_MEMO_OFFSET) as *mut IndexMemo;
+            IndexMemo::init_zeroed(self.memo);
+            INDEX_MEMO_PLACE.store(self.memo as *mut u8, Ordering::Release);
         }
+        map_index_memo_for_gpu();
         true
+    }
+
+    /// The index memo, once (then the builder holds it).
+    fn take_index_memo(&mut self) -> Option<&'static mut IndexMemo> {
+        let memo = core::mem::replace(&mut self.memo, core::ptr::null_mut());
+        // Safe: set by `allocate` to a memo in a block that is never freed,
+        // handed out once.
+        unsafe { memo.as_mut() }
     }
 
     /// The capture and its block cache's store, both at once.
@@ -2152,6 +2204,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             log::append(message);
             state.capture.set_early_board(early_board());
             state.capture.set_direct_lists(lists);
+            let memo = state.capture.take_index_memo();
+            state.capture.set_index_memo(memo);
         }
         let header = ring.header();
         if header.magic == event_ring::MAGIC {

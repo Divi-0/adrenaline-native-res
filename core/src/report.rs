@@ -115,11 +115,13 @@ pub fn write_frame(out: &mut impl Write, stats: &FrameStats) -> fmt::Result {
     // direct=<PRIMs>/<draws>/<copy tasks>/<KiB>/<gathered spans>/<sparse spans
     // copied whole>/<fallback segments>/<draws that repeated the previous
     // draw's table entries>/<calls that extended the previous draw in place>
+    // /<draws from the index memo>/<draws stored there>/<check mode: found
+    // ones that differed>
     let direct = &stats.direct;
     if direct.prims + direct.segments > 0 {
         write!(
             out,
-            " direct={}/{}/{}/{}k/{}/{}/{}/{}/{}",
+            " direct={}/{}/{}/{}k/{}/{}/{}/{}/{}/{}/{}/{}",
             direct.prims,
             direct.draws,
             direct.tasks,
@@ -128,7 +130,10 @@ pub fn write_frame(out: &mut impl Write, stats: &FrameStats) -> fmt::Result {
             direct.sparse,
             direct.segments,
             direct.repeated,
-            direct.joined
+            direct.joined,
+            direct.memo_hits,
+            direct.memo_stores,
+            direct.memo_differed
         )?;
     }
 
