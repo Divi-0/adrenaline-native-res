@@ -2051,6 +2051,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 debug_hooks::call(debug_hooks::Point::RingEvent, event.event_type | shown << 8, event.psp_time_us);
             }
             let handle_start = sys::now_us();
+            debug_hooks::call(debug_hooks::Point::FrameEnd, 9, 0);
             let stream_waited_before = recorder_thread::producer_waited_us();
             let missing_before = state.vram.missing();
             if matches!(event.event_type, event_ring::EVENT_LIST_ENQUEUE | event_ring::EVENT_LIST_ENQUEUE_HEAD) {
@@ -2161,6 +2162,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     // producer writes its slot again only two publishes on
                     // (frames.rs, triple buffer).
                     let published: *const Frame = frame;
+                    debug_hooks::call(debug_hooks::Point::FrameEnd, 7, 0);
                     frames::publish();
                     // Safe: see above; no reference to the building frame is
                     // used after the publish.

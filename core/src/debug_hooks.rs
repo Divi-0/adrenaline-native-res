@@ -30,6 +30,7 @@
 //! | `LcdSleep` | display thread, our sleep toward the LCD refresh just ended (`display_hooks`, before `LcdSync`) | the time it was to end | the time it began | - |
 //! | `DrawAdded` | capture thread (its own raw draws, `frame_builder`) or recorder thread (the frame's), a new draw appended to a draw list (`frame::Geometry`; not when merged into the one before) | the list's draw count after it | the list's draws array (its address) | - |
 //! | `EarlyCheckpoint` | capture thread, a checkpoint of the frame being recorded published for the display (`early_frame::EarlyBoard::checkpoint`, only while `early_frame::ENABLED`) | the board's generation | checkpoints published this frame | - |
+//! | `FrameEnd` | capture thread, a step of a frame's end, flip read to publish: 0 `finish_recording` begins, 1 the stream finished, 8 the builder's direct indices copied into the frame, 2 the builder's `finish_frame` done, 3 palette hashes resolved, 4 before the ring write, 5 after it, 6 `finish_recording` done, 7 just before `frames::publish`, 9 an event's handling begins (`capture.rs`) | the step | step 8: the direct indices copied, else 0 | - |
 //!
 //! Times are the process time in us (low 32 bits). A hook on `PartStart` /
 //! `PartEnd` takes over the `cycles` parts that are measured
@@ -57,9 +58,10 @@ pub enum Point {
     LcdSleep,
     DrawAdded,
     EarlyCheckpoint,
+    FrameEnd,
 }
 
-pub const POINTS: usize = 18;
+pub const POINTS: usize = 19;
 /// `a` of a `span` point at its begin and end.
 pub const BEGIN: u32 = 0;
 pub const END: u32 = 1;

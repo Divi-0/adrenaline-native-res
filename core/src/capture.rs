@@ -576,16 +576,20 @@ impl Capture {
         // The frame's draws still waiting for their vertices.
         match frame.as_deref_mut() {
             Some(frame) => {
+                crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 0, 0);
                 self.stream.finish(stats);
+                crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 1, 0);
                 // The capture thread's raw draws and the recorder's, in
                 // list order (`frame_builder`).
                 self.builder.finish_frame(frame, &self.stream);
+                crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 2, 0);
                 stats.direct = self.builder.stats;
                 frame.merge_overflow();
                 // Every palette's words are stored now.
                 let count = frame.palettes().len();
                 self.palette.early.note_frame(frame.palettes(), &frame.palette_hashes[..count]);
                 frame.resolve_palette_hashes();
+                crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 3, 0);
             }
             None => self.stream.clear(),
         }
@@ -610,7 +614,9 @@ impl Capture {
                     None => self.builder.ring_mut(),
                 };
                 if let Some(ring) = ring {
+                    crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 4, 0);
                     frame.write_ring_indices(ring);
+                    crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 5, 0);
                 }
                 // The runs stay put while the display or the GPU may read
                 // them (`raw_arena::protection`).
@@ -626,6 +632,7 @@ impl Capture {
         self.restart_builder(true);
         self.draw_states.forget();
         self.palette.next_frame();
+        crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 6, 0);
     }
 }
 

@@ -678,6 +678,7 @@ impl FrameBuilder {
             return;
         }
         frame.indices[index_offset..index_offset + direct_indices].copy_from_slice(&lists.indices[..direct_indices]);
+        crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 8, direct_indices as u32);
         // Where each fallback segment ends: where the next one starts, the
         // last one at the end of the recorder's draws.
         let segment_end = |segment: u32| -> u32 {
@@ -698,13 +699,24 @@ impl FrameBuilder {
             Some(index) if index >= fallback_draws => fallback_draws + direct_draws,
             _ => frame.occluders_end as usize,
         };
+        let blocks = crate::frame::FRAME_END_BLOCKS.load(core::sync::atomic::Ordering::Relaxed);
         for stretch in lists.order[..self.order_count].iter().rev() {
             match *stretch {
                 Stretch::Direct { first, end: last } => {
                     let count = (last - first) as usize;
                     end -= count;
-                    for (to, from) in frame.draws[end..end + count].iter_mut().zip(&lists.draws[first as usize..last as usize]) {
-                        *to = Draw { first_index: from.first_index + index_offset as u32, ..*from };
+                    let to = &mut frame.draws[end..end + count];
+                    let from = &lists.draws[first as usize..last as usize];
+                    if blocks & 2 != 0 {
+                        // One block copy, then the offset (`FRAME_END_BLOCKS`).
+                        to.copy_from_slice(from);
+                        for draw in to.iter_mut() {
+                            draw.first_index += index_offset as u32;
+                        }
+                    } else {
+                        for (to, from) in to.iter_mut().zip(from) {
+                            *to = Draw { first_index: from.first_index + index_offset as u32, ..*from };
+                        }
                     }
                 }
                 Stretch::Fallback { segment } => {

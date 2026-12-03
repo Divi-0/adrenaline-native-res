@@ -1185,6 +1185,22 @@ pub const RING_STRIP: u32 = 1 << 31;
 /// as strips and builds whichever way this says for draws it builds itself.
 pub static STRIP_RUNS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
+/// The frame's end copies in blocks (debug `ringstretch`, bits; default 3):
+/// 1 = `write_ring_indices` copies a stretch of plain raw draws whose
+/// indices follow each other in `indices` (the capture's direct draws do)
+/// with one ring reserve and one block copy, instead of one per draw; 2 =
+/// the frame builder moves the capture's direct draws into the frame with
+/// one block copy, then adds the index offset (`frame_builder::finish_frame`).
+/// Same bytes either way: each draw's ring indices are its stored ones, only
+/// where in the ring they lie differs. MHF's quest: ~83k
+/// indices in ~640 draws; the ring write 1.07 -> 0.48 ms and the draw moves
+/// 0.37 -> 0.15 ms (per-piece overhead, not bandwidth: the same indices
+/// copied as one block take 0.37 ms), flip read -> publish 1.92 -> 1.10 ms.
+pub static FRAME_END_BLOCKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(3);
+/// A ring stretch's largest size (bytes): far below a ring window
+/// (`raw_arena::WINDOW_BYTES`), so a window's unused tail stays small.
+const RING_STRETCH_BYTES: usize = 16 * 1024;
+
 // The sizes the dumps and the GPU uniform layouts rely on.
 const _: () = assert!(core::mem::size_of::<FrameVertex>() == 32);
 const _: () = assert!(core::mem::size_of::<Draw>() == 64);
@@ -1557,9 +1573,27 @@ impl Frame {
     /// (the display copies them then). Returns how many didn't fit.
     pub fn write_ring_indices(&mut self, ring: &mut crate::raw_arena::RawArena) -> u32 {
         let mut full = 0;
+        let mut stretches = FRAME_END_BLOCKS.load(core::sync::atomic::Ordering::Relaxed) & 1 != 0;
+        // Draws below this were written with a stretch.
+        let mut stretch_end = 0;
         for i in 0..self.draw_count as usize {
+            if i < stretch_end {
+                continue;
+            }
             let draw = self.draws[i];
             self.draw_ring_index[i] = NO_RING_INDICES;
+            let plain_raw = draw.flags & (draw_flags::INDEX_RUNS | draw_flags::RAW_VERTICES) == draw_flags::RAW_VERTICES;
+            if stretches && plain_raw && draw.index_count != 0 {
+                match self.write_ring_stretch(ring, i) {
+                    Some(end) => {
+                        stretch_end = end;
+                        continue;
+                    }
+                    // The ring is short: draw by draw from here, as before
+                    // (some may still fit).
+                    None => stretches = false,
+                }
+            }
             let stored = &self.indices[draw.first_index as usize..][..draw.index_count as usize];
             let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
             if !runs && draw.flags & draw_flags::RAW_VERTICES == 0 {
@@ -1605,6 +1639,47 @@ impl Frame {
         self.ring_indices = ring.bytes().as_ptr() as *const u16;
         self.ring_indices_len = (ring.bytes().len() / 2) as u32;
         full
+    }
+
+    /// `write_ring_indices` for the plain raw draw `first` and the plain raw
+    /// draws after it whose stored indices follow on in `indices` (draws
+    /// without ring indices in between are passed over), up to
+    /// `RING_STRETCH_BYTES`: one ring reserve, one block copy, each draw's
+    /// entry its place in the block. The end of the draws done, None if the
+    /// ring had no room (nothing written then).
+    fn write_ring_stretch(&mut self, ring: &mut crate::raw_arena::RawArena, first: usize) -> Option<usize> {
+        let count = self.draw_count as usize;
+        let start = self.draws[first].first_index as usize;
+        let mut next = start;
+        let mut end = first;
+        while end < count {
+            let draw = &self.draws[end];
+            let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
+            if !runs && draw.flags & draw_flags::RAW_VERTICES == 0 {
+                end += 1;
+                continue;
+            }
+            let length = draw.index_count as usize;
+            let joins = draw.first_index as usize == next && (end == first || 2 * (next + length - start) <= RING_STRETCH_BYTES);
+            if runs || length == 0 || !joins {
+                break;
+            }
+            next += length;
+            end += 1;
+        }
+        let words = &self.indices[start..next];
+        let (placed, out) = ring.reserve(2 * words.len() as u32, 2)?;
+        out.copy_from_slice(u16_bytes(words));
+        let base = placed.offset / 2;
+        for k in first..end {
+            let draw = &self.draws[k];
+            self.draw_ring_index[k] = if draw.flags & draw_flags::RAW_VERTICES != 0 && draw.flags & draw_flags::INDEX_RUNS == 0 {
+                base + (draw.first_index - start as u32)
+            } else {
+                NO_RING_INDICES
+            };
+        }
+        Some(end)
     }
 
     pub fn vertices(&self) -> &[FrameVertex] {
@@ -3536,6 +3611,65 @@ mod tests {
 
     fn raw_vertex_span_of(frame: &Frame, draw: &Draw) -> (u32, u32) {
         crate::opaque_source::raw_vertex_span(frame, draw).unwrap()
+    }
+
+    /// Written in stretches (`FRAME_END_BLOCKS` 1) or draw by draw (0), the
+    /// ring gives every draw the same words: its stored indices (plain raw
+    /// draws), its corners (runs) or none (CPU path, no indices).
+    #[test]
+    fn ring_stretches_give_each_draw_its_own_indices() {
+        use crate::command::primitive;
+        let mut frame = new_boxed_frame();
+        for (i, word) in frame.indices[..9100].iter_mut().enumerate() {
+            *word = (i * 7 + 1) as u16;
+        }
+        frame.indices[13..16].copy_from_slice(&[primitive::TRIANGLES as u16, 3, 50]);
+        let raw = draw_flags::RAW_VERTICES;
+        let draw = |first_index: u32, index_count: u32, flags: u32| Draw { first_index, index_count, flags, vertex_count: 3, ..Draw::default() };
+        let draws = [
+            draw(0, 6, raw),
+            draw(100, 3, 0), // CPU path between: passed over
+            draw(6, 3, raw), // follows on
+            draw(9, 0, raw), // no indices: none, ends the stretch
+            draw(9, 4, raw),
+            draw(13, 3, raw | draw_flags::INDEX_RUNS),
+            draw(16, 3, raw),
+            draw(30, 3, raw),   // a gap: another stretch
+            draw(33, 9000, raw), // larger than a stretch alone
+            draw(9033, 3, raw),
+        ];
+        frame.draws[..draws.len()].copy_from_slice(&draws);
+        frame.draw_count = draws.len() as u32;
+        frame.index_count = 9100;
+        let written_by = |frame: &mut Frame, blocks: u32| -> Vec<Option<Vec<u16>>> {
+            FRAME_END_BLOCKS.store(blocks, core::sync::atomic::Ordering::Relaxed);
+            let bytes: &'static mut [u8] = Box::leak(vec![0u8; 2 * crate::raw_arena::WINDOW_BYTES as usize].into_boxed_slice());
+            let mut ring = crate::raw_arena::RawArena::new(bytes);
+            ring.put(&[7; 6], 2).unwrap(); // not at the ring's start
+            assert_eq!(frame.write_ring_indices(&mut ring), 0);
+            FRAME_END_BLOCKS.store(3, core::sync::atomic::Ordering::Relaxed);
+            (0..draws.len())
+                .map(|i| {
+                    let at = frame.draw_ring_index[i];
+                    (at != NO_RING_INDICES).then(|| {
+                        let corners = frame.draw_indices(&frame.draws[i]).count();
+                        let at = (at & !RING_STRIP) as usize;
+                        ring.bytes()[2 * at..2 * (at + corners)].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+                    })
+                })
+                .collect()
+        };
+        let per_draw = written_by(&mut frame, 0);
+        let stretched = written_by(&mut frame, 1);
+        assert_eq!(stretched, per_draw);
+        for (i, words) in stretched.iter().enumerate() {
+            let d = draws[i];
+            match i {
+                1 | 3 => assert_eq!(*words, None, "draw {i}"),
+                5 => assert_eq!(words.as_deref(), Some(&[50, 51, 52][..])),
+                _ => assert_eq!(words.as_deref(), Some(&frame.indices[d.first_index as usize..][..d.index_count as usize]), "draw {i}"),
+            }
+        }
     }
 
     /// The index ring holds each run draw's corners as the display would
