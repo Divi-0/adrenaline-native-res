@@ -94,6 +94,17 @@ pub static MID_FLUSH_PARTS: AtomicU32 = AtomicU32::new(4);
 /// 1 = automatic (`split_window`), n >= 2 = at draw n in every such frame (a
 /// lab sweep). Debug `splitscene`, stats `split_scenes` / `split_missed`.
 pub static SCENE_SPLIT: AtomicU32 = AtomicU32::new(1);
+/// A first scene's draws handed to the GPU in parts of this many draws
+/// (sceGxmMidSceneFlush) until the split, so its vertex phase runs while
+/// the GPU waits for the split (MHF quest: the frame before done ~1.5 ms
+/// before the publish, the split ~3.4 ms after it); 0: none (the whole
+/// first scene at its EndScene), and only while the GPU has nothing older
+/// left (`frame_pool::gpu_idle`). MHF quest: the first
+/// scene's vertex phase done 1.6 -> 1.1 ms after the split, the frame on
+/// screen (display callback) ~0.4 ms earlier (8 live windows of each), frozen
+/// GPU 20.1 -> 19.6 ms for +0.4 ms of display CPU; 128 gained less, 40
+/// nothing. Same pixels. Debug `splitflush`.
+pub static SPLIT_FIRST_FLUSH: AtomicU32 = AtomicU32::new(64);
 /// Automatic split: frames of at least this many draws ...
 const SPLIT_MIN_DRAWS: usize = 256;
 /// ... split only while the render still to come (estimated from the last
@@ -105,6 +116,21 @@ const SPLIT_MIN_REST_US: u64 = 5_000;
 /// before at the window's end): frames not prepared for one (scene 1 stores
 /// its depth for nothing when the split doesn't come).
 const SPLIT_BACKOFF_FRAMES: u32 = 8;
+/// Debug hook `SceneKick` (core debug_hooks.rs): what is handed to the GPU,
+/// and the notifications a measuring tool wants for it (null: none; always
+/// null without the hooks).
+const KICK_FIRST: u32 = 0;
+const KICK_FLUSH: u32 = 1;
+const KICK_LAST: u32 = 2;
+#[inline(always)]
+fn scene_kick(kind: u32, b: u32) -> *const gxm::Notification {
+    nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::SceneKick, kind, b) as usize as *const gxm::Notification
+}
+/// The fragment notification of a `scene_kick` pair (null without one).
+#[inline(always)]
+fn kick_fragment(kick: *const gxm::Notification) -> *const gxm::Notification {
+    if kick.is_null() { null() } else { kick.wrapping_add(1) }
+}
 /// The fewest draws a part handed over by `MID_FLUSH_PARTS` has.
 const MID_FLUSH_MIN_DRAWS: u32 = 64;
 
@@ -767,7 +793,10 @@ impl FrameLoop {
             // vita2d draws with GXM's defaults (all at z 0.5, no depth test, no culling).
             draw::end_draws();
             // Safe: the display thread's context, inside the target scene.
-            let end_result = unsafe { gxm::sceGxmEndScene(gxm::context(), null(), frame_pool::close_segment(self.render_count)) };
+            let pool_notification = frame_pool::close_segment(self.render_count);
+            // Safe: null or the frame pool's notification.
+            let kick = scene_kick(KICK_LAST, unsafe { pool_notification.as_ref() }.map_or(0, |notification| notification.value));
+            let end_result = unsafe { gxm::sceGxmEndScene(gxm::context(), kick, pool_notification) };
             finish_scene_if_wanted();
             if end_result < 0 {
                 frame_pool::scene_failed();
@@ -1219,9 +1248,14 @@ impl FrameLoop {
         let parts = MID_FLUSH_PARTS.load(Ordering::Relaxed);
         let part_size = |draws: usize| if parts > 1 { (draws as u32).div_ceil(parts).max(MID_FLUSH_MIN_DRAWS) } else { u32::MAX };
         let mut part_draws = part_size(range.len());
-        // A first scene ends soon: no flushes in it (its EndScene hands its
-        // draws over); the second is flushed in parts of its own.
-        let mut part_left = if split.is_some() { u32::MAX } else { part_draws };
+        // A first scene: flushed in parts of `SPLIT_FIRST_FLUSH` draws (0:
+        // none, its EndScene hands its draws over); the second is flushed in
+        // parts of its own.
+        if split.is_some() {
+            let first = SPLIT_FIRST_FLUSH.load(Ordering::Relaxed);
+            part_draws = if first > 0 { first } else { u32::MAX };
+        }
+        let mut part_left = part_draws;
         let mut split = split;
         let mut was_split = false;
         for (i, draw) in frame.draws().iter().enumerate().take(range.end).skip(range.start) {
@@ -1236,7 +1270,8 @@ impl FrameLoop {
                                 // Safe: the display thread's context, inside
                                 // the target's first scene; the frame pool's
                                 // segment closes with the second.
-                                let result = unsafe { gxm::sceGxmEndScene(gxm::context(), null(), null()) };
+                                let kick = scene_kick(KICK_FIRST, 0);
+                                let result = unsafe { gxm::sceGxmEndScene(gxm::context(), kick, kick_fragment(kick)) };
                                 if result < 0 && self.end_logs > 0 {
                                     self.end_logs -= 1;
                                     render_log::line(format_args!("sceGxmEndScene (first of a split) failed: {:08x}\n", result));
@@ -1250,17 +1285,22 @@ impl FrameLoop {
                         part_left = part_draws;
                     }
                 }
-                if part_left == 0 {
+                // In a first scene only while the GPU has nothing older left:
+                // with an earlier frame's fragments still running, the
+                // vertex phase barely runs beside them (GPU fragment
+                // work goes first) and the flush only costs display time
+                // (MTX race: +0.3..+1.7 ms to GPU done).
+                if part_left == 0 && (split.is_none() || frame_pool::gpu_idle()) {
                     part_left = part_draws;
                     // Safe: the display thread's context, inside the scene;
                     // the default uniform buffers reserved so far stay valid
                     // (`uniformreuse` keeps one across draws).
-                    let result = unsafe { gxm::sceGxmMidSceneFlush(gxm::context(), gxm::MIDSCENE_PRESERVE_DEFAULT_UNIFORM_BUFFERS, null_mut(), null()) };
+                    let result = unsafe { gxm::sceGxmMidSceneFlush(gxm::context(), gxm::MIDSCENE_PRESERVE_DEFAULT_UNIFORM_BUFFERS, null_mut(), scene_kick(KICK_FLUSH, 0)) };
                     if result >= 0 {
                         stats().mid_flushes += 1;
                     }
                 }
-                part_left -= 1;
+                part_left = part_left.saturating_sub(1);
             }
             // The target's alpha read: by the blend, or by a stencil test
             // (core `blend::stencil`; God of War's depth-of-field blur).

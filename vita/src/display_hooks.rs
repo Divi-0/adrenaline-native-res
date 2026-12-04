@@ -396,10 +396,17 @@ unsafe extern "C" fn draw_hooked(context: *mut Context, primitive: u32, index_fo
 type EndScene = unsafe extern "C" fn(*mut Context, *const gxm::Notification, *const gxm::Notification) -> i32;
 
 unsafe extern "C" fn end_scene_hooked(context: *mut Context, vertex: *const gxm::Notification, fragment: *const gxm::Notification) -> i32 {
+    let (mut vertex, mut fragment) = (vertex, fragment);
     if context == CONTEXT.load(Relaxed) && on_display_thread() {
         // Our options menu over everything the loop drew.
         crate::options_screen::display_pass();
         profile().drawn = now();
+        // Debug hook `SceneKick` 3: notifications of a measuring tool where
+        // vita2d passes none.
+        let kick = nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::SceneKick, 3, 0) as usize as *const gxm::Notification;
+        if !kick.is_null() && vertex.is_null() && fragment.is_null() {
+            (vertex, fragment) = (kick, kick.wrapping_add(1));
+        }
     }
     let next: EndScene = core::mem::transmute(END_SCENE.next());
     next(context, vertex, fragment)
