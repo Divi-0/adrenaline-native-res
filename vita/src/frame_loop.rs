@@ -81,6 +81,30 @@ pub static DRAW_ONLY_COUNT: AtomicU32 = AtomicU32::new(0);
 /// `MID_FLUSH_MIN_DRAWS` draws each) rather than a draw interval. Debug
 /// `midflush <parts>`, stats `mid_flushes`.
 pub static MID_FLUSH_PARTS: AtomicU32 = AtomicU32::new(4);
+/// A frame drawn in one scene goes to the GPU as two scenes (`SplitWindow`):
+/// SGX shades a scene's tiles only after its sceGxmEndScene, so with one
+/// scene the GPU's fragment phase waits for the whole render (MHF quest:
+/// ~11 ms of CPU, then ~27 ms of fragments). Ending a first scene early lets
+/// its fragments run while the rest is drawn: MHF quest publish -> GPU done
+/// 38.2 -> 33.3 ms, MTX race 36.3 -> 32.8 ms. The second
+/// scene loads the colour and the depth the first stored: ~0.7 ms more GPU
+/// work with the depth in CDRAM (`targets::SplitDepth`; ~3.6 ms in main
+/// memory), so it pays only while the GPU would otherwise idle during the
+/// render. Same pixels (float depth stored and loaded exactly). 0 = never,
+/// 1 = automatic (`split_window`), n >= 2 = at draw n in every such frame (a
+/// lab sweep). Debug `splitscene`, stats `split_scenes` / `split_missed`.
+pub static SCENE_SPLIT: AtomicU32 = AtomicU32::new(1);
+/// Automatic split: frames of at least this many draws ...
+const SPLIT_MIN_DRAWS: usize = 256;
+/// ... split only while the render still to come (estimated from the last
+/// frame's loop, pro rata by draws) takes at least this long: the overlap
+/// must outweigh what a late split costs (MHF quest: +0.5 ms at 450 of 667
+/// draws, +3.7 ms at 600).
+const SPLIT_MIN_REST_US: u64 = 5_000;
+/// After a frame whose split never came (the GPU still busy with the frame
+/// before at the window's end): frames not prepared for one (scene 1 stores
+/// its depth for nothing when the split doesn't come).
+const SPLIT_BACKOFF_FRAMES: u32 = 8;
 /// The fewest draws a part handed over by `MID_FLUSH_PARTS` has.
 const MID_FLUSH_MIN_DRAWS: u32 = 64;
 
@@ -221,6 +245,18 @@ const TILE_VIEWS: usize = 16;
 /// (`FrameLoop::screen_view`).
 const CUT_VIEWS: usize = 32;
 
+/// Where a frame drawn in one scene may be split into two (`SCENE_SPLIT`,
+/// `FrameLoop::split_window`): at the first of draws `first..=last` from
+/// which the GPU has finished every earlier frame (`wait_for_gpu`; else at
+/// `first`), drawing into target `target`.
+#[derive(Clone, Copy)]
+struct SplitWindow {
+    first: usize,
+    last: usize,
+    wait_for_gpu: bool,
+    target: usize,
+}
+
 /// The frame loop's state (display thread only).
 pub struct FrameLoop {
     /// Frames drawn (`draw_frame`); the texture cache, palette tables and
@@ -239,6 +275,11 @@ pub struct FrameLoop {
     cpu_picture_frame: u32,
     last_drawn_frame: u32,
     last_drawn_us: u64,
+    /// The last frame's draw loop, drawn in one target (`SCENE_SPLIT`'s
+    /// automatic rule).
+    last_loop_us: u64,
+    /// Frames left before a split is prepared again (`SPLIT_BACKOFF_FRAMES`).
+    split_backoff: u32,
     /// The last two framebuffers frames showed, newest first.
     shown_history: [u32; 2],
     moved_on_held: u32,
@@ -341,6 +382,8 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     cpu_picture_frame: u32::MAX,
     last_drawn_frame: 0,
     last_drawn_us: 0,
+    last_loop_us: 0,
+    split_backoff: 0,
     shown_history: [0; 2],
     moved_on_held: 0,
     target_alpha_read: 0,
@@ -703,13 +746,24 @@ impl FrameLoop {
             let begin_start = now();
             wide_targets::flush(targets, render_count);
             self.find_screen_lit(targets, frame);
-            targets.begin_scene(target);
+            let split = self.split_window(frame, target);
+            if split.is_some() {
+                targets.targets[target].ensure_scenes(2);
+                targets.begin_split_scene(target, false);
+            } else {
+                targets.begin_scene(target);
+            }
             let loop_start = now();
             stats().begin_us += loop_start - begin_start;
-            self.draw_draws(frame, 0..frame.draws().len(), frame.shown_framebuffer);
+            let was_split = self.draw_draws(frame, 0..frame.draws().len(), frame.shown_framebuffer, Some(targets), split);
+            if split.is_some() && !was_split {
+                stats().split_missed += 1;
+                self.split_backoff = SPLIT_BACKOFF_FRAMES;
+            }
             draw::draw_tests(); // GPU tests, alpha log
             let end_start = now();
             stats().loop_us += end_start - loop_start;
+            self.last_loop_us = end_start - loop_start;
             // vita2d draws with GXM's defaults (all at z 0.5, no depth test, no culling).
             draw::end_draws();
             // Safe: the display thread's context, inside the target scene.
@@ -1149,7 +1203,12 @@ impl FrameLoop {
     /// vertices are already one draw here (the core merges them,
     /// Frame::finish_draw; Final Fantasy's menu: ~1200 glyph draws per
     /// frame), so each becomes one sceGxmDraw.
-    fn draw_draws(&mut self, frame: &Frame, range: Range<usize>, framebuffer: u32) {
+    /// With `split` (and `targets`, the frame's target `split.target`):
+    /// the scene is ended and the second one begun at the window's first
+    /// draw from which the GPU has finished every earlier frame
+    /// (`frame_pool::gpu_idle`; a lab window splits at its first draw
+    /// regardless); true if it was.
+    fn draw_draws(&mut self, frame: &Frame, range: Range<usize>, framebuffer: u32, mut targets: Option<&mut Targets>, split: Option<SplitWindow>) -> bool {
         let skip = REDRAW_SKIP.load(Ordering::Relaxed);
         let only_first = DRAW_ONLY_FIRST.load(Ordering::Relaxed);
         let only_count = DRAW_ONLY_COUNT.load(Ordering::Relaxed);
@@ -1158,10 +1217,39 @@ impl FrameLoop {
         // `MID_FLUSH_PARTS`: the part's size from the range (draws of other
         // framebuffers in it make the parts a little shorter); u32::MAX: none.
         let parts = MID_FLUSH_PARTS.load(Ordering::Relaxed);
-        let part_draws = if parts > 1 { (range.len() as u32).div_ceil(parts).max(MID_FLUSH_MIN_DRAWS) } else { u32::MAX };
-        let mut part_left = part_draws;
+        let part_size = |draws: usize| if parts > 1 { (draws as u32).div_ceil(parts).max(MID_FLUSH_MIN_DRAWS) } else { u32::MAX };
+        let mut part_draws = part_size(range.len());
+        // A first scene ends soon: no flushes in it (its EndScene hands its
+        // draws over); the second is flushed in parts of its own.
+        let mut part_left = if split.is_some() { u32::MAX } else { part_draws };
+        let mut split = split;
+        let mut was_split = false;
         for (i, draw) in frame.draws().iter().enumerate().take(range.end).skip(range.start) {
             if draw.framebuffer == framebuffer {
+                if let Some(window) = split.filter(|window| i >= window.first) {
+                    let ready = !window.wait_for_gpu || frame_pool::gpu_idle();
+                    if ready || i >= window.last {
+                        split = None;
+                        if ready {
+                            if let Some(targets) = targets.as_deref_mut() {
+                                draw::end_draws();
+                                // Safe: the display thread's context, inside
+                                // the target's first scene; the frame pool's
+                                // segment closes with the second.
+                                let result = unsafe { gxm::sceGxmEndScene(gxm::context(), null(), null()) };
+                                if result < 0 && self.end_logs > 0 {
+                                    self.end_logs -= 1;
+                                    render_log::line(format_args!("sceGxmEndScene (first of a split) failed: {:08x}\n", result));
+                                }
+                                targets.begin_split_scene(window.target, true);
+                                stats().split_scenes += 1;
+                                was_split = true;
+                            }
+                        }
+                        part_draws = part_size(range.end - i);
+                        part_left = part_draws;
+                    }
+                }
                 if part_left == 0 {
                     part_left = part_draws;
                     // Safe: the display thread's context, inside the scene;
@@ -1234,6 +1322,41 @@ impl FrameLoop {
         if alpha_read {
             self.target_alpha_read = self.render_count;
         }
+        was_split
+    }
+
+    /// Where `frame` (drawn in one scene into `target`) may be split
+    /// (`SCENE_SPLIT`). Automatic: frames of `SPLIT_MIN_DRAWS` draws or more,
+    /// between a quarter and half of the draws while `SPLIT_MIN_REST_US` of
+    /// render are still to come, at the first draw from which the GPU has
+    /// nothing older left. Measured, MHF quest, publish -> GPU done (38.2 ms
+    /// in one scene), split at a fixed draw of ~667: 100 35.1, 150 33.5,
+    /// 167 (a quarter) 33.3, 300 35.2, 450 38.7, 600 41.9 ms: too early and
+    /// the first scene's fragments run dry before the render ends, too late
+    /// and too little render is left to overlap. Not while backing off
+    /// (`SPLIT_BACKOFF_FRAMES`), without split depth surfaces, or with a draw
+    /// range left out for debugging.
+    fn split_window(&mut self, frame: &Frame, target: usize) -> Option<SplitWindow> {
+        let draws = frame.draws().len();
+        let mode = SCENE_SPLIT.load(Ordering::Relaxed) as usize;
+        if mode == 0 || DRAW_ONLY_COUNT.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        if mode >= 2 {
+            return (mode < draws && Targets::can_split()).then_some(SplitWindow { first: mode, last: mode, wait_for_gpu: false, target });
+        }
+        if self.split_backoff > 0 {
+            self.split_backoff -= 1;
+            return None;
+        }
+        if draws < SPLIT_MIN_DRAWS || self.last_loop_us < SPLIT_MIN_REST_US {
+            return None;
+        }
+        // The last draw with SPLIT_MIN_REST_US of the loop after it.
+        let rest_from = draws - (draws as u64 * SPLIT_MIN_REST_US / self.last_loop_us) as usize;
+        let (first, last) = (draws / 4, rest_from.min(draws / 2));
+        // Last: the first call makes the split depth (CDRAM if it can).
+        (first <= last && Targets::can_split()).then_some(SplitWindow { first, last, wait_for_gpu: true, target })
     }
 
     /// A frame drawing into off-screen targets. Where the order allows it
@@ -1316,7 +1439,7 @@ impl FrameLoop {
         self.scene_offscreen = offscreen_target.map(|k| (k, origin_x as i32));
         let loop_start = now();
         stats().begin_us += loop_start - begin_start;
-        self.draw_draws(frame, range, framebuffer);
+        self.draw_draws(frame, range, framebuffer, None, None);
         self.scene_offscreen = None;
         if is_last {
             draw::draw_tests(); // GPU tests, alpha log

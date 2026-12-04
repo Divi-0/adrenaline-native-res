@@ -236,6 +236,15 @@ pub fn newest_finished_frame() -> Option<u32> {
     state.fence.newest_finished(state.done())
 }
 
+/// Whether the GPU has finished every frame of ours sent to it so far
+/// (`FrameFence::all_finished`; true without a frame pool). One uncached
+/// read of the notification word.
+pub fn gpu_idle() -> bool {
+    // Safe: display thread only.
+    let state = unsafe { STATE.get() };
+    state.memory.is_null() || state.fence.all_finished(state.done())
+}
+
 /// At the end of display frame `frame`'s last scene: closes the segment of
 /// everything allocated since the last call and returns the notification
 /// for sceGxmEndScene's fragment notification (null without a frame pool).

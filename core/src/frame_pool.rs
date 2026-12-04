@@ -194,6 +194,13 @@ impl FrameFence {
         self.count += 1;
     }
 
+    /// Whether the GPU has finished every frame that closed a segment (true
+    /// before the first), `done` as in `newest_finished`: the GPU has no
+    /// frame of ours left to work on.
+    pub fn all_finished(&self, done: u32) -> bool {
+        self.count == 0 || segment_done(done, self.frames[self.count - 1].1)
+    }
+
     /// The newest remembered frame whose segment the GPU has finished, with
     /// `done` the newest finished segment (GXM finishes them in order, so
     /// every frame before it too: `raw_arena::DisplayUse::gpu_finished`).
@@ -396,5 +403,24 @@ mod tests {
         assert_eq!(fence.must_finish(1), Some(7));
         assert_eq!(fence.must_finish(2), Some(8));
         assert_eq!(fence.must_finish(3), Some(9));
+    }
+
+    #[test]
+    fn all_finished_means_the_newest_closed_segment_is_done() {
+        let mut fence = FrameFence::new();
+        // Nothing closed yet: nothing to wait for.
+        assert!(fence.all_finished(0));
+        fence.closed(1, 101);
+        fence.closed(2, 102);
+        assert!(!fence.all_finished(100));
+        assert!(!fence.all_finished(101));
+        assert!(fence.all_finished(102));
+        assert!(fence.all_finished(103));
+        // Segment ids wrap.
+        let mut fence = FrameFence::new();
+        fence.closed(7, u32::MAX);
+        assert!(!fence.all_finished(u32::MAX - 1));
+        assert!(fence.all_finished(u32::MAX));
+        assert!(fence.all_finished(0));
     }
 }

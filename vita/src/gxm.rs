@@ -45,7 +45,15 @@ pub const OUTPUT_REGISTER_SIZE_32BIT: u32 = 0;
 pub const MULTISAMPLE_NONE: u16 = 0;
 /// SceGxmDepthStencilFormat, SceGxmDepthStencilSurfaceType.
 pub const DEPTH_STENCIL_FORMAT_S8D24: u32 = 0x0126_6000;
+/// 32-bit float depth, no stencil.
+pub const DEPTH_STENCIL_FORMAT_DF32: u32 = 0x0004_4000;
 pub const DEPTH_STENCIL_SURFACE_TILED: u32 = 0x0001_1000;
+/// SceGxmDepthStencilForceLoadMode / ForceStoreMode: a scene loads the
+/// surface's depth and stencil at its start / stores them at its end
+/// (default neither: the tiles start at the background values and are
+/// dropped at the end).
+pub const DEPTH_STENCIL_FORCE_LOAD_ENABLED: u32 = 0x0000_0002;
+pub const DEPTH_STENCIL_FORCE_STORE_ENABLED: u32 = 0x0000_0004;
 
 /// SceGxmNotification: when the GPU has finished a scene's vertex or
 /// fragment work, it writes `value` to `address` (a word of the
@@ -139,6 +147,8 @@ extern "C" {
         depth_data: *mut c_void,
         stencil_data: *mut c_void,
     ) -> i32;
+    pub fn sceGxmDepthStencilSurfaceSetForceLoadMode(surface: *mut DepthStencilSurface, mode: u32);
+    pub fn sceGxmDepthStencilSurfaceSetForceStoreMode(surface: *mut DepthStencilSurface, mode: u32);
     /// Starts a scene drawing into `color_surface` (of `target`'s size).
     pub fn sceGxmBeginScene(
         context: *mut Context,
