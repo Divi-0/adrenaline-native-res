@@ -25,6 +25,9 @@
 //! 512-byte array per batch cost the capture thread ~0.5 ms per frame).
 //! Measured 2026-11-21 (MTX race start, deploy A/B): walk -1.0 ms per frame;
 //! raising `SMALL` to 2,048 bytes gained nothing more.
+//!
+//! memcmp (and bcmp) are here too, word by word: compiler_builtins' compare
+//! one byte at a time.
 
 use core::ffi::c_void;
 use core::ptr::{read_volatile, write_volatile};
@@ -240,4 +243,75 @@ pub unsafe extern "C" fn __aeabi_memclr8(target: *mut u8, size: usize) {
     } else {
         clib_memset(target as *mut c_void, 0, size);
     }
+}
+
+/// The order memcmp gives two differing words of little-endian memory: that
+/// of their first differing byte, as unsigned bytes (the byte-reversed words
+/// compare in memory order).
+#[inline(always)]
+fn word_order(a: u32, b: u32) -> i32 {
+    if a.swap_bytes() < b.swap_bytes() {
+        -1
+    } else {
+        1
+    }
+}
+
+/// memcmp: two words per step while both pointers are 4-byte aligned, then
+/// bytes. LLVM calls this for every `==` on arrays and slices longer than a
+/// few words (`[u32; 20]` colour and light keys, camera and transform
+/// compares, the copy tasks' stability checks). compiler_builtins' weak
+/// memcmp, the only other one in the module, compares one byte per ~6
+/// instructions: an equal 80-byte key cost ~480 instructions. Volatile
+/// loads, so that LLVM doesn't turn the loop back into a memcmp call (as for
+/// `copy_aligned`).
+///
+/// # Safety
+/// As memcmp: both point to `size` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, size: usize) -> core::ffi::c_int {
+    let (mut a, mut b, mut size) = (a as *const u8, b as *const u8, size);
+    if (a as usize | b as usize) & 3 == 0 {
+        while size >= 8 {
+            let (a0, b0) = (read_volatile(a as *const u32), read_volatile(b as *const u32));
+            let (a1, b1) = (read_volatile((a as *const u32).add(1)), read_volatile((b as *const u32).add(1)));
+            if a0 != b0 {
+                return word_order(a0, b0);
+            }
+            if a1 != b1 {
+                return word_order(a1, b1);
+            }
+            a = a.add(8);
+            b = b.add(8);
+            size -= 8;
+        }
+        if size >= 4 {
+            let (a0, b0) = (read_volatile(a as *const u32), read_volatile(b as *const u32));
+            if a0 != b0 {
+                return word_order(a0, b0);
+            }
+            a = a.add(4);
+            b = b.add(4);
+            size -= 4;
+        }
+    }
+    while size > 0 {
+        let (x, y) = (read_volatile(a), read_volatile(b));
+        if x != y {
+            return x as i32 - y as i32;
+        }
+        a = a.add(1);
+        b = b.add(1);
+        size -= 1;
+    }
+    0
+}
+
+/// bcmp (equal or not), for code that asks for it instead of memcmp.
+///
+/// # Safety
+/// As memcmp.
+#[no_mangle]
+pub unsafe extern "C" fn bcmp(a: *const c_void, b: *const c_void, size: usize) -> core::ffi::c_int {
+    memcmp(a, b, size)
 }
