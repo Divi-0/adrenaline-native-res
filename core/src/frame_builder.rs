@@ -691,6 +691,15 @@ impl FrameBuilder {
         Some(Ok(()))
     }
 
+    /// Before the frame's end rewrites it in place (`finish_frame`, the
+    /// palette hashes): the display drawing it early stops reading it
+    /// (`EarlyBoard::close`).
+    pub fn close_early(&self) {
+        if let Some(board) = self.board.filter(|_| self.early) {
+            board.close();
+        }
+    }
+
     /// The frame's end (the recorder idle, every copy task done): the
     /// capture thread's draws and the recorder's moved into `frame` in list
     /// order, the direct draws' indices after the recorder's. A frame
@@ -1088,11 +1097,9 @@ impl<M: PspMemory> Writer<'_, '_, M> {
     #[inline(never)]
     fn memo_find(&mut self, index_start: u32, count: u32, size: u32, calls: &[PrimCall], read_at: u32, read_bytes: u32) -> Option<crate::index_memo::Found> {
         let mut found = self.memo.as_deref_mut()?.find(index_start, count, size, calls)?;
-        // In place only where the GPU reads the memo, and not for Stage C's
-        // early draws (they read the lists' indices).
-        found.in_place &= crate::index_memo::mode() == 1
-            && crate::index_memo::GPU_READS.load(Ordering::Relaxed)
-            && !crate::early_frame::ENABLED.load(Ordering::Relaxed);
+        // In place only where the GPU reads the memo (Stage C's early draws
+        // read the corners there too, `early_frame::FrameBases`).
+        found.in_place &= crate::index_memo::mode() == 1 && crate::index_memo::GPU_READS.load(Ordering::Relaxed);
         self.memory.still_kept(read_at, read_bytes, &found.kept).then_some(found)
     }
 

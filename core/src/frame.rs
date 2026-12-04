@@ -1180,7 +1180,7 @@ pub const NO_RING_INDICES: u32 = u32::MAX;
 /// The ring entry of a draw with `MEMO_INDICES`: its place in
 /// `Frame::memo_indices`.
 #[inline]
-fn memo_ring_entry(draw: &Draw) -> u32 {
+pub fn memo_ring_entry(draw: &Draw) -> u32 {
     (draw.first_index & !MEMO_INDICES) | RING_MEMO
 }
 

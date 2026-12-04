@@ -584,7 +584,8 @@ impl TextureCache {
     /// with its mip levels and capture-time sample; `palette_words` and
     /// `textures` are the frame's (as far as recorded: those `texture` uses
     /// must be in place). Notes its opaque rows, mask and whether the game
-    /// moved on from it, as `textures_for_frame` does.
+    /// moved on from it, as `textures_for_frame` does; `look_up_rest` skips
+    /// it if it was ready.
     #[allow(clippy::too_many_arguments)]
     pub fn look_up_one<H: Host>(
         &mut self,
@@ -601,7 +602,6 @@ impl TextureCache {
         if index >= MAX_TEXTURES {
             return Lookup::Unavailable;
         }
-        self.looked_up[index / 32] |= 1 << (index % 32);
         self.last_opaque_rows = 0;
         self.last_mask = NO_MASK;
         let lookup = if is_render_target(start, textures, texture) {
@@ -620,6 +620,11 @@ impl TextureCache {
         let ready = matches!(lookup, Lookup::Ready(_));
         self.frame_opaque_rows[index] = if ready { self.last_opaque_rows } else { 0 };
         self.frame_masks[index] = if ready { self.last_mask } else { NO_MASK };
+        // Done for the frame; one that isn't ready is asked again by
+        // `look_up_rest` (a VRAM copy may have come meanwhile).
+        if ready {
+            self.looked_up[index / 32] |= 1 << (index % 32);
+        }
         lookup
     }
 

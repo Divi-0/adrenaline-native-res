@@ -30,6 +30,9 @@ use nativeres_core::texture_cache::MAX_RENDER_TARGETS;
 use crate::capture::{COMPLETED_FRAME_COUNT, GPU_TRANSFORM_READY, set_mip_mode};
 use crate::draw::{self, REDRAW_SKIP};
 use crate::frames::{acquire_frame, wait_for_frame};
+
+mod early;
+pub use early::{wait_drawing_early, EARLY_DRAW};
 use crate::gpu_textures::TextureObject;
 use crate::render_stats::stats;
 use crate::targets::{self, Targets, SONY_PICTURE, SONY_PICTURE_STRIDE, TARGET_COUNT, TARGET_HEIGHT, TARGET_WIDTH};
@@ -377,6 +380,12 @@ pub struct FrameLoop {
     /// (`use_targets_as_textures`): for `contents`, which follow black
     /// texels through draws from one off-screen target into another.
     read_parts: [ReadPart; MAX_TEXTURES],
+    /// The last frame drawn was drawn into the shown framebuffer's target
+    /// alone (no off-screen runs, target textures or wide copies): the next
+    /// may begin early.
+    last_simple: bool,
+    /// The scene of a frame the capture still records (early.rs), open.
+    early: Option<early::EarlyScene>,
 }
 
 /// The part of an off-screen target a texture reads: the target's index
@@ -436,6 +445,8 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     scene_offscreen: None,
     screen_lit: [None; MAX_TEXTURES],
     read_parts: [ReadPart::NONE; MAX_TEXTURES],
+    last_simple: false,
+    early: None,
 });
 
 /// True if the GE can have drawn framebuffer `psp_address` (physical, see
@@ -459,7 +470,11 @@ pub fn render_frame() -> bool {
     // Safe: the display thread's entry point; both references are passed
     // down, never taken again below.
     let (state, targets) = unsafe { (FRAME_LOOP.get(), targets::targets()) };
-    state.render_frame(targets)
+    let shown = state.render_frame(targets);
+    // A frame begun early that this pass didn't finish (not drawn after
+    // all): its scene ends before the display's own.
+    state.abandon_early(targets, early::Abandon::NotDrawn);
+    shown
 }
 
 /// Display thread, while the PSP runs its XMB (the game was quit): what
@@ -527,7 +542,11 @@ impl FrameLoop {
         // the game rewrites them. Waiting after taking it (God of War's
         // gameplay: 0.4-1 s of GPU per frame) let the GPU read them hundreds
         // of ms late: giant flat-coloured triangles (2026-11-24).
-        frame_pool::fence_frame(self.render_count.wrapping_add(1));
+        // (A frame begun early was fenced when it began: the next render
+        // count is past it.)
+        if self.early.is_none() {
+            frame_pool::fence_frame(self.render_count.wrapping_add(1));
+        }
         let mut is_new = 0;
         // Safe: display thread; a valid out pointer.
         let frame = unsafe { acquire_frame(&mut is_new) };
@@ -646,6 +665,15 @@ impl FrameLoop {
 
     /// Draws `frame` into the target of its framebuffer.
     pub fn draw_frame(&mut self, targets: &mut Targets, frame: &Frame) -> Outcome {
+        // Begun early (early.rs), while the capture still recorded it.
+        if let Some(outcome) = self.finish_early(targets, frame) {
+            return outcome;
+        }
+        self.draw_frame_full(targets, frame)
+    }
+
+    /// `draw_frame` from its start.
+    fn draw_frame_full(&mut self, targets: &mut Targets, frame: &Frame) -> Outcome {
         self.render_count = self.render_count.wrapping_add(1);
         let render_count = self.render_count;
         // Until the GPU has finished this display frame, the recorded
@@ -786,24 +814,40 @@ impl FrameLoop {
                 stats().split_missed += 1;
                 self.split_backoff = SPLIT_BACKOFF_FRAMES;
             }
-            draw::draw_tests(); // GPU tests, alpha log
-            let end_start = now();
-            stats().loop_us += end_start - loop_start;
-            self.last_loop_us = end_start - loop_start;
-            // vita2d draws with GXM's defaults (all at z 0.5, no depth test, no culling).
-            draw::end_draws();
-            // Safe: the display thread's context, inside the target scene.
-            let pool_notification = frame_pool::close_segment(self.render_count);
-            // Safe: null or the frame pool's notification.
-            let kick = scene_kick(KICK_LAST, unsafe { pool_notification.as_ref() }.map_or(0, |notification| notification.value));
-            let end_result = unsafe { gxm::sceGxmEndScene(gxm::context(), kick, pool_notification) };
-            finish_scene_if_wanted();
-            if end_result < 0 {
-                frame_pool::scene_failed();
-            }
-            stats().end_us += now() - end_start;
-            end_result
+            self.end_frame_scene(loop_start)
         };
+        // Drawn into the shown framebuffer's target alone, which later
+        // frames may draw early (early.rs).
+        self.last_simple = !uses_offscreen && !self.screen_from_target && !self.wide_frame && !self.from_targets[..frame.textures().len()].contains(&true);
+        self.frame_drawn(targets, frame, target, end_result, start, textures_us)
+    }
+
+    /// The end of the shown framebuffer's scene, after its draws (begun at
+    /// `loop_start`): the GPU tests, sceGxmEndScene. Its result.
+    fn end_frame_scene(&mut self, loop_start: u64) -> i32 {
+        draw::draw_tests(); // GPU tests, alpha log
+        let end_start = now();
+        stats().loop_us += end_start - loop_start;
+        self.last_loop_us = end_start - loop_start;
+        // vita2d draws with GXM's defaults (all at z 0.5, no depth test, no culling).
+        draw::end_draws();
+        // Safe: the display thread's context, inside the target scene.
+        let pool_notification = frame_pool::close_segment(self.render_count);
+        // Safe: null or the frame pool's notification.
+        let kick = scene_kick(KICK_LAST, unsafe { pool_notification.as_ref() }.map_or(0, |notification| notification.value));
+        let end_result = unsafe { gxm::sceGxmEndScene(gxm::context(), kick, pool_notification) };
+        finish_scene_if_wanted();
+        if end_result < 0 {
+            frame_pool::scene_failed();
+        }
+        stats().end_us += now() - end_start;
+        end_result
+    }
+
+    /// After `frame` was drawn into `target` (`end_result`: the scene end's),
+    /// begun at `start`: it is the shown target now; statistics.
+    fn frame_drawn(&mut self, targets: &mut Targets, frame: &Frame, target: usize, end_result: i32, start: u64, textures_us: u64) -> Outcome {
+        let render_count = self.render_count;
         stats().gxm_draws += frame.draw_count;
         if end_result < 0 && self.end_logs > 0 {
             self.end_logs -= 1;

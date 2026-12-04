@@ -39,11 +39,12 @@ use core::ops::Range;
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use crate::draw_stream::{DrawStream, MAX_SEGMENTS};
-use crate::frame::Draw;
+use crate::frame::{Draw, Frame, FrameVertex};
 
 /// Whether the capture publishes its frames' progress for the display
-/// (debug `stagec`; read at each frame's start). Off by default.
-pub static ENABLED: AtomicBool = AtomicBool::new(false);
+/// (debug `stagec`; read at each frame's start). On by default: the
+/// display draws frames early from it (the Vita's frame_loop/early.rs).
+pub static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Checkpoints kept; the display looks back at most this far. With
 /// `CHECKPOINT_DRAWS` 8: ~1000 draws, a whole MHF quest frame (~670): a
@@ -94,6 +95,44 @@ impl Slot {
     const EMPTY: Slot = Slot { seq: AtomicU32::new(0), fields: [const { AtomicU32::new(0) }; 5] };
 }
 
+/// Where a frame's raw and cached draws read their vertices, and its draws
+/// taking the index memo's corners in place their triangle lists: what the
+/// frame's end writes into it (`Frame::raw_vertices`, `vertex_cache`,
+/// `memo_indices`), known to the capture when the frame starts (the arenas
+/// and the memo stay where they are).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameBases {
+    pub raw_vertices: *const u8,
+    pub raw_vertices_len: u32,
+    pub vertex_cache: *const FrameVertex,
+    pub vertex_cache_len: u32,
+    pub memo_indices: *const u16,
+    pub memo_indices_len: u32,
+}
+
+impl FrameBases {
+    pub const NONE: FrameBases = FrameBases {
+        raw_vertices: core::ptr::null(),
+        raw_vertices_len: 0,
+        vertex_cache: core::ptr::null(),
+        vertex_cache_len: 0,
+        memo_indices: core::ptr::null(),
+        memo_indices_len: 0,
+    };
+
+    /// A finished frame's.
+    pub fn of(frame: &Frame) -> FrameBases {
+        FrameBases {
+            raw_vertices: frame.raw_vertices,
+            raw_vertices_len: frame.raw_vertices_len,
+            vertex_cache: frame.vertex_cache,
+            vertex_cache_len: frame.vertex_cache_len,
+            memo_indices: frame.memo_indices,
+            memo_indices_len: frame.memo_indices_len,
+        }
+    }
+}
+
 /// The frame being recorded, as far as the display may draw it (see the
 /// module documentation). One per capture; a static on the Vita.
 pub struct EarlyBoard {
@@ -114,6 +153,16 @@ pub struct EarlyBoard {
     slots: [Slot; CHECKPOINTS],
     /// Checkpoints published this frame.
     published: AtomicU32,
+    /// The frame slot the capture records into (`set_frame`; null: none),
+    /// the number the frame will get at its end, and its vertex bases.
+    frame: AtomicPtr<Frame>,
+    frame_number: AtomicU32,
+    raw_vertices: AtomicPtr<u8>,
+    raw_vertices_len: AtomicU32,
+    vertex_cache: AtomicPtr<FrameVertex>,
+    vertex_cache_len: AtomicU32,
+    memo_indices: AtomicPtr<u16>,
+    memo_indices_len: AtomicU32,
 }
 
 // The board's fields are atomics; the pointers are only handed out.
@@ -132,6 +181,14 @@ impl EarlyBoard {
             close_jobs: [const { AtomicU32::new(0) }; MAX_BOARD_SEGMENTS],
             slots: [const { Slot::EMPTY }; CHECKPOINTS],
             published: AtomicU32::new(0),
+            frame: AtomicPtr::new(core::ptr::null_mut()),
+            frame_number: AtomicU32::new(0),
+            raw_vertices: AtomicPtr::new(core::ptr::null_mut()),
+            raw_vertices_len: AtomicU32::new(0),
+            vertex_cache: AtomicPtr::new(core::ptr::null_mut()),
+            vertex_cache_len: AtomicU32::new(0),
+            memo_indices: AtomicPtr::new(core::ptr::null_mut()),
+            memo_indices_len: AtomicU32::new(0),
         }
     }
 
@@ -151,7 +208,38 @@ impl EarlyBoard {
         let (_, _, ram, vram) = stream.queued_counts();
         self.first_tasks[0].store(ram, Ordering::Relaxed);
         self.first_tasks[1].store(vram, Ordering::Relaxed);
+        // Named again by `set_frame` (none if the frame isn't recorded).
+        self.frame.store(core::ptr::null_mut(), Ordering::Relaxed);
         self.generation.store((generation | 1).wrapping_add(1), Ordering::Release);
+    }
+
+    /// The frame's end begins (before `frame_builder::finish_frame` moves the
+    /// recorder's draws up for the direct ones and `resolve_palette_hashes`
+    /// turns palette indices into hashes, both in place): the board's
+    /// generation goes odd until the next `begin`, so cursors of this frame
+    /// get `Gone` and a reader validating its copies (`EarlyCursor::still_open`)
+    /// drops what it read from then on.
+    pub fn close(&self) {
+        let generation = self.generation.load(Ordering::Relaxed);
+        self.generation.store(generation | 1, Ordering::Relaxed);
+        // The frame's data is rewritten only after the odd generation.
+        fence(Ordering::Release);
+    }
+
+    /// After `begin`, before the frame's first checkpoint (which publishes
+    /// it): the frame slot the capture records the frame into (null: it
+    /// isn't recorded), the `Frame::frame_number` it will get when finished,
+    /// and its vertex bases.
+    pub fn set_frame(&self, frame: *mut Frame, frame_number: u32, bases: FrameBases) {
+        self.frame.store(frame, Ordering::Relaxed);
+        self.frame_number.store(frame_number, Ordering::Relaxed);
+        self.raw_vertices.store(bases.raw_vertices as *mut u8, Ordering::Relaxed);
+        self.raw_vertices_len.store(bases.raw_vertices_len, Ordering::Relaxed);
+        self.vertex_cache.store(bases.vertex_cache as *mut FrameVertex, Ordering::Relaxed);
+        self.vertex_cache_len.store(bases.vertex_cache_len, Ordering::Relaxed);
+        self.memo_indices.store(bases.memo_indices as *mut u16, Ordering::Relaxed);
+        self.memo_indices_len.store(bases.memo_indices_len, Ordering::Relaxed);
+        // Seen with the frame's first checkpoint (release there).
     }
 
     /// Order entry `index` is a direct stretch from draw `first` (its end
@@ -213,6 +301,24 @@ impl EarlyBoard {
     /// here (the frame's end moves them behind the recorder's).
     pub fn direct_indices(&self) -> *const u16 {
         self.direct_indices.load(Ordering::Relaxed)
+    }
+
+    /// What `set_frame` noted: the frame slot (null: none), its number to
+    /// be, its vertex bases. Valid for a cursor that got a run of this
+    /// frame (the checkpoint it read published them) while `current`.
+    pub fn frame(&self) -> (*const Frame, u32, FrameBases) {
+        (
+            self.frame.load(Ordering::Relaxed),
+            self.frame_number.load(Ordering::Relaxed),
+            FrameBases {
+                raw_vertices: self.raw_vertices.load(Ordering::Relaxed),
+                raw_vertices_len: self.raw_vertices_len.load(Ordering::Relaxed),
+                vertex_cache: self.vertex_cache.load(Ordering::Relaxed),
+                vertex_cache_len: self.vertex_cache_len.load(Ordering::Relaxed),
+                memo_indices: self.memo_indices.load(Ordering::Relaxed),
+                memo_indices_len: self.memo_indices_len.load(Ordering::Relaxed),
+            },
+        )
     }
 
     /// The stream the frame is recorded with (null before the first frame).
@@ -338,6 +444,17 @@ impl EarlyCursor {
     pub fn lag(&self, board: &EarlyBoard) -> (u32, u32) {
         let newest = board.published.load(Ordering::Acquire).checked_sub(1).and_then(|last| board.read_checkpoint(last));
         newest.map_or((0, 0), |c| (c.ram_tasks.wrapping_sub(self.tasks_done.0), c.vram_tasks.wrapping_sub(self.tasks_done.1)))
+    }
+
+    /// After reading frame data the capture's frame end rewrites in place
+    /// (a recorded draw, a texture descriptor's palette hash): true if
+    /// those reads came before the end began (`EarlyBoard::close`), so
+    /// they hold this frame's final values. False: drop them, the rest of
+    /// the frame is drawn at its publish.
+    pub fn still_open(&self, board: &EarlyBoard) -> bool {
+        // The reads above happen before the generation is read again.
+        fence(Ordering::Acquire);
+        board.generation.load(Ordering::Relaxed) == self.generation
     }
 
     /// Whether the board still holds this cursor's frame.

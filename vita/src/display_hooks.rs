@@ -591,7 +591,7 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
             && !long_pass
             && !CONTEXT.load(Relaxed).is_null()
             && !not_ours_to_draw()
-            && crate::frames::wait_for_frame((wake - before) as u32) == 1
+            && frame_loop::wait_drawing_early((wake - before) as u32) == 1
         {
             let drawn_before = frame_loop::RENDER_END_US.load(Relaxed);
             let ours = frame_loop::render_frame();

@@ -569,10 +569,73 @@ fn raw_window(frame: &Frame, draw: &Draw) -> Option<(usize, usize)> {
     } else {
         let arena = RAW_ARENA.load(Ordering::Relaxed) as usize;
         let arena_bytes = RAW_ARENA_BYTES.load(Ordering::Relaxed) as usize;
-        if frame.raw_vertices.is_null() || draw.first_vertex >= frame.raw_vertices_len {
+        let (raw_vertices, raw_vertices_len) = raw_vertices_of(frame);
+        if raw_vertices.is_null() || draw.first_vertex >= raw_vertices_len {
             return None;
         }
-        Some((frame.raw_vertices as usize + draw.first_vertex as usize, arena + arena_bytes))
+        Some((raw_vertices as usize + draw.first_vertex as usize, arena + arena_bytes))
+    }
+}
+
+/// Stage C (frame_loop.rs early scene): what the frame's end writes into
+/// the frame, for draws drawn while the capture still records it: where its
+/// raw and cached draws read their vertices (`Frame::raw_vertices`,
+/// `vertex_cache`) and the framebuffer it will show (`shown_framebuffer`).
+#[derive(Clone, Copy)]
+pub struct EarlyFrameEnd {
+    pub bases: nativeres_core::early_frame::FrameBases,
+    pub shown_framebuffer: u32,
+}
+
+/// Display thread only: set while early draws are drawn (`set_early_frame_end`).
+static EARLY_FRAME_END: SingleThreaded<Option<EarlyFrameEnd>> = SingleThreaded::new(None);
+
+/// Draws from now on are of a frame still being recorded (`Some`), or of
+/// finished frames (`None`). Display thread only.
+pub fn set_early_frame_end(end: Option<EarlyFrameEnd>) {
+    // Safe: display thread only; the reference ends here.
+    unsafe { *EARLY_FRAME_END.get() = end };
+}
+
+/// The frame's raw arena (base, length): the frame's own, or the early
+/// frame's (`EARLY_FRAME_END`).
+#[inline]
+fn raw_vertices_of(frame: &Frame) -> (*const u8, u32) {
+    // Safe: display thread only; a copy is taken.
+    match unsafe { *EARLY_FRAME_END.get() } {
+        Some(end) => (end.bases.raw_vertices, end.bases.raw_vertices_len),
+        None => (frame.raw_vertices, frame.raw_vertices_len),
+    }
+}
+
+/// The frame's vertex cache arena (as `raw_vertices_of`).
+#[inline]
+fn vertex_cache_of(frame: &Frame) -> *const FrameVertex {
+    // Safe: as above.
+    match unsafe { *EARLY_FRAME_END.get() } {
+        Some(end) => end.bases.vertex_cache,
+        None => frame.vertex_cache,
+    }
+}
+
+/// The index memo's corners the frame's draws with `MEMO_INDICES` read
+/// (base, length; as `raw_vertices_of`).
+#[inline]
+fn memo_indices_of(frame: &Frame) -> (*const u16, u32) {
+    // Safe: as above.
+    match unsafe { *EARLY_FRAME_END.get() } {
+        Some(end) => (end.bases.memo_indices, end.bases.memo_indices_len),
+        None => (frame.memo_indices, frame.memo_indices_len),
+    }
+}
+
+/// The framebuffer the frame shows (as `raw_vertices_of`).
+#[inline]
+fn shown_framebuffer_of(frame: &Frame) -> u32 {
+    // Safe: as above.
+    match unsafe { *EARLY_FRAME_END.get() } {
+        Some(end) => end.shown_framebuffer,
+        None => frame.shown_framebuffer,
     }
 }
 
@@ -606,6 +669,13 @@ impl<'a> DrawIndices<'a> {
     #[inline]
     pub fn new(stored: &'a [u16]) -> Self {
         Self { stored: Some(stored), ring_entry: NO_RING_INDICES }
+    }
+
+    /// A draw whose `index_count` stored indices are `stored`, with the
+    /// `Frame::draw_ring_index` entry the frame's end gives it.
+    #[inline]
+    pub fn with_ring_entry(stored: &'a [u16], ring_entry: u32) -> Self {
+        Self { stored: Some(stored), ring_entry }
     }
 }
 
@@ -2634,7 +2704,7 @@ impl Draws {
         let marked = source.ring_entry;
         let memo = marked != NO_RING_INDICES && marked & RING_MEMO != 0;
         let (at, ring_strip) = (marked & !(RING_STRIP | RING_MEMO), marked & RING_STRIP != 0);
-        let (base, len) = if memo { (frame.memo_indices, frame.memo_indices_len) } else { (frame.ring_indices, frame.ring_indices_len) };
+        let (base, len) = if memo { memo_indices_of(frame) } else { (frame.ring_indices, frame.ring_indices_len) };
         if marked != NO_RING_INDICES && ring_strip == strip.is_some() && !base.is_null() && at as u64 + count as u64 <= len as u64 {
             stats.ring_draws += 1;
             stats.indices_us += draw_clock().wrapping_sub(start);
@@ -3012,7 +3082,7 @@ impl Draws {
                 // Measuring: onto the screen too (+18..71 ms in GoW).
                 2 => nativeres_core::frame::ge_filter_read(draw.flags, draw.tests, draw.blend, stencil_way, keep, from_target, true),
                 _ => {
-                    let offscreen = draw.framebuffer != frame.shown_framebuffer;
+                    let offscreen = draw.framebuffer != shown_framebuffer_of(frame);
                     nativeres_core::frame::ge_filter_read(draw.flags, draw.tests, draw.blend, stencil_way, keep, from_target, offscreen)
                 }
             }
@@ -3290,7 +3360,8 @@ impl Draws {
                 stats().raw_no_program += 1;
                 return;
             }
-            if !in_psp_ram && (frame.raw_vertices.is_null() || draw.first_vertex >= frame.raw_vertices_len) {
+            let (raw_vertices, raw_vertices_len) = raw_vertices_of(frame);
+            if !in_psp_ram && (raw_vertices.is_null() || draw.first_vertex >= raw_vertices_len) {
                 return; // can't happen (as above)
             }
             if in_psp_ram {
@@ -3304,7 +3375,7 @@ impl Draws {
                 check_region_bytes = region_bytes;
             } else {
                 // Safe: inside the raw arena (checked against its length).
-                out = unsafe { frame.raw_vertices.add(draw.first_vertex as usize) } as *const c_void;
+                out = unsafe { raw_vertices.add(draw.first_vertex as usize) } as *const c_void;
                 check_region = RAW_ARENA.load(Ordering::Relaxed);
                 check_region_bytes = RAW_ARENA_BYTES.load(Ordering::Relaxed);
             }
@@ -3337,12 +3408,13 @@ impl Draws {
         } else if !fragment.is_null() {
             if draw.flags & draw_flags::CACHED_VERTICES != 0 {
                 // In the vertex cache (GPU memory): drawn from there, no copy.
-                if transform.is_none() || frame.vertex_cache.is_null() {
+                let vertex_cache = vertex_cache_of(frame);
+                if transform.is_none() || vertex_cache.is_null() {
                     return; // can't happen: cached draws always have both
                 }
                 // Its indices count from its window of the cache.
                 // Safe: the capture placed the draw inside the cache.
-                out = unsafe { frame.vertex_cache.add(draw.first_vertex as usize) } as *const c_void;
+                out = unsafe { vertex_cache.add(draw.first_vertex as usize) } as *const c_void;
                 check_region = VERTEX_ARENA.load(Ordering::Relaxed) as *const u8;
                 check_region_bytes =
                     VERTEX_ARENA_VERTICES.load(Ordering::Relaxed) * core::mem::size_of::<FrameVertex>() as u32;

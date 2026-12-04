@@ -576,6 +576,22 @@ impl Capture {
         }
     }
 
+    /// Stage C: the vertex bases and the index memo the next frame's end
+    /// will note in it (`finish_recording`), for the display drawing it early.
+    pub fn early_frame_bases(&mut self) -> crate::early_frame::FrameBases {
+        let mut bases = crate::early_frame::FrameBases::NONE;
+        (bases.memo_indices, bases.memo_indices_len) = self.builder.memo_indices();
+        if let Some(cache) = self.stream.vertex_cache_mut() {
+            bases.vertex_cache = cache.arena().as_ptr();
+            bases.vertex_cache_len = cache.arena().len() as u32;
+            if let Some(raw) = cache.raw.as_ref().or(self.builder.raw_arena()) {
+                bases.raw_vertices = raw.bytes().as_ptr();
+                bases.raw_vertices_len = raw.bytes().len() as u32;
+            }
+        }
+        bases
+    }
+
     /// The recording's part of a frame's end: the draws still waiting for
     /// their vertices, the frame's fields, what doesn't carry over.
     fn finish_recording(&mut self, stats: &mut FrameStats, displayed: DisplayedFramebuffer, mut frame: Option<&mut Frame>) {
@@ -585,6 +601,9 @@ impl Capture {
                 crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 0, 0);
                 self.stream.finish(stats);
                 crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 1, 0);
+                // Stage C: the display stops drawing this frame early
+                // before anything below changes it in place.
+                self.builder.close_early();
                 // The capture thread's raw draws and the recorder's, in
                 // list order (`frame_builder`).
                 self.builder.finish_frame(frame, &self.stream);

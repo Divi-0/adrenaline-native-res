@@ -30,6 +30,9 @@ static CONSUMER: SingleThreaded<Consumer> = SingleThreaded::new(TripleBuffer::si
 /// When the shown frame / the newest frame was published (process time, low 32 bits).
 pub static SHOWN_PUBLISHED_US: AtomicU32 = AtomicU32::new(0);
 pub static LAST_PUBLISHED_US: AtomicU32 = AtomicU32::new(0);
+/// The time between the last two publishes (us; the game's frame period
+/// while it runs steadily).
+pub static PUBLISH_PERIOD_US: AtomicU32 = AtomicU32::new(0);
 
 fn frame(slot: usize) -> *mut Frame {
     // Safe: only called once FRAMES points to SLOTS frames.
@@ -79,6 +82,7 @@ pub unsafe fn building() -> &'static mut Frame {
 /// Capture thread: the building frame is complete.
 pub fn publish() {
     let now = sys::now_us() as u32;
+    PUBLISH_PERIOD_US.store(now.wrapping_sub(LAST_PUBLISHED_US.load(Ordering::Relaxed)), Ordering::Relaxed);
     LAST_PUBLISHED_US.store(now, Ordering::Relaxed);
     // Safe: capture thread only.
     let producer = unsafe { PRODUCER.get() };
@@ -88,6 +92,11 @@ pub fn publish() {
         sys::sceKernelSignalSema(PUBLISHED.load(Ordering::Acquire), 1);
         (*frame(next)).clear();
     }
+}
+
+/// Display thread: a frame it hasn't taken yet is there.
+pub fn has_new_frame() -> bool {
+    ALLOCATED.load(Ordering::Acquire) && BUFFER.has_new()
 }
 
 /// Display thread: waits until a frame it hasn't taken yet is there, at

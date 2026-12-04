@@ -2473,6 +2473,18 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             timeouts_at_start = ring.header().sync_timeouts;
             skipping = wanted && !recording;
             ext::dump_start(state, recording);
+            // Stage C: the board names the frame slot the next frame is
+            // recorded into, before its first checkpoint (`early_frame`).
+            if let Some(board) = early_board() {
+                if recording {
+                    let bases = state.capture.early_frame_bases();
+                    // Safe: the capture thread; only the pointer is kept.
+                    let slot = unsafe { frames::building() } as *mut Frame;
+                    board.set_frame(slot, state.capture.frames_completed(), bases);
+                } else {
+                    board.set_frame(core::ptr::null_mut(), 0, nativeres_core::early_frame::FrameBases::NONE);
+                }
+            }
         }
         timing.vita_time_us += sys::now_us() - start_time;
 
