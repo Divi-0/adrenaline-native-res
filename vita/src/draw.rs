@@ -26,7 +26,8 @@ use nativeres_core::black_texels::BlackOutside;
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use nativeres_core::frame::{
     draw_flags, read_variant, test_flags, Draw, Frame, DIRECTIONAL_LIGHT_FLOATS, FrameVertex, GpuLights, GpuTransform, RawCamera, RawColors, RawTransform, ReadVariant,
-    ReadWay, NO_RING_INDICES, RING_MEMO, RING_STRIP, STRIP_RUNS, stitched_strip, stitched_strip_count,
+    ReadWay, NO_RING_INDICES, RING_MEMO, RING_STRIP, STRIP_RUNS, stitched_strip, stitched_strip_count, LIST_STRIPS, strip_list_triangles,
+    write_strip_list,
 };
 use nativeres_core::texture;
 use nativeres_core::opaque_source::{
@@ -463,6 +464,24 @@ fn runs_as_list<C>(
     }
     let list = index_room(room, length);
     write_runs(runs, list);
+    zero_alpha::cull_list_by(list, corner, gone, out)
+}
+
+/// `runs_as_list` for a memo strip (`MEMO_STRIP`): its triangles written
+/// out (core `strip_list`, `length` corners), then culled as a list.
+fn strip_as_list<C>(
+    strip: &[u16],
+    room: &mut core::mem::MaybeUninit<[u16; ZERO_ALPHA_MOST_INDICES]>,
+    length: usize,
+    corner: impl FnMut(u16) -> C,
+    gone: impl FnMut(&C, &C, &C) -> bool,
+    out: &mut [u16],
+) -> Option<zero_alpha::Culled> {
+    if length > ZERO_ALPHA_MOST_INDICES {
+        return None;
+    }
+    let list = index_room(room, length);
+    write_strip_list(strip, list);
     zero_alpha::cull_list_by(list, corner, gone, out)
 }
 
@@ -2523,6 +2542,9 @@ impl Draws {
         let stored = source.stored?;
         let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
         let strip = self.index_primitive == gxm::PRIMITIVE_TRIANGLE_STRIP;
+        // The index memo's strip (`MEMO_STRIP`), drawn as a strip or as its
+        // triangles written out: either way culled as that list.
+        let memo_strip = Frame::stored_strip(draw);
         // A raw draw that had too little to leave out waits some frames
         // (`zero_alpha::Memo`): known by its vertices' PSP address, or in the
         // arena (another place every frame) by its texture's. Asked before
@@ -2614,12 +2636,25 @@ impl Draws {
         // path, so they are there only while it runs.
         stats().alpha0_read += 1;
         // Strips written out as a list take 3 indices a triangle (the room for both).
-        let list_length = if runs { run_corners(stored) as usize } else { index_count as usize };
+        let list_length = if runs {
+            run_corners(stored) as usize
+        } else if memo_strip {
+            3 * strip_list_triangles(stored) as usize
+        } else {
+            index_count as usize
+        };
         let room = (index_count as usize).max(list_length);
         let mut new_list = core::mem::MaybeUninit::uninit();
         let local = index_room(&mut new_list, room);
         let mut written_out = core::mem::MaybeUninit::uninit();
-        let culled = if strip {
+        let culled = if memo_strip {
+            let culled = strip_as_list(stored, &mut written_out, list_length, &mut corner, &mut gone, local);
+            if culled.is_some() {
+                self.index_primitive = gxm::PRIMITIVE_TRIANGLES;
+                stats().alpha0_as_list += 1;
+            }
+            culled
+        } else if strip {
             // One strip of the draw's runs (`draw_indices`): made again from
             // them. Where the kept triangles lie scattered (God of War's light
             // streaks), the joins make that longer than the strip was, or
@@ -2680,6 +2715,9 @@ impl Draws {
     fn draw_indices(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, strips: bool) -> Option<(*const u16, u32)> {
         let start = draw_clock();
         let stored = source.stored?;
+        if Frame::stored_strip(draw) {
+            return self.memo_strip_indices(frame, stored, source.ring_entry, strips, start);
+        }
         let stats = stats();
         let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
         let corners = if runs { run_corners(stored) } else { draw.index_count };
@@ -2727,6 +2765,60 @@ impl Draws {
         // (Raw draws' `vertex_count` is no count of vertices of ours.)
         let own_vertices = if draw.flags & draw_flags::RAW_VERTICES != 0 { 0 } else { draw.vertex_count };
         stats.pool_kb += (count * 2 + own_vertices * core::mem::size_of::<FrameVertex>() as u32) / 1024;
+        (!out.is_null()).then_some((out as *const u16, count))
+    }
+
+    /// `draw_indices` for a draw whose words in the index memo are one
+    /// triangle strip (core `MEMO_STRIP`, `list_as_strip`): drawn as that
+    /// strip, read where it lies (its `RING_MEMO | RING_STRIP` entry), where
+    /// the caller draws with `index_primitive` (`strips`); else (and with
+    /// debug `liststrips 2`) its triangles written out as a list in the
+    /// frame pool (core `strip_list`: the list it was made from, without
+    /// degenerate triangles, which draw nothing).
+    #[inline(never)]
+    fn memo_strip_indices(&mut self, frame: &Frame, stored: &[u16], marked: u32, strips: bool, start: u64) -> Option<(*const u16, u32)> {
+        let stats = stats();
+        if strips && LIST_STRIPS.load(Ordering::Relaxed) != 2 {
+            self.index_primitive = gxm::PRIMITIVE_TRIANGLE_STRIP;
+            let count = stored.len() as u32;
+            stats.list_strip_draws += 1;
+            stats.list_strip_indices += count;
+            let (base, len) = memo_indices_of(frame);
+            let at = marked & !(RING_STRIP | RING_MEMO);
+            stats.indices_us += draw_clock().wrapping_sub(start);
+            if marked != NO_RING_INDICES && marked & (RING_MEMO | RING_STRIP) == RING_MEMO | RING_STRIP && !base.is_null() && at as u64 + count as u64 <= len as u64 {
+                stats.ring_draws += 1;
+                // Safe: inside the memo (checked above).
+                return Some((unsafe { base.add(at as usize) }, count));
+            }
+            let out = frame_pool_alloc(count * 2, 2) as *mut u16;
+            if out.is_null() {
+                return None;
+            }
+            // Safe: the pool gave `count` u16s.
+            unsafe { core::ptr::copy_nonoverlapping(stored.as_ptr(), out, stored.len()) };
+            return Some((out as *const u16, count));
+        }
+        self.index_primitive = gxm::PRIMITIVE_TRIANGLES;
+        let count = 3 * strip_list_triangles(stored);
+        stats.list_strip_lists += 1;
+        let out = frame_pool_alloc(count.max(3) * 2, 2) as *mut u16;
+        if !out.is_null() {
+            // Safe: the pool gave `count` u16s.
+            let out = unsafe { core::slice::from_raw_parts_mut(out, count as usize) };
+            if out.len() <= ZERO_ALPHA_MOST_INDICES {
+                // Written on the stack, copied into the pool in one go (the
+                // pool is slow to write index by index: `zero_alpha_list`).
+                let mut room = core::mem::MaybeUninit::uninit();
+                let list = index_room(&mut room, out.len());
+                write_strip_list(stored, list);
+                out.copy_from_slice(list);
+            } else {
+                write_strip_list(stored, out);
+            }
+        }
+        stats.indices_us += draw_clock().wrapping_sub(start);
+        stats.pool_kb += count * 2 / 1024;
         (!out.is_null()).then_some((out as *const u16, count))
     }
 

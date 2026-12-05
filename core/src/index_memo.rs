@@ -36,6 +36,13 @@
 //! (`frame_done`, the raw arena's `protection`); hits copy their corners
 //! meanwhile.
 //!
+//! Kept as strips: where `frame::LIST_STRIPS` is on, an entry holds its
+//! list as one triangle strip if that is shorter (`frame::list_as_strip`,
+//! made once when the entry is stored; `Found::strip`), and a draw that
+//! reads it in place is drawn as a strip (`frame::MEMO_STRIP`). A strip can
+//! only be read in place: a hit that would copy it (a clear waiting, mode 3)
+//! converts its indices again instead.
+//!
 //! Its memory is one block (~340 KiB) the caller gives (on the Vita behind
 //! the capture's state in its phycont block, which had the room, and mapped
 //! for the GPU).
@@ -68,6 +75,16 @@ pub fn set_mode(mode: u32) {
 /// only then are corners taken in place.
 pub static GPU_READS: AtomicBool = AtomicBool::new(false);
 
+/// A clear asked from outside (`ask_clear`), done at the next frame's
+/// start the safe way (it waits for frames that read in place).
+static CLEAR_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Asks for the memo to be cleared (its entries made again: after a change
+/// of `frame::LIST_STRIPS`, so they take the new form).
+pub fn ask_clear() {
+    CLEAR_WANTED.store(true, Ordering::Relaxed);
+}
+
 /// Table slots (entry numbers by address): a power of two, open addressing.
 const SLOTS: usize = 4096;
 /// How far a lookup walks from an entry's home slot.
@@ -87,7 +104,10 @@ struct Entry {
     /// Where the indices start (as the PRIM gave it), how many, bytes each.
     index_start: u32,
     count: u32,
-    size: u16,
+    size: u8,
+    /// Whether the corners are one triangle strip (`frame::list_as_strip`),
+    /// not the list.
+    strip: bool,
     /// The PRIMs (their type and count in `calls`, from `calls_at`).
     call_count: u16,
     calls_at: u32,
@@ -112,7 +132,11 @@ pub struct Found {
     /// Where the triangle list's corners for `first` 0 are (`corners`, in
     /// corners from `corners_ptr`).
     pub corners_at: u32,
-    corner_count: u32,
+    /// How many (the strip's length if `strip`).
+    pub corner_count: u32,
+    /// Whether they are one triangle strip (`frame::MEMO_STRIP`), drawing
+    /// the list's triangles: such an entry is only read in place.
+    pub strip: bool,
     /// Whether they may be read in place now (no clear waiting); the caller
     /// that does says so (`took_in_place`).
     pub in_place: bool,
@@ -174,6 +198,11 @@ impl IndexMemo {
     pub fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         self.next = 0;
+        if CLEAR_WANTED.swap(false, Ordering::Relaxed) {
+            // Done by `frame_done` once no frame that read in place may
+            // still be drawn (at once if none).
+            self.clear_asked = true;
+        }
     }
 
     #[inline(always)]
@@ -222,6 +251,7 @@ impl IndexMemo {
             kept: entry.kept,
             corners_at: entry.corners_at,
             corner_count: entry.corner_count,
+            strip: entry.strip,
             in_place: !self.clear_asked,
         })
     }
@@ -265,13 +295,15 @@ impl IndexMemo {
         &self.corners[found.corners_at as usize..(found.corners_at + found.corner_count) as usize]
     }
 
-    /// Remembers what these indices gave (`corners` for `first` 0), read
-    /// from `kept`. An entry of the same indices and PRIMs (read from blocks
-    /// filled anew since) is replaced; nothing is stored without room (a
-    /// full memo is cleared at most every `CLEAR_FRAMES` frames).
+    /// Remembers what these indices gave (`corners` for `first` 0, a
+    /// triangle list), read from `kept`: as one strip where `strips` and
+    /// that is shorter (`frame::list_as_strip`), else the list. An entry of
+    /// the same indices and PRIMs (read from blocks filled anew since) is
+    /// replaced; nothing is stored without room (a full memo is cleared at
+    /// most every `CLEAR_FRAMES` frames; the room asked is the list's).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn store(&mut self, index_start: u32, count: u32, size: u32, calls: &[PrimCall], kept: KeptFill, (lowest, highest): (u32, u32), corners: &[u16]) {
-        if corners.is_empty() || calls.len() > u16::MAX as usize || calls.iter().any(|call| call.count > 0xFFFF) {
+    pub(crate) fn store(&mut self, index_start: u32, count: u32, size: u32, calls: &[PrimCall], kept: KeptFill, (lowest, highest): (u32, u32), corners: &[u16], strips: bool) {
+        if corners.is_empty() || size > u8::MAX as u32 || calls.len() > u16::MAX as usize || calls.iter().any(|call| call.count > 0xFFFF) {
             return;
         }
         if self.entry_count as usize >= ENTRIES || self.calls_used as usize + calls.len() > CALLS || self.corners_used as usize + corners.len() > CORNERS {
@@ -301,21 +333,30 @@ impl IndexMemo {
             *stored = packed(call);
         }
         let corners_at = self.corners_used as usize;
-        self.corners[corners_at..corners_at + corners.len()].copy_from_slice(corners);
+        let room = &mut self.corners[corners_at..corners_at + corners.len()];
+        let strip = if strips { crate::frame::list_as_strip(corners, room) } else { None };
+        let stored = match strip {
+            Some(length) => length,
+            None => {
+                room.copy_from_slice(corners);
+                corners.len()
+            }
+        };
         self.calls_used += calls.len() as u32;
-        self.corners_used += corners.len() as u32;
+        self.corners_used += stored as u32;
         let number = self.entry_count as usize;
         self.entries[number] = Entry {
             index_start,
             count,
-            size: size as u16,
+            size: size as u8,
+            strip: strip.is_some(),
             call_count: calls.len() as u16,
             calls_at: calls_at as u32,
             kept,
             lowest,
             highest,
             corners_at: corners_at as u32,
-            corner_count: corners.len() as u32,
+            corner_count: stored as u32,
         };
         self.entry_count += 1;
         self.table[slot] = self.entry_count as u16;
@@ -354,7 +395,7 @@ mod tests {
         let memo = IndexMemo::boxed();
         let calls = [strip(4, 0x0414_0000), strip(5, 0x0414_0008)];
         let corners = [0u16, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7, 6, 7, 8];
-        memo.store(0x0414_0000, 9, 2, &calls, kept(7), (10, 18), &corners);
+        memo.store(0x0414_0000, 9, 2, &calls, kept(7), (10, 18), &corners, false);
         let found = memo.find(0x0414_0000, 9, 2, &calls).expect("remembered");
         assert_eq!((found.lowest, found.highest, found.kept, memo.corners(&found)), (10, 18, kept(7), &corners[..]));
         assert!(memo.find(0x0414_0000, 9, 1, &calls).is_none(), "another index size");
@@ -366,12 +407,60 @@ mod tests {
         assert!(memo.find(0x0414_0000, 9, 2, &calls[..1]).is_none(), "fewer PRIMs");
     }
 
+    /// With strips on, an entry keeps its list as one strip where shorter
+    /// (drawing the list's triangles), the list where not; the next entry's
+    /// corners follow the strip, not the list's length.
+    #[test]
+    fn entries_keep_strips_where_shorter() {
+        let memo = IndexMemo::boxed();
+        let calls = [strip(4, 0x0414_0000), strip(5, 0x0414_0008)];
+        let list = [0u16, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7, 6, 7, 8];
+        memo.store(0x0414_0000, 9, 2, &calls, kept(7), (10, 18), &list, true);
+        let found = memo.find(0x0414_0000, 9, 2, &calls).expect("remembered");
+        assert!(found.strip);
+        assert_eq!(memo.corners(&found), &[0, 1, 2, 3, 3, 4, 4, 5, 6, 7, 8]);
+        assert_eq!(found.corner_count, 11);
+        assert!(crate::frame::strip_draws_list(memo.corners(&found), &list));
+        // One triangle: a strip is no shorter, the list stays.
+        let one = [strip(3, 0x0414_0100)];
+        memo.store(0x0414_0100, 3, 2, &one, kept(7), (0, 2), &[0, 1, 2], true);
+        let found = memo.find(0x0414_0100, 3, 2, &one).expect("remembered");
+        assert!(!found.strip);
+        assert_eq!((found.corners_at, memo.corners(&found)), (11, &[0u16, 1, 2][..]));
+        // Strips off: the list.
+        let other = [strip(4, 0x0414_0200), strip(5, 0x0414_0208)];
+        memo.store(0x0414_0200, 9, 2, &other, kept(7), (10, 18), &list, false);
+        let found = memo.find(0x0414_0200, 9, 2, &other).expect("remembered");
+        assert!(!found.strip);
+        assert_eq!(memo.corners(&found), &list);
+    }
+
+    /// A clear asked from outside (`ask_clear`, taken at a frame's start:
+    /// set here directly, the flag is global) waits like a full memo's, then
+    /// clears.
+    #[test]
+    fn a_clear_asked_from_outside_waits_like_a_full_one() {
+        let memo = IndexMemo::boxed();
+        let call = [strip(3, 0x0414_0000)];
+        memo.begin_frame();
+        memo.store(0x0414_0000, 3, 2, &call, kept(1), (0, 2), &[0, 1, 2], true);
+        memo.took_in_place();
+        memo.frame_done(10, Protection::From { finished: 10, oldest: 8 });
+        memo.begin_frame();
+        memo.clear_asked = true;
+        let found = memo.find(0x0414_0000, 3, 2, &call).expect("still there");
+        assert!(!found.in_place, "a clear is waiting");
+        memo.frame_done(11, Protection::From { finished: 11, oldest: 11 });
+        assert_eq!(memo.clears, 1);
+        assert!(memo.find(0x0414_0000, 3, 2, &call).is_none());
+    }
+
     #[test]
     fn a_refilled_block_replaces_the_entry() {
         let memo = IndexMemo::boxed();
         let calls = [strip(3, 0x0414_0000)];
-        memo.store(0x0414_0000, 3, 2, &calls, kept(1), (0, 2), &[0, 1, 2]);
-        memo.store(0x0414_0000, 3, 2, &calls, kept(2), (4, 6), &[0, 2, 1]);
+        memo.store(0x0414_0000, 3, 2, &calls, kept(1), (0, 2), &[0, 1, 2], false);
+        memo.store(0x0414_0000, 3, 2, &calls, kept(2), (4, 6), &[0, 2, 1], false);
         for frame in 0..2 {
             // The guess (the first entry, at a frame's start) is replaced too.
             memo.begin_frame();
@@ -386,7 +475,7 @@ mod tests {
         let draw = |n: u32| (0x0414_0000 + 64 * n, [strip(3, 0x0414_0000 + 64 * n)]);
         for n in 0..4 {
             let (start, calls) = draw(n);
-            memo.store(start, 3, 2, &calls, kept(n + 1), (n, n + 2), &[0, 1, n as u16]);
+            memo.store(start, 3, 2, &calls, kept(n + 1), (n, n + 2), &[0, 1, n as u16], false);
         }
         memo.begin_frame();
         for n in [0, 1, 3, 2, 0] {
@@ -403,7 +492,7 @@ mod tests {
         // Many draws of one frame (more than share a home slot by chance).
         for draw in 0..700u32 {
             let start = 0x0414_0000 + 64 * draw;
-            memo.store(start, 3, 2, &[strip(3, start)], kept(draw + 1), (draw, draw + 2), &[0, 1, draw as u16]);
+            memo.store(start, 3, 2, &[strip(3, start)], kept(draw + 1), (draw, draw + 2), &[0, 1, draw as u16], false);
         }
         // Backwards: the guess never right.
         for draw in (0..700u32).rev() {
@@ -420,20 +509,20 @@ mod tests {
         let big = vec![1u16; CORNERS / 2 + 1];
         let call = |n: u32| [strip(3, 0x0414_0000 + 64 * n)];
         memo.begin_frame();
-        memo.store(0x0414_0000, 3, 2, &call(0), kept(1), (0, 2), &big);
-        memo.store(0x0414_0040, 3, 2, &call(1), kept(1), (0, 2), &big);
+        memo.store(0x0414_0000, 3, 2, &call(0), kept(1), (0, 2), &big, false);
+        memo.store(0x0414_0040, 3, 2, &call(1), kept(1), (0, 2), &big, false);
         assert_eq!(memo.clears, 1, "the second did not fit: cleared");
         assert!(memo.find(0x0414_0000, 3, 2, &call(0)).is_none(), "cleared");
         assert!(memo.find(0x0414_0040, 3, 2, &call(1)).is_some());
         memo.begin_frame();
-        memo.store(0x0414_0080, 3, 2, &call(2), kept(1), (0, 2), &big);
+        memo.store(0x0414_0080, 3, 2, &call(2), kept(1), (0, 2), &big, false);
         assert_eq!(memo.clears, 1, "not again so soon: not stored");
         assert!(memo.find(0x0414_0080, 3, 2, &call(2)).is_none());
         assert!(memo.find(0x0414_0040, 3, 2, &call(1)).is_some(), "kept");
         for _ in 0..CLEAR_FRAMES {
             memo.begin_frame();
         }
-        memo.store(0x0414_0080, 3, 2, &call(2), kept(1), (0, 2), &big);
+        memo.store(0x0414_0080, 3, 2, &call(2), kept(1), (0, 2), &big, false);
         assert_eq!(memo.clears, 2);
         assert!(memo.find(0x0414_0080, 3, 2, &call(2)).is_some());
     }
@@ -444,13 +533,13 @@ mod tests {
         let big = vec![1u16; CORNERS / 2 + 1];
         let call = |n: u32| [strip(3, 0x0414_0000 + 64 * n)];
         memo.begin_frame();
-        memo.store(0x0414_0000, 3, 2, &call(0), kept(1), (0, 2), &big);
+        memo.store(0x0414_0000, 3, 2, &call(0), kept(1), (0, 2), &big, false);
         let found = memo.find(0x0414_0000, 3, 2, &call(0)).expect("stored");
         assert!(found.in_place);
         memo.took_in_place();
         memo.frame_done(10, Protection::From { finished: 10, oldest: 8 });
         // Full: the clear waits while frame 10 may still be drawn.
-        memo.store(0x0414_0040, 3, 2, &call(1), kept(1), (0, 2), &big);
+        memo.store(0x0414_0040, 3, 2, &call(1), kept(1), (0, 2), &big, false);
         assert_eq!(memo.clears, 0, "asked, not done");
         let found = memo.find(0x0414_0000, 3, 2, &call(0)).expect("still there");
         assert!(!found.in_place, "copied until the clear");
@@ -463,8 +552,8 @@ mod tests {
         for _ in 0..CLEAR_FRAMES {
             memo.begin_frame();
         }
-        memo.store(0x0414_0000, 3, 2, &call(0), kept(1), (0, 2), &big);
-        memo.store(0x0414_0040, 3, 2, &call(1), kept(1), (0, 2), &big);
+        memo.store(0x0414_0000, 3, 2, &call(0), kept(1), (0, 2), &big, false);
+        memo.store(0x0414_0040, 3, 2, &call(1), kept(1), (0, 2), &big, false);
         assert_eq!(memo.clears, 2);
         // A display that takes no frames: the recent frames' rule.
         memo.took_in_place();
@@ -481,7 +570,7 @@ mod tests {
         let memo = IndexMemo::boxed();
         for draw in 0..ENTRIES as u32 + 1 {
             let start = 0x0414_0000 + 64 * draw;
-            memo.store(start, 3, 2, &[strip(3, start)], kept(1), (0, 2), &[0, 1, 2]);
+            memo.store(start, 3, 2, &[strip(3, start)], kept(1), (0, 2), &[0, 1, 2], false);
         }
         assert_eq!((memo.clears, memo.entry_count), (1, 1), "the last one after a clear");
     }

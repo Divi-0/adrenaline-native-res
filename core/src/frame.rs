@@ -1178,11 +1178,37 @@ fn u16_bytes(words: &[u16]) -> &[u8] {
 pub const NO_RING_INDICES: u32 = u32::MAX;
 
 /// The ring entry of a draw with `MEMO_INDICES`: its place in
-/// `Frame::memo_indices`.
+/// `Frame::memo_indices`, marked `RING_STRIP` if its words are one strip
+/// (`MEMO_STRIP`).
 #[inline]
 pub fn memo_ring_entry(draw: &Draw) -> u32 {
-    (draw.first_index & !MEMO_INDICES) | RING_MEMO
+    let strip = if draw.first_index & MEMO_STRIP != 0 { RING_STRIP } else { 0 };
+    memo_place(draw.first_index) | RING_MEMO | strip
 }
+
+/// Where in `Frame::memo_indices` the words of a draw with `MEMO_INDICES`
+/// start (`first_index` without its memo bits).
+#[inline]
+pub fn memo_place(first_index: u32) -> u32 {
+    first_index & !(MEMO_INDICES | MEMO_STRIP)
+}
+
+/// `Draw::first_index` bit, only with `MEMO_INDICES`: the draw's words in
+/// the index memo are one triangle strip (`list_as_strip` of its triangle
+/// list; `index_count` is the strip's length), not a list. The GPU draws it
+/// as a strip; CPU readers take its triangles (`Frame::draw_indices`,
+/// `strip_list`).
+pub const MEMO_STRIP: u32 = 1 << 30;
+
+/// The index memo keeps indexed draws' triangle lists as one triangle strip
+/// where that is shorter (`list_as_strip`; debug `liststrips`): the GPU
+/// shades every index (no post-transform reuse in lists), and
+/// Monster Hunter's models, short indexed GE strips (~5 vertices), take
+/// ~18 % fewer indices as one strip. 0: lists; 1:
+/// strips (default); 2: strips kept, but drawn as the lists they hold (the
+/// display writes their triangles out: a frozen frame's A/B of the GPU
+/// side). A change clears the memo (`index_memo::ask_clear`).
+pub static LIST_STRIPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 /// `Frame::draw_ring_index` bit: the draw's ring entry is one triangle strip
 /// (`stitched_strip`), not a triangle list.
@@ -1196,7 +1222,8 @@ pub const RING_MEMO: u32 = 1 << 30;
 /// (`Frame::memo_indices`, from `first_index & !MEMO_INDICES`), not in
 /// `Frame::indices` (raw draws of indexed PRIMs left in place whose
 /// converted indices the memo held: the GPU reads them there, nothing is
-/// copied). Index offsets in a frame stay far below it.
+/// copied). Index offsets in a frame stay far below it (and below
+/// `MEMO_STRIP`).
 pub const MEMO_INDICES: u32 = 1 << 31;
 
 /// Raw draws whose index runs are all triangle strips go to the GPU as one
@@ -1727,13 +1754,15 @@ impl Frame {
     }
 
     /// A draw's index words as stored: in `indices`, or for a draw with
-    /// `MEMO_INDICES` in the index memo (`memo_indices`). None if they lie
-    /// outside.
+    /// `MEMO_INDICES` in the index memo (`memo_indices`; one strip if it has
+    /// `MEMO_STRIP`, see `stored_strip`). None if they lie outside.
     pub fn stored_indices(&self, draw: &Draw) -> Option<&[u16]> {
-        let (first, count) = ((draw.first_index & !MEMO_INDICES) as usize, draw.index_count as usize);
+        let count = draw.index_count as usize;
         if draw.first_index & MEMO_INDICES == 0 {
+            let first = draw.first_index as usize;
             return self.indices.get(first..first.checked_add(count)?);
         }
+        let first = memo_place(draw.first_index) as usize;
         if self.memo_indices.is_null() || first.checked_add(count)? > self.memo_indices_len as usize {
             return None;
         }
@@ -1742,17 +1771,39 @@ impl Frame {
         Some(unsafe { core::slice::from_raw_parts(self.memo_indices.add(first), count) })
     }
 
+    /// Whether a draw's stored words are one triangle strip (`MEMO_STRIP`).
+    #[inline]
+    pub fn stored_strip(draw: &Draw) -> bool {
+        draw.first_index & (MEMO_INDICES | MEMO_STRIP) == MEMO_INDICES | MEMO_STRIP
+    }
+
+    /// A draw's stored words if they are a plain triangle list (not index
+    /// runs, not a strip).
+    pub fn stored_list(&self, draw: &Draw) -> Option<&[u16]> {
+        self.stored_indices(draw).filter(|_| draw.flags & draw_flags::INDEX_RUNS == 0 && !Self::stored_strip(draw))
+    }
+
     /// A draw's triangle corners as vertex numbers (three per triangle),
-    /// its index runs written out.
+    /// its index runs written out; a strip's (`MEMO_STRIP`) the triangles it
+    /// draws (`strip_list`: without the joins' and other degenerate ones).
     pub fn draw_indices<'a>(&'a self, draw: &Draw) -> impl Iterator<Item = u16> + 'a {
         let stored = self.stored_indices(draw).unwrap_or(&[]);
-        let (plain, runs) = if draw.flags & draw_flags::INDEX_RUNS != 0 { (&[][..], stored) } else { (stored, &[][..]) };
-        plain.iter().copied().chain(runs.chunks_exact(3).flat_map(run_indices))
+        let (plain, runs, strip) = if draw.flags & draw_flags::INDEX_RUNS != 0 {
+            (&[][..], stored, &[][..])
+        } else if Self::stored_strip(draw) {
+            (&[][..], &[][..], stored)
+        } else {
+            (stored, &[][..], &[][..])
+        };
+        plain.iter().copied().chain(runs.chunks_exact(3).flat_map(run_indices)).chain(strip_list(strip))
     }
 
     /// How many triangle corners a draw has (`index_count`, or its runs'
-    /// triangles x 3).
+    /// triangles x 3, or its strip's drawn triangles x 3).
     pub fn draw_index_count(&self, draw: &Draw) -> u32 {
+        if Self::stored_strip(draw) {
+            return self.stored_indices(draw).map_or(0, |strip| 3 * strip_list_triangles(strip));
+        }
         if draw.flags & draw_flags::INDEX_RUNS == 0 {
             return draw.index_count;
         }
@@ -2027,7 +2078,10 @@ impl Frame {
             add(0, draw.raw_colors);
             let mut corners = self.draw_index_count(draw) as usize;
             let mut at = self.draw_ring_index[index];
-            if at != NO_RING_INDICES && at & RING_STRIP != 0 {
+            if at != NO_RING_INDICES && at & RING_MEMO != 0 {
+                // In the memo, not the ring: its triangles (`draw_indices`).
+                at = NO_RING_INDICES;
+            } else if at != NO_RING_INDICES && at & RING_STRIP != 0 {
                 // One strip: the same corner values, fewer of them.
                 at &= !RING_STRIP;
                 let runs = &self.indices[draw.first_index as usize..][..draw.index_count as usize];
@@ -2628,21 +2682,24 @@ impl Geometry<'_> {
 
     /// `finish_raw_listed_draw` for a draw left in place (`RAW_PSP_RAM`)
     /// whose triangle list is the index memo's (`Frame::memo_indices`, from
-    /// `memo_at`, `corners` long): nothing added to the indices. Joined to
-    /// the draw before as listed draws are (only a memo draw whose list ends
-    /// where this one's starts follows on).
-    pub fn finish_raw_memo_draw(&mut self, mut draw: Draw, place: u32, span_end: u32, memo_at: u32, corners: u32) {
-        if corners == 0 || memo_at & MEMO_INDICES != 0 {
+    /// `memo_at`, `corners` long; one triangle strip that long if `strip`,
+    /// `MEMO_STRIP`): nothing added to the indices. Joined to the draw
+    /// before as listed draws are (only a memo list whose list ends where
+    /// this one's starts follows on; strips are never joined: two strips one
+    /// after the other are no strip).
+    pub fn finish_raw_memo_draw(&mut self, mut draw: Draw, place: u32, span_end: u32, memo_at: u32, corners: u32, strip: bool) {
+        if corners == 0 || memo_at & (MEMO_INDICES | MEMO_STRIP) != 0 {
             return;
         }
         draw.flags |= draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM;
         draw.flags &= !(draw_flags::CACHED_VERTICES | draw_flags::INDEX_RUNS);
         draw.first_vertex = place;
         draw.vertex_count = span_end;
-        draw.first_index = memo_at | MEMO_INDICES;
+        draw.first_index = memo_at | MEMO_INDICES | if strip { MEMO_STRIP } else { 0 };
         draw.index_count = corners;
         if let Some(previous) = mergeable(self.draws, *self.merge_floor, *self.draw_count) {
             if previous.same_state(&draw)
+                && (previous.first_index | draw.first_index) & MEMO_STRIP == 0
                 && previous.first_vertex == draw.first_vertex
                 && previous.first_index.wrapping_add(previous.index_count) == draw.first_index
             {
@@ -2897,6 +2954,90 @@ pub fn stitched_strip(runs: &[u16]) -> impl Iterator<Item = u16> + '_ {
         last = base.wrapping_add(count - 1);
         join.into_iter().take(joins).chain((0..count).map(move |k| base.wrapping_add(k)))
     })
+}
+
+/// A triangle list (`list`, 3 corners a triangle) as one triangle strip with
+/// the same triangles in the same order, each with its corners in the same
+/// order (`strip_triangle`: i + 1, i, i + 2 at odd places), so the same
+/// winding for `draw_flags::CULL`. A triangle whose first two corners are
+/// the strip's last two, in the order its place takes them, adds its third
+/// corner only (a converted GE strip continues so). Any other starts again
+/// at an even place after a join, as in `stitched_strip`: the last index
+/// repeated, then its first corner (once more where the length so far is
+/// odd); every triangle across a join has a repeated corner: no area,
+/// nothing drawn. Written into `out`; its length, or None if that is not
+/// shorter than the list, `out` is too short, or the list is no whole
+/// number of triangles.
+pub fn list_as_strip(list: &[u16], out: &mut [u16]) -> Option<usize> {
+    if list.len() % 3 != 0 || list.is_empty() {
+        return None;
+    }
+    // Never longer than the list: a strip that would be is no use.
+    let room = out.len().min(list.len() - 1);
+    let out = &mut out[..room];
+    let mut length = 0usize;
+    for triangle in list.chunks_exact(3) {
+        let [a, b, c] = [triangle[0], triangle[1], triangle[2]];
+        if length >= 2 {
+            let (p, q) = (out[length - 2], out[length - 1]);
+            // The next place is length - 2: even takes (p, q, c), odd (q, p, c).
+            let continues = if length % 2 == 0 { (a, b) == (p, q) } else { (a, b) == (q, p) };
+            if continues {
+                *out.get_mut(length)? = c;
+                length += 1;
+                continue;
+            }
+            let joins = if length % 2 == 0 { 2 } else { 3 };
+            let slots = out.get_mut(length..length + joins + 3)?;
+            slots[0] = q;
+            slots[1..joins].fill(a);
+            slots[joins..].copy_from_slice(&[a, b, c]);
+            length += joins + 3;
+        } else {
+            out.get_mut(..3)?.copy_from_slice(&[a, b, c]);
+            length = 3;
+        }
+    }
+    Some(length)
+}
+
+/// Whether a triangle has a repeated corner (no area: nothing drawn).
+#[inline]
+fn degenerate([a, b, c]: [u16; 3]) -> bool {
+    a == b || b == c || a == c
+}
+
+/// The triangles a strip (`list_as_strip`, `MEMO_STRIP`) draws, as a
+/// triangle list in order, each with its corners as `strip_triangle` orders
+/// them; the degenerate ones left out (a join's, and any the list had:
+/// nothing drawn either way). The list it was made from, without those.
+pub fn strip_list(strip: &[u16]) -> impl Iterator<Item = u16> + '_ {
+    (0..strip.len().saturating_sub(2) as u32)
+        .map(move |t| strip_triangle(t).map(|k| strip[k as usize]))
+        .filter(|&triangle| !degenerate(triangle))
+        .flatten()
+}
+
+/// How many triangles `strip_list` gives.
+pub fn strip_list_triangles(strip: &[u16]) -> u32 {
+    strip.windows(3).filter(|w| !degenerate([w[0], w[1], w[2]])).count() as u32
+}
+
+/// Whether `strip` draws the triangles of `list` (`strip_list`: the same
+/// non-degenerate triangles, in order, each with its corners in order).
+pub fn strip_draws_list(strip: &[u16], list: &[u16]) -> bool {
+    let triangles = list.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).filter(|&t| !degenerate(t)).flatten();
+    list.len() % 3 == 0 && strip_list(strip).eq(triangles)
+}
+
+/// `strip_list` written into `out` (at most its length); how many corners.
+pub fn write_strip_list(strip: &[u16], out: &mut [u16]) -> usize {
+    let mut at = 0;
+    for (slot, corner) in out.iter_mut().zip(strip_list(strip)) {
+        *slot = corner;
+        at += 1;
+    }
+    at
 }
 
 /// A frame's textures and palettes while recording (`Frame::split`).
@@ -3815,10 +3956,10 @@ mod tests {
         geometry.finish_raw_listed_draw(first, 0x0880_0000, true, 4);
         let before = geometry.index_count();
         // Not after the listed draw, though its indices end at index 3.
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 5, before, 6);
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, before + 6, 3); // follows on
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, 100, 3); // elsewhere
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0400, 7, 103, 3); // another place
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 5, before, 6, false);
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, before + 6, 3, false); // follows on
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, 100, 3, false); // elsewhere
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0400, 7, 103, 3, false); // another place
         assert_eq!(geometry.index_count(), before, "no indices added");
         drop(geometry);
         let draws = frame.draws();
@@ -3827,6 +3968,156 @@ mod tests {
         assert_eq!(draws[1].flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM), draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM);
         assert_eq!(draws[2].first_index, MEMO_INDICES | 100);
         assert_eq!(draws[3].first_index, MEMO_INDICES | 103);
+    }
+
+    /// Memo strips (`MEMO_STRIP`) are never joined, neither to each other
+    /// nor to a memo list, though their words follow on.
+    #[test]
+    fn memo_strips_are_never_joined() {
+        let mut frame = new_boxed_frame();
+        let mut geometry = frame.split().0;
+        let base = Draw { flags: draw_flags::TEXTURED, ..Draw::default() };
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 0, 7, true);
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 7, 5, true); // follows on
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 12, 6, false); // a list after a strip
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 18, 5, true); // a strip after a list
+        drop(geometry);
+        let draws = frame.draws();
+        assert_eq!(draws.len(), 4);
+        let firsts: Vec<u32> = draws.iter().map(|draw| draw.first_index).collect();
+        assert_eq!(firsts, [MEMO_INDICES | MEMO_STRIP, MEMO_INDICES | MEMO_STRIP | 7, MEMO_INDICES | 12, MEMO_INDICES | MEMO_STRIP | 18]);
+        assert_eq!(draws.iter().map(|draw| draw.index_count).collect::<Vec<_>>(), [7, 5, 6, 5]);
+    }
+
+    /// A memo strip's ring entry is its memo place marked `RING_STRIP`;
+    /// `stored_indices` gives its words, `stored_list` none, and
+    /// `draw_indices` / `draw_index_count` the triangles it draws.
+    #[test]
+    fn memo_strips_are_read_as_their_triangles() {
+        let mut frame = new_boxed_frame();
+        // A GE strip 0..4 and one 5..7, as list_as_strip joins them.
+        let list = [0u16, 1, 2, 2, 1, 3, 2, 3, 4, 5, 6, 7];
+        let mut strip = vec![0u16; list.len()];
+        let length = list_as_strip(&list, &mut strip).expect("shorter");
+        strip.truncate(length);
+        assert_eq!(strip, [0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 7], "an odd length: three join words");
+        let mut memo = vec![9u16; 40];
+        memo[20..20 + length].copy_from_slice(&strip);
+        let memo: &'static [u16] = Box::leak(memo.into_boxed_slice());
+        frame.memo_indices = memo.as_ptr();
+        frame.memo_indices_len = memo.len() as u32;
+        let raw = draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM;
+        let draw = Draw { first_index: MEMO_INDICES | MEMO_STRIP | 20, index_count: length as u32, flags: raw, vertex_count: 8, ..Draw::default() };
+        frame.draws[0] = draw;
+        frame.draw_count = 1;
+        assert!(Frame::stored_strip(&draw));
+        assert_eq!(memo_ring_entry(&draw), 20 | RING_MEMO | RING_STRIP);
+        assert_eq!(frame.stored_indices(&draw), Some(&strip[..]));
+        assert_eq!(frame.stored_list(&draw), None);
+        assert_eq!(frame.draw_indices(&draw).collect::<Vec<_>>(), list);
+        assert_eq!(frame.draw_index_count(&draw), list.len() as u32);
+        let as_list = Draw { first_index: MEMO_INDICES | 20, ..draw };
+        assert_eq!(frame.stored_list(&as_list), Some(&strip[..]));
+        let bytes: &'static mut [u8] = Box::leak(vec![0u8; 2 * crate::raw_arena::WINDOW_BYTES as usize].into_boxed_slice());
+        let mut ring = crate::raw_arena::RawArena::new(bytes);
+        assert_eq!(frame.write_ring_indices(&mut ring), 0);
+        assert_eq!(frame.draw_ring_index[0], 20 | RING_MEMO | RING_STRIP);
+        // The hash reads the memo's triangles, not the ring.
+        let _ = frame.raw_draw_hash_parts();
+    }
+
+    /// The triangles a strip draws, in order, degenerate ones (a repeated
+    /// corner) left out, each with its corners as `strip_triangle` orders
+    /// them (an independent spelling of `strip_list`).
+    fn strip_triangles(strip: &[u16]) -> Vec<[u16; 3]> {
+        (0..strip.len().saturating_sub(2) as u32)
+            .map(|t| super::strip_triangle(t).map(|k| strip[k as usize]))
+            .filter(|[a, b, c]| a != b && b != c && a != c)
+            .collect()
+    }
+
+    #[test]
+    fn list_strips_draw_the_lists_triangles_in_order() {
+        use super::{list_as_strip, run_indices, strip_draws_list, strip_list, strip_list_triangles, write_strip_list};
+        let strip = crate::command::primitive::TRIANGLE_STRIP as u16;
+        // GE strips converted to lists (as the capture converts them), of
+        // every length 3..9, joined in every order of parities.
+        for lengths in [&[5u16][..], &[3, 3], &[4, 3], &[3, 4, 5], &[6, 7, 3, 8], &[9, 4, 4, 5, 3], &[3; 7]] {
+            let mut runs = Vec::new();
+            let mut base = 0;
+            for &count in lengths {
+                runs.extend([strip, count, base]);
+                base += count + 3;
+            }
+            let list: Vec<u16> = runs.chunks_exact(3).flat_map(run_indices).collect();
+            let mut out = vec![0u16; list.len()];
+            // As short as the runs stitched (the same joins), where that is
+            // shorter than the list; else none.
+            let stitched = super::stitched_strip_count(&runs).unwrap() as usize;
+            let Some(length) = list_as_strip(&list, &mut out) else {
+                assert!(stitched >= list.len(), "{lengths:?}");
+                continue;
+            };
+            assert_eq!(length, stitched, "{lengths:?}");
+            let triangles: Vec<[u16; 3]> = list.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+            let out = &out[..length];
+            assert_eq!(strip_triangles(out), triangles, "{lengths:?}");
+            // The readers' expansion gives the list back (none degenerate).
+            assert_eq!(strip_list(out).collect::<Vec<_>>(), list, "{lengths:?}");
+            assert_eq!(strip_list_triangles(out) as usize, triangles.len());
+            assert!(strip_draws_list(out, &list));
+            let mut written = vec![0u16; list.len()];
+            assert_eq!(write_strip_list(out, &mut written), list.len());
+            assert_eq!(written, list);
+        }
+        let check = |list: &[u16], expected: usize| {
+            let mut out = vec![0u16; list.len()];
+            let length = list_as_strip(list, &mut out).expect("shorter than the list");
+            let triangles: Vec<[u16; 3]> = list.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+            assert_eq!(strip_triangles(&out[..length]), triangles, "{list:?}");
+            assert_eq!(length, expected, "{list:?}");
+        };
+        // Indexed GE strips that share corners (0 1 2 3, then 2 3 4 5 6):
+        // one strip, no join.
+        check(&[0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5, 4, 5, 6], 7);
+        // A triangle whose first corners are the strip's last two in the
+        // order of the other place (1 2 3 at an odd place wants 2 1 x): a
+        // join, then the run 1..8.
+        check(&[0, 1, 2, 1, 2, 3, 3, 2, 4, 3, 4, 5, 5, 4, 6, 5, 6, 7, 7, 6, 8], 14);
+        // Single triangles: a strip would be longer, so none.
+        assert_eq!(list_as_strip(&[0, 1, 2, 3, 4, 5], &mut [0; 32]), None);
+        assert_eq!(list_as_strip(&[0, 1, 2], &mut [0; 32]), None);
+        // Too little room, no whole triangles, nothing: none.
+        assert_eq!(list_as_strip(&[0, 1, 2, 2, 1, 3, 2, 3, 4], &mut [0; 4]), None);
+        assert_eq!(list_as_strip(&[0, 1, 2, 2], &mut [0; 32]), None);
+        assert_eq!(list_as_strip(&[], &mut [0; 32]), None);
+    }
+
+    /// A list with degenerate triangles of its own (a GE strip stitched with
+    /// repeated indices, as games join strips in one PRIM): the strip draws
+    /// the same non-degenerate triangles; the readers leave the degenerate
+    /// ones out (they draw nothing).
+    #[test]
+    fn list_strips_keep_the_drawn_triangles_of_lists_with_degenerate_ones() {
+        use super::{list_as_strip, run_indices, strip_draws_list, strip_list};
+        let strip = crate::command::primitive::TRIANGLE_STRIP as u16;
+        // One GE strip 10 11 12 13 13 20 20 21 22 23 (vertex 13 and 20 repeated).
+        let mut list = Vec::new();
+        let words = [10u16, 11, 12, 13, 13, 20, 20, 21, 22, 23];
+        for t in 0..words.len() as u32 - 2 {
+            list.extend(super::strip_triangle(t).map(|k| words[k as usize]));
+        }
+        assert_eq!(list[..6], run_indices(&[strip, 4, 10]).collect::<Vec<_>>()[..], "as the capture converts it");
+        let mut out = vec![0u16; list.len()];
+        let length = list_as_strip(&list, &mut out).expect("shorter");
+        assert_eq!(&out[..length], &words, "the GE strip again");
+        assert!(strip_draws_list(&out[..length], &list));
+        let drawn: Vec<u16> = list.chunks_exact(3).filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]).flatten().copied().collect();
+        assert_eq!(strip_list(&out[..length]).collect::<Vec<_>>(), drawn);
+        // Another order of a corner: not the same triangles.
+        let mut wrong = out[..length].to_vec();
+        wrong.swap(0, 1);
+        assert!(!strip_draws_list(&wrong, &list));
     }
 
     /// The index ring holds each run draw's corners as the display would

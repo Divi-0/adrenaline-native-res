@@ -38,7 +38,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use nativeres_core::blend::{self, BLEND_ENABLED};
 use nativeres_core::early_frame::{self, EarlyBoard, EarlyCursor, EarlyRun, FrameBases, Poll};
-use nativeres_core::frame::{draw_flags, memo_ring_entry, resolved_palette_hash, Draw, Frame, MAX_FRAME_PALETTES, MAX_INDICES, MAX_TEXTURES, MEMO_INDICES};
+use nativeres_core::frame::{draw_flags, memo_place, memo_ring_entry, resolved_palette_hash, Draw, Frame, MAX_FRAME_PALETTES, MAX_INDICES, MAX_TEXTURES, MEMO_INDICES};
 use nativeres_core::hidden_draws;
 use nativeres_core::offscreen;
 
@@ -186,14 +186,14 @@ fn refuse(k: usize) -> bool {
 /// The indices of direct draw `draw` (the capture's own list): in the
 /// capture's index list, or for a draw with `MEMO_INDICES` the index memo's
 /// corners, read in place with the ring entry the frame's end gives it
-/// (`memo_ring_entry`). The memo's corners are only appended, written before
+/// (`memo_ring_entry`; marked as one strip for a `MEMO_STRIP` draw). The memo's corners are only appended, written before
 /// the checkpoint that published the draw, and kept while a frame that took
 /// them in place may still be drawn (core `index_memo`). None if they lie
 /// outside.
 fn direct_indices<'a>(board: &'a EarlyBoard, draw: &Draw, bases: &FrameBases) -> Option<DrawIndices<'a>> {
     let count = draw.index_count as usize;
     if draw.first_index & MEMO_INDICES != 0 {
-        let at = (draw.first_index & !MEMO_INDICES) as usize;
+        let at = memo_place(draw.first_index) as usize;
         if bases.memo_indices.is_null() || at.checked_add(count)? > bases.memo_indices_len as usize {
             return None;
         }

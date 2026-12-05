@@ -1005,8 +1005,12 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         // as does `gathered`: the memo inlined here made this hot function
         // ~1 us a draw slower in MHF's quest even with the memo off.
         let found = if memo_mode != 0 { self.memo_find(index_start, count, size, calls, read_at, read_bytes) } else { None };
+        // A strip entry can't be copied as the list (`index_memo`): where it
+        // would be (a clear waiting, mode 3), the indices are converted
+        // again, and the entry neither compared nor stored again.
+        let strip_copy = found.as_ref().is_some_and(|found| found.strip && !found.in_place);
         // Taken (check mode: converted again anyway and compared).
-        let taken = found.filter(|_| memo_mode == 1 || memo_mode == 3);
+        let taken = found.filter(|_| (memo_mode == 1 || memo_mode == 3) && !strip_copy);
         let (lowest, highest) = match &taken {
             Some(found) => (found.lowest, found.highest),
             None => self.read_indices(read_at, skew, count, index_format, words)?,
@@ -1058,7 +1062,7 @@ impl<M: PspMemory> Writer<'_, '_, M> {
             // One call either way (the memo's corners, or converted and then
             // compared or remembered): no branch on the memo below this point.
             let memo = (self.memo.as_deref_mut(), &mut *self.stats, &mut *self.memory);
-            let note = memo_mode != 0 && in_psp_ram;
+            let note = memo_mode != 0 && in_psp_ram && (memo_mode == 2 || !strip_copy);
             Self::write_corners(memo, (taken, note, found.as_ref()), (index_start, count, size), calls, (read_at, read_bytes), (indices, index_format), (lowest, highest), first, out);
         }
         if let Some(destination) = copy {
@@ -1077,7 +1081,12 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         // 0): all below `highest - lowest + 1` (their own bounds).
         let span_end = if in_psp_ram { highest - lowest + 1 } else { 0 };
         in_phase(crate::phase::DIRECT_ARENA, || match memo_at {
-            Some(at) => self.geometry.finish_raw_memo_draw(draw, place, span_end, at, corners),
+            // (A strip's own length: `Found::corner_count`.)
+            Some(at) => {
+                let found = found.as_ref().filter(|found| found.strip);
+                let length = found.map_or(corners, |found| found.corner_count);
+                self.geometry.finish_raw_memo_draw(draw, place, span_end, at, length, found.is_some())
+            }
             None => self.geometry.finish_raw_listed_draw(draw, place, in_psp_ram, span_end),
         });
         Ok(())
@@ -1139,10 +1148,14 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         };
         if let Some(found) = found {
             stats.memo_hits += 1;
-            let same = (found.lowest, found.highest) == bounds && memo.corners(found) == &out[..];
+            // A strip: the same triangles drawn (`frame::strip_draws_list`).
+            let corners = memo.corners(found);
+            let same_corners = if found.strip { crate::frame::strip_draws_list(corners, out) } else { corners == &out[..] };
+            let same = (found.lowest, found.highest) == bounds && same_corners;
             stats.memo_differed += !same as u32;
         } else if let Some(kept) = memory.kept_fill(read_at, read_bytes) {
-            memo.store(index_start, count, size, calls, kept, bounds, out);
+            let strips = crate::frame::LIST_STRIPS.load(Ordering::Relaxed) != 0;
+            memo.store(index_start, count, size, calls, kept, bounds, out, strips);
             stats.memo_stores += 1;
         }
     }
