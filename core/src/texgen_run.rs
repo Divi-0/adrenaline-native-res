@@ -112,7 +112,8 @@ impl TexgenKernel {
         let screen_y = F4::splat(self.viewport_origin.1).add(dot(&self.rows[1]).mul_n(self.viewport_scale.1).mul(over_w));
         let depth = F4::splat(self.depth_center).add(clip_z.mul_n(self.depth_scale).mul(over_w)).clamp01();
         let fog = match &self.fog_row {
-            Some(row) => dot(row),
+            // Cut to the GE's 8 bits per lane, as `frame_vertex`.
+            Some(row) => F4::from_lanes(dot(row).lanes().map(crate::transform::ge_fog_factor)),
             None => F4::splat(1.0),
         };
         // `Texgen::uv`: source x matrix, row i as

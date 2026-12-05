@@ -182,7 +182,12 @@ pub fn clip_vertex(
         u: texcoord[0] * uv[0] + uv[2],
         v: texcoord[1] * uv[1] + uv[3],
         color: colors.color(color),
-        fog: (view_z * camera.fog[0] + camera.fog[1]) * camera.fog[2],
+        // Cut to 8 bits as the GE does (the raw programs too); without fog
+        // (camera.fog 0, 1, 1) 1 stays 1, which draws the same as 255/256.
+        fog: match (view_z * camera.fog[0] + camera.fog[1]) * camera.fog[2] {
+            fog if camera.fog[0] != 0.0 => crate::transform::ge_fog_factor(fog),
+            fog => fog,
+        },
     }
 }
 

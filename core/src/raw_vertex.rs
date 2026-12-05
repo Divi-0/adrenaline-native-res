@@ -142,7 +142,11 @@ impl GpuTransform {
             u: texcoord[0] * u_scale + u_offset,
             v: texcoord[1] * v_scale + v_offset,
             color: colors.color(color),
-            fog: dot(&self.fog_row),
+            // Cut to 8 bits as the GE does; without fog (row 0, 0, 0, 1) 1 stays.
+            fog: match dot(&self.fog_row) {
+                fog if self.fog_row != [0.0, 0.0, 0.0, 1.0] => crate::transform::ge_fog_factor(fog),
+                fog => fog,
+            },
         }
     }
 

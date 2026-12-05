@@ -82,6 +82,20 @@ float3 Ge8(float3 c)
 }
 #endif
 
+// The GE's fog factor of one vertex (core transform.rs ge_fog_factor,
+// ppsspp-ref TransformCommon.h GEFogFactor): cut to 8 bits, k = min(floor(256
+// f), 255) and 0 below zero, before it is interpolated, so a triangle with
+// corners on both sides of 1 is fogged between them as on the PSP (Kenka
+// Bancho's far trees, Final Fantasy's world-map haze). Sent as k / 256: the
+// GE floors the plane through the three k at the pixel (ppsspp-ref
+// Rasterizer.cpp ComputePlane), which the fragment program's floor(256 f +
+// 0.01) gives back, as for the vertex colour (the middle of the step, (k +
+// 1/2) / 256, floored a step high between corners of different k).
+float GeFogFactor(float f)
+{
+	return min(floor(max(f, 0.0f) * 256.0f), 255.0f) * (1.0f / 256.0f);
+}
+
 void main(
 	float3 aPosition,
 	float4 aNormal,
@@ -115,7 +129,7 @@ void main(
 	// As nativeres_textured_v.cg: times w, so the GPU interpolates with perspective.
 	vPosition = mul(float4(screen, 1.0f), wvp) * clipPos.w;
 	vTexcoord = aTexcoord * uUvScale;
-	vFog = float2(dot(uFogRow, p), 1.0f) * clipPos.w;
+	vFog = float2(GeFogFactor(dot(uFogRow, p)), 1.0f) * clipPos.w;
 #ifdef PSP_DEPTH
 	float farSide = uDepth.y >= 0.0f ? 1.0f : -1.0f;
 	float pspDepth = floor(screen.z * 65535.0f);

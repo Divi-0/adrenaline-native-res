@@ -110,6 +110,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-texel-grid") {
         nativeres_core::texel_grid::TEXEL_GRID.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-vertex-fog`: each vertex's fog factor as it is, clamped only per
+    // pixel, as before 2026-12-05 (core `transform::FOG_8BIT`, debug
+    // `vertexfog 0`; the GE cuts it to 8 bits per vertex).
+    if args.iter().any(|arg| arg == "--no-vertex-fog") {
+        nativeres_core::transform::FOG_8BIT.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-texel-snap`: every triangle on the texel grid takes the nearest
     // texel, also where the GE samples off its centre (core
     // `texel_grid::TEXEL_SNAP`, debug `texelsnap 0`).

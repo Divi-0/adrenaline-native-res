@@ -41,9 +41,9 @@
 //! (after the texture scale and offset), not texels.
 //!
 //! Fog (FOG_ENABLE) is worked out per vertex as in PPSSPP: the fog factor
-//! `(view-space z + FOG_END) * FOG_SCALE` is interpolated across the
-//! triangle and clamped to 0..1 per pixel, where 1 keeps the colour and 0
-//! gives the fog colour. Final Fantasy's world map fogs the far tiles white
+//! `(view-space z + FOG_END) * FOG_SCALE`, cut to the GE's 8 bits per vertex
+//! (`ge_fog_factor`), is interpolated linearly across the triangle on the
+//! screen, where 1 keeps the colour and 0 gives the fog colour. Final Fantasy's world map fogs the far tiles white
 //! (the haze along the top of the screen).
 
 use crate::color::lerp_rgba;
@@ -52,6 +52,46 @@ use crate::ge_state::{float24, GeState, Matrices, BONE_COUNT, TRANSFORM_REGISTER
 use crate::frame::{FrameVertex, GpuLights, GpuTransform, RawCamera};
 use crate::lighting::{LightingRegisters, Lights, ModelLights};
 use crate::vertex::{Raw3d, Vertex, VertexFormat, MAX_WEIGHTS};
+
+/// Debug `vertexfog` (default on since 2026-12-05): each vertex's fog factor
+/// cut to the GE's 8 bits before it is interpolated (`ge_fog_factor`); off:
+/// the factor as it is, clamped only per pixel (before).
+pub static FOG_8BIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// One vertex's fog factor as the GE keeps it, k = min(floor(256 f), 255):
+/// 0 for anything with the sign bit (negative values, -0, negative NaN),
+/// 255 for 1 and more, infinity and NaN (ppsspp-ref TransformCommon.h
+/// `GEFogFactor`, probed: "The GE converts the fog factor to 8 bits per
+/// vertex ... and interpolates that linearly in screen space"), returned as
+/// k / 256. The GE walks a plane through the three k and floors it at the
+/// pixel's centre (ppsspp-ref Rasterizer.cpp `ComputePlane` / `PlaneWalk`,
+/// "the 8-bit fog of each vertex through the depth plane"), which the pixel's
+/// floor(256 f + 0.01) gives back from k / 256 interpolated, as the vertex
+/// colour's floor(255 c + 1.01) does. A triangle whose corners lie on both
+/// sides of 1 is fogged between them from the clamped values: Kenka Bancho's
+/// tree backdrop (corners 0.834 and 1.309) is fogged ~10 % where the
+/// unclamped factor passed 1 and left it unfogged.
+///
+/// Not the middle of the step, (k + 1/2) / 256: between corners of
+/// different k that floors a step high over half of each step (2026-12-05:
+/// against the dumps' PSP pictures MHF's house 2.515 -> 2.496, FF1's world
+/// map 7.139 -> 7.119 with k / 256; KB's trees the same either way).
+// Out of line: once per fogged vertex on the CPU paths; inlined at its six
+// callers it cost a 4 KiB page of the plugin's image.
+#[inline(never)]
+pub fn ge_fog_factor(f: f32) -> f32 {
+    if !FOG_8BIT.load(core::sync::atomic::Ordering::Relaxed) {
+        return f;
+    }
+    if f.is_sign_negative() {
+        0.0
+    } else if !(f < 255.0 / 256.0) {
+        255.0 / 256.0
+    } else {
+        // f * 256 is exact: a power of two.
+        crate::ge_math::floor(f * 256.0) * (1.0 / 256.0)
+    }
+}
 
 /// A vertex after the matrices, before the viewport: clip coordinates, and
 /// texture coordinates as fractions of the texture.
@@ -275,7 +315,7 @@ impl RowTransform {
             u: texcoord[0] * self.u_scale + self.u_offset,
             v: texcoord[1] * self.v_scale + self.v_offset,
             color,
-            fog: self.fog_row.as_ref().map_or(1.0, dot),
+            fog: self.fog_row.as_ref().map_or(1.0, |row| ge_fog_factor(dot(row))),
         })
     }
 }
@@ -991,7 +1031,7 @@ impl Transform {
             u: raw.texcoord[0] * fast.u_scale + fast.u_offset,
             v: raw.texcoord[1] * fast.v_scale + fast.v_offset,
             color,
-            fog: fog_row.as_ref().map_or(1.0, dot),
+            fog: fog_row.as_ref().map_or(1.0, |row| ge_fog_factor(dot(row))),
         })
     }
 
@@ -1279,7 +1319,7 @@ impl Transform {
             None => 1.0,
             Some((end, scale)) => {
                 let view_z: f32 = (0..4).map(|column| view_world[column * 4 + 2] * position[column]).sum();
-                (view_z + end) * scale
+                ge_fog_factor((view_z + end) * scale)
             }
         };
         ClipVertex {
@@ -1456,9 +1496,49 @@ mod tests {
         set_float(&mut ge, op::FOG_SCALE, 1.0 / 16.0);
         let transform = Transform::new(&ge, format);
         assert!(transform.has_fog());
-        // z = -50: (−50 + 65) / 16; z = -65: all fog.
-        assert_eq!(transform.to_clip(&vertex(0.0, 0.0, 0.0), 0).fog, 15.0 / 16.0);
+        // z = -50: (−50 + 65) / 16 = 240 / 256; z = -65: all fog. Each cut
+        // to the GE's 8 bits (`ge_fog_factor`).
+        assert_eq!(transform.to_clip(&vertex(0.0, 0.0, 0.0), 0).fog, 240.0 / 256.0);
         assert_eq!(transform.to_clip(&vertex(0.0, 0.0, -15.0), 0).fog, 0.0);
+    }
+
+    /// The GE cuts each vertex's fog factor to 8 bits, min(floor(256 f),
+    /// 255) and 0 below zero, and interpolates those (ppsspp-ref
+    /// TransformCommon.h `GEFogFactor`, probed). Kenka Bancho's tree backdrop
+    /// behind the temple yard (fog end 800, scale 1/300): one edge of a quad
+    /// runs from view depth 549.8 (0.834) to 407.2 (1.309). Interpolated
+    /// unclamped, the fog passes 1 a quarter of the way along and the rest
+    /// is unfogged; the GE interpolates 213 to 255 and fogs all of it
+    /// (Sony's frame: factor ~0.905 a third of the way, ours 1.0 before).
+    #[test]
+    fn the_ges_vertex_fog_is_cut_to_8_bits_before_it_is_interpolated() {
+        let mut ge = ge_with_viewport();
+        upload(&mut ge, op::WORLD_MATRIX_NUMBER, op::WORLD_MATRIX_DATA, &IDENTITY_43);
+        upload(&mut ge, op::VIEW_MATRIX_NUMBER, op::VIEW_MATRIX_DATA, &IDENTITY_43);
+        let mut projection = [0.0; 16];
+        projection[15] = 1.0;
+        upload(&mut ge, op::PROJECTION_MATRIX_NUMBER, op::PROJECTION_MATRIX_DATA, &projection);
+        set(&mut ge, op::FOG_ENABLE, 1);
+        set_float(&mut ge, op::FOG_END, 800.0);
+        set_float(&mut ge, op::FOG_SCALE, 1.0 / 300.0);
+        let transform = Transform::new(&ge, VertexFormat(3 << 7));
+        let fog = |z: f32| transform.to_clip(&vertex(0.0, 0.0, z), 0).fog;
+        // k / 256 for the GPU's interpolation.
+        assert_eq!(fog(-549.8), 213.0 / 256.0, "0.834: floor(213.5)");
+        assert_eq!(fog(-407.2), 255.0 / 256.0, "1.309: at most 255");
+        assert_eq!(fog(-900.0), 0.0, "-0.33: none below zero");
+        // The pixel's min(floor(256 f + 0.01), 255) gives k back.
+        let pixel = |f: f32| crate::ge_math::floor(f * 256.0 + 0.01).min(255.0);
+        assert_eq!((pixel(fog(-549.8)), pixel(fog(-407.2)), pixel(fog(-900.0))), (213.0, 255.0, 0.0));
+        // A third of the way along the edge, as the GPU interpolates it: the
+        // GE's plane 213 + 42 / 3 = 227.
+        let third = fog(-549.8) + (fog(-407.2) - fog(-549.8)) / 3.0;
+        assert_eq!(pixel(third), 227.0, "{third}");
+        // The fast path (`TransformRows`) the same.
+        let rows = transform.rows();
+        for z in [-549.8, -407.2, -900.0, -600.0] {
+            assert_eq!(rows.apply([0.0, 0.0, z], [0.0, 0.0], 0).map(|v| v.fog), Some(fog(z)), "z {z}");
+        }
     }
 
     /// The capture thread takes inputs (`TransformCache`), the recorder

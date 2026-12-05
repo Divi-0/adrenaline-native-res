@@ -378,6 +378,20 @@ float4 VertexColor(float mode, float2 bytes, float4 color32, float4 material)
 	return material;
 }
 
+// The GE's fog factor of one vertex (core transform.rs ge_fog_factor,
+// ppsspp-ref TransformCommon.h GEFogFactor): cut to 8 bits, k = min(floor(256
+// f), 255) and 0 below zero, before it is interpolated, so a triangle with
+// corners on both sides of 1 is fogged between them as on the PSP (Kenka
+// Bancho's far trees, Final Fantasy's world-map haze). Sent as k / 256: the
+// GE floors the plane through the three k at the pixel (ppsspp-ref
+// Rasterizer.cpp ComputePlane), which the fragment program's floor(256 f +
+// 0.01) gives back, as for the vertex colour (the middle of the step, (k +
+// 1/2) / 256, floored a step high between corners of different k).
+float GeFogFactor(float f)
+{
+	return min(floor(max(f, 0.0f) * 256.0f), 255.0f) * (1.0f / 256.0f);
+}
+
 void main(
 	float3 aPosition,
 	float2 aTexcoord,
@@ -494,7 +508,7 @@ void main(
 	vPosition.z = 0.5f * (clipPos.z - clipPos.w);
 	vTexcoord = (aTexcoord * uRawUv.xy + uRawUv.zw) * uUvScale;
 	// Colour, specular and fog times w (screen-linear, see nativeres_3d_v.cg).
-	vFog = float2((view.z * uFog.x + uFog.y) * uFog.z, 1.0f) * clipPos.w;
+	vFog = float2(GeFogFactor((view.z * uFog.x + uFog.y) * uFog.z), 1.0f) * clipPos.w;
 	// The PSP depth (nativeres_3d_v.cg vDepth; uDepth: RawCamera::depth). Behind the camera
 	// (w <= 0, the GPU clips the triangle there) any finite value.
 #ifdef PSP_DEPTH

@@ -912,7 +912,12 @@ impl GpuTransform {
             u: vertex.u,
             v: vertex.v,
             color: vertex.color,
-            fog: dot(&self.fog_row),
+            // Cut to 8 bits as the GE does (nativeres_3d_v.cg too); without
+            // fog (row 0, 0, 0, 1) 1 stays, which draws the same as 255/256.
+            fog: match dot(&self.fog_row) {
+                fog if self.fog_row != [0.0, 0.0, 0.0, 1.0] => crate::transform::ge_fog_factor(fog),
+                fog => fog,
+            },
         }
     }
 }
