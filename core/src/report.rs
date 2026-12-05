@@ -160,6 +160,7 @@ pub fn write_frame(out: &mut impl Write, stats: &FrameStats) -> fmt::Result {
     // Problems, only when present, so normal lines stay short.
     let problems = [
         ("pending", stats.lists_pending),
+        ("flips_resumed", stats.flips_resumed),
         ("bad_addr", stats.bad_addresses),
         ("endless", stats.endless_lists),
         ("abandoned", stats.lists_abandoned),
@@ -198,6 +199,9 @@ pub fn write_frame(out: &mut impl Write, stats: &FrameStats) -> fmt::Result {
             write!(out, " {}={}", name, count)?;
             if name == "bad_addr" {
                 write!(out, "@{:08x}", stats.last_bad_address)?;
+            }
+            if name == "endless" {
+                write!(out, "@{:08x}", stats.last_endless_pc)?;
             }
             if name == "unreadable" {
                 write!(out, "@{:08x}", stats.last_unreadable_address)?;

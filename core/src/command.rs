@@ -261,6 +261,10 @@ pub mod op {
 pub enum SignalBehaviour {
     /// Call the game's signal handler, then continue (several variants).
     Handler,
+    /// 0x03, PAUSE: the list's next FINISH doesn't end it; the GE waits
+    /// there until sceGeContinue, then runs on after that FINISH's END
+    /// (PPSSPP GPUCommon.cpp Execute_End, `PSP_GE_SIGNAL_HANDLER_PAUSE`).
+    Pause,
     /// Memory barrier; no visible effect for us.
     Sync,
     Jump(TargetKind),
@@ -282,7 +286,8 @@ pub enum TargetKind {
 impl SignalBehaviour {
     pub fn from_signal_command(signal: Command) -> SignalBehaviour {
         match (signal.data() >> 16) as u8 {
-            0x01..=0x03 => SignalBehaviour::Handler,
+            0x01 | 0x02 => SignalBehaviour::Handler,
+            0x03 => SignalBehaviour::Pause,
             0x08 => SignalBehaviour::Sync,
             0x10 => SignalBehaviour::Jump(TargetKind::Absolute),
             0x11 => SignalBehaviour::Call(TargetKind::Absolute),

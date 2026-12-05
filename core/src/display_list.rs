@@ -13,6 +13,14 @@ use crate::command::{op, Command, SignalBehaviour, TargetKind};
 use crate::ge_state::GeState;
 use crate::memory::{is_valid_address, physical, PspMemory};
 use crate::snapshot::{Reader, Writer};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Debug switch `gepause` (replay `--no-ge-pause`): a SIGNAL with the PAUSE
+/// behaviour makes the list's next FINISH a pause, which the next flip ends
+/// (`DisplayList::paused`, `capture::Capture`). Off: that FINISH ends the list, as before
+/// 2026-12-05 (Kenka Bancho's fight afterimage then showed only the trail
+/// the list draws before its pause, never the scene after it).
+pub static GE_PAUSE: AtomicBool = AtomicBool::new(true);
 
 /// Maximum nesting of CALLs and signal calls (same as PPSSPP).
 const STACK_DEPTH: usize = 32;
@@ -51,6 +59,14 @@ pub struct DisplayList {
     /// 0 = none), and whether we saved ours there yet (at the first walk).
     pub context: u32,
     pub context_saved: bool,
+    /// A SIGNAL with the PAUSE behaviour ran: the next FINISH pauses the
+    /// list instead of ending it (PPSSPP: `signal ==
+    /// PSP_GE_SIGNAL_HANDLER_PAUSE`).
+    pub pause_signalled: bool,
+    /// Paused at that FINISH, `pc` after its END: the GE waits for
+    /// sceGeContinue, and the lists queued after it wait too. The capture
+    /// goes on at the next flip (`resume`).
+    pub paused: bool,
     stack: [ReturnPoint; STACK_DEPTH],
     stack_len: usize,
 }
@@ -177,6 +193,9 @@ pub enum WalkResult {
     Stalled,
     /// FINISH + END: the list is complete.
     Finished,
+    /// FINISH + END after a PAUSE signal: the list waits at the command
+    /// after the END until sceGeContinue (`DisplayList::resume`).
+    Paused,
     /// Executed `max_commands` without finishing (likely an endless loop).
     TooManyCommands,
     /// A command or jump target was outside readable memory.
@@ -230,6 +249,8 @@ impl DisplayList {
         offset: 0,
         context: 0,
         context_saved: false,
+        pause_signalled: false,
+        paused: false,
         stack: [ReturnPoint { address: 0, offset: 0, base: None }; STACK_DEPTH],
         stack_len: 0,
     };
@@ -253,6 +274,11 @@ impl DisplayList {
 
     pub fn set_stall(&mut self, stall: u32) {
         self.stall = if stall == 0 { None } else { Some(physical(stall)) };
+    }
+
+    /// sceGeContinue: a paused list runs on (true if it was paused).
+    pub fn resume(&mut self) -> bool {
+        core::mem::replace(&mut self.paused, false)
     }
 
     fn push(&mut self, point: ReturnPoint) -> bool {
@@ -279,6 +305,8 @@ impl DisplayList {
         out.u32(self.offset);
         out.u32(self.context);
         out.bool(self.context_saved);
+        out.bool(self.pause_signalled);
+        out.bool(self.paused);
         out.u32(self.stack_len as u32);
         for point in &self.stack[..self.stack_len] {
             out.u32(point.address);
@@ -299,6 +327,10 @@ impl DisplayList {
         if version >= 6 {
             list.context = input.u32()?;
             list.context_saved = input.bool()?;
+        }
+        if version >= 8 {
+            list.pause_signalled = input.bool()?;
+            list.paused = input.bool()?;
         }
         let stack_len = input.u32()? as usize;
         if stack_len > STACK_DEPTH {
@@ -331,6 +363,9 @@ pub fn walk(
     max_commands: u32,
     commands: &mut u32,
 ) -> WalkResult {
+    if list.paused {
+        return WalkResult::Paused;
+    }
     let started = crate::cycles::start(crate::cycles::WALK);
     // The offset belongs to the list (PPSSPP: gstate_c.offsetAddr =
     // list.offsetAddr when a list starts or resumes, saved back after).
@@ -419,6 +454,7 @@ fn walk_list(
         }
         let mut next_pc = pc.wrapping_add(4);
         let mut finished = false;
+        let mut paused = false;
 
         match command.opcode() {
             op::JUMP => next_pc = ge.relative_address(command.data() & !3),
@@ -434,6 +470,15 @@ fn walk_list(
             op::END => {
                 let previous = window.word(memory, pc.wrapping_sub(4)).map(Command);
                 match previous {
+                    // After a PAUSE signal the GE stops here until
+                    // sceGeContinue and then runs on after this END
+                    // (PPSSPP GPUCommon.cpp Execute_End: FINISH with
+                    // PSP_GE_SIGNAL_HANDLER_PAUSE leaves the list PAUSED,
+                    // Continue resumes it at its pc).
+                    Some(previous) if previous.opcode() == op::FINISH && list.pause_signalled => {
+                        list.pause_signalled = false;
+                        paused = true;
+                    }
                     Some(previous) if previous.opcode() == op::FINISH => finished = true,
                     Some(previous) if previous.opcode() == op::SIGNAL => {
                         if let Some(target) = signal_target(list, ge, previous, command, pc) {
@@ -477,6 +522,10 @@ fn walk_list(
 
         if finished {
             return WalkResult::Finished;
+        }
+        if paused {
+            list.paused = true;
+            return WalkResult::Paused;
         }
     }
     WalkResult::TooManyCommands
@@ -884,6 +933,10 @@ fn signal_target(list: &mut DisplayList, ge: &mut GeState, signal: Command, end:
             }
             Some(physical(point.address))
         }
+        SignalBehaviour::Pause => {
+            list.pause_signalled = GE_PAUSE.load(Ordering::Relaxed);
+            None
+        }
         SignalBehaviour::Handler | SignalBehaviour::Sync | SignalBehaviour::Unknown(_) => None,
     }
 }
@@ -1197,6 +1250,69 @@ mod tests {
         let (result, opcodes, _) = run(&mut memory, 0);
         assert_eq!(result, WalkResult::Finished);
         assert_eq!(opcodes, vec![op::SIGNAL, op::END, op::PRIM, op::FINISH, op::END]);
+    }
+
+    /// Kenka Bancho's fight afterimage (2026-12-05, from its dumps):
+    /// the frame's list CALLs a pass that draws the trail, ending in SIGNAL
+    /// (PAUSE), END, FINISH, END, RET. The GE stops at that FINISH until
+    /// sceGeContinue, then the RET goes back into the main list, which
+    /// draws the whole scene. Ending the list there drew the trail alone.
+    #[test]
+    fn a_finish_after_a_pause_signal_waits_for_continue_then_runs_on() {
+        let mut memory = TestMemory::default();
+        memory.write(LIST, &[cmd(op::BASE, 0x08_0000), cmd(op::CALL, 0x91_0000), cmd(op::PRIM, 2), cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        memory.write(
+            0x0891_0000,
+            &[cmd(op::PRIM, 1), cmd(op::SIGNAL, 0x03_0000), cmd(op::END, 0), cmd(op::FINISH, 0), cmd(op::END, 0), cmd(op::RET, 0)],
+        );
+        let mut ge = GeState::new();
+        let mut list = DisplayList::new(0, LIST, 0);
+        let mut recorder = Recorder::default();
+        assert_eq!(walk(&mut list, &mut ge, &mut memory, &mut recorder, 1000, &mut 0), WalkResult::Paused);
+        assert_eq!(recorder.opcodes, vec![op::BASE, op::CALL, op::PRIM, op::SIGNAL, op::END, op::FINISH, op::END]);
+        assert_eq!(list.pc, 0x0891_0014, "waits at the command after the FINISH's END");
+
+        // No sceGeContinue yet: nothing more runs.
+        let mut recorder = Recorder::default();
+        assert_eq!(walk(&mut list, &mut ge, &mut memory, &mut recorder, 1000, &mut 0), WalkResult::Paused);
+        assert!(recorder.opcodes.is_empty());
+
+        assert!(list.resume());
+        let mut recorder = Recorder::default();
+        assert_eq!(walk(&mut list, &mut ge, &mut memory, &mut recorder, 1000, &mut 0), WalkResult::Finished);
+        assert_eq!(recorder.opcodes, vec![op::RET, op::PRIM, op::FINISH, op::END]);
+        assert!(!list.resume(), "a finished list isn't paused");
+    }
+
+    /// The pause belongs to the FINISH after the signal only: a list's
+    /// next FINISH (after the continue) ends it.
+    #[test]
+    fn a_pause_signal_pauses_only_the_next_finish() {
+        let mut memory = TestMemory::default();
+        memory.write(
+            LIST,
+            &[cmd(op::SIGNAL, 0x03_0000), cmd(op::END, 0), cmd(op::FINISH, 0), cmd(op::END, 0), cmd(op::FINISH, 0), cmd(op::END, 0)],
+        );
+        let mut ge = GeState::new();
+        let mut list = DisplayList::new(0, LIST, 0);
+        assert_eq!(walk(&mut list, &mut ge, &mut memory, &mut Recorder::default(), 1000, &mut 0), WalkResult::Paused);
+        list.resume();
+        assert_eq!(walk(&mut list, &mut ge, &mut memory, &mut Recorder::default(), 1000, &mut 0), WalkResult::Finished);
+    }
+
+    #[test]
+    fn a_paused_list_survives_a_snapshot() {
+        let mut memory = TestMemory::default();
+        memory.write(LIST, &[cmd(op::SIGNAL, 0x03_0000), cmd(op::END, 0), cmd(op::FINISH, 0), cmd(op::END, 0), cmd(op::PRIM, 1)]);
+        let mut list = DisplayList::new(0, LIST, 0);
+        assert_eq!(walk(&mut list, &mut GeState::new(), &mut memory, &mut Recorder::default(), 1000, &mut 0), WalkResult::Paused);
+        let mut bytes = [0u8; 1024];
+        let mut out = Writer::new(&mut bytes);
+        list.save(&mut out);
+        let len = out.len();
+        let mut loaded = DisplayList::load(&mut Reader::new(&bytes[..len]), crate::snapshot::SNAPSHOT_VERSION, 0).unwrap();
+        assert!(loaded.resume());
+        assert_eq!(loaded.pc, LIST + 16);
     }
 
     #[test]

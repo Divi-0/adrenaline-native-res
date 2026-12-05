@@ -128,6 +128,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-wide-stencil") {
         nativeres_core::frame::WIDE_STENCIL_WRITE.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-ge-pause`: a FINISH after a PAUSE signal ends its list, as
+    // before 2026-12-05 (core `display_list::GE_PAUSE`, debug `gepause 0`).
+    if args.iter().any(|arg| arg == "--no-ge-pause") {
+        nativeres_core::display_list::GE_PAUSE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-logic-ops`: draws with a logic op drawn as their blend alone, as
     // before 2026-12-05 (core `blend::LOGIC_OPS`, debug `logicops 0`).
     if args.iter().any(|arg| arg == "--no-logic-ops") {
@@ -322,6 +327,12 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
                     .ok_or("the dump's capture state can't be restored (other version?)")?;
                 frame.clear();
                 let tracer = if round + 1 == rounds { &mut tracer } else { &mut silent };
+                // REPLAY_QUEUE=1: the lists the dump's frame starts with.
+                if round == 0 && std::env::var_os("REPLAY_QUEUE").is_some() {
+                    for list in capture.queued_lists() {
+                        println!("queued: id {} pc {:08x} stall {:?} paused {} pause_signalled {}", list.id, list.pc, list.stall, list.paused, list.pause_signalled);
+                    }
+                }
                 for &(event_type, args) in &dump.events {
                     let Some(event) = Event::from_ring(event_type, args) else {
                         continue;

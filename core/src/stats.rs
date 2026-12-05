@@ -124,6 +124,9 @@ pub struct FrameStats {
 
     // Results of walking the lists.
     pub lists_finished: u32,
+    /// Flips that found the front list paused at a PAUSE signal's FINISH and
+    /// walked on in it (`DisplayList::paused`).
+    pub flips_resumed: u32,
     pub commands: u32,
     /// PRIM commands, i.e. draw calls.
     pub draws: u32,
@@ -164,6 +167,8 @@ pub struct FrameStats {
     /// The list address the last walk that stopped at a bad address couldn't read.
     pub last_bad_address: u32,
     pub endless_lists: u32,
+    /// Where the last of them stopped.
+    pub last_endless_pc: u32,
     /// Lists replaced by a new list with the same id before we saw them finish.
     pub lists_abandoned: u32,
     /// Lists we could not track because our queue was full.
@@ -270,6 +275,7 @@ impl FrameStats {
             lists_enqueued: 0,
             stall_updates: 0,
             lists_finished: 0,
+            flips_resumed: 0,
             commands: 0,
             draws: 0,
             vertices: 0,
@@ -292,6 +298,7 @@ impl FrameStats {
             bad_addresses: 0,
             last_bad_address: 0,
             endless_lists: 0,
+            last_endless_pc: 0,
             lists_abandoned: 0,
             queue_overflows: 0,
             dropped_events: 0,

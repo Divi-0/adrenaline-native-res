@@ -380,7 +380,7 @@ impl Capture {
         &mut self,
         event: Event,
         memory: &mut impl PspMemory,
-        frame: Option<&mut Frame>,
+        mut frame: Option<&mut Frame>,
         tracer: &mut impl CommandVisitor,
     ) -> Option<FrameStats> {
         match event {
@@ -423,11 +423,35 @@ impl Capture {
             }
             Event::FramebufferShown { address, stride, pixel_format } => {
                 let displayed = DisplayedFramebuffer { address, stride, pixel_format };
+                if self.front_paused() {
+                    // The GE waits at a PAUSE in the front list; the game goes
+                    // on with sceGeContinue (not hooked), and on the PSP the
+                    // draws after the pause go into the buffer just shown:
+                    // Kenka Bancho's fight afterimage draws its trail, pauses,
+                    // flips, continues and draws the scene into that buffer
+                    // (2026-12-05). Its list holds those draws already, so
+                    // they are walked now, into this frame. A list that pauses
+                    // again waits for the next flip.
+                    self.queue[0].resume();
+                    self.current_frame.flips_resumed += 1;
+                    self.run_queue(memory, frame.as_deref_mut(), tracer);
+                }
                 return Some(self.end_frame(displayed, frame));
             }
         }
         self.run_queue(memory, frame, tracer);
         None
+    }
+
+    /// The queued lists, the GE's current one first (PC replay's
+    /// `REPLAY_QUEUE`).
+    pub fn queued_lists(&self) -> &[DisplayList] {
+        &self.queue[..self.queue_len]
+    }
+
+    /// The front list waits at a PAUSE for sceGeContinue.
+    fn front_paused(&self) -> bool {
+        self.queue_len > 0 && self.queue[0].paused
     }
 
     /// The frame's first list: the palettes the game rewrites every frame
@@ -497,14 +521,19 @@ impl Capture {
             crate::phase::enter(crate::phase::OTHER);
             self.current_frame.commands += commands;
             match result {
-                WalkResult::Stalled => return,
+                // Paused: the GE waits in this list for sceGeContinue (we
+                // go on at the next flip); the lists after it wait too.
+                WalkResult::Stalled | WalkResult::Paused => return,
                 WalkResult::Finished => {
                     self.current_frame.lists_finished += 1;
                     if context != 0 {
                         self.restore_context(context);
                     }
                 }
-                WalkResult::TooManyCommands => self.current_frame.endless_lists += 1,
+                WalkResult::TooManyCommands => {
+                    self.current_frame.endless_lists += 1;
+                    self.current_frame.last_endless_pc = self.queue[0].pc;
+                }
                 WalkResult::BadAddress(address) => {
                     if self.vram_waits && !self.walk_only && is_vram(address) {
                         // Maybe a block not copied yet: the list stays at
@@ -792,6 +821,67 @@ mod tests {
         capture.handle(Event::StallUpdated { id: 1, stall: 0 }, &mut memory, None);
         assert_eq!(capture.current_frame.draws, 2);
         assert_eq!(capture.current_frame.lists_finished, 2);
+    }
+
+    /// Kenka Bancho's fight afterimage (2026-12-05, from its capture log
+    /// and dumps): the frame's list draws the trail, pauses (SIGNAL PAUSE,
+    /// FINISH), the game flips, then sceGeContinue lets the same list draw
+    /// the scene into the buffer it flipped to. A list queued meanwhile waits
+    /// behind the paused one. The flip walks on in the paused list (its draws
+    /// are in memory already), so the frame it ends holds the scene.
+    #[test]
+    fn a_flip_walks_on_in_a_list_paused_by_a_pause_signal() {
+        let mut memory = TestMemory::default();
+        let first = 0x0890_0000;
+        let second = 0x0891_0000;
+        memory.write(
+            first,
+            &[
+                cmd(op::PRIM, 3),
+                cmd(op::SIGNAL, 0x03_0000),
+                cmd(op::END, 0),
+                cmd(op::FINISH, 0),
+                cmd(op::END, 0),
+                cmd(op::PRIM, 3),
+                cmd(op::PRIM, 3),
+                cmd(op::FINISH, 0),
+                cmd(op::END, 0),
+            ],
+        );
+        memory.write(second, &[cmd(op::PRIM, 3), cmd(op::FINISH, 0), cmd(op::END, 0)]);
+
+        let mut capture = Capture::new();
+        capture.handle(Event::ListEnqueued { list: first, stall: 0, id: 1, context: 0 }, &mut memory, None);
+        capture.handle(Event::ListEnqueued { list: second, stall: 0, id: 2, context: 0 }, &mut memory, None);
+        assert_eq!(capture.current_frame.draws, 1, "the GE waits at the pause, the second list behind it");
+        assert_eq!(capture.current_frame.lists_finished, 0);
+
+        let flip = Event::FramebufferShown { address: 0x0408_8000, stride: 512, pixel_format: 3 };
+        let stats = capture.handle(flip, &mut memory, None).expect("frame ends on flip");
+        assert_eq!(stats.draws, 4);
+        assert_eq!(stats.displayed.map(|shown| shown.address), Some(0x0408_8000));
+        assert_eq!((stats.flips_resumed, stats.lists_finished, stats.lists_pending), (1, 2, 0));
+    }
+
+    /// A list that pauses again after the flip walked on waits for the next
+    /// flip.
+    #[test]
+    fn a_second_pause_waits_for_the_next_flip() {
+        let mut memory = TestMemory::default();
+        let list = 0x0890_0000;
+        let pause = [cmd(op::SIGNAL, 0x03_0000), cmd(op::END, 0), cmd(op::FINISH, 0), cmd(op::END, 0)];
+        let mut words = vec![cmd(op::PRIM, 3)];
+        words.extend_from_slice(&pause);
+        words.push(cmd(op::PRIM, 3));
+        words.extend_from_slice(&pause);
+        words.extend_from_slice(&[cmd(op::PRIM, 3), cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        memory.write(list, &words);
+        let mut capture = Capture::new();
+        capture.handle(Event::ListEnqueued { list, stall: 0, id: 1, context: 0 }, &mut memory, None);
+        let stats = capture.handle(shown(), &mut memory, None).expect("frame ends on flip");
+        assert_eq!((stats.draws, stats.lists_pending), (2, 1));
+        let stats = capture.handle(shown(), &mut memory, None).expect("frame ends on flip");
+        assert_eq!((stats.draws, stats.lists_finished, stats.lists_pending), (1, 1, 0));
     }
 
     #[test]
