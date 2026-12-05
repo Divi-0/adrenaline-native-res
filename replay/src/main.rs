@@ -68,6 +68,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--slope-mip") {
         nativeres_core::texture::SLOPE_MIP.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-lines`: points and lines left out, as before 2026-12-05 (core
+    // `line::LINES`, debug `lines 0`).
+    if args.iter().any(|arg| arg == "--no-lines") {
+        nativeres_core::line::LINES.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-curves`: BEZIER / SPLINE commands left out, as before 2026-11-28
     // (core `patch::CURVES`, debug `curves 0`).
     if args.iter().any(|arg| arg == "--no-curves") {

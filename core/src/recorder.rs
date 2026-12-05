@@ -768,7 +768,13 @@ fn queue_draw(
     queues: &mut Queues,
 ) {
     let call = calls[0];
-    if call.primitive_type < primitive::TRIANGLES {
+    // Points and lines: drawn on the CPU path (`record_lines`), or left out
+    // with `line::LINES` off. Also left out: textured ones without texture
+    // coordinates, which take the last ones an earlier draw read (the GE's
+    // carry, `VertexFormat::has_texcoords`; KB's speech bubble outlines
+    // sample the frame being drawn that way).
+    let carried_uv = ge.is_texture_enabled() && !ge.is_clear_mode() && !ge.vertex_format().has_texcoords();
+    if call.primitive_type < primitive::TRIANGLES && (!crate::line::enabled() || carried_uv) {
         stats.skipped_point_line_draws += 1;
         return;
     }
@@ -1836,7 +1842,7 @@ fn record_vertices_now(
                 return;
             }
         }
-    } else if let (Some(inputs), IndexFormat::None) = (inputs, format.index_format()) {
+    } else if let (Some(inputs), IndexFormat::None, true) = (inputs, format.index_format(), primitive_type >= primitive::TRIANGLES) {
         // Raw PSP vertices for the GPU where the draw allows it, as a
         // batch's runs (MTX: ~440 single PRIMs per race frame).
         if let Some(fields) = raw_colors_if_enabled(prepared, material_color, inputs.lighting(), format) {
@@ -1893,7 +1899,7 @@ fn record_on_cpu(
     // 3D strips, fans and triangle lists of consecutive vertices: read and
     // transform the whole run at once.
     if let Some(transform) = transform {
-        if primitive_type != primitive::RECTANGLES && format.index_format() == IndexFormat::None && prepared.texgen.is_none() {
+        if (primitive::TRIANGLES..=primitive::TRIANGLE_FAN).contains(&primitive_type) && format.index_format() == IndexFormat::None && prepared.texgen.is_none() {
             let run_color = RunColor { prepared, material_color };
             let gpu = GpuRun { wanted: prepared.gpu_transform, cache, colors: prepared.color_key(material_color), lighting: prepared.gpu_lighting() };
             match record_3d_run(geometry, memory, format, layout, transform, &[call], first_vertex, run_color, gpu) {
@@ -1927,7 +1933,7 @@ fn record_on_cpu(
     // recorded both ways, the results compared (`texgen_check`).
     let mut texgen_check_hash = None;
     if let (Some(transform), Some(texgen)) = (transform, prepared.texgen.as_ref()) {
-        let shape = primitive_type != primitive::RECTANGLES && format.index_format() == IndexFormat::None;
+        let shape = (primitive::TRIANGLES..=primitive::TRIANGLE_FAN).contains(&primitive_type) && format.index_format() == IndexFormat::None;
         let mode = TEXGEN_RUNS.load(core::sync::atomic::Ordering::Relaxed);
         if shape && mode != 0 {
             if let Some(kernel) = transform.texgen_kernel(texgen) {
@@ -1964,6 +1970,18 @@ fn record_on_cpu(
     .then_some([None::<Corner>; crate::patch::TILE_VERTICES]);
 
     let recorded: Result<(), Failure> = match primitive_type {
+        primitive::POINTS | primitive::LINES | primitive::LINE_STRIP => {
+            draw.flags &= !(draw_flags::CULL | draw_flags::CULL_CCW); // a quad of ours, either winding
+            let mut end = |index: u32| -> Result<Option<FrameVertex>, Failure> {
+                let vertex = corners.get(index).ok_or(Failure::Unreadable)?;
+                let color = match &lit {
+                    Some(lighting) => corners.lit_color(index, lighting).ok_or(Failure::Unreadable)?,
+                    None => color_of(&vertex),
+                };
+                Ok(line_end(transform, prepared, &vertex, color))
+            };
+            record_lines(geometry, first_vertex, primitive_type, count, &mut end)
+        }
         primitive::RECTANGLES => {
             // Each pair of vertices gives opposite corners; the second
             // vertex's colour is used for the whole rectangle.
@@ -2108,6 +2126,119 @@ fn texgen_check(fast: u32, general: u32, vertices: u32) {
     TEXGEN_CHECKS[0].fetch_add(1, Relaxed);
     TEXGEN_CHECKS[1].fetch_add((fast != general) as u32, Relaxed);
     TEXGEN_CHECKS[2].fetch_add(vertices, Relaxed);
+}
+
+/// Points and lines (`record_on_cpu`) as the GE lights their pixels
+/// (`line`): each run of lit pixels one quad over exactly those pixels (two
+/// triangles, six corners), a point its pixel. `end(i)` gives vertex `i` on
+/// the screen (`None`: behind the near plane, its segments left out). Along
+/// a line its colour, depth, fog and texture coordinates go from one end's to
+/// the other's (Gouraud: PPSSPP Rasterizer.cpp DrawLine, `LineColorAt`), set
+/// at the quad's edges so that the GPU's interpolation gives the line's
+/// value at each pixel's centre; w = 1, flat on the screen like rectangles.
+/// LINES pairs vertices, LINE_STRIP joins each to the one before; a last
+/// odd vertex of LINES is ignored (as PPSSPP). Not generic (`dyn`): one
+/// copy for all the memory types `record_on_cpu` is made for.
+#[inline(never)]
+fn record_lines(
+    geometry: &mut Geometry,
+    first_vertex: u32,
+    primitive_type: u32,
+    count: u32,
+    end: &mut dyn FnMut(u32) -> Result<Option<FrameVertex>, Failure>,
+) -> Result<(), Failure> {
+    use crate::line::{line_runs, point_pixel, subpixel, Run};
+    let quad = |geometry: &mut Geometry, (left, top, right, bottom): (i32, i32, i32, i32), at: &dyn Fn(f32, f32) -> FrameVertex| {
+        let (l, t, r, b) = (left as f32, top as f32, right as f32, bottom as f32);
+        for (x, y) in [(l, t), (r, t), (l, b), (r, t), (r, b), (l, b)] {
+            geometry.add_corner(first_vertex, at(x, y)).ok_or(Failure::FrameFull)?;
+        }
+        Ok(())
+    };
+    if primitive_type == primitive::POINTS {
+        for i in 0..count {
+            let Some(point) = end(i)? else { continue };
+            let (x, y) = point_pixel(subpixel(point.x), subpixel(point.y));
+            quad(geometry, (x, y, x + 1, y + 1), &|x, y| FrameVertex { x, y, ..point })?;
+        }
+        return Ok(());
+    }
+    let segment = |geometry: &mut Geometry, a: FrameVertex, b: FrameVertex| -> Result<(), Failure> {
+        let (x0, y0, x1, y1) = (subpixel(a.x), subpixel(a.y), subpixel(b.x), subpixel(b.y));
+        let mut result = Ok(());
+        line_runs(x0, y0, x1, y1, &mut |run| {
+            if result.is_err() {
+                return;
+            }
+            let (a0, a1) = if run.x_major { (x0, x1) } else { (y0, y1) };
+            let at = |x: f32, y: f32| {
+                let edge = if run.x_major { x } else { y };
+                FrameVertex { x, y, ..lerp_vertex(&a, &b, Run::t_at(edge as i32, a0, a1)) }
+            };
+            result = quad(geometry, run.rect(), &at);
+        });
+        result
+    };
+    if primitive_type == primitive::LINES {
+        for pair in 0..count / 2 {
+            if let (Some(a), Some(b)) = (end(2 * pair)?, end(2 * pair + 1)?) {
+                segment(geometry, a, b)?;
+            }
+        }
+    } else {
+        let mut previous = if count > 0 { end(0)? } else { None };
+        for i in 1..count {
+            let next = end(i)?;
+            if let (Some(a), Some(b)) = (previous, next) {
+                segment(geometry, a, b)?;
+            }
+            previous = next;
+        }
+    }
+    Ok(())
+}
+
+/// A point or line end on the screen as `record_on_cpu`'s `to_frame` makes
+/// it (3D: transformed; `None` behind the near plane: its segments are left
+/// out, the GE would cut them). Not generic, like `record_lines`.
+#[inline(never)]
+fn line_end(transform: Option<&Transform>, prepared: &Prepared, vertex: &Vertex, color: u32) -> Option<FrameVertex> {
+    let (screen, fog) = match transform {
+        None => (*vertex, 1.0),
+        Some(transform) => transform.apply_with_fog(vertex, color)?,
+    };
+    Some(FrameVertex {
+        x: screen.x,
+        y: screen.y,
+        z: screen.z.clamp(0.0, 65535.0) / 65535.0,
+        w: 1.0,
+        u: screen.u * prepared.texel_scale.0,
+        v: screen.v * prepared.texel_scale.1,
+        color: prepared.frame_color(color),
+        fog,
+    })
+}
+
+/// A point `t` of the way from `a` to `b` (`record_lines`; t may lie a little
+/// outside 0..1 at a quad's edge): every field linear, the colour per
+/// channel clamped to 0..255, the depth to 0..1.
+fn lerp_vertex(a: &FrameVertex, b: &FrameVertex, t: f32) -> FrameVertex {
+    let mix = |p: f32, q: f32| p + (q - p) * t;
+    let mut color = 0;
+    for shift in [0, 8, 16, 24] {
+        let channel = mix(((a.color >> shift) & 0xFF) as f32, ((b.color >> shift) & 0xFF) as f32);
+        color |= ((channel + 0.5).clamp(0.0, 255.0) as u32) << shift;
+    }
+    FrameVertex {
+        x: mix(a.x, b.x),
+        y: mix(a.y, b.y),
+        z: mix(a.z, b.z).clamp(0.0, 1.0),
+        w: 1.0,
+        u: mix(a.u, b.u),
+        v: mix(a.v, b.v),
+        color,
+        fog: mix(a.fog, b.fog),
+    }
 }
 
 /// The end of `record_on_cpu`: the draw finished, or dropped for its failure.
@@ -4876,6 +5007,70 @@ mod tests {
         assert_eq!(xs, vec![10.0, 30.0, 10.0, 30.0, 30.0, 10.0]);
         // Second vertex's colour for the whole rectangle.
         assert!(frame.vertices().iter().all(|v| v.color == 0xFFFF_FFFF));
+    }
+
+    /// GE lines are drawn (they were left out before 2026-12-05: Kenka
+    /// Bancho's enemy health bars lost their frame, a line strip): each run
+    /// of pixels the GE lights (`line::line_runs`) one quad over exactly
+    /// those pixels. Through mode, integer positions are pixel corners: the
+    /// line along y = 20 lights row 20 (its top corner), x 10..29; the one
+    /// down x = 30 lights column 30 (its left corner), y 20..39.
+    #[test]
+    fn line_strip_becomes_one_quad_per_run() {
+        let mut memory = TestMemory::default();
+        vertex(&mut memory, VERTICES, 10, 20, 0, 0, 0xFF88_8888);
+        vertex(&mut memory, VERTICES + 16, 30, 20, 0, 0, 0xFF88_8888);
+        vertex(&mut memory, VERTICES + 32, 30, 40, 0, 0, 0xFF88_8888);
+        let ge = ge_for_sprites();
+        let mut frame = new_boxed_frame();
+        let mut stats = FrameStats::new();
+        record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, (primitive::LINE_STRIP << 16) | 3);
+
+        assert_eq!(stats.skipped_point_line_draws, 0);
+        assert_eq!(frame.draws().len(), 1);
+        let corners: Vec<(f32, f32)> = frame.vertices().iter().map(|v| (v.x, v.y)).collect();
+        assert_eq!(corners.len(), 12, "{corners:?}");
+        let bounds = |quad: &[(f32, f32)]| {
+            let xs = quad.iter().map(|c| c.0);
+            let ys = quad.iter().map(|c| c.1);
+            (xs.clone().fold(f32::MAX, f32::min), ys.clone().fold(f32::MAX, f32::min), xs.fold(f32::MIN, f32::max), ys.fold(f32::MIN, f32::max))
+        };
+        assert_eq!(bounds(&corners[..6]), (10.0, 20.0, 30.0, 21.0));
+        assert_eq!(bounds(&corners[6..]), (30.0, 20.0, 31.0, 40.0));
+        assert!(frame.vertices().iter().all(|v| v.color == 0xFF88_8888));
+        assert_eq!(frame.draws()[0].flags & (draw_flags::CULL | draw_flags::CULL_CCW), 0);
+
+        // Off (debug `lines 0`): left out as before.
+        crate::line::LINES.store(false, core::sync::atomic::Ordering::Relaxed);
+        let mut frame = new_boxed_frame();
+        let mut stats = FrameStats::new();
+        record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, (primitive::LINE_STRIP << 16) | 3);
+        crate::line::LINES.store(true, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!((frame.draws().len(), stats.skipped_point_line_draws), (0, 1));
+
+        // Textured without texture coordinates (the GE's carried UVs, not
+        // kept): left out, as KB's speech bubble outlines.
+        let mut ge = ge_for_sprites();
+        ge.set_register(cmd(op::VERTEX_TYPE, SPRITE_FORMAT & !3));
+        ge.set_register(cmd(op::TEXTURE_MAP_ENABLE, 1));
+        let mut frame = new_boxed_frame();
+        let mut stats = FrameStats::new();
+        record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, (primitive::LINE_STRIP << 16) | 3);
+        assert_eq!((frame.draws().len(), stats.skipped_point_line_draws), (0, 1));
+    }
+
+    /// A point lights the pixel it is in: one pixel-sized quad.
+    #[test]
+    fn point_becomes_a_pixel_quad() {
+        let mut memory = TestMemory::default();
+        vertex(&mut memory, VERTICES, 7, 9, 0, 0, 0xFF00_00FF);
+        let ge = ge_for_sprites();
+        let mut frame = new_boxed_frame();
+        let mut stats = FrameStats::new();
+        record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, (primitive::POINTS << 16) | 1);
+        let corners: Vec<(f32, f32)> = frame.vertices().iter().map(|v| (v.x, v.y)).collect();
+        assert_eq!(corners.len(), 6, "{corners:?}");
+        assert!(corners.iter().all(|&(x, y)| (x == 7.0 || x == 8.0) && (y == 9.0 || y == 10.0)), "{corners:?}");
     }
 
     #[test]

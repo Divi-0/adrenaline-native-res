@@ -213,6 +213,13 @@ impl VertexFormat {
         self.0 & (1 << 23) != 0
     }
 
+    /// Texture coordinates in the vertex. Without them the GE uses the last
+    /// ones any draw read (ppsspp-ref TransformUnit.cpp `ReadVertex`,
+    /// gpu/vertices/carry), which the renderer doesn't keep.
+    pub fn has_texcoords(self) -> bool {
+        self.texcoord_format() != 0
+    }
+
     /// Skinning weights: the position is blended from several bone matrices.
     pub fn has_weights(self) -> bool {
         self.weight_format() != 0

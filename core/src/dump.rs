@@ -124,7 +124,21 @@ impl<'a> DumpView<'a> {
         for (number, slot) in index.iter_mut().enumerate() {
             *slot = number as u32;
         }
-        index.sort_unstable_by_key(|&number| self.block_address(number as usize));
+        // A shell sort (Ciura's gaps, extended): a few hundred bytes of code
+        // where the library's sort by key took several KiB of the debug
+        // plugin (its capture bench); dumps hold a few thousand blocks.
+        for gap in [8_858, 3_937, 1_750, 701, 301, 132, 57, 23, 10, 4, 1] {
+            for i in gap..index.len() {
+                let number = index[i];
+                let address = self.block_address(number as usize);
+                let mut j = i;
+                while j >= gap && self.block_address(index[j - gap] as usize) > address {
+                    index[j] = index[j - gap];
+                    j -= gap;
+                }
+                index[j] = number;
+            }
+        }
         Some(index)
     }
 }
