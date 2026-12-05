@@ -236,6 +236,13 @@ pub static BLEND_8888: AtomicI32 = AtomicI32::new(1);
 /// default) or, as before, the generic one (0; for A/Bs: the same pixels).
 pub static FIX_B_PROGRAM: AtomicI32 = AtomicI32::new(1);
 
+/// Normal blends into 8-bit targets that write a stencil value without a
+/// test (core `wide_stencil_write`: Kenka Bancho's world) by the fast
+/// program that writes the value (1, default; core `wide_stencil_variant`)
+/// or, as before, the generic one (0; for A/Bs: the same pixels). Debug
+/// `widestencil 2|1`.
+pub static WIDE_STENCIL_FAST: AtomicI32 = AtomicI32::new(1);
+
 /// Textured normal alpha blends into 5551 whose every fragment is opaque
 /// (an opaque texture, vertex alphas 255: core `opaque_source`) are drawn
 /// with the unblended frame-read program (no frame read; the same
@@ -1136,14 +1143,21 @@ fn wide_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool) -> Option<Re
         1 if !keep_target_alpha => return None,
         _ => {}
     }
-    // A stencil value written without a test (Kenka Bancho's world): the
-    // generic program blends as the GE and writes the value (`stencil_way`
-    // makes it the draw's FrameRead way).
+    // A stencil value written without a test (Kenka Bancho's world): a
+    // frame-read program blends as the GE and writes the value, the fast
+    // one for the blend (`WIDE_STENCIL_FAST`) or the generic one
+    // (`stencil_way` checks that the fast one exists for the draw and
+    // makes either the draw's FrameRead way).
     if keep_target_alpha
         && !separate_specular(frame, draw)
         && nativeres_core::frame::wide_stencil_write(draw.flags, draw.blend, frame.stencil_state_of(draw))
     {
-        return Some(ReadVariant::Generic);
+        let fast = if WIDE_STENCIL_FAST.load(Ordering::Relaxed) != 0 {
+            nativeres_core::frame::wide_stencil_variant(draw.flags, draw.blend)
+        } else {
+            None
+        };
+        return Some(fast.unwrap_or(ReadVariant::Generic));
     }
     let mut variant = nativeres_core::frame::wide_variant(draw.flags, draw.blend, keep_target_alpha)?;
     let fix_b = matches!(variant, ReadVariant::Fast { way: ReadWay::FixB, .. });
@@ -1997,12 +2011,15 @@ impl Draws {
     /// a frame-read program) any state takes the generic one, which writes
     /// the alpha itself; `FrameRead` sets `choice` to it, also for 8-bit
     /// targets. Without a generic program that has the stencil uniforms the
-    /// draw goes as before (fragment alpha, no test).
+    /// draw goes as before (fragment alpha, no test). A `choice` that writes
+    /// the value itself (programs.rs `writes_stencil`) stays if its program
+    /// (with the alpha test: `tested`) can be made, else the generic one.
     fn stencil_way(
         &mut self,
         frame: &Frame,
         draw: &Draw,
         textured: bool,
+        tested: bool,
         choice: &mut Option<ReadVariant>,
         programs_ready: bool,
     ) -> (Option<StencilState>, StencilWay) {
@@ -2020,6 +2037,14 @@ impl Draws {
         if fix_b && known.write().is_none() && programs_ready && self.programs.read_program(textured, false, choice.unwrap()).is_some() {
             stats().stencil_read_draws += 1;
             return (state, way);
+        }
+        // An 8-bit target's fast program that writes the value (uStencilWrite).
+        if let Some(variant) = choice.filter(|variant| crate::programs::writes_stencil(*variant)) {
+            if programs_ready && self.programs.read_program(textured, tested, variant).is_some() {
+                stats().stencil_read_draws += 1;
+                stats().stencil_fast_draws += 1;
+                return (state, way);
+            }
         }
         if let StencilWay::FrameRead(_) = way {
             let ready = programs_ready
@@ -2289,9 +2314,10 @@ impl Draws {
         // hold it already (`UNIFORM_REUSE`).
         let mut list = ReadUniforms::EMPTY;
         if !program.stencil_test.is_null() {
-            // The FIX B program's stencil test (all pass without a state).
+            // The FIX B program's stencil test (all pass without a state),
+            // or the value of a program that writes it (uStencilWrite).
             let uniforms = blend::stencil_uniforms(stencil);
-            list.push(program.stencil_test, &uniforms[0]);
+            list.push(program.stencil_test, &uniforms[crate::programs::writes_stencil(variant) as usize]);
         }
         if generic {
             let cut = cut_uniforms(blend, enabled && !alpha_only, bits, !alpha_only, writes_alpha, dither_flag);
@@ -3004,7 +3030,13 @@ impl Draws {
         let wide_normal = |variant: ReadVariant| {
             matches!(variant, ReadVariant::Fast { wide: true, way: ReadWay::Normal, .. })
         };
+        // (A program that writes a stencil value, `writes_stencil`: only
+        // the value 0 goes back to GXM, by its alpha factors,
+        // `StencilWay::Zero`; another value needs the program.)
+        let stencil_program = choice.is_some_and(crate::programs::writes_stencil);
+        let stencil_zero = !stencil_program || frame.stencil_state_of(draw).and_then(|state| state.write()) == Some(0);
         let unblend = !masked
+            && stencil_zero
             && choice.is_some_and(|variant| for_opaque_source(variant) != variant || wide_normal(variant))
             && OPAQUE_SOURCES.load(Ordering::Relaxed) != 0;
         let untest = tested && !masked && alpha_test_lets_255_pass(alpha_range) && OPAQUE_UNTESTED.load(Ordering::Relaxed) != 0;
@@ -3046,13 +3078,25 @@ impl Draws {
         }
         // The fast frame-read programs test one side only (alpha from lo
         // up); other tests (less, equal, not equal) take the generic one.
-        // (8-bit targets: GXM's blending then, as before.)
+        // (8-bit targets: GXM's blending then, as before; a stencil value
+        // written by the program: the generic one.)
         if tested && !alpha_test_is_one_sided(alpha_range) {
-            choice = choice.and_then(|variant| if is_wide(variant) { None } else { Some(ReadVariant::Generic) });
+            choice = choice.and_then(|variant| {
+                if is_wide(variant) && !crate::programs::writes_stencil(variant) {
+                    None
+                } else {
+                    Some(ReadVariant::Generic)
+                }
+            });
+        }
+        // The stencil-writing fast programs have no TEXEL_SNAP twins: a
+        // draw on the texel grid takes the generic one, which has.
+        if snap.is_some() && choice.is_some_and(crate::programs::writes_stencil) {
+            choice = Some(ReadVariant::Generic);
         }
         // The draw's stencil test and value, exactly (core
         // `blend::stencil_way`), while the game reads the target's alpha.
-        let (stencil_state, stencil_way) = self.stencil_way(frame, draw, true, &mut choice, programs_ready);
+        let (stencil_state, stencil_way) = self.stencil_way(frame, draw, true, tested, &mut choice, programs_ready);
         let read_variant = choice.unwrap_or(ReadVariant::Generic);
         let (read_program, read_tex_size) = match choice {
             Some(variant) if programs_ready => match self.programs.read_program(true, tested, variant) {
@@ -3757,7 +3801,7 @@ impl Draws {
                 stats().white_draws += 1;
             }
         }
-        let (stencil_state, stencil_way) = self.stencil_way(frame, draw, false, &mut choice, true);
+        let (stencil_state, stencil_way) = self.stencil_way(frame, draw, false, false, &mut choice, true);
         let read_variant = choice.unwrap_or(ReadVariant::Generic);
         let read_program = choice.and_then(|variant| self.programs.read_program(false, false, variant).map(|program| program.program));
         let read = read_program.is_some();

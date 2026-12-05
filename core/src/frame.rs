@@ -342,8 +342,10 @@ pub enum ReadVariant {
     /// fog: the program leaves the fog part out (exact: without fog the GE's
     /// fog formula gives the colour back).
     ///
-    /// `wide`: an 8-bit target (`wide_variant`): no cut, the alpha always
-    /// kept, never dithered or `green6`; `fogless` as for 565.
+    /// `wide`: an 8-bit target (`wide_variant`): no cut, the alpha kept,
+    /// never dithered or `green6`; `fogless` as for 565. `wide` without
+    /// `keep_alpha` (`wide_stencil_variant`): the draw's stencil value is
+    /// written as the alpha (never `fogless`: one program per way).
     Fast { way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool },
 }
 
@@ -441,17 +443,18 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
 }
 
 /// Whether normal and additive blends into 8-bit targets whose stencil
-/// state writes a value without a test go through the generic frame-read
-/// program (`wide_stencil_write`). Debug `widestencil 0|1`, replay
-/// `--no-wide-stencil`.
+/// state writes a value without a test go through a frame-read program
+/// (`wide_stencil_write`; which one: `wide_stencil_variant`). Debug
+/// `widestencil 0|1|2`, replay `--no-wide-stencil`.
 pub static WIDE_STENCIL_WRITE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Whether a normal or additive blend into an 8-bit target (`flags`,
 /// packed `blend`) with stencil state `state` (`Frame::stencil_state_of`,
-/// in frames that keep the target's alpha) blends as the GE does by the
-/// generic frame-read program: a value written without a test, which the
-/// program writes as the alpha (nativeres_textured_read_f.cg
-/// uStencilWrite) while it blends the colour with the GE's terms.
+/// in frames that keep the target's alpha) blends as the GE does by a
+/// frame-read program (the generic one, or `wide_stencil_variant`'s): a
+/// value written without a test, which the program writes as the alpha
+/// (nativeres_textured_read_f.cg uStencilWrite) while it blends the
+/// colour with the GE's terms.
 /// `wide_variant` leaves such draws to GXM (they write the alpha), whose
 /// blending rounds once: Kenka Bancho draws its whole world so (stencil
 /// ZERO, palettes of alpha 254 under a normal blend), the PSP's
@@ -462,6 +465,24 @@ pub fn wide_stencil_write(flags: u32, blend: u32, state: Option<crate::blend::St
     WIDE_STENCIL_WRITE.load(core::sync::atomic::Ordering::Relaxed)
         && state.is_some_and(|state| state.test().is_none() && state.write().is_some())
         && matches!(wide_variant(flags, blend, false), Some(ReadVariant::Fast { way: ReadWay::Normal | ReadWay::Add, .. }))
+}
+
+/// The fast program for a draw `wide_stencil_write` names (`flags`, packed
+/// `blend`): the 8-bit targets' normal or additive blend that writes the
+/// draw's stencil value as the alpha (nativeres_textured_read_f.cg
+/// READ_STENCIL, uStencilWrite), the same pixels as the generic program.
+/// One program per way, with fog: a draw without fog gets its colour back
+/// from the fog's formula (f = 255). Only the normal way has programs so
+/// far (programs.rs `read_gxp`); the additive one takes the generic program.
+/// Kenka Bancho, GPU per frame, generic -> fast: temple yard 41.3 -> 17.4 ms
+/// (frozen frame, 156 such draws), train 63 -> 18 ms (2026-12-05).
+pub fn wide_stencil_variant(flags: u32, blend: u32) -> Option<ReadVariant> {
+    match wide_variant(flags, blend, false) {
+        Some(ReadVariant::Fast { way: way @ (ReadWay::Normal | ReadWay::Add), .. }) => {
+            Some(ReadVariant::Fast { way, keep_alpha: false, dither: false, green6: false, fogless: false, wide: true })
+        }
+        _ => None,
+    }
 }
 
 /// The frame-read program for a draw into an 8-bit target with `flags`
@@ -3493,6 +3514,14 @@ mod tests {
         let off = wide_stencil_write(textured, normal, zero);
         WIDE_STENCIL_WRITE.store(true, core::sync::atomic::Ordering::Relaxed);
         assert!(!off, "widestencil 0: GXM as before");
+
+        // Their fast programs: the way of the blend, the alpha not kept
+        // (the stencil value is written), one program with fog per way.
+        let fast = |way| Some(ReadVariant::Fast { way, keep_alpha: false, dither: false, green6: false, fogless: false, wide: true });
+        assert_eq!(wide_stencil_variant(textured, normal), fast(ReadWay::Normal));
+        assert_eq!(wide_stencil_variant(textured, add), fast(ReadWay::Add));
+        assert_eq!(wide_stencil_variant(draw_flags::TEXTURED, normal), fast(ReadWay::Normal), "no fog: the same program");
+        assert_eq!(wide_stencil_variant(textured, BLEND_ENABLED | BLEND_WRITES_ALPHA | 2 | 3 << 4), None);
     }
 
     #[test]

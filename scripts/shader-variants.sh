@@ -46,6 +46,9 @@
 #   nativeres_textured_read_<way>widekeep[nofog][test][snap]_f.cg, nativeres_color_read_<way>widekeep_f.cg
 #                                   8-bit targets (READ_WIDE READ_KEEP_ALPHA: the normal / add blend as
 #                                   the GE does, no cut; frame read)
+#   nativeres_textured_read_normalwidestencil[test]_f.cg
+#                                   8-bit targets, READ_STENCIL: the normal blend that writes the
+#                                   draw's stencil value as the alpha
 # Run after changing a source, then compile the shaders on the Vita
 # (README.md "Shaders").
 cd "$(dirname "$0")/../vita/shaders"
@@ -188,6 +191,12 @@ for way in normal add; do
   variant nativeres_textured_read_f "$WAY READ_WIDE READ_KEEP_ALPHA NO_FOG READ_TEST TEXEL_SNAP" nativeres_textured_read_${way}widekeepnofogtestsnap_f
   variant nativeres_textured_read_f "UNTEXTURED $WAY READ_WIDE READ_KEEP_ALPHA" nativeres_color_read_${way}widekeep_f
 done
+# 8-bit targets: the normal blend that writes the draw's stencil value as the
+# alpha (READ_STENCIL in place of READ_KEEP_ALPHA: stencil states that write a
+# value without a test, core frame.rs `wide_stencil_variant`; Kenka Bancho's
+# world), without and with the alpha test. No PSP-depth twins.
+variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_STENCIL" nativeres_textured_read_normalwidestencil_f
+variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_STENCIL READ_TEST" nativeres_textured_read_normalwidestenciltest_f
 # FIX B onto 8-bit targets with the stencil test (READ_FIXB, core frame.rs
 # `ReadWay::FixB`): God of War's full-screen stencil pass and bloom downsampling.
 variant nativeres_textured_read_f "READ_FIXB READ_WIDE READ_KEEP_ALPHA" nativeres_textured_read_fixbwidekeep_f

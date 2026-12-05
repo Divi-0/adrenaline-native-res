@@ -786,7 +786,9 @@ pub struct ReadProgram {
     pub alpha_test: *const ProgramParameter,
     /// The generic one and the FIX B one (`ReadWay::FixB`), else null.
     pub blend_fix: *const ProgramParameter,
-    /// uStencilTest of the FIX B one (the generic one's: `GenericUniforms`).
+    /// uStencilTest of the FIX B one, uStencilWrite of the 8-bit targets'
+    /// stencil-writing ones (`writes_stencil`; the generic one's:
+    /// `GenericUniforms`), else null.
     pub stencil_test: *const ProgramParameter,
     /// Textured ones that filter as the GE (`GeTexel`, the PSP-depth set's
     /// twins), else null.
@@ -829,8 +831,16 @@ const WIDE_WAYS: usize = 3;
 /// Fast programs per texturedness (before the alpha test): 5551 (ways x
 /// alpha kept or not x dithered or not), 565 (ways x dithered or not x
 /// fogless or not; 565 keeps no alpha), 8-bit targets (`wide`: their ways
-/// x fogless or not; the alpha always kept, never dithered).
-const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2;
+/// x fogless or not with the alpha kept, never dithered; then the normal
+/// and the add way that write the stencil value, `writes_stencil`).
+const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2 + 2;
+
+/// Whether `variant` is one of the 8-bit targets' programs that write the
+/// draw's stencil value as the alpha (core `wide_stencil_variant`,
+/// uStencilWrite).
+pub fn writes_stencil(variant: ReadVariant) -> bool {
+    matches!(variant, ReadVariant::Fast { wide: true, keep_alpha: false, .. })
+}
 
 /// The place of an 8-bit target's way among `WIDE_WAYS`.
 fn wide_way(way: ReadWay) -> usize {
@@ -861,7 +871,10 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
     // 5551: 0..READ_WAYS * 4; 565 after them (never keeping the alpha);
     // then the 8-bit ones (never dithered).
     let fast = |way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool| {
-        if wide {
+        if wide && !keep_alpha {
+            // The stencil-writing ones (`writes_stencil`): normal, add.
+            READ_WAYS * 8 + 2 * WIDE_WAYS + (wide_way(way) & 1)
+        } else if wide {
             READ_WAYS * 8 + 2 * wide_way(way) + fogless as usize
         } else if green6 {
             READ_WAYS * 4 + (2 * way as usize + dither as usize) * 2 + fogless as usize
@@ -930,6 +943,8 @@ fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Progr
             (true, true) => gxp(&nativeres_textured_read_offtestdithersnap_f),
         });
     }
+    // (The stencil-writing ones, `writes_stencil`, have none: draw.rs sends
+    // their grid draws to the generic program.)
     if !wide || dither || green6 || !keep_alpha {
         return None;
     }
@@ -964,8 +979,18 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
     // 8-bit targets (core `wide_variant`): the normal and add ways without
     // a cut, keeping the target's alpha; nothing else.
     if wide {
-        if dither || green6 || !keep_alpha {
+        if dither || green6 {
             return null();
+        }
+        if !keep_alpha {
+            // The stencil value written (`writes_stencil`): textured, the
+            // normal set only (the PSP-depth set has no twins of them: its
+            // draws take the generic program).
+            return match (textured && !shaders::psp_depth(), way, tested) {
+                (true, Normal, false) => gxp(&nativeres_textured_read_normalwidestencil_f),
+                (true, Normal, true) => gxp(&nativeres_textured_read_normalwidestenciltest_f),
+                _ => null(),
+            };
         }
         let fogless = fogless && textured;
         return match (textured, way, fogless, tested) {
@@ -1153,6 +1178,10 @@ impl ReadProgram {
             }
             if fix_b {
                 self.stencil_test = parameter(fragment_gxp, b"uStencilTest\0");
+                missing |= self.stencil_test.is_null();
+            }
+            if writes_stencil(variant) {
+                self.stencil_test = parameter(fragment_gxp, b"uStencilWrite\0");
                 missing |= self.stencil_test.is_null();
             }
         }

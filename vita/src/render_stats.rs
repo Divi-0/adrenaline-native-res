@@ -71,11 +71,14 @@ pub struct RenderStats {
     /// Draws blended with FIX B through the alpha (BLEND_FIX programs).
     pub fix_b_draws: u32,
     /// Exact stencil states (draw.rs `stencil_way`): value by a BLEND_FIX
-    /// program, 0 by GXM's alpha factors, the generic frame-read program,
-    /// and states left approximated for want of that program.
+    /// program, 0 by GXM's alpha factors, the generic frame-read program
+    /// (of those `stencil_fast_draws` by an 8-bit target's fast program
+    /// that writes the value, programs.rs `writes_stencil`), and states
+    /// left approximated for want of that program.
     pub stencil_fix_draws: u32,
     pub stencil_zero_draws: u32,
     pub stencil_read_draws: u32,
+    pub stencil_fast_draws: u32,
     pub stencil_missing_draws: u32,
     /// Textured draws whose alpha test has a mask other than 0xFF (done by
     /// the generic frame-read program, draw.rs `masked_alpha_test_uniform`).
@@ -316,6 +319,7 @@ impl RenderStats {
         stencil_fix_draws: 0,
         stencil_zero_draws: 0,
         stencil_read_draws: 0,
+        stencil_fast_draws: 0,
         stencil_missing_draws: 0,
         masked_alpha_tests: 0,
         mask_test_draws: 0,
@@ -600,10 +604,11 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     }
     let _ = write!(
         text,
-        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_missing_draws={} masked_alpha_tests={} mask_test_draws={} nospec_draws={}",
+        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} masked_alpha_tests={} mask_test_draws={} nospec_draws={}",
         s.stencil_fix_draws / frames,
         s.stencil_zero_draws / frames,
         s.stencil_read_draws / frames,
+        s.stencil_fast_draws / frames,
         s.stencil_missing_draws / frames,
         s.masked_alpha_tests / frames,
         s.mask_test_draws / frames,
