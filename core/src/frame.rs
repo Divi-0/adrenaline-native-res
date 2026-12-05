@@ -440,6 +440,30 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
     ReadVariant::Fast { way, keep_alpha: !writes_alpha, dither, green6, fogless, wide: false }
 }
 
+/// Whether normal and additive blends into 8-bit targets whose stencil
+/// state writes a value without a test go through the generic frame-read
+/// program (`wide_stencil_write`). Debug `widestencil 0|1`, replay
+/// `--no-wide-stencil`.
+pub static WIDE_STENCIL_WRITE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Whether a normal or additive blend into an 8-bit target (`flags`,
+/// packed `blend`) with stencil state `state` (`Frame::stencil_state_of`,
+/// in frames that keep the target's alpha) blends as the GE does by the
+/// generic frame-read program: a value written without a test, which the
+/// program writes as the alpha (nativeres_textured_read_f.cg
+/// uStencilWrite) while it blends the colour with the GE's terms.
+/// `wide_variant` leaves such draws to GXM (they write the alpha), whose
+/// blending rounds once: Kenka Bancho draws its whole world so (stencil
+/// ZERO, palettes of alpha 254 under a normal blend), the PSP's
+/// ((2s + 1) 509) >> 10 + ((2d + 1) 3) >> 10 put the yard floor's
+/// 160 / 158 / 157 over its sky (127 / 191 / 255) at 159 / 158 / 157,
+/// GXM at 160: one level of red too bright over the screen (2026-12-05).
+pub fn wide_stencil_write(flags: u32, blend: u32, state: Option<crate::blend::StencilState>) -> bool {
+    WIDE_STENCIL_WRITE.load(core::sync::atomic::Ordering::Relaxed)
+        && state.is_some_and(|state| state.test().is_none() && state.write().is_some())
+        && matches!(wide_variant(flags, blend, false), Some(ReadVariant::Fast { way: ReadWay::Normal | ReadWay::Add, .. }))
+}
+
 /// The frame-read program for a draw into an 8-bit target with `flags`
 /// and packed `blend` (`Draw::blend`) that blends as the GE does: normal
 /// alpha blends and additive ones (source alpha, one), `ReadWay::Normal` /
@@ -3436,6 +3460,39 @@ mod tests {
         for value in 0..=255u8 {
             assert_eq!(cut_to_5_bits(value) as u32, quantize_like_the_ge(value as i32, 0, 5), "{value}");
         }
+    }
+
+    /// Kenka Bancho's yard floor (2026-12-05): palette texel 160 / 158 / 157
+    /// at alpha 254 over its sky 127 / 191 / 255, normal blend, stencil ZERO.
+    /// The PSP (Sony's picture of the frame) shows 159 / 158 / 157: the GE's
+    /// truncated terms; GXM's blending, rounded once, gives 160 / 158 / 157.
+    /// Such draws go to the generic program (`wide_stencil_write`).
+    #[test]
+    fn blends_writing_a_stencil_value_blend_as_the_ge() {
+        use crate::blend::{StencilState, BLEND_ENABLED, BLEND_WRITES_ALPHA};
+        let ge = |s: u32, d: u32, a: u32| ge_blend_term(s, a) + ge_blend_term(d, 255 - a);
+        let gxm = |s: u32, d: u32, a: u32| ((s * a + d * (255 - a)) as f32 / 255.0 + 0.5) as u32;
+        let (texel, sky) = ([160, 158, 157], [127, 191, 255]);
+        let psp = [159, 158, 157];
+        assert_eq!([0, 1, 2].map(|i| ge(texel[i], sky[i], 254)), psp);
+        assert_eq!([0, 1, 2].map(|i| gxm(texel[i], sky[i], 254)), [160, 158, 157], "GXM: one level of red too bright");
+
+        let normal = BLEND_ENABLED | BLEND_WRITES_ALPHA | 4 | 5 << 4;
+        let add = BLEND_ENABLED | BLEND_WRITES_ALPHA | 4 | 1 << 4;
+        let textured = draw_flags::TEXTURED | draw_flags::FOG;
+        let zero = Some(StencilState::new(None, Some(0)));
+        assert_eq!(wide_variant(textured, normal, true), None, "writes the alpha: left to GXM by wide_variant");
+        assert!(wide_stencil_write(textured, normal, zero));
+        assert!(wide_stencil_write(textured, add, Some(StencilState::new(None, Some(0x10)))));
+        assert!(!wide_stencil_write(textured, normal, None), "no state: GXM's alpha as blended");
+        assert!(!wide_stencil_write(textured, normal, Some(StencilState::new(Some((2, 0x10, 0xFF)), Some(0)))), "a test: stencil_way's FrameRead");
+        assert!(!wide_stencil_write(textured, normal, Some(StencilState::new(Some((2, 0x10, 0xFF)), None))));
+        assert!(!wide_stencil_write(textured | draw_flags::DITHER, normal, zero), "dithered: GXM");
+        assert!(!wide_stencil_write(textured, BLEND_ENABLED | BLEND_WRITES_ALPHA | 2 | 3 << 4, zero), "other factors: GXM");
+        WIDE_STENCIL_WRITE.store(false, core::sync::atomic::Ordering::Relaxed);
+        let off = wide_stencil_write(textured, normal, zero);
+        WIDE_STENCIL_WRITE.store(true, core::sync::atomic::Ordering::Relaxed);
+        assert!(!off, "widestencil 0: GXM as before");
     }
 
     #[test]

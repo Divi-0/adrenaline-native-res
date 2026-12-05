@@ -1136,6 +1136,15 @@ fn wide_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool) -> Option<Re
         1 if !keep_target_alpha => return None,
         _ => {}
     }
+    // A stencil value written without a test (Kenka Bancho's world): the
+    // generic program blends as the GE and writes the value (`stencil_way`
+    // makes it the draw's FrameRead way).
+    if keep_target_alpha
+        && !separate_specular(frame, draw)
+        && nativeres_core::frame::wide_stencil_write(draw.flags, draw.blend, frame.stencil_state_of(draw))
+    {
+        return Some(ReadVariant::Generic);
+    }
     let mut variant = nativeres_core::frame::wide_variant(draw.flags, draw.blend, keep_target_alpha)?;
     let fix_b = matches!(variant, ReadVariant::Fast { way: ReadWay::FixB, .. });
     if fix_b && FIX_B_PROGRAM.load(Ordering::Relaxed) == 0 {

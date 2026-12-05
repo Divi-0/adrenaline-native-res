@@ -956,12 +956,16 @@ fn draw_triangle(
     let alpha_mask = draw.tests >> test_flags::ALPHA_MASK_SHIFT;
     // Normal and additive blends into 8-bit targets blend as the GE does,
     // as the Vita's frame-read programs for them (core `wide_variant`; the
-    // Vita leaves draws with a stencil state to GXM), in frames that read
-    // their targets' alpha (`GE_BLEND_FRAME`).
+    // Vita leaves other draws with a stencil state to GXM, but those that
+    // write a value without a test go to its generic program, core
+    // `wide_stencil_write`), in frames that read their targets' alpha
+    // (`GE_BLEND_FRAME`).
     let ge_exact = GE_BLEND_FRAME.load(std::sync::atomic::Ordering::Relaxed)
         && target_bits.is_none()
-        && stencil.is_none()
-        && wide_variant(draw.flags, draw.blend, true).is_some();
+        && match stencil {
+            None => wide_variant(draw.flags, draw.blend, true).is_some(),
+            Some(_) => nativeres_core::frame::wide_stencil_write(draw.flags, draw.blend, stencil),
+        };
     let native = NATIVE_DRAW.load(std::sync::atomic::Ordering::Relaxed);
     for y in min_y..max_y {
         for x in min_x..max_x {

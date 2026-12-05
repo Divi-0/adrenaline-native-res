@@ -116,6 +116,13 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-vertex-fog") {
         nativeres_core::transform::FOG_8BIT.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-wide-stencil`: normal and additive blends into 8-bit targets
+    // that write a stencil value without a test blended as GXM does, as
+    // before 2026-12-05 (core `frame::WIDE_STENCIL_WRITE`, debug
+    // `widestencil 0`).
+    if args.iter().any(|arg| arg == "--no-wide-stencil") {
+        nativeres_core::frame::WIDE_STENCIL_WRITE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-texel-snap`: every triangle on the texel grid takes the nearest
     // texel, also where the GE samples off its centre (core
     // `texel_grid::TEXEL_SNAP`, debug `texelsnap 0`).
