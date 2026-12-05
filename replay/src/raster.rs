@@ -179,6 +179,22 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                     Ok(()) => println!("  wrote {path}"),
                     Err(error) => println!("  {path}: {error}"),
                 }
+                // Its mip levels past level 0 (when the frame describes them) as <path>-L<n>.png.
+                let levels = decode_levels(&frame.textures()[index], index, frame, memory);
+                let count = nativeres_core::frame::texture_level_count(&frame.textures()[index]) as usize;
+                if levels.len() + 1 < count {
+                    println!("  levels {}..{} could not be decoded from the dump", levels.len() + 1, count - 1);
+                }
+                for (level, texture) in levels.iter().enumerate().map(|(index, texture)| (index + 1, texture)) {
+                    let path = format!("{}-L{level}.png", path.trim_end_matches(".png"));
+                    let mean: [u64; 4] = core::array::from_fn(|c| {
+                        texture.pixels.iter().map(|p| ((p >> (8 * c)) & 0xFF) as u64).sum::<u64>() / texture.pixels.len().max(1) as u64
+                    });
+                    match crate::png::write_rgba(&path, texture.width, texture.height, &texture.pixels) {
+                        Ok(()) => println!("  wrote {path} ({}x{}, mean rgba {mean:?})", texture.width, texture.height),
+                        Err(error) => println!("  {path}: {error}"),
+                    }
+                }
             }
         }
     }
@@ -193,6 +209,25 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             for vertex in frame.screen_corners(draw).take(corners) {
                 println!("  {vertex:?}");
             }
+        }
+    }
+
+    // Debugging: REPLAY_WINDING=1 prints per draw its triangles' screen
+    // windings (signed area > 0 / < 0 / 0) and their x, y extent.
+    if std::env::var_os("REPLAY_WINDING").is_some() {
+        for (index, draw) in frame.draws().iter().enumerate() {
+            let corners: Vec<FrameVertex> = frame.screen_corners(draw).collect();
+            let (mut positive, mut negative, mut flat) = (0, 0, 0);
+            for t in corners.chunks_exact(3) {
+                let area = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y);
+                if area > 0.0 { positive += 1 } else if area < 0.0 { negative += 1 } else { flat += 1 }
+            }
+            let x = corners.iter().fold((f32::MAX, f32::MIN), |(l, h), c| (l.min(c.x), h.max(c.x)));
+            let y = corners.iter().fold((f32::MAX, f32::MIN), |(l, h), c| (l.min(c.y), h.max(c.y)));
+            println!(
+                "winding draw {index}: tex {} {:08x} flags {:x} +{positive} -{negative} 0:{flat} x {:.0}..{:.0} y {:.0}..{:.0}",
+                draw.texture, frame.textures().get(draw.texture as usize).map_or(0, |t| t.address), draw.flags, x.0, x.1, y.0, y.1
+            );
         }
     }
 

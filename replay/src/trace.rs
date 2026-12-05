@@ -203,6 +203,60 @@ impl CommandVisitor for DrawTracer {
         if self.print_clut_loads && command.opcode() == op::CLUT_LOAD {
             println!("clut_load {:08x} {}", ge.clut_address(), command.data() & 0x3F);
         }
+        // Curves: the grid and the registers that cull their triangles
+        // (CULLFACEENABLE 0x1D, CULL 0x9B, PATCHCULLENABLE 0x26,
+        // PATCHFACING 0x38, PATCHPRIMITIVE 0x37).
+        if self.enabled && matches!(command.opcode(), op::BEZIER | op::SPLINE) {
+            let data = command.data();
+            println!(
+                "curve (after prim {}): {} {}x{} tex {:08x} at {:08x} | cull {}/{} patchcull {} facing {} patchprim {} division {:04x}",
+                self.draw_number,
+                if command.opcode() == op::BEZIER { "bezier" } else { "spline" },
+                data & 0xFF,
+                (data >> 8) & 0xFF,
+                ge.texture_address(),
+                ge.vertex_address,
+                ge.register(0x1D) & 1,
+                ge.register(op::CULL) & 1,
+                ge.register(0x26) & 1,
+                ge.register(op::PATCH_FACING) & 1,
+                ge.register(op::PATCH_PRIMITIVE) & 3,
+                ge.register(op::PATCH_DIVISION) & 0xFFFF,
+            );
+            // REPLAY_CURVE_REGS=1: every register's value at the curve (to
+            // compare two curves' whole state).
+            if std::env::var_os("REPLAY_CURVE_REGS").is_some() {
+                let registers: Vec<String> = (0..=255u8).map(|opcode| format!("{opcode:02x}={:06x}", ge.register(opcode) & 0xFF_FFFF)).collect();
+                println!("    registers {}", registers.join(" "));
+            }
+            // The control points on the GE's screen (the offset added back:
+            // the GE's own 0..4096 range), unindexed curves only.
+            let format = ge.vertex_format();
+            let layout = ge.vertex_layout();
+            if format.index_format() == nativeres_core::vertex::IndexFormat::None && !format.is_through() {
+                let transform = Transform::new(ge, format);
+                let offset = ((ge.register(op::SCREEN_OFFSET_X) & 0xFFFF) as f32 / 16.0, (ge.register(op::SCREEN_OFFSET_Y) & 0xFFFF) as f32 / 16.0);
+                let (mut low, mut high, mut w_low) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN), f32::MAX);
+                for index in 0..(data & 0xFF) * ((data >> 8) & 0xFF) {
+                    let Some(vertex) = format.read(memory, ge.vertex_address + index * layout.size, layout) else { continue };
+                    let clip = transform.to_clip(&vertex, 0);
+                    let screen = transform.to_screen(&clip);
+                    let (x, y) = (screen.x + offset.0, screen.y + offset.1);
+                    low = (low.0.min(x), low.1.min(y));
+                    high = (high.0.max(x), high.1.max(y));
+                    w_low = w_low.min(clip.w);
+                }
+                // The 3x3 parts' determinants (column by column): a mirroring
+                // matrix turns a normal-based facing against the screen winding.
+                let det = |m: &[f32]| {
+                    m[0] * (m[4] * m[8] - m[5] * m[7]) - m[3] * (m[1] * m[8] - m[2] * m[7]) + m[6] * (m[1] * m[5] - m[2] * m[4])
+                };
+                println!(
+                    "    control points: GE x {:.1}..{:.1} y {:.1}..{:.1} w >= {:.2} | det world {:.3} view {:.3}",
+                    low.0, high.0, low.1, high.1, w_low, det(&ge.matrices.world[..9]), det(&ge.matrices.view[..9])
+                );
+            }
+        }
         if !self.enabled || command.opcode() != op::PRIM {
             return;
         }
