@@ -1706,8 +1706,8 @@ impl SharedRing {
 }
 
 /// Whether the plugin waits in the game's GE sync until
-/// the capture has read the lists the game waited for (on by default, user's
-/// choice 2026-11-08: MTX refilled its HUD buffer for a later frame before
+/// the capture has read the lists the game waited for (on by default
+/// since 2026-11-08: MTX refilled its HUD buffer for a later frame before
 /// our walk reached the HUD). Costs the game time whenever the capture is
 /// behind; at most event_ring::SYNC_TIMEOUT_US per sync.
 pub static GE_SYNC_WANTED: AtomicU32 = AtomicU32::new(1);

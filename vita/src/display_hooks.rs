@@ -363,8 +363,8 @@ unsafe extern "C" fn set_fragment_texture_hooked(context: *mut Context, unit: u3
         // Graphics Filtering "Original" draws nothing Adrenaline's loop could
         // draw into, so menu.rs makes it Bilinear in memory while the
         // renderer is on. Sony's picture, when shown then (no picture of ours
-        // yet, HOME popup, movies), must look as with Original (user,
-        // 2026-11-23): sampled point-filtered, exactly 2x, every PSP pixel a
+        // yet, HOME popup, movies), must look as with Original
+        // (2026-11-23): sampled point-filtered, exactly 2x, every PSP pixel a
         // sharp 2x2 block, not smoothed.
         if sony && crate::menu::installed() && crate::menu::user_filter() == 0 {
             let mut sharp = *texture;

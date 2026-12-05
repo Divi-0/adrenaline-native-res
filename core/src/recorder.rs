@@ -6449,7 +6449,7 @@ mod tests {
         assert!(record_raw_gathered(&mut geometry, &mut memory, format, &layout, &inputs, (&calls, Some((2, 5))), &colors, &mut raw).is_none());
     }
 
-    /// MTX's puddle squares (user's savestate 8, 2026-11-10): the water is
+    /// MTX's puddle squares (a savestate, 2026-11-10): the water is
     /// drawn with blend factor FIX A over raw ground, with an equal-depth
     /// GEQUAL. FIX A kept the water off the raw path, the two paths' depths
     /// differed by a few ulps, and the GPU flipped the test per 32x32 tile.

@@ -37,8 +37,8 @@ pub static LIGHTS_ON: AtomicBool = AtomicBool::new(true);
 /// Draws with point lights lit by the raw programs (true, default; the
 /// Vita turns it off if its point-light programs aren't there) as PPSSPP's
 /// vertex shader does (VertexShaderGenerator.cpp: toLight, inversesqrt,
-/// attenuation clamp(1 / (a + b d + c d^2))), or on the CPU (false). User
-/// decision 2026-11-22: PPSSPP's way, though not bit-exact with the CPU
+/// attenuation clamp(1 / (a + b d + c d^2))), or on the CPU (false). Since
+/// 2026-11-22: PPSSPP's way, though not bit-exact with the CPU
 /// path (God of War's ~700 point-lit draws a frame). Point lights with
 /// specular and spot lights stay on the CPU.
 pub static POINT_LIGHTS_GPU: AtomicBool = AtomicBool::new(true);

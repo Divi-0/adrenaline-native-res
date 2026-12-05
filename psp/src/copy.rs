@@ -748,8 +748,8 @@ pub fn copy_requested_vram() {
     set!(last_copy_us, now_us().wrapping_sub(start));
 }
 
-/// GE block transfers (TRXKICK) as a VRAM copy (user, 2026-11-09: "can we
-/// do the memcpy there?"), measured only, on request
+/// GE block transfers (TRXKICK) as a VRAM copy (2026-11-09),
+/// measured only, on request
 /// (`PspLink::ge_probe_request`), never at boot. Two tries crashed the emulator (C1-2858-3): a
 /// list written to an invalid address (0x40000000 | kernel address), then a
 /// correct kernel-memory list copying VRAM into the copy area (0x0BE00000,

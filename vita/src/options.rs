@@ -9,7 +9,7 @@
 //! two bytes of Adrenaline's settings and saved with them: one setting for
 //! all games. With the renderer on, the display loop draws whatever
 //! Graphics Filtering is selected (menu.c); the selected filter is never
-//! changed (user, 2026-11-14).
+//! changed (2026-11-14).
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering::Relaxed};
 

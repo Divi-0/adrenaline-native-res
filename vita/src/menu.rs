@@ -1,6 +1,6 @@
 //! "NativeRes Options" in Adrenaline's own menu (Settings, right below
 //! Graphics Filtering), added from outside as a plugin on stock Adrenaline
-//! can: no C of ours in Adrenaline (user, 2026-11-14).
+//! can: no C of ours in Adrenaline (2026-11-14).
 //!
 //! - The entry is a callback entry: chosen, it closes Adrenaline's menu
 //!   (its own "Exit Adrenaline Menu" function, found in its Main tab) and

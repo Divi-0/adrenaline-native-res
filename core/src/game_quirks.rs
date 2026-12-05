@@ -11,7 +11,7 @@
 /// (float vertex maths: ~91 % of God of War's title depth exact), but near-
 /// coplanar draws tie as on the PSP. It turns off the GPU's early depth test
 /// (God of War's title 81 -> 165 ms GPU, 2026-11-23), so only for games whose
-/// picture needs it (user, 2026-11-24). Every other game keeps the float depth.
+/// picture needs it (2026-11-24). Every other game keeps the float depth.
 ///
 /// - God of War: Chains of Olympus: the title fence's rail boxes tie with the
 ///   planks (z-fighting the PSP decides by whole units). Every version PPSSPP's
@@ -22,7 +22,7 @@
 /// samples, 1/16 positions, each lerp truncated; nativeres_textured_f.cg
 /// `GeTexel`): God of War's clut textures, doubled by "modulate x2", came out
 /// brighter with the Vita's rounding filter (title vs Sony's own VRAM 3.48 ->
-/// 2.87 in the replay; user: God of War only,
+/// 2.87 in the replay; God of War only,
 /// 2026-11-24). It costs GPU time (four dependent reads a pixel).
 const PSP_DEPTH_GAMES: &[&[u8]] = &[
     // God of War: Chains of Olympus: discs (Europe, US, Asia, Japan, Korea).

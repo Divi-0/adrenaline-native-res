@@ -229,7 +229,7 @@ pub static TARGET_CUT: AtomicI32 = AtomicI32::new(1);
 /// terms, piling up under overdraw). GoW's picture vs Sony: title 7.42 ->
 /// 5.88, gameplay 5.90 -> 5.49 at +19.5 / +7.0 ms GPU per frame; MTX's
 /// paused race +4.1 ms (30.15 -> 34.21, past its 30 fps budget) for a
-/// small gain: hence not everywhere (user's choices, 2026-11-23).
+/// small gain: hence not everywhere (2026-11-23).
 pub static BLEND_8888: AtomicI32 = AtomicI32::new(1);
 
 /// FIX B onto 8-bit targets (core `ReadWay::FixB`) by its own program (1,

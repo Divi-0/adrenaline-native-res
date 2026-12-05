@@ -13,8 +13,8 @@
 //! Copied after `NativeResRenderFrame` (which may wait up to 5 ms for a
 //! frame of ours, `FRAME_WAIT_US`, and is preempted by the capture threads),
 //! the copy came 1-7 ms after the sync in more than half the loops
-//! (during the movie: 179 of 359 loops 5-7 ms after it): a seam ~90 rows down, "split horizontally in the top section"
-//! (user). Copied right after the sync (as the stock loop does), it came
+//! (during the movie: 179 of 359 loops 5-7 ms after it): a seam ~90 rows down, the picture split
+//! horizontally in its top section. Copied right after the sync (as the stock loop does), it came
 //! within 1 ms (360 of 360 copies): a seam in the top 17 rows at most.
 
 /// One PSP frame (59.94 Hz), the period of Sony's top-to-bottom rewrite.
@@ -114,10 +114,10 @@ pub struct AdrenalineScreen {
 
 /// Whether the loop may show our picture: none of the above. The HOME menu
 /// is drawn by the PSP's kernel (impose), never through the game's display
-/// lists we capture: with our picture shown it stayed invisible (user,
-/// 2026-11-18), so Sony's picture is shown while it is open. In the XMB
+/// lists we capture: with our picture shown it stayed invisible
+/// (2026-11-18), so Sony's picture is shown while it is open. In the XMB
 /// no game draws: our last frame of the quit game stayed frozen on the
-/// screen (user, 2026-11-18).
+/// screen (2026-11-18).
 pub fn ours_to_draw(screen: AdrenalineScreen) -> bool {
     !(screen.pops_mode || screen.draw_native || screen.savestate_screen || screen.home_menu || screen.xmb)
 }
@@ -128,7 +128,7 @@ pub fn ours_to_draw(screen: AdrenalineScreen) -> bool {
 /// with nothing of ours shown the next game's start drew it again ("the
 /// newest frame we have", for a paused game), its textures read from
 /// memory the next game had overwritten: Monster Hunter's frozen, garbled
-/// frame over MTX's boot (user, 2026-11-19).
+/// frame over MTX's boot (2026-11-19).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AfterQuit {
     /// The XMB was seen and no frame was published since.
@@ -163,8 +163,8 @@ impl AfterQuit {
 /// Sony's picture once Adrenaline's menu exit has put it on the display.
 /// Switched to Original outside the menu (our renderer off: SELECT), that
 /// never happened and vita2d's last buffer (our picture, with the label)
-/// stayed on the screen while the game ran on (user, 2026-11-23: "the game
-/// freezes"). vita2d's buffers reach the display at the display queue's
+/// stayed on the screen while the game ran on: the game
+/// looked frozen (2026-11-23). vita2d's buffers reach the display at the display queue's
 /// flips, which trail the loop by up to ~110 ms: put back any earlier, a
 /// late flip covered Sony's picture again. So: once a poll (every 50 ms)
 /// sees no new flip after vita2d's buffers were shown, while Original is

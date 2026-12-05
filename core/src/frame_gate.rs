@@ -48,7 +48,7 @@ impl FrameGate {
         // The plugin stopped holding the game in its GE sync while the frame
         // was walked: the game went on and may have rewritten lists,
         // vertices or indices the walk still read (half old, half new).
-        // Never shown, however many in a row (user, 2026-11-20): a capture
+        // Never shown, however many in a row (2026-11-20): a capture
         // that never keeps up freezes the picture rather than glitch.
         let torn = checks.sync_timeouts.0 != checks.sync_timeouts.1;
         let hold_back = checks.stopped_early && self.held_back < MAX_HELD_BACK;
@@ -111,8 +111,8 @@ mod tests {
     }
 
     /// The same run with torn frames dropped at most three in a row: ~21 of
-    /// them still came through (every 4th), and the user saw a streak.
-    /// User (2026-11-20): drop them all, no limit.
+    /// them still came through (every 4th), and a streak showed.
+    /// Since 2026-11-20 they are all dropped, no limit.
     #[test]
     fn frames_whose_ge_sync_timed_out_are_always_dropped() {
         let mut gate = FrameGate::new();

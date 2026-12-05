@@ -61,8 +61,8 @@ pub const LOOKAHEAD_BLOCKS: usize = 64;
 /// than this. Not for a block whose previous block was read this frame or
 /// the last one: MHF writes its lists in VRAM as a ring that moves on ~0.35
 /// KiB per frame, each new block read again one lap later; distrusting each
-/// in turn held the picture for ~4 s at a time (user: "I talked to the man
-/// and the game froze for a few seconds"). Read on from a block just read,
+/// in turn held the picture for ~4 s at a time (the game froze for a few
+/// seconds while talking to a villager). Read on from a block just read,
 /// it is what the copy kept current before this rule, and worked.
 pub const STALE_FRAMES: u32 = 16;
 /// How long at most a block back after a pause is not read: by then it has
@@ -821,8 +821,8 @@ mod tests {
         assert!(requests.block_ready(sublist));
     }
 
-    /// Running through MHF's village (2026-11-20, user: "stutters while
-    /// running"): blocks back after a pause came in a row (three per spot,
+    /// Running through MHF's village (2026-11-20, it stuttered
+    /// while running): blocks back after a pause came in a row (three per spot,
     /// the walk finding one after the other), each distrusted for
     /// DISTRUST_FRAMES frames: 9 frames held, the picture frozen ~0.3 s.
     /// A distrusted block now gets a range of its own in the next plan (also
@@ -1160,8 +1160,7 @@ mod tests {
     }
 
     /// MTX, cold boot -> title -> exhibition -> single race (2026-11-17,
-    /// user: "the glitch still exists but only once when I come from the
-    /// title menu"): the title's attract-demo lists were still kept, and one
+    /// the glitch still came once, after the title menu): the title's attract-demo lists were still kept, and one
     /// run over them and the menu's blocks was 616 KiB, too big for the
     /// whole copy at the enqueue, so the rider select's wipe ran on the
     /// change check's samples (stale tile vertices). The blocks read lately

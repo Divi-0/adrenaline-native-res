@@ -69,7 +69,7 @@ pub const FULL_CHECK_FRAMES: u32 = 8;
 pub const SAMPLE_WORDS: usize = 16;
 /// How a mini hash samples now: 1..=8 words spread
 /// over the run, or `SAMPLE_BURSTS`: the first and the last 8 words (two
-/// bursts). 4 by default (user's choice, 2026-11-07): each sample is an
+/// bursts). 4 by default (2026-11-07): each sample is an
 /// uncached load of PSP RAM, ~0.75 ms of recorder time per frame in MTX's
 /// race (8 samples: recorder busy ~27 ms, 4: ~24); a change the samples
 /// miss shows for up to `FULL_CHECK_FRAMES` frames.
@@ -87,7 +87,7 @@ pub const SAMPLE_BURSTS: usize = 16;
 /// quick hits its race start showed stale runs (long lines, smears, grey
 /// triangles) in 4 of 6 filmed starts, without them in none of 4. With the
 /// copier thread the words are copied anyway, so the full hash costs the
-/// recorder only ~1-2 ms per race frame (user's choice, 2026-11-08).
+/// recorder only ~1-2 ms per race frame (2026-11-08).
 pub static QUICK_HITS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The word positions (from the run's first word) `sample_hash` reads for

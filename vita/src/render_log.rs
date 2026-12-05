@@ -1,6 +1,6 @@
 //! The renderer's log: a ring in memory holding the last 40 KiB of text
 //! (`read`). (64 KiB until 2026-11-24: 24 KiB went to God of War's
-//! GE-filter programs, user's choice.)
+//! GE-filter programs.)
 //!
 //! It used to go to a file, but opening, writing and closing a file takes
 //! ~10 ms, on the display thread: at Final Fantasy's battle start, logging

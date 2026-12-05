@@ -37,7 +37,7 @@ pub static nativeres_plan_phycont_raw_arena: u32 = sys::pages(RAW_ARENA_SIZE);
 
 /// 8 windows of 192 KiB. In phycont memory (blocks of whole MiB: 2 MiB)
 /// since the plugin runs on stock Adrenaline, whose vita2d pool takes
-/// 0.5 MiB more main memory than the fork's did (user, 2026-11-14: main
+/// 0.5 MiB more main memory than the fork's did (2026-11-14: main
 /// memory was 0.46 MiB short of its safety margin); main memory
 /// only if phycont is short.
 const INDEX_RING_SIZE: usize = 8 * 196_608;
