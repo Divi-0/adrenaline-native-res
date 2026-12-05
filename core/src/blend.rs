@@ -103,6 +103,10 @@ pub struct Blend {
     /// `SourceAlpha`) and applies the source factor itself (`source` is
     /// then `One`, or what it was if it doesn't read the source alpha).
     pub fix_b: Option<FixB>,
+    /// The recorder makes the draw's colours white (RGB 255, alpha kept):
+    /// logic ops whose result is a constant or the inverted target
+    /// (`logic_op`) blend 255 x factor.
+    pub source_white: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,6 +454,7 @@ impl Blend {
         double_source_alpha: false,
         approximated: false,
         fix_b: None,
+        source_white: false,
     };
 
     /// Keeps the colour as it is (source * 0 + destination * 1): for draws
@@ -462,6 +467,7 @@ impl Blend {
         double_source_alpha: false,
         approximated: false,
         fix_b: None,
+        source_white: false,
     };
 
     pub fn pack(&self) -> u32 {
@@ -484,6 +490,68 @@ pub fn translate(ge: &GeState) -> Option<Blend> {
     if ge.register(op::COLOR_MASK) & 0x00FF_FFFF == 0x00FF_FFFF {
         return Some(Blend::KEEP_COLOR); // only depth (or stencil) written
     }
+    let blend = translate_blend(ge);
+    match logic_op(ge) {
+        None => blend,
+        Some(LogicOp::Clear) => Some(Blend { source: Factor::Zero, destination: Factor::Zero, ..Blend::ALPHA }),
+        Some(LogicOp::Noop) => Some(Blend::KEEP_COLOR),
+        Some(op) => {
+            let textured = ge.is_texture_enabled();
+            let white = |source| Blend { source, destination: Factor::Zero, source_white: true, approximated: textured, ..Blend::ALPHA };
+            match op {
+                LogicOp::Set => Some(white(Factor::One)),
+                LogicOp::Inverted => Some(white(Factor::OneMinusDestinationColor)),
+                _ => Some(Blend { approximated: true, ..blend.unwrap_or(Blend { source: Factor::One, destination: Factor::Zero, ..Blend::ALPHA }) }),
+            }
+        }
+    }
+}
+
+/// Whether draws take their logic op (`logic_op`; 0: the blend alone, as
+/// before 2026-12-05). Debug `logicops`, replay `--no-logic-ops`.
+pub static LOGIC_OPS: AtomicBool = AtomicBool::new(true);
+
+/// A GE logic op (LOGIC_OP, PPSSPP's GE_LOGIC_* numbering), as `logic_op`
+/// names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogicOp {
+    /// 0: colour 0.
+    Clear,
+    /// 5: the target as it was.
+    Noop,
+    /// 10: ~target.
+    Inverted,
+    /// 15: colour 255.
+    Set,
+    /// The ten that combine the blend's result with the target (AND, XOR,
+    /// OR, NOR, EQUIV, NAND, ...) or invert the blend's result: the GPU's
+    /// blend can't, drawn as the blend alone (approximated).
+    Other(u8),
+}
+
+/// The logic op the current draw applies after blending, `None` if none
+/// does: off, clear mode (the GE skips it there) or COPY (the blend's
+/// result as it is). The GE applies it to the colour channels only; the
+/// alpha (the PSP's stencil) is the stencil's as without it (ppsspp-ref
+/// GPU/Software/DrawPixel.cpp `ApplyLogicOp`, after `AlphaBlendingResult`
+/// and before the colour mask). Kenka Bancho's Smashtalk inverts the
+/// screen with INVERTED behind its answer bubbles.
+pub fn logic_op(ge: &GeState) -> Option<LogicOp> {
+    if ge.register(op::LOGIC_OP_ENABLE) & 1 == 0 || ge.is_clear_mode() || !LOGIC_OPS.load(Ordering::Relaxed) {
+        return None;
+    }
+    match ge.register(op::LOGIC_OP) & 0xF {
+        0 => Some(LogicOp::Clear),
+        3 => None,
+        5 => Some(LogicOp::Noop),
+        10 => Some(LogicOp::Inverted),
+        15 => Some(LogicOp::Set),
+        code => Some(LogicOp::Other(code as u8)),
+    }
+}
+
+/// `translate` without the logic op: the GE's blend (or its stand-in).
+fn translate_blend(ge: &GeState) -> Option<Blend> {
     if !ge.is_blend_enabled() {
         // With blending off the GE writes every pixel, also transparent
         // texels, unless the alpha test throws them away. Where the display
@@ -520,6 +588,7 @@ pub fn translate(ge: &GeState) -> Option<Blend> {
             double_source_alpha: false,
             approximated: false,
             fix_b: None,
+            source_white: false,
         });
     }
 
@@ -617,7 +686,7 @@ pub fn translate(ge: &GeState) -> Option<Blend> {
         }
     }
 
-    Some(Blend { equation, source, destination, source_scale, double_source_alpha, approximated, fix_b })
+    Some(Blend { equation, source, destination, source_scale, double_source_alpha, approximated, fix_b, source_white: false })
 }
 
 /// The grey level of a fixed colour (RGB) whose channels are equal, up to a
@@ -691,6 +760,50 @@ mod tests {
         ]);
         let blend = translate(&ge).unwrap();
         assert!(blend.fix_b.is_none() && blend.approximated);
+    }
+
+    /// Kenka Bancho's Smashtalk choice screen: two white through-mode
+    /// sprites over the whole screen, normal blend, logic op INVERTED
+    /// (E6 0x0A): the GE writes ~target (the blend's result counts for
+    /// nothing), so the stripes and the pair show inverted behind the
+    /// answer bubbles. Drawn as a blend that ignored the op, they whited
+    /// the screen out.
+    #[test]
+    fn logic_op_inverted_writes_the_inverted_target() {
+        let inverted = |extra: &[(u8, u32)]| {
+            let mut registers = vec![
+                (op::FRAMEBUFFER_PIXEL_FORMAT, 3),
+                (op::ALPHA_BLEND_ENABLE, 1),
+                (op::BLEND_MODE, 0x032),
+                (op::LOGIC_OP_ENABLE, 1),
+                (op::LOGIC_OP, 0x0A),
+            ];
+            registers.extend_from_slice(extra);
+            ge_with(&registers)
+        };
+        // 255 x (1 - d) + 0: the source made white by the recorder.
+        let blend = translate(&inverted(&[])).unwrap();
+        assert_eq!((blend.source, blend.destination, blend.equation), (Factor::OneMinusDestinationColor, Factor::Zero, Equation::Add));
+        assert!(blend.source_white && !blend.approximated);
+        // Blending off: the same (the op acts on the colour as written).
+        let blend = translate(&inverted(&[(op::ALPHA_BLEND_ENABLE, 0)])).unwrap();
+        assert_eq!((blend.source, blend.destination), (Factor::OneMinusDestinationColor, Factor::Zero));
+        // Textured: the texture still modulates the white source.
+        assert!(translate(&inverted(&[(op::TEXTURE_MAP_ENABLE, 1)])).unwrap().approximated);
+        // The other source-free ops: CLEAR 0, NOOP the target, SET 255.
+        let op_blend = |code: u32| translate(&inverted(&[(op::LOGIC_OP, code)])).unwrap();
+        assert_eq!((op_blend(0).source, op_blend(0).destination), (Factor::Zero, Factor::Zero));
+        assert_eq!(op_blend(5), Blend::KEEP_COLOR);
+        assert_eq!((op_blend(15).source, op_blend(15).destination, op_blend(15).source_white), (Factor::One, Factor::Zero, true));
+        // COPY is the blend itself; the others need blend and target together.
+        assert_eq!(op_blend(3), Blend::ALPHA);
+        assert!(op_blend(6).approximated);
+        // Off, or in clear mode (the GE skips it there): the blend as before.
+        assert_eq!(translate(&inverted(&[(op::LOGIC_OP_ENABLE, 0)])), Some(Blend::ALPHA));
+        assert_eq!(logic_op(&inverted(&[(op::CLEAR_MODE, 1)])), None);
+        // The op writes even where its blend keeps the target (FIX 0 / FIX 1).
+        assert_eq!(logic_op(&inverted(&[])), Some(LogicOp::Inverted));
+        assert_eq!(logic_op(&inverted(&[(op::LOGIC_OP, 3)])), None);
     }
 
     /// God of War's gameplay (2026-11-22): the world writes its stencil

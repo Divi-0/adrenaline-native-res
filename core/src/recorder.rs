@@ -1550,6 +1550,8 @@ pub(crate) struct Prepared {
     source_scale: Option<u32>,
     /// Doubled source alpha factors: the vertex alpha is doubled instead.
     double_source_alpha: bool,
+    /// The colours' RGB made 255 (`blend::Blend::source_white`: logic ops).
+    source_white: bool,
     /// TEXTURE_FUNCTION bits 0..3, and whether the texture alpha is used.
     function: u32,
     uses_texture_alpha: bool,
@@ -1632,6 +1634,7 @@ impl Prepared {
         blending: false,
         source_scale: None,
         double_source_alpha: false,
+        source_white: false,
         function: 0,
         uses_texture_alpha: false,
         gpu_transform: false,
@@ -1645,7 +1648,10 @@ impl Prepared {
     /// (`GpuLights::material_diffuse` a). Others are lit on the CPU.
     fn gpu_lighting(&self) -> Option<bool> {
         let textured = self.draw.flags & draw_flags::TEXTURED != 0;
-        let plain = self.source_scale.is_none() && !self.double_source_alpha && (!textured || self.function == TEXTURE_FUNCTION_MODULATE);
+        let plain = self.source_scale.is_none()
+            && !self.double_source_alpha
+            && !self.source_white
+            && (!textured || self.function == TEXTURE_FUNCTION_MODULATE);
         (self.gpu_transform && plain).then_some(!self.blending)
     }
 
@@ -1657,7 +1663,11 @@ impl Prepared {
         let bits = [
             material_color,
             self.function,
-            textured as u32 | (self.blending as u32) << 1 | (self.double_source_alpha as u32) << 2 | (self.uses_texture_alpha as u32) << 3,
+            textured as u32
+                | (self.blending as u32) << 1
+                | (self.double_source_alpha as u32) << 2
+                | (self.uses_texture_alpha as u32) << 3
+                | (self.source_white as u32) << 4,
             self.source_scale.map_or(0, |scale| scale | 1 << 31),
             lighting.map_or(0, |lighting| lighting.ambient),
             lighting.map_or(0, |lighting| lighting.emissive | (lighting.vertex_ambient as u32) << 31 | 1 << 30),
@@ -1680,10 +1690,11 @@ impl Prepared {
             TEXTURE_FUNCTION_REPLACE if textured => 0x00FF_FFFF | (color & 0xFF00_0000),
             _ => color,
         };
-        match self.source_scale {
+        let color = match self.source_scale {
             Some(scale) => scale_color(color, scale),
             None => color,
-        }
+        };
+        if self.source_white { color | 0x00FF_FFFF } else { color }
     }
 }
 
@@ -1789,6 +1800,7 @@ fn prepare_now(
         blending: state.blending,
         source_scale: state.source_scale,
         double_source_alpha: state.double_source_alpha,
+        source_white: state.source_white,
         function,
         uses_texture_alpha,
         gpu_transform: draw_states.gpu_transform && textured && !format.is_through() && texgen.is_none(),
@@ -3170,7 +3182,8 @@ fn raw_color_fields(
 /// programs can light with them (`LightingRegisters::raw_ready`).
 fn may_go_raw(prepared: &Prepared, lights_gpu_ready: Option<bool>, format: VertexFormat) -> bool {
     // Texgen draws stay on the CPU route (texgen_run.rs).
-    if format.morph_count() != 1 || prepared.texgen.is_some() {
+    // Logic ops' white sources too (their colours are made on the CPU).
+    if format.morph_count() != 1 || prepared.texgen.is_some() || prepared.source_white {
         return false;
     }
     match lights_gpu_ready {
@@ -4422,6 +4435,8 @@ struct DrawState {
     source_scale: Option<u32>,
     /// Doubled source alpha factors: the vertex alpha is doubled instead.
     double_source_alpha: bool,
+    /// The colours' RGB made 255 (`blend::Blend::source_white`).
+    source_white: bool,
     /// Approximations to count for every draw with this state (`approx` mask).
     approximations: u32,
     /// Textured with a palette format: the loaded palette is part of the state.
@@ -4636,6 +4651,7 @@ fn work_out_draw_state(catalog: &mut Catalog, stats: &mut FrameStats, palette: &
         blending: blend.is_some() || alpha_write == blend::AlphaWrite::StencilClear,
         source_scale: blend.and_then(|blend| blend.source_scale),
         double_source_alpha: blend.is_some_and(|blend| blend.double_source_alpha),
+        source_white: blend.is_some_and(|blend| blend.source_white),
         approximations,
         uses_palette,
     })
@@ -4656,6 +4672,13 @@ const BLEND_FACTOR_FIXED: u32 = 0xA;
 fn writes_no_color(ge: &GeState) -> bool {
     if ge.register(op::COLOR_MASK) & 0x00FF_FFFF == 0x00FF_FFFF {
         return true;
+    }
+    // A logic op acts after the blend: NOOP keeps the target, the others
+    // write (an INVERTED after a blend that kept the target inverts it).
+    match blend::logic_op(ge) {
+        Some(blend::LogicOp::Noop) => return true,
+        Some(_) => return false,
+        None => {}
     }
     if !ge.is_blend_enabled() || ge.is_clear_mode() {
         return false;

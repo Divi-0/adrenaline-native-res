@@ -387,7 +387,7 @@ pub fn float24(data: u32) -> f32 {
 /// listed. The loaded palette is checked apart (`DrawStateCache::fits`).
 /// The test `registers_left_out_of_the_draw_state_do_not_change_it` (in
 /// recorder.rs) checks that the list is complete.
-pub const DRAW_STATE_REGISTERS: [u8; 61] = [
+pub const DRAW_STATE_REGISTERS: [u8; 62] = [
     // Render target.
     op::FRAMEBUFFER_POINTER,
     op::FRAMEBUFFER_WIDTH,
@@ -411,6 +411,7 @@ pub const DRAW_STATE_REGISTERS: [u8; 61] = [
     op::DEPTH_TEST,
     op::STENCIL_TEST_ENABLE,
     op::LOGIC_OP_ENABLE,
+    op::LOGIC_OP,
     op::COLOR_TEST_ENABLE,
     op::DEPTH_WRITE_DISABLE,
     op::SCISSOR_1,

@@ -128,6 +128,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-wide-stencil") {
         nativeres_core::frame::WIDE_STENCIL_WRITE.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-logic-ops`: draws with a logic op drawn as their blend alone, as
+    // before 2026-12-05 (core `blend::LOGIC_OPS`, debug `logicops 0`).
+    if args.iter().any(|arg| arg == "--no-logic-ops") {
+        nativeres_core::blend::LOGIC_OPS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-texel-snap`: every triangle on the texel grid takes the nearest
     // texel, also where the GE samples off its centre (core
     // `texel_grid::TEXEL_SNAP`, debug `texelsnap 0`).

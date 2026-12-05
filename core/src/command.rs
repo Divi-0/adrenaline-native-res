@@ -205,6 +205,10 @@ pub mod op {
     /// destination (B), RGB in bits 0..24.
     pub const BLEND_FIXED_A: u8 = 0xE0;
     pub const BLEND_FIXED_B: u8 = 0xE1;
+    /// The logic op (bits 0..4, PPSSPP's GE_LOGIC_* numbering) applied to
+    /// the colour after blending while LOGIC_OP_ENABLE is on
+    /// (`blend::logic_op`).
+    pub const LOGIC_OP: u8 = 0xE6;
     /// Bit 0: depth writes disabled.
     pub const DEPTH_WRITE_DISABLE: u8 = 0xE7;
     /// Bit 0: "clear mode", draws write colour/depth directly to clear the screen.
