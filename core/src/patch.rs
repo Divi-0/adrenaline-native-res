@@ -36,10 +36,15 @@ pub static CURVES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// seconds. ~2.4 us a unit on the Vita (2026-11-28, beam frames at budgets
 /// 0 / 6,400 / 12,000). The default keeps the Menchi Beam's frame whole
 /// (yard barrier 2,340 + ribbon 15,435 units: capture ~40 ms, the game at
-/// ~19 fps while it flies, chosen over leaving the ribbon out); the word
-/// game draws its first three arcs.
+/// ~19 fps while it flies, chosen over leaving the ribbon out). Since the
+/// curve work got faster (shared corners, NEON, raw tiles split between
+/// the walk and the recorder, 2026-11-29/30) the budget is only a guard
+/// against frames that would stand still: 64,000 (2026-12-06) draws the
+/// word game's whole swirl (58,170) and Kenka Bancho's MOVES screen floor
+/// glow (one 4 x 4 spline at 64 x 64: 43,680 units, walk 4.4 ms, 30 fps;
+/// left out at 18,000).
 pub static BUDGET: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(DEFAULT_BUDGET);
-pub const DEFAULT_BUDGET: u32 = 18_000;
+pub const DEFAULT_BUDGET: u32 = 64_000;
 
 /// A curve tile's vertices are read, lit and transformed once each on the
 /// CPU path, however many triangles share them (debug `curvecorners`,
@@ -1260,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn kenka_banchos_beam_frame_fits_the_budget_and_the_word_swirls_big_spline_not() {
+    fn kenka_banchos_curve_frames_fit_the_budget() {
         // Yard barrier (2026-11-28): three 4 x 4 and three 4 x 8 Bezier
         // commands (05000404 / 05000804), PATCH_DIVISION 36000140 (64 x 1).
         let small = Surface::of(false, 0x0404, 0x0140).unwrap();
@@ -1273,11 +1278,16 @@ mod tests {
         let big = Surface::of(true, 0x0c_0507, 0x1410).unwrap();
         let arc = Surface::of(true, 0x0a_0906, 0x0210).unwrap();
         assert_eq!((big.cost(), arc.cost()), (7 * 3900, 7 * 735));
-        assert!(big.cost() > DEFAULT_BUDGET);
         // The Menchi Beam's frame: the barrier and three of those arcs.
         assert!(3 * small.cost() + 3 * tall.cost() + 3 * arc.cost() <= DEFAULT_BUDGET);
-        // The word game: the big spline left out, three of its six arcs drawn.
-        assert!(3 * arc.cost() <= DEFAULT_BUDGET && 4 * arc.cost() > DEFAULT_BUDGET);
+        // The word game: the big spline and its six arcs, all drawn.
+        assert_eq!(big.cost() + 6 * arc.cost(), 58_170);
+        assert!(big.cost() + 6 * arc.cost() <= DEFAULT_BUDGET);
+        // The MOVES screen's floor glow: a SPLINE of 4 x 4 points at
+        // PATCH_DIVISION 4040 (64 x 64), 32 tiles: drawn (left out at the old 18,000).
+        let glow = Surface::of(true, 0x0404, 0x4040).unwrap();
+        assert_eq!(glow.cost(), 43_680);
+        assert!(glow.cost() <= DEFAULT_BUDGET && glow.cost() > 18_000);
     }
 
     #[test]

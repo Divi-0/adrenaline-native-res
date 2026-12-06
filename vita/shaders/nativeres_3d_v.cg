@@ -96,6 +96,13 @@ float GeFogFactor(float f)
 	return min(floor(max(f, 0.0f) * 256.0f), 255.0f) * (1.0f / 256.0f);
 }
 
+// The GE's scissor where GXM's region clip (per 32-pixel tile) isn't exact (core
+// scissor.rs): four user clip distances from the PSP pixel position times w,
+// d = (X, Y, -X, -Y) + W * k with uScissorClip = k = (-left, -top, right + 1,
+// bottom + 1) in uniform buffer 1 (draw.rs `set_scissor`); 2^24 elsewhere:
+// nothing clipped.
+uniform float4 uScissorClip : BUFFER[1];
+
 void main(
 	float3 aPosition,
 	float4 aNormal,
@@ -113,7 +120,11 @@ void main(
 	out float2 vTexcoord : TEXCOORD0,
 	out float4 vColor : TEXCOORD1,
 	out float2 vFog : TEXCOORD2,
-	out float3 vSpecular : TEXCOORD3
+	out float3 vSpecular : TEXCOORD3,
+	out float vClip0 : CLP0,
+	out float vClip1 : CLP1,
+	out float vClip2 : CLP2,
+	out float vClip3 : CLP3
 #ifdef PSP_DEPTH
 	, out float2 vDepth : TEXCOORD4
 #endif
@@ -128,6 +139,11 @@ void main(
 	float3 screen = float3(uViewport.xy + uViewport.zw * clipPos.xy * overW, saturate(uDepth.x + uDepth.y * clipPos.z * overW));
 	// As nativeres_textured_v.cg: times w, so the GPU interpolates with perspective.
 	vPosition = mul(float4(screen, 1.0f), wvp) * clipPos.w;
+	float4 scissorDistance = float4(screen.x * clipPos.w, screen.y * clipPos.w, -(screen.x * clipPos.w), -(screen.y * clipPos.w)) + clipPos.w * uScissorClip;
+	vClip0 = scissorDistance.x;
+	vClip1 = scissorDistance.y;
+	vClip2 = scissorDistance.z;
+	vClip3 = scissorDistance.w;
 	vTexcoord = aTexcoord * uUvScale;
 	vFog = float2(GeFogFactor(dot(uFogRow, p)), 1.0f) * clipPos.w;
 #ifdef PSP_DEPTH

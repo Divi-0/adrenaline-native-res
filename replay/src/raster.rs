@@ -67,6 +67,10 @@ thread_local! {
     // TexelMask), as draw.rs `texel_test`; counted in `ZERO_TEXEL_COUNT`.
     static ZERO_TEXELS: bool = std::env::var("REPLAY_ZERO_TEXELS").is_ok_and(|value| value == "1");
     static ZERO_TEXEL_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    // Debugging: REPLAY_REGION_CLIP=<pixels>: the scissor rounded out to tiles
+    // of that many 2x pixels, as GXM's region clip applies it (the Vita: 32);
+    // the pixels this changes are drawn past the PSP's scissor on the Vita.
+    static REGION_CLIP_TILE: i32 = std::env::var("REPLAY_REGION_CLIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
 }
 
 /// A decoded texture, RGBA (0xAABBGGRR) row by row.
@@ -924,6 +928,11 @@ fn scissor(draw: &Draw) -> (i32, i32, i32, i32) {
     let top = draw.scissor_top as i32 * 2;
     let right = ((draw.scissor_right as i32 + 1) * 2).min(WIDTH as i32);
     let bottom = ((draw.scissor_bottom as i32 + 1) * 2).min(HEIGHT as i32);
+    let tile = REGION_CLIP_TILE.with(|tile| *tile);
+    if tile > 1 {
+        let up = |edge: i32, limit: usize| ((edge + tile - 1) / tile * tile).min(limit as i32);
+        return (left / tile * tile, top / tile * tile, up(right, WIDTH), up(bottom, HEIGHT));
+    }
     (left, top, right, bottom)
 }
 

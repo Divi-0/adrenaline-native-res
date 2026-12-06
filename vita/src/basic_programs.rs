@@ -522,11 +522,29 @@ pub fn ge_recip_table() -> *const c_void {
     }
 }
 
+/// Where the scissor's clip slots lie in the clear triangle's page
+/// (`scissor_slots`), after the reciprocal table.
+const SCISSOR_SLOTS_OFFSET: usize = GE_RECIP_OFFSET + 1024;
+/// How many clip slots fit the rest of the page: slot 0 clips nothing.
+pub const SCISSOR_SLOTS: usize = (4096 - SCISSOR_SLOTS_OFFSET) / core::mem::size_of::<nativeres_core::scissor::ClipPlanes>();
+
+/// The vertex programs' scissor clip slots (core scissor.rs `ClipPlanes`,
+/// uniform buffer 1: draw.rs `set_scissor`), `SCISSOR_SLOTS` of them, slot 0
+/// `NO_CLIP`; null without memory. In the clear triangle's page too.
+pub fn scissor_slots() -> *mut nativeres_core::scissor::ClipPlanes {
+    match get() {
+        Some(basic) if !basic.clear_triangle.is_null() => (basic.clear_triangle as *mut u8).wrapping_add(SCISSOR_SLOTS_OFFSET) as *mut _,
+        _ => null_mut(),
+    }
+}
+
 /// The clear's triangle in GPU memory: (-1, -1), (3, -1), (-1, 3) after
 /// the projection, twice the screen in both directions; opaque black. The
-/// GE's reciprocal table goes into the same page (`ge_recip_table`).
+/// GE's reciprocal table and the scissor's clip slots go into the same page
+/// (`ge_recip_table`, `scissor_slots`).
 fn make_clear_triangle() -> *mut ColorVertex {
-    const _: () = assert!(GE_RECIP_OFFSET + 1024 <= 4096 && 3 * core::mem::size_of::<ColorVertex>() <= GE_RECIP_OFFSET);
+    const _: () = assert!(GE_RECIP_OFFSET + 1024 <= SCISSOR_SLOTS_OFFSET && 3 * core::mem::size_of::<ColorVertex>() <= GE_RECIP_OFFSET);
+    const _: () = assert!(SCISSOR_SLOTS >= 8 && SCISSOR_SLOTS_OFFSET + SCISSOR_SLOTS * core::mem::size_of::<nativeres_core::scissor::ClipPlanes>() <= 4096);
     let Some(block) = crate::gpu_memory::gpu_input(b"NativeResClearTriangle\0", sys::pages(3 * core::mem::size_of::<ColorVertex>())) else {
         return null_mut();
     };
@@ -543,6 +561,11 @@ fn make_clear_triangle() -> *mut ColorVertex {
             table.add(2 * i).write(*start as f32);
             table.add(2 * i + 1).write(*slope as f32);
         }
+    }
+    let slots = block.base.wrapping_add(SCISSOR_SLOTS_OFFSET) as *mut nativeres_core::scissor::ClipPlanes;
+    for i in 0..SCISSOR_SLOTS {
+        // Safe: SCISSOR_SLOTS slots from SCISSOR_SLOTS_OFFSET fit the page (checked above).
+        unsafe { slots.add(i).write(nativeres_core::scissor::NO_CLIP) };
     }
     vertices
 }

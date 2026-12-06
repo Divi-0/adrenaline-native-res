@@ -387,6 +387,17 @@ float GeFogFactor(float f)
 	return min(floor(max(f, 0.0f) * 256.0f), 255.0f) * (1.0f / 256.0f);
 }
 
+// The GE's scissor where GXM's region clip (per 32-pixel tile) isn't exact (core
+// scissor.rs): four user clip distances from the PSP pixel position times w,
+// d = (X, Y, -X, -Y) + W * k with uScissorClip = k = (-left, -top, right + 1,
+// bottom + 1) in uniform buffer 1 (draw.rs `set_scissor`); 2^24 elsewhere:
+// nothing clipped. Only the generic program has them (memory): a draw under
+// such a scissor takes it (draw.rs; point-light draws keep their program).
+#if !defined(RAW_PLAIN) && !defined(RAW_PLAIN4) && !defined(RAW_LIT1) && !defined(RAW_LIT4) && !defined(RAW_LIT1_FLAT) && !defined(RAW_LIT4_FLAT) && !defined(RAW_LIT1_POINT) && !defined(RAW_LIT4_POINT)
+#define SCISSOR_CLIP 1
+uniform float4 uScissorClip : BUFFER[1];
+#endif
+
 void main(
 	float3 aPosition,
 	float2 aTexcoord,
@@ -451,6 +462,12 @@ void main(
 	out float4 vColor : TEXCOORD1,
 	out float2 vFog : TEXCOORD2,
 	out float3 vSpecular : TEXCOORD3
+#ifdef SCISSOR_CLIP
+	, out float vClip0 : CLP0
+	, out float vClip1 : CLP1
+	, out float vClip2 : CLP2
+	, out float vClip3 : CLP3
+#endif
 #ifdef PSP_DEPTH
 	, out float2 vDepth : TEXCOORD4
 #endif
@@ -500,6 +517,13 @@ void main(
 	// As nativeres_3d_v.cg's screen position times w (linear in clip space).
 	float2 screenTimesW = uViewport.xy * clipPos.w + uViewport.zw * clipPos.xy;
 	vPosition = mul(float4(screenTimesW, 0.0f, clipPos.w), wvp);
+#ifdef SCISSOR_CLIP
+	float4 scissorDistance = float4(screenTimesW.x, screenTimesW.y, -(screenTimesW.x), -(screenTimesW.y)) + clipPos.w * uScissorClip;
+	vClip0 = scissorDistance.x;
+	vClip1 = scissorDistance.y;
+	vClip2 = scissorDistance.z;
+	vClip3 = scissorDistance.w;
+#endif
 	vPosition.z = 0.5f * (clipPos.z - clipPos.w);
 	vTexcoord = (aTexcoord * uRawUv.xy + uRawUv.zw) * uUvScale;
 	// Colour, specular and fog times w (screen-linear, see nativeres_3d_v.cg).

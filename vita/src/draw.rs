@@ -1420,6 +1420,9 @@ struct GxmState {
     /// The frame-read uniforms in the fragment buffer in use, if a read
     /// draw reserved it (`UNIFORM_REUSE`).
     read_uniforms: Option<KeptReadUniforms>,
+    /// The scissor clip slot bound as the vertex programs' uniform buffer 1
+    /// (`bind_clip_slot`; None: not known).
+    clip_slot: Option<usize>,
 }
 
 const FORGOTTEN: GxmState = GxmState {
@@ -1440,7 +1443,28 @@ const FORGOTTEN: GxmState = GxmState {
     dither_matrix: None,
     textured_far: 0.0,
     read_uniforms: None,
+    clip_slot: None,
 };
+
+/// The scissor clip slots' use (`clip_slot_for`): the scene each was last
+/// bound in, and the scenes ended so far (`end_draws`). Display thread only.
+struct ClipRing {
+    used: [u32; CLIP_SLOTS],
+    scene: u32,
+}
+
+/// The clip slots in use (of `basic_programs::SCISSOR_SLOTS`): at most
+/// `CLIP_SLOT_SCENES` scenes' new rectangles stay untouched, few a scene.
+const CLIP_SLOTS: usize = 32;
+const _: () = assert!(CLIP_SLOTS <= basic_programs::SCISSOR_SLOTS);
+
+// Every slot starts as unused for long (`scene` - `used` large).
+static CLIP_RING: SingleThreaded<ClipRing> = SingleThreaded::new(ClipRing { used: [0; CLIP_SLOTS], scene: CLIP_SLOT_SCENES });
+
+/// Scenes a clip slot stays untouched after its last use: the GPU reads
+/// uniform buffers when it processes the draws, a few scenes after they
+/// were made.
+const CLIP_SLOT_SCENES: u32 = 8;
 
 const ALPHA_LOG_KINDS: usize = 32;
 
@@ -1917,13 +1941,59 @@ impl Draws {
             bottom = clip as u32 - 1;
             top = top.min(bottom);
         }
+        let psp = [draw.scissor_left as u32, draw.scissor_top as u32, draw.scissor_right as u32, draw.scissor_bottom as u32];
         let scissor = [left, top, right, bottom];
-        if self.state.scissor == Some(scissor) {
+        if self.state.scissor == Some(scissor) && self.state.clip_slot.is_some() {
             return;
         }
+        if self.state.scissor != Some(scissor) {
+            // Safe: the display thread's context.
+            unsafe { gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_OUTSIDE, left, top, right, bottom) };
+            self.state.scissor = Some(scissor);
+        }
+        // The region clip works per 32-pixel tile: an edge inside a tile
+        // gets exact clip distances in the vertex programs (core scissor.rs).
+        let slot = match nativeres_core::scissor::clip_planes(psp, scissor, width, height) {
+            None => 0,
+            Some(planes) => match clip_slot_for(&planes) {
+                Some(slot) => {
+                    stats().scissor_clips += 1;
+                    slot
+                }
+                None => {
+                    stats().scissor_clip_missed += 1;
+                    0
+                }
+            },
+        };
+        self.bind_clip_slot(slot);
+    }
+
+    /// Binds scissor clip slot `slot` as the vertex programs' uniform buffer 1
+    /// (0: nothing clipped).
+    fn bind_clip_slot(&mut self, slot: usize) {
+        if self.state.clip_slot == Some(slot) {
+            return;
+        }
+        let slots = basic_programs::scissor_slots();
+        if !slots.is_null() {
+            // Safe: a slot inside the clear triangle's page, which lives as
+            // long as the programs; the display's context.
+            unsafe { gxm::sceGxmSetVertexUniformBuffer(context(), 1, slots.wrapping_add(slot) as *const c_void) };
+            // Safe: display thread only.
+            let ring = unsafe { CLIP_RING.get() };
+            ring.used[slot] = ring.scene;
+        }
+        self.state.clip_slot = Some(slot);
+    }
+
+    /// No scissor (GXM's region clip off) and no clip distances, for our own
+    /// passes.
+    fn clip_none(&mut self) {
         // Safe: the display thread's context.
-        unsafe { gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_OUTSIDE, left, top, right, bottom) };
-        self.state.scissor = Some(scissor);
+        unsafe { gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_NONE, 0, 0, 0, 0) };
+        self.state.scissor = None;
+        self.bind_clip_slot(0);
     }
 
     /// Sets the fragment program's one colour uniform: the tint of the basic
@@ -3467,9 +3537,20 @@ impl Draws {
                 if !self.programs.raw_set(variant, RawColor::Any).ready() {
                     variant = RawVariant::Full;
                 }
+                // Under a scissor the region clip can't give exactly, the
+                // program with clip distances: the generic one
+                // (nativeres_raw_v.cg SCISSOR_CLIP; `draw_state` bound the
+                // draw's clip slot already). Point lights only the point-light
+                // programs take, which have none: counted.
+                let clips = self.state.clip_slot.is_some_and(|slot| slot != 0);
+                if clips && !variant.point_lights() {
+                    variant = RawVariant::Full;
+                } else if clips {
+                    stats().scissor_clip_missed += 1;
+                }
                 // The program for the draw's colour format, if there is one.
                 let mut color = RawColor::Any;
-                if variant != RawVariant::Full && !variant.point_lights() && RAW_FIXED_COLOR.load(Ordering::Relaxed) != 0 {
+                if !clips && variant != RawVariant::Full && !variant.point_lights() && RAW_FIXED_COLOR.load(Ordering::Relaxed) != 0 {
                     let fixed = RawColor::of_format(draw.vertex_format);
                     if self.programs.raw_set(variant, fixed).ready() {
                         color = fixed;
@@ -3751,6 +3832,11 @@ impl Draws {
 
     /// An untextured draw: the basic colour program, per-vertex colour.
     fn draw_colored(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices) {
+        // The basic program has no clip distances: under a scissor the
+        // region clip can't give exactly, it may draw past it (counted).
+        if self.state.clip_slot.is_some_and(|slot| slot != 0) {
+            stats().scissor_clip_missed += 1;
+        }
         let convert_start = draw_clock();
         let indices = self.draw_indices(frame, draw, source, false);
         if skip(8) {
@@ -4007,9 +4093,7 @@ impl Draws {
 
     /// No scissor, no depth test, no culling, GXM's default viewport.
     fn prepare_test(&mut self) {
-        // Safe: the display thread's context.
-        unsafe { gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_NONE, 0, 0, 0, 0) };
-        self.state.scissor = None;
+        self.clip_none();
         self.set_depth(gxm::DEPTH_FUNC_ALWAYS, gxm::DEPTH_WRITE_DISABLED);
         self.set_cull(gxm::CULL_NONE);
         self.use_default_viewport();
@@ -4696,9 +4780,10 @@ pub fn end_draws() {
     let draws = draws();
     draws.use_default_viewport();
     draws.set_depth_bias(0);
-    // Safe: the display thread's context.
-    unsafe { gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_NONE, 0, 0, 0, 0) };
-    draws.state.scissor = None;
+    draws.clip_none();
+    // Safe: display thread only.
+    let ring = unsafe { CLIP_RING.get() };
+    ring.scene = ring.scene.wrapping_add(1);
     draws.set_depth(gxm::DEPTH_FUNC_ALWAYS, gxm::DEPTH_WRITE_ENABLED);
     draws.set_cull(gxm::CULL_NONE);
 }
@@ -4720,6 +4805,38 @@ pub fn make_programs() {
     let draws = draws();
     draws.choose_programs();
     draws.programs.textured_ready();
+    // Uniform buffer 1 (the scissor's clip distances) bound before any
+    // program reads it.
+    draws.state.clip_slot = None;
+    draws.bind_clip_slot(0);
+}
+
+/// The scissor clip slot holding `planes`: one that has them already, or
+/// the one unused longest, if no scene of the last `CLIP_SLOT_SCENES` bound
+/// it (the GPU may not have read it yet); None: all in use.
+fn clip_slot_for(planes: &nativeres_core::scissor::ClipPlanes) -> Option<usize> {
+    let slots = basic_programs::scissor_slots();
+    if slots.is_null() {
+        return None;
+    }
+    // Safe: display thread only.
+    let ring = unsafe { CLIP_RING.get() };
+    let mut oldest = 1;
+    for slot in 1..CLIP_SLOTS {
+        // Safe: inside the slots (`SCISSOR_SLOTS`).
+        if unsafe { *slots.add(slot) } == *planes {
+            return Some(slot);
+        }
+        if ring.scene.wrapping_sub(ring.used[slot]) > ring.scene.wrapping_sub(ring.used[oldest]) {
+            oldest = slot;
+        }
+    }
+    if ring.scene.wrapping_sub(ring.used[oldest]) < CLIP_SLOT_SCENES {
+        return None;
+    }
+    // Safe: inside the slots; no draw of the last CLIP_SLOT_SCENES scenes reads it.
+    unsafe { slots.add(oldest).write(*planes) };
+    Some(oldest)
 }
 
 /// Makes the arenas the capture records into (once, at the display loop's
