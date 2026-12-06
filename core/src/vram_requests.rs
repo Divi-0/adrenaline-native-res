@@ -689,11 +689,23 @@ impl VramRequests {
 /// aren't requested. Others are: a first try that skipped every recently
 /// drawn framebuffer lost MTX's HUD (drawn into a third buffer the display
 /// keeps no target for).
-pub fn texture_needs_copy(texture: &crate::frame::TextureDescriptor, display_targets: &[u32], shown_framebuffer: u32) -> bool {
+///
+/// The shown framebuffer is drawn from its target too when the frame reads
+/// it only in draws into other framebuffers (`screen_from_target`: core
+/// `offscreen::screen_read_only_by_other_runs`, as the frame loop decides).
+/// Kenka Bancho's 256x256 copy of every 3D frame reads the screen so; with
+/// the copy requested, both framebuffers sat in the plugin's change check:
+/// ~600 KiB compared and copied in the game's thread a frame (2026-12-06).
+pub fn texture_needs_copy(
+    texture: &crate::frame::TextureDescriptor,
+    display_targets: &[u32],
+    shown_framebuffer: u32,
+    screen_from_target: bool,
+) -> bool {
     let fold = |address: u32| crate::memory::fold_vram_mirror(address & 0x0FFF_FFFF);
     let address = fold(texture.address);
     let from_target = texture.format < 4
-        && address != fold(shown_framebuffer)
+        && (address != fold(shown_framebuffer) || screen_from_target)
         && display_targets.iter().any(|&target| target != 0 && fold(target) == address);
     !from_target
 }
@@ -1291,11 +1303,33 @@ mod tests {
         use crate::frame::TextureDescriptor;
         let targets = [0x0400_0000, 0x0408_8000, 0, 0];
         let picture = |address: u32| TextureDescriptor { address, format: 3, width: 512, height: 512, buffer_width: 512, ..Default::default() };
-        assert!(!texture_needs_copy(&picture(0x0408_8000), &targets, 0x0400_0000), "the other buffer: our target");
-        assert!(!texture_needs_copy(&picture(0x4408_8000), &targets, 0x0400_0000), "a VRAM mirror of it too");
-        assert!(texture_needs_copy(&picture(0x0400_0000), &targets, 0x0400_0000), "the shown one: decoded from the copy");
-        assert!(texture_needs_copy(&picture(0x0411_0000), &targets, 0x0400_0000), "a buffer without a target");
+        assert!(!texture_needs_copy(&picture(0x0408_8000), &targets, 0x0400_0000, false), "the other buffer: our target");
+        assert!(!texture_needs_copy(&picture(0x4408_8000), &targets, 0x0400_0000, false), "a VRAM mirror of it too");
+        assert!(texture_needs_copy(&picture(0x0400_0000), &targets, 0x0400_0000, false), "the shown one: decoded from the copy");
+        assert!(texture_needs_copy(&picture(0x0411_0000), &targets, 0x0400_0000, false), "a buffer without a target");
         let clut8 = TextureDescriptor { format: 5, ..picture(0x0408_8000) };
-        assert!(texture_needs_copy(&clut8, &targets, 0x0400_0000), "palette formats are never targets");
+        assert!(texture_needs_copy(&clut8, &targets, 0x0400_0000, false), "palette formats are never targets");
+    }
+
+    /// Kenka Bancho draws a 256x256 copy of every 3D frame (0x04154000)
+    /// from the framebuffer the frame shows, read as a 512x512 8888 texture
+    /// (1 MiB) in a draw into the other framebuffer. The display samples its
+    /// target of the screen for such a frame (`offscreen::screen_read_only_by_other_runs`,
+    /// the frame loop's `screen_from_target`), so the copy is not needed;
+    /// requested, it put both framebuffers into the plugin's change check,
+    /// ~600 changed KiB compared and copied in the game's thread every frame
+    /// (plaza: 13-17 ms at the enqueue, 4-5 ms at the GE sync). Still needed
+    /// when the display has no target there, or a draw into the screen reads it.
+    #[test]
+    fn the_shown_framebuffer_read_only_by_other_runs_needs_no_vram_copy() {
+        use crate::frame::TextureDescriptor;
+        let screen = |address: u32| TextureDescriptor { address, format: 3, width: 512, height: 512, buffer_width: 512, ..Default::default() };
+        let targets = [0x0400_0000, 0x0415_4000, 0, 0];
+        assert!(!texture_needs_copy(&screen(0x0400_0000), &targets, 0x0400_0000, true), "sampled from our target");
+        assert!(!texture_needs_copy(&screen(0x4400_0000), &targets, 0x0400_0000, true), "a VRAM mirror of it too");
+        assert!(texture_needs_copy(&screen(0x0400_0000), &targets, 0x0400_0000, false), "a draw into the screen reads it");
+        assert!(texture_needs_copy(&screen(0x0408_8000), &[0x0400_0000, 0, 0, 0], 0x0408_8000, true), "no target there (yet)");
+        let clut8 = TextureDescriptor { format: 5, ..screen(0x0400_0000) };
+        assert!(texture_needs_copy(&clut8, &targets, 0x0400_0000, true), "indices, not the screen's colours");
     }
 }

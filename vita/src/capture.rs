@@ -705,6 +705,16 @@ fn display_targets() -> [u32; 4] {
     [0, 1, 2, 3].map(|k| published[k].load(Ordering::Relaxed))
 }
 
+/// Debug `screentarget`: the shown framebuffer read as a texture only by
+/// draws into other framebuffers is not requested from the plugin, as the
+/// display samples its target for it (1, default); 0 = requested, as before
+/// (Kenka Bancho: ~15-20 ms a frame of change checks in the game's thread).
+static SCREEN_FROM_TARGET: AtomicBool = AtomicBool::new(true);
+
+pub fn set_screen_from_target(on: u32) {
+    SCREEN_FROM_TARGET.store(on != 0, Ordering::Relaxed);
+}
+
 /// Whether the plugin is asked to copy VRAM ranges
 /// (textures, display lists in VRAM) for us (1, default). 0 is a measuring
 /// aid: the plugin's copies run in the game's own (emulated) CPU time; without
@@ -1525,13 +1535,17 @@ impl CaptureState {
         let frame = frame.filter(|_| VRAM_REQUESTS_WANTED.load(Ordering::Relaxed));
         let plan = match frame {
             Some(frame) => {
-                // Textures the display draws from its own targets need no copy.
+                // Textures the display draws from its own targets need no copy,
+                // the shown framebuffer's when only other runs read it (as the
+                // frame loop's `screen_from_target`).
                 let targets = display_targets();
                 let shown = frame.shown_framebuffer;
+                let screen_from_target = SCREEN_FROM_TARGET.load(Ordering::Relaxed)
+                    && nativeres_core::offscreen::screen_read_only_by_other_runs(frame.draws(), frame.textures(), shown);
                 let mut textures = frame
                     .textures()
                     .iter()
-                    .filter(|texture| nativeres_core::vram_requests::texture_needs_copy(texture, &targets, shown))
+                    .filter(|texture| nativeres_core::vram_requests::texture_needs_copy(texture, &targets, shown, screen_from_target))
                     .filter_map(|texture| {
                     // Textures in a VRAM mirror need the VRAM itself copied.
                     let address = nativeres_core::memory::fold_vram_mirror(texture.address & 0x0FFF_FFFF);
