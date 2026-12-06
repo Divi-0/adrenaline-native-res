@@ -411,6 +411,8 @@ pub struct RawArena {
     /// once gave the compiler another way to tell `None` apart.
     last_head: u64,
     last_added: u32,
+    /// The newest reservation's length (`last_position`).
+    last_length: u32,
     /// The window the head is in (its start position; the head may stand at
     /// its very end) and that start's byte offset in the arena: kept up to
     /// date as runs are reserved, so `reserve` needs no 64-bit division (the
@@ -430,7 +432,12 @@ pub struct RawArena {
     starts_count: usize,
     /// The head when the frame being recorded began.
     current_start: u64,
+    /// This arena's number among those made (`last_position`; 16 bits).
+    epoch: u32,
 }
+
+/// Arenas made so far (`RawArena::epoch`).
+static EPOCHS: AtomicU32 = AtomicU32::new(0);
 
 impl RawArena {
     /// An empty arena over `bytes` (its length rounded down to whole
@@ -447,6 +454,7 @@ impl RawArena {
             refusal: 0,
             last_head: 0,
             last_added: 0,
+            last_length: 0,
             window_start: 0,
             window_offset: 0,
             last_window_start: 0,
@@ -455,6 +463,7 @@ impl RawArena {
             starts: [(0, 0); STARTS],
             starts_count: 0,
             current_start: 0,
+            epoch: (EPOCHS.fetch_add(1, Relaxed).wrapping_add(1)) & 0xFFFF,
         }
     }
 
@@ -548,6 +557,23 @@ impl RawArena {
         self.frame_starts[(oldest % PROTECTED_FRAMES as u64) as usize]
     }
 
+    /// Where the newest reservation begins, as a position that only grows,
+    /// tagged with this arena's epoch in the top 16 bits (`holds`: a
+    /// position of an arena made before never matches).
+    pub fn last_position(&self) -> u64 {
+        (self.epoch as u64) << 48 | (self.head - self.last_length as u64)
+    }
+
+    /// Whether the `length` bytes reserved at `position` (`last_position`)
+    /// still hold what was written there: nothing may overwrite them before
+    /// the protection passes them, which happens only at a frame's end
+    /// (`next_frame_with`). Curves reuse an earlier room's tiles this way
+    /// (`patch::CurveMemo`).
+    pub fn holds(&self, position: u64, length: u32) -> bool {
+        let (epoch, position) = ((position >> 48) as u32, position & ((1 << 48) - 1));
+        epoch == self.epoch && position >= self.protected && position + length as u64 <= self.head
+    }
+
     /// Copies a run of `vertices` vertices of `stride` bytes (`bytes` holds
     /// them, the first one at its start) into the arena. `None` if it
     /// doesn't fit (too big for a window, or recent frames still use the
@@ -593,6 +619,7 @@ impl RawArena {
         self.stats.runs += 1;
         self.last_head = self.head;
         self.last_added = added;
+        self.last_length = length;
         self.last_window_start = self.window_start;
         self.last_window_offset = self.window_offset;
         self.head = position + length as u64;
@@ -866,6 +893,32 @@ mod tests {
             let stats = follow.next_frame_with(Protection::From { finished: frame, oldest: frame.saturating_sub(1) });
             assert!(stats.kept <= 2 * WINDOW_BYTES / 1024, "frame {frame}: kept {} KiB", stats.kept);
         }
+    }
+
+    /// `holds` (the curve memo's copies, `patch::CurveMemo`): a room is held
+    /// until the protection passes it at a frame's end, and never in another
+    /// arena (epoch).
+    #[test]
+    fn a_room_is_held_until_the_protection_passes_it() {
+        let run = vec![5u8; WINDOW_BYTES as usize / 2];
+        let mut arena = arena(4);
+        arena.put(&run, 4).unwrap();
+        let first = arena.last_position();
+        assert!(arena.holds(first, run.len() as u32));
+        assert!(!arena.holds(first, run.len() as u32 + 4), "past the head");
+        let other = super::RawArena::new(Box::leak(vec![0u8; WINDOW_BYTES as usize].into_boxed_slice()));
+        assert!(!other.holds(first, 4), "another arena's position");
+        // The display reads frames 0.. while the next three are recorded.
+        for frame in 0..3u32 {
+            arena.put(&run, 4).unwrap();
+            arena.next_frame_with(Protection::From { finished: frame, oldest: 0 });
+            assert!(arena.holds(first, run.len() as u32), "frame {frame}");
+        }
+        // Done with frames 0 and 1: their room may be written again.
+        arena.next_frame_with(Protection::From { finished: 3, oldest: 2 });
+        assert!(!arena.holds(first, run.len() as u32));
+        let third = arena.last_position();
+        assert!(arena.holds(third, run.len() as u32), "frame 2's last run");
     }
 
     #[test]

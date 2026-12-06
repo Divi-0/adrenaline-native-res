@@ -147,6 +147,13 @@ pub struct FrameStats {
     pub curves_to_recorder: u32,
     /// Curve jobs' tiles drawn raw (`patch::RAW_TILES`).
     pub curve_raw_tiles: u32,
+    /// Curves queued to copy an earlier room's tiles (`patch::MEMO`), and
+    /// the jobs that did (the others found the room unfinished and
+    /// tessellated it).
+    pub curve_memo_hits: u32,
+    pub curve_memo_copied: u32,
+    /// Curves the capture thread tessellated into raw rooms (`patch::WALK_RAW`).
+    pub curve_walk_raw: u32,
     /// Curves left out: through mode, skinned, or more control points than
     /// `patch::MAX_POINTS` (lines and points count in `skipped_point_line_draws`).
     pub curves_skipped: u32,
@@ -292,6 +299,9 @@ impl FrameStats {
             curve_corners_shared: 0,
             curves_to_recorder: 0,
             curve_raw_tiles: 0,
+            curve_memo_hits: 0,
+            curve_memo_copied: 0,
+            curve_walk_raw: 0,
             curves_skipped: 0,
             curve_cost: 0,
             curves_over_budget: 0,

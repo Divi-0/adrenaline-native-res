@@ -1217,6 +1217,7 @@ impl DrawStream {
         stats.curve_corners_shared += core::mem::take(&mut consumer.curve_corners_shared);
         stats.curve_draws += core::mem::take(&mut consumer.curve_draws);
         stats.curve_raw_tiles += core::mem::take(&mut consumer.curve_raw_tiles);
+        stats.curve_memo_copied += core::mem::take(&mut consumer.curve_memo_copied);
         consumer.unreadable_draws = 0;
         consumer.frame_overflows = 0;
         for reason in 0..crate::recorder::fallback::COUNT {

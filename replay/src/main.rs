@@ -100,6 +100,27 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-raw-curve-tiles") {
         nativeres_core::patch::RAW_TILES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-curve-memo`: every curve job tessellated, none copied from an
+    // earlier job's room (core `patch::MEMO`, debug `curvememo 0`); the
+    // replay sends curves to jobs only with `--curve-split=2`.
+    if args.iter().any(|arg| arg == "--no-curve-memo") {
+        nativeres_core::patch::MEMO.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    // `--walk-raw-curves` / `--no-walk-raw-curves`: the curves the walk
+    // tessellates go raw, written into their room there (core
+    // `patch::WALK_RAW` 2 / 0, debug `curvewalkraw`); by default only with a
+    // recorder thread (not the replay's).
+    if args.iter().any(|arg| arg == "--walk-raw-curves") {
+        nativeres_core::patch::WALK_RAW.store(2, std::sync::atomic::Ordering::Relaxed);
+    }
+    if args.iter().any(|arg| arg == "--no-walk-raw-curves") {
+        nativeres_core::patch::WALK_RAW.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    // `--no-curve-carry`: a curve tile's first row evaluated again, not
+    // taken from the tile above (core `patch::CARRY_ROWS`, debug `curvecarry 0`).
+    if args.iter().any(|arg| arg == "--no-curve-carry") {
+        nativeres_core::patch::CARRY_ROWS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-curve-neon`: curves evaluated along u without NEON (core
     // `patch::NEON_EVAL`, debug `curveneon 0`; only ARM builds use NEON).
     if args.iter().any(|arg| arg == "--no-curve-neon") {

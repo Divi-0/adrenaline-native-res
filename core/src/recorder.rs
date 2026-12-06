@@ -440,6 +440,9 @@ pub struct Recorder<'a> {
     /// Where curves are tessellated on this thread (`record_curve`; the
     /// recorder thread has its own); `None`: they aren't drawn.
     pub curves: Option<&'a mut CurveScratch>,
+    /// The curves queued with raw rooms, whose tiles the next same curve
+    /// copies (`patch::MEMO`); `None`: none copied.
+    pub curve_memo: Option<&'a mut crate::patch::CurveMemo>,
 }
 
 impl CommandVisitor for Recorder<'_> {
@@ -500,6 +503,7 @@ impl Recorder<'_> {
         let builder = self.builder.as_deref_mut().filter(|builder| builder.is_active());
         let mut queues = Queues { stream: self.stream, builder };
         let states = (&mut *self.palette, &mut *self.draw_states);
+        let scratch = (scratch, self.curve_memo.as_deref_mut());
         record_curve(frame, &mut catalog, self.stats, states, ge, memory, command, &mut queues, scratch);
     }
 
@@ -897,9 +901,9 @@ fn record_curve(
     memory: &mut impl PspMemory,
     command: Command,
     queues: &mut Queues,
-    scratch: &mut CurveScratch,
+    (scratch, memo): (&mut CurveScratch, Option<&mut crate::patch::CurveMemo>),
 ) {
-    use crate::patch::{curve_format, evaluate, halves, tiles, vertex_words, CurveMemory, Sampled, Surface, INDEX_BASE, MAX_POINTS, VERTEX_BASE};
+    use crate::patch::{curve_format, evaluate_after, halves, tiles, vertex_words, CurveJob, CurveMemory, MemoFind, Sampled, Surface, INDEX_BASE, MAX_POINTS, VERTEX_BASE};
     if !crate::patch::CURVES.load(core::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -951,14 +955,48 @@ fn record_curve(
     curve_ge.set_register(Command(((op::VERTEX_TYPE as u32) << 24) | tile_format.0));
     curve_ge.vertex_address = VERTEX_BASE;
     curve_ge.index_address = INDEX_BASE;
-    if crate::patch::to_recorder(queues.stream.jobs_waiting(), queues.stream.has_consumer_thread()) {
-        stats.curves_to_recorder += 1;
-        queue_curve_job(frame, catalog, stats, (palette, draw_states), (ge, &curve_ge), memory, (spline, command.data(), division, sampled), queues);
+    // A curve the same as one queued before (`patch::MEMO`) goes to the
+    // recorder thread, which copies its tiles from that one's room. Only
+    // with a recorder thread of its own: the replay keeps them where
+    // `patch::SPLIT` puts them.
+    let job = CurveJob::new(spline, command.data(), division, sampled, format);
+    let mut memo = memo.filter(|_| {
+        use core::sync::atomic::Ordering::Relaxed;
+        crate::patch::MEMO.load(Relaxed) && crate::patch::RAW_TILES.load(Relaxed)
+    });
+    let found = match memo.as_deref_mut() {
+        Some(memo) => {
+            let builder = queues.builder.as_deref();
+            let holds = |position: u64, bytes: u32| builder.is_some_and(|builder| builder.raw_holds(position, bytes));
+            memo.find(&job, (ge.vertex_address, ge.index_address), &scratch.points[..count], holds)
+        }
+        None => MemoFind::New,
+    };
+    // Tessellated here into a raw room (`patch::WALK_RAW`): queued as a job
+    // that only writes the tiles' draws. A curve seen the same without a
+    // room to copy from gets one either way, there or on the recorder.
+    let consumer_thread = queues.stream.has_consumer_thread();
+    let walk_raw = crate::patch::walk_raw(consumer_thread);
+    let same = consumer_thread
+        && match found {
+            MemoFind::Copy(_) => true,
+            MemoFind::Same => !walk_raw,
+            MemoFind::New => false,
+        };
+    let to_recorder = same || crate::patch::to_recorder(queues.stream.jobs_waiting(), consumer_thread);
+    let walk_raw = !to_recorder && walk_raw;
+    if to_recorder || walk_raw {
+        stats.curves_to_recorder += to_recorder as u32;
+        let memo = memo.map(|memo| (memo, found, (ge.vertex_address, ge.index_address)));
+        let walk = walk_raw.then_some((&mut *scratch, &surface));
+        queue_curve_job(frame, catalog, stats, (palette, draw_states), (ge, &curve_ge), memory, (job, memo, walk), queues);
     } else {
         let words = vertex_words(sampled);
+        let mut previous = None;
         for tile in tiles(&surface) {
             let (vertex_count, index_count) =
-                evaluate(&surface, &scratch.points[..count], sampled, &tile, &mut scratch.vertices, halves(&mut scratch.indices));
+                evaluate_after(&surface, &scratch.points[..count], sampled, &tile, previous.as_ref(), &mut scratch.vertices, halves(&mut scratch.indices));
+            previous = Some(tile);
             let mut curve_memory = CurveMemory {
                 inner: &mut *memory,
                 vertices: &scratch.vertices[..vertex_count * words],
@@ -987,7 +1025,11 @@ fn queue_curve_job(
     (palette, draw_states): (&mut LoadedPalette, &mut DrawStateCache),
     (ge, curve_ge): (&GeState, &GeState),
     memory: &mut impl PspMemory,
-    (spline, data, division, sampled): (bool, u32, u32, crate::patch::Sampled),
+    (curve, memo, walk): (
+        crate::patch::CurveJob,
+        Option<(&mut crate::patch::CurveMemo, crate::patch::MemoFind, (u32, u32))>,
+        Option<(&mut CurveScratch, &crate::patch::Surface)>,
+    ),
     queues: &mut Queues,
 ) {
     let Some(prepared) = prepare(catalog, stats, palette, draw_states, curve_ge) else {
@@ -997,7 +1039,8 @@ fn queue_curve_job(
     sample_texture(catalog, stats, memory, &mut *queues.stream, &prepared);
     let format = ge.vertex_format();
     let tile_format = curve_ge.vertex_format();
-    let count = (data & 0xFF) * ((data >> 8) & 0xFF);
+    let sampled = curve.sampled();
+    let count = curve.point_count();
     let vertex_size = ge.vertex_layout().size;
     let index_format = format.index_format();
     let memory_ranges = if index_format == IndexFormat::None {
@@ -1009,12 +1052,12 @@ fn queue_curve_job(
         });
         [(ge.index_address, count * index_format.size()), vertices]
     };
-    let curve = crate::patch::CurveJob::new(spline, data, division, sampled, format);
     let transform = draw_states.transforms.get_with_generation(curve_ge, tile_format);
     // The tiles raw (`patch::RAW_TILES`): their room in the raw arena and
     // their table entries, taken here where both are written.
     let points_call = PrimCall { primitive_type: primitive::TRIANGLES, count, vertex_address: ge.vertex_address, index_address: ge.index_address };
-    let mut calls = [points_call; 2];
+    let walking = walk.is_some();
+    let mut calls = [points_call; 3];
     let mut call_count = 1;
     if crate::patch::RAW_TILES.load(core::sync::atomic::Ordering::Relaxed) {
         let room = (|| {
@@ -1028,12 +1071,56 @@ fn queue_curve_job(
             let builder = queues.builder.as_deref_mut()?;
             builder.curve_room(frame, &mut *queues.stream, &mut *memory, tile_format, transform.0, &colors, (bytes, stride))
         })();
-        if let Some((room, call)) = room.and_then(|room| room.to_call().map(|call| (room, call))) {
+        if let Some((mut room, call)) = room.and_then(|room| room.to_call().map(|call| (room, call))) {
             queues.stream.set_curve_arena(room.base);
             calls[1] = call;
             call_count = 2;
+            // Tessellated on this thread (`patch::WALK_RAW`): the tiles
+            // into the room now, one after another as the recorder thread
+            // writes them; the job only writes their draws.
+            if let Some((scratch, surface)) = walk {
+                let words = crate::patch::vertex_words(sampled);
+                let points = &scratch.points[..count as usize];
+                let mut at = room.offset as usize;
+                let mut previous = None;
+                for tile in crate::patch::tiles(surface) {
+                    let indices = crate::patch::halves(&mut scratch.indices);
+                    let vertex_count = crate::patch::evaluate_after(surface, points, sampled, &tile, previous.as_ref(), &mut scratch.vertices, indices).0;
+                    previous = Some(tile);
+                    let bytes = vertex_count * words * 4;
+                    // Safe: the room was just reserved for this curve's tiles
+                    // (`patch::tile_bytes`) in this frame's arena; nothing else
+                    // writes it, the GPU reads it only after the frame.
+                    unsafe { core::ptr::copy_nonoverlapping(scratch.vertices.as_ptr() as *const u8, room.base.add(at), bytes) };
+                    at += bytes;
+                }
+                room.written = true;
+                stats.curve_walk_raw += 1;
+            }
+            // The memo's (`patch::MEMO`): the room's id, the earlier room
+            // to copy from, and this room for the next one.
+            if let Some((memo, found, addresses)) = memo {
+                room.room = memo.room_id();
+                if let (crate::patch::MemoFind::Copy(source), false) = (found, room.written) {
+                    room.source = Some(source);
+                    stats.curve_memo_hits += 1;
+                }
+                memo.note_room(&curve, addresses, &room, curve.surface().map_or(0, |surface| crate::patch::tile_bytes(&surface, sampled)));
+            }
+            if room.room != 0 || room.written {
+                calls[2] = room.memo_call();
+                call_count = 3;
+            }
         }
     }
+    // A job whose tiles are written reads no control points.
+    let written = calls[..call_count].get(2).is_some_and(|call| call.index_address & crate::patch::WRITTEN != 0);
+    if walking && !written {
+        // Not written here after all (no room): the recorder thread
+        // tessellates it, as `patch::SPLIT` would have it.
+        stats.curves_to_recorder += 1;
+    }
+    let memory_ranges = if written { [(0, 0), (0, 0)] } else { memory_ranges };
     let draw = QueuedDraw {
         kind: JobKind::Curve(curve),
         prepared,
@@ -1108,19 +1195,36 @@ fn record_curve_job(
     memory: &mut impl PspMemory,
     (mut cache, scratch): (Option<&mut VertexCache>, &mut CurveScratch),
 ) {
-    use crate::patch::{evaluate, halves, tiles, vertex_words, CurveMemory, INDEX_BASE, MAX_POINTS, VERTEX_BASE};
+    use crate::patch::{evaluate_after, halves, tile_bytes, tile_indices, tiles, vertex_words, CurveMemory, INDEX_BASE, MAX_POINTS, VERTEX_BASE};
     let Some(surface) = curve.surface() else {
         return;
     };
+    let sampled = curve.sampled();
+    // The memo's copy (`patch::MEMO`): the whole room's tiles from an
+    // earlier room of the same curve that this thread finished writing.
+    let copied = raw.and_then(|room| room.source.map(|source| (room, source))).filter(|&(_, source)| {
+        crate::patch::MEMO.load(core::sync::atomic::Ordering::Relaxed) && scratch.is_finished(source.room)
+    });
+    // Or the capture thread wrote them (`patch::WALK_RAW`).
+    let written = raw.is_some_and(|room| room.written);
+    if let (Some((room, source)), false) = (copied, written) {
+        // Safe: both rooms lie in this frame's arena, the source one written
+        // whole by this thread (`CurveScratch::finished`) and still held
+        // (the capture thread checked it, `RawArena::holds`: the protection
+        // moves only after this frame's jobs), the new one this job's own.
+        let bytes = tile_bytes(&surface, sampled) as usize;
+        unsafe { core::ptr::copy_nonoverlapping(room.base.add(source.offset as usize) as *const u8, room.base.add(room.offset as usize), bytes) };
+        stats.curve_memo_copied += 1;
+    }
     let count = (call.count as usize).min(MAX_POINTS);
-    let CurveScratch { points, vertices, indices, .. } = scratch;
+    let CurveScratch { points, vertices, indices, .. } = &mut *scratch;
     let points = &mut points[..count];
-    if !read_control_points(curve.points_format(), call.vertex_address, call.index_address, memory, points) {
+    let copied = copied.is_some() || written;
+    if !copied && !read_control_points(curve.points_format(), call.vertex_address, call.index_address, memory, points) {
         stats.unreadable_draws += 1;
         stats.last_unreadable_address = call.vertex_address;
         return;
     }
-    let sampled = curve.sampled();
     let words = vertex_words(sampled);
     let format = VertexFormat(job.format);
     if let Some(room) = raw {
@@ -1129,12 +1233,19 @@ fn record_curve_job(
         // (`FrameBuilder::curve_room`, as `frame_builder::Writer::indexed`).
         let stride = 4 * words as u32;
         let mut at = room.offset;
+        let mut previous = None;
         for tile in tiles(&surface) {
-            let (vertex_count, index_count) = evaluate(&surface, points, sampled, &tile, vertices, halves(indices));
+            let (vertex_count, index_count) = if copied {
+                (tile.vertex_count(), tile_indices(&tile, halves(indices)))
+            } else {
+                let counts = evaluate_after(&surface, points, sampled, &tile, previous.as_ref(), vertices, halves(indices));
+                previous = Some(tile);
+                // Safe: the room is this job's, reserved in this frame's arena
+                // for all its tiles (`patch::tile_bytes`), written by nothing else.
+                unsafe { core::ptr::copy_nonoverlapping(vertices.as_ptr() as *const u8, room.base.add(at as usize), counts.0 * words * 4) };
+                counts
+            };
             let bytes = (vertex_count * words * 4) as u32;
-            // Safe: the room is this job's, reserved in this frame's arena for
-            // all its tiles (`patch::tile_bytes`), written by nothing else.
-            unsafe { core::ptr::copy_nonoverlapping(vertices.as_ptr() as *const u8, room.base.add(at as usize), bytes as usize) };
             let first = (at - room.window) / stride;
             let draw = Draw { first_index: geometry.index_count(), ..job.prepared.draw };
             let Some(out) = geometry.reserve_indices(index_count) else {
@@ -1156,11 +1267,14 @@ fn record_curve_job(
             stats.curve_raw_tiles += 1;
             stats.curve_draws += 1;
         }
+        scratch.note_finished(room.room);
         return;
     }
     let layout = format.layout();
+    let mut previous = None;
     for tile in tiles(&surface) {
-        let (vertex_count, index_count) = evaluate(&surface, points, sampled, &tile, vertices, halves(indices));
+        let (vertex_count, index_count) = evaluate_after(&surface, points, sampled, &tile, previous.as_ref(), vertices, halves(indices));
+        previous = Some(tile);
         let mut curve_memory = CurveMemory {
             inner: &mut *memory,
             vertices: &vertices[..vertex_count * words],
@@ -1366,7 +1480,7 @@ fn run_job_now(
         return;
     }
     if let (JobKind::Curve(curve), Some(&call)) = (job.kind, calls.first()) {
-        let raw = calls.get(1).map(|&room| crate::patch::CurveRaw::from_call(room, curves.arena)).filter(|room| !room.base.is_null());
+        let raw = calls.get(1).map(|&room| crate::patch::CurveRaw::from_calls(room, calls.get(2).copied(), curves.arena)).filter(|room| !room.base.is_null());
         // Curve jobs come only from the queue (`record_curve` never sends one
         // down `DrawStream::queue`'s synchronous path: a few KB of control
         // points), so only its copies need the tessellation built.
@@ -5314,6 +5428,7 @@ mod tests {
             stream: &mut stream,
             builder: None,
             curves: None,
+            curve_memo: None,
         };
         recorder.visit(cmd(op::CLUT_LOAD, blocks), ge, &mut TestMemory::default());
     }

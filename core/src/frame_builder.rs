@@ -353,6 +353,12 @@ impl FrameBuilder {
         self.raw.as_ref()
     }
 
+    /// Whether the raw arena still holds `length` bytes reserved at
+    /// `position` (`RawArena::holds`); false without one.
+    pub fn raw_holds(&self, position: u64, length: u32) -> bool {
+        self.raw.as_ref().is_some_and(|raw| raw.holds(position, length))
+    }
+
     /// The index ring while active.
     pub fn ring_mut(&mut self) -> Option<&mut RawArena> {
         self.ring.as_mut()
@@ -487,7 +493,8 @@ impl FrameBuilder {
         let (transform, colors, bones) = out.entries(format, inputs, colors).ok()?;
         let (placed, _) = out.raw.reserve(bytes, stride)?;
         let base = out.raw.base();
-        Some(crate::patch::CurveRaw { base, offset: placed.offset, window: placed.window, transform, colors, bones })
+        let position = out.raw.last_position();
+        Some(crate::patch::CurveRaw { base, offset: placed.offset, window: placed.window, transform, colors, bones, room: 0, source: None, written: false, position })
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -221,6 +221,31 @@ impl Sampled {
     }
 }
 
+/// `CurveRaw::memo_call`'s flag: the tiles are in the room already.
+pub(crate) const WRITTEN: u32 = 1;
+
+/// Curves the capture thread tessellates (`SPLIT`) go raw, as the recorder
+/// thread's jobs do (`RAW_TILES`), written into their room on that thread
+/// (debug `curvewalkraw`, default 1): 0 transformed and lit on the CPU by the
+/// recorder thread, tile by tile, as before 2026-12-06; 1 raw with a recorder
+/// thread of its own (the Vita); 2 raw always (the replay's
+/// `--walk-raw-curves`). Kenka Bancho's word mini-game: its six arcs change
+/// every frame (`MEMO` can't copy them); the three the walk tessellated cost
+/// the recorder thread, the frame's limit, their CPU transform and
+/// lighting (~1,600 instructions a vertex on the replay).
+pub static WALK_RAW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// Whether a curve the capture thread tessellates goes raw (`WALK_RAW`).
+pub fn walk_raw(consumer_thread: bool) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    RAW_TILES.load(Relaxed)
+        && match WALK_RAW.load(Relaxed) {
+            0 => false,
+            1 => consumer_thread,
+            _ => true,
+        }
+}
+
 /// Which thread tessellates a curve (debug `curvesplit`): 0 the capture
 /// thread (the walk), as before 2026-11-30; 1 the recorder thread when it has
 /// nearly caught up with the queue (at most `SPLIT_WAITING` jobs waiting),
@@ -275,6 +300,16 @@ pub struct CurveRaw {
     pub transform: u32,
     pub colors: u32,
     pub bones: u32,
+    /// The room's id (`CurveMemo::room_id`; 0: none) and the earlier room
+    /// whose tiles the job copies (`MEMO`). Travel as the job's third call
+    /// (`memo_call`).
+    pub room: u32,
+    pub source: Option<MemoSource>,
+    /// The capture thread wrote the tiles into the room itself (`WALK_RAW`).
+    pub written: bool,
+    /// The room's arena position (`RawArena::last_position`), for the
+    /// capture thread's memo only.
+    pub position: u64,
 }
 
 impl CurveRaw {
@@ -291,7 +326,15 @@ impl CurveRaw {
         })
     }
 
-    pub(crate) fn from_call(call: crate::recorder::PrimCall, base: *mut u8) -> CurveRaw {
+    /// The job's third call: the room's id, the source room's id and byte
+    /// offset (id 0: evaluate the tiles), `WRITTEN` if they are written.
+    pub(crate) fn memo_call(&self) -> crate::recorder::PrimCall {
+        let source = self.source.unwrap_or(MemoSource { offset: 0, room: 0 });
+        crate::recorder::PrimCall { primitive_type: self.room, count: source.room, vertex_address: source.offset, index_address: if self.written { WRITTEN } else { 0 } }
+    }
+
+    pub(crate) fn from_calls(call: crate::recorder::PrimCall, memo: Option<crate::recorder::PrimCall>, base: *mut u8) -> CurveRaw {
+        let memo = memo.unwrap_or(crate::recorder::PrimCall { primitive_type: 0, count: 0, vertex_address: 0, index_address: 0 });
         CurveRaw {
             base,
             offset: call.vertex_address,
@@ -299,7 +342,174 @@ impl CurveRaw {
             transform: call.primitive_type,
             colors: call.count & 0xFFFF,
             bones: call.count >> 16,
+            room: memo.primitive_type,
+            source: (memo.count != 0).then_some(MemoSource { offset: memo.vertex_address, room: memo.count }),
+            written: memo.index_address & WRITTEN != 0,
+            position: 0,
         }
+    }
+}
+
+/// A curve job's tiles copied from an earlier job's room when its curve is
+/// the same (debug `curvememo`, replay `--no-curve-memo`; default on); off:
+/// every curve evaluated anew, as before 2026-12-06. Kenka Bancho's word
+/// mini-game draws its 7 x 5 swirl spline (3,900 of the frame's 9,500
+/// curve vertices) and the yard barrier's Beziers (each one three times a
+/// frame) from control points that stay the same frame after frame: the
+/// tessellation is a function of the control points, the command, its
+/// PATCH_DIVISION and the vertex format alone (`evaluate`; the transform,
+/// lighting and colours are the draws' table entries, made anew), so equal
+/// inputs give equal bytes, and copying them gives the same picture.
+pub static MEMO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The most control points of a curve the memo remembers (the word game's
+/// swirl 35, the barrier 16 and 32, the MOVES glow 16).
+pub const MEMO_POINTS: usize = 48;
+/// Curves the memo remembers (the word game's frame: 13 curves at 8
+/// addresses, 3 of them unchanged).
+const MEMO_ENTRIES: usize = 8;
+
+/// What the capture thread remembers of a curve it queued with a raw room
+/// (`CurveMemo`).
+#[derive(Clone, Copy)]
+struct MemoEntry {
+    /// Control points' address, index address, the job's three words
+    /// (`CurveJob`): equal keys and equal points give equal tiles.
+    key: [u32; 5],
+    points: [ControlPoint; MEMO_POINTS],
+    /// The room the recorder thread wrote the curve's tiles to: its arena
+    /// position (`RawArena::last_position`), byte offset, length and id
+    /// (`CurveRoomId`; 0: no room).
+    position: u64,
+    offset: u32,
+    bytes: u32,
+    room: u32,
+    /// When it was last looked at (`CurveMemo::clock`), to give the oldest up.
+    used: u32,
+}
+
+impl MemoEntry {
+    const EMPTY: MemoEntry =
+        MemoEntry { key: [0; 5], points: [ControlPoint::ZERO; MEMO_POINTS], position: 0, offset: 0, bytes: 0, room: 0, used: 0 };
+}
+
+/// An earlier room holding a curve's tiles (`CurveMemo::find`): the job
+/// copies them (`recorder::record_curve_job`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoSource {
+    pub offset: u32,
+    pub room: u32,
+}
+
+/// What `CurveMemo::find` says about a curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoFind {
+    /// Not remembered, or its control points changed: the usual way.
+    New,
+    /// The same as last time, but no earlier room to copy from: tessellate
+    /// it in a job with a room (`recorder::record_curve`), so the next one
+    /// can copy.
+    Same,
+    /// The same, its tiles still in an earlier room.
+    Copy(MemoSource),
+}
+
+/// The capture thread's memo of the curves it queued with raw rooms
+/// (`MEMO`): the next curve with the same key and control points takes its
+/// tiles from the earlier room while the arena still holds it
+/// (`RawArena::holds`, checked on this thread, which owns the arena; the
+/// protection moves only at the frame's end, after the recorder thread did
+/// every job of the frame, `DrawStream::finish`). The recorder copies only
+/// from a room it finished writing (`CurveScratch::finished`).
+pub struct CurveMemo {
+    entries: [MemoEntry; MEMO_ENTRIES],
+    clock: u32,
+    /// The last room id given out (never 0).
+    next_room: u32,
+}
+
+impl CurveMemo {
+    pub const fn new() -> Self {
+        CurveMemo { entries: [MemoEntry::EMPTY; MEMO_ENTRIES], clock: 0, next_room: 0 }
+    }
+
+    fn key(job: &CurveJob, vertex_address: u32, index_address: u32) -> [u32; 5] {
+        [vertex_address, index_address, job.word, job.division, job.points_format]
+    }
+
+    /// Whether `a` and `b` are the same control points, bit for bit (a
+    /// float compare would take -0.0 for 0.0).
+    fn same_points(a: &[ControlPoint], b: &[ControlPoint]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.color == b.color
+                    && a.position.map(f32::to_bits) == b.position.map(f32::to_bits)
+                    && a.texcoord.map(f32::to_bits) == b.texcoord.map(f32::to_bits)
+            })
+    }
+
+    /// Looks the curve up (`points`: its control points as read) and
+    /// remembers them; `holds` says whether the arena still holds the
+    /// room at a position with that many bytes.
+    pub fn find(
+        &mut self,
+        job: &CurveJob,
+        (vertex_address, index_address): (u32, u32),
+        points: &[ControlPoint],
+        holds: impl Fn(u64, u32) -> bool,
+    ) -> MemoFind {
+        if points.len() > MEMO_POINTS {
+            return MemoFind::New;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let key = Self::key(job, vertex_address, index_address);
+        let count = points.len();
+        let found = self.entries.iter().position(|entry| entry.used != 0 && entry.key == key);
+        let index = match found {
+            Some(index) => index,
+            None => {
+                // The one looked at longest ago.
+                let age = |entry: &MemoEntry| if entry.used == 0 { u32::MAX } else { self.clock.wrapping_sub(entry.used) };
+                let index = (0..MEMO_ENTRIES).max_by_key(|&i| age(&self.entries[i])).unwrap_or(0);
+                let entry = &mut self.entries[index];
+                *entry = MemoEntry { key, used: self.clock, ..MemoEntry::EMPTY };
+                entry.points[..count].copy_from_slice(points);
+                return MemoFind::New;
+            }
+        };
+        let entry = &mut self.entries[index];
+        entry.used = self.clock;
+        if !Self::same_points(&entry.points[..count], points) {
+            entry.points[..count].copy_from_slice(points);
+            entry.room = 0;
+            return MemoFind::New;
+        }
+        if entry.room != 0 && holds(entry.position, entry.bytes) {
+            return MemoFind::Copy(MemoSource { offset: entry.offset, room: entry.room });
+        }
+        entry.room = 0;
+        MemoFind::Same
+    }
+
+    /// A new room id (`CurveRaw::room`).
+    pub fn room_id(&mut self) -> u32 {
+        self.next_room = self.next_room.wrapping_add(1).max(1);
+        self.next_room
+    }
+
+    /// The curve `find` just looked up got room `room` (`bytes` at arena
+    /// `position`, byte offset `offset`): the next one copies from there.
+    pub fn note_room(&mut self, job: &CurveJob, (vertex_address, index_address): (u32, u32), room: &CurveRaw, bytes: u32) {
+        let key = Self::key(job, vertex_address, index_address);
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.used != 0 && entry.key == key) {
+            (entry.position, entry.offset, entry.bytes, entry.room) = (room.position, room.offset, bytes, room.room);
+        }
+    }
+}
+
+impl Default for CurveMemo {
+    fn default() -> Self {
+        CurveMemo::new()
     }
 }
 
@@ -335,6 +545,11 @@ impl CurveJob {
 
     pub fn sampled(&self) -> Sampled {
         Sampled::of_bits(self.word >> 21)
+    }
+
+    /// The control points it reads (`Surface::point_count`).
+    pub fn point_count(&self) -> u32 {
+        Surface::point_count(self.word & 0xF_FFFF)
     }
 
     /// The control points' VERTEX_TYPE.
@@ -597,13 +812,54 @@ pub fn evaluate(
     vertices: &mut [u32],
     indices: &mut [u16],
 ) -> (usize, usize) {
+    evaluate_after(surface, points, sampled, tile, None, vertices, indices)
+}
+
+/// `evaluate` of the tile after `previous`, whose output `vertices` still
+/// holds: when `previous` is the band of the same columns just above
+/// (`carries_row`), its last row is this tile's first (`CARRY_ROWS`) and is
+/// moved, not evaluated again.
+pub fn evaluate_after(
+    surface: &Surface,
+    points: &[ControlPoint],
+    sampled: Sampled,
+    tile: &Tile,
+    previous: Option<&Tile>,
+    vertices: &mut [u32],
+    indices: &mut [u16],
+) -> (usize, usize) {
+    let carried = previous.is_some_and(|previous| carries_row(previous, tile));
+    if let (Some(previous), true) = (previous, carried) {
+        // Row v0 is `previous`'s last row, the same values (`evaluate_with`
+        // makes a row from its v and the tile's columns alone): moved to
+        // the front, where a retry without NEON finds it as well.
+        let row = (tile.u1 - tile.u0 + 1) as usize * vertex_words(sampled);
+        let last = (previous.v1 - previous.v0) as usize * row;
+        vertices.copy_within(last..last + row, 0);
+    }
     #[cfg(target_arch = "arm")]
     if NEON_EVAL.load(core::sync::atomic::Ordering::Relaxed) {
-        if let Some(counts) = evaluate_with::<true>(surface, points, sampled, tile, vertices, indices) {
+        if let Some(counts) = evaluate_with::<true>(surface, points, sampled, tile, carried, vertices, indices) {
             return counts;
         }
     }
-    evaluate_with::<false>(surface, points, sampled, tile, vertices, indices).unwrap_or((0, 0))
+    evaluate_with::<false>(surface, points, sampled, tile, carried, vertices, indices).unwrap_or((0, 0))
+}
+
+/// A tile's first row is its band's border with the band above, evaluated
+/// before for the tile above (`tiles`: a grid's bands one after another,
+/// rows at their borders twice). Kept instead of evaluated again (debug
+/// `curvecarry`, replay `--no-curve-carry`; default on): Kenka Bancho's word
+/// game arcs, 6 x 9 splines of 49 x 13 vertices in three bands, evaluate
+/// 637 vertices instead of 735.
+pub static CARRY_ROWS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Whether `tile` starts where `previous` ends, over the same columns of the
+/// same grid (`evaluate_after`).
+pub fn carries_row(previous: &Tile, tile: &Tile) -> bool {
+    CARRY_ROWS.load(core::sync::atomic::Ordering::Relaxed)
+        && (previous.grid_u, previous.grid_v, previous.u0, previous.u1) == (tile.grid_u, tile.grid_v, tile.u0, tile.u1)
+        && previous.v1 == tile.v0
 }
 
 /// The evaluations along u in NEON (debug `curveneon`, default on; only on
@@ -617,12 +873,14 @@ fn evaluate_with<const NEON: bool>(
     points: &[ControlPoint],
     sampled: Sampled,
     tile: &Tile,
+    carried: bool,
     vertices: &mut [u32],
     indices: &mut [u16],
 ) -> Option<(usize, usize)> {
     let words = vertex_words(sampled);
     let width = (tile.u1 - tile.u0 + 1) as usize;
-    let mut written = 0;
+    // A carried first row is in place already (`evaluate_after`).
+    let mut written = if carried { width } else { 0 };
     // The control columns a vertex row of the tile uses.
     let first_u = surface.param(false, tile.grid_u, tile.u0).first;
     let last_u = surface.param(false, tile.grid_u, tile.u1).first + 3;
@@ -635,7 +893,7 @@ fn evaluate_with<const NEON: bool>(
         *param = surface.param(false, tile.grid_u, iu);
     }
     let mut neon_lanes = neon::Lanes::new();
-    for iv in tile.v0..=tile.v1 {
+    for iv in tile.v0 + carried as u32..=tile.v1 {
         let pv = surface.param(true, tile.grid_v, iv);
         for (c, column) in columns[..column_count].iter_mut().enumerate() {
             let point = |r: u32| &points[((pv.first + r) * surface.points_u + first_u + c as u32) as usize];
@@ -701,6 +959,13 @@ fn evaluate_with<const NEON: bool>(
     if NEON && neon_lanes.needed_double() {
         return None;
     }
+    Some((written, tile_indices(tile, indices)))
+}
+
+/// A tile's triangles (`evaluate`'s indices, counted from the tile's first
+/// vertex): two per quad, PPSSPP's CopyQuadIndex. Returns how many indices.
+pub fn tile_indices(tile: &Tile, indices: &mut [u16]) -> usize {
+    let width = (tile.u1 - tile.u0 + 1) as usize;
     let mut count = 0;
     for qv in 0..(tile.v1 - tile.v0) as usize {
         for qu in 0..(tile.u1 - tile.u0) as usize {
@@ -710,7 +975,7 @@ fn evaluate_with<const NEON: bool>(
             count += 6;
         }
     }
-    Some((written, count))
+    count
 }
 
 /// A vertex's evaluations along u from its four columns at `alpha`: the
@@ -989,6 +1254,30 @@ pub struct CurveScratch {
     pub vertices: [u32; TILE_VERTICES * MAX_VERTEX_WORDS],
     /// 16-bit indices, two to a word (`indices_mut`).
     pub indices: [u32; TILE_INDICES / 2],
+    /// The rooms (`CurveRaw::room`) whose tiles this thread wrote whole,
+    /// newest at `finished_at - 1` (`MEMO`: only those are copied).
+    pub finished: [u32; FINISHED_ROOMS],
+    pub finished_at: usize,
+}
+
+/// Rooms `CurveScratch::finished` remembers: more than a frame's curves
+/// that the memo can point at (`MEMO_ENTRIES`), over the frames whose rooms
+/// the arena still holds.
+pub const FINISHED_ROOMS: usize = 64;
+
+impl CurveScratch {
+    /// Room `room`'s tiles are all written.
+    pub fn note_finished(&mut self, room: u32) {
+        if room != 0 {
+            self.finished[self.finished_at % FINISHED_ROOMS] = room;
+            self.finished_at = self.finished_at.wrapping_add(1);
+        }
+    }
+
+    /// Whether room `room`'s tiles were all written (and not long ago).
+    pub fn is_finished(&self, room: u32) -> bool {
+        room != 0 && self.finished.contains(&room)
+    }
 }
 
 impl CurveScratch {
@@ -998,6 +1287,8 @@ impl CurveScratch {
             points: [ControlPoint::ZERO; MAX_POINTS],
             vertices: [0; TILE_VERTICES * MAX_VERTEX_WORDS],
             indices: [0; TILE_INDICES / 2],
+            finished: [0; FINISHED_ROOMS],
+            finished_at: 0,
         }
     }
 
@@ -1022,6 +1313,123 @@ mod tests {
 
     fn point(x: f32, y: f32, z: f32) -> ControlPoint {
         ControlPoint { position: [x, y, z], texcoord: [x, y], color: [255, 255, 255, 255] }
+    }
+
+    /// `CurveMemo`: the same key and the same control points (bit for bit)
+    /// copy from the earlier room while the arena holds it; changed points,
+    /// another division or address, an unheld room, or too many points don't.
+    #[test]
+    fn the_memo_copies_only_the_same_curve_from_a_held_room() {
+        let sampled = Sampled { normals: true, colors: false, texcoords: true, facing: true };
+        let job = CurveJob::new(true, 0x0507, 0x1410, sampled, VertexFormat(0x11F));
+        let at = (0x08AC_82E4, 0);
+        let points: Vec<ControlPoint> = (0..35).map(|i| point(i as f32, 0.5 * i as f32, 1.0)).collect();
+        let room = |offset: u32, room: u32| CurveRaw {
+            base: core::ptr::null_mut(), offset, window: 0, transform: 0, colors: 0, bones: 0, room, source: None, written: false, position: 1000 + offset as u64,
+        };
+        let held = |_: u64, _: u32| true;
+        let mut memo = CurveMemo::new();
+        assert_eq!(memo.find(&job, at, &points, held), MemoFind::New);
+        // No room noted yet: the same points ask for one.
+        assert_eq!(memo.find(&job, at, &points, held), MemoFind::Same);
+        let id = memo.room_id();
+        memo.note_room(&job, at, &room(64, id), 4096);
+        assert_eq!(memo.find(&job, at, &points, held), MemoFind::Copy(MemoSource { offset: 64, room: id }));
+        // Where the arena may have written the room again: none.
+        assert_eq!(memo.find(&job, at, &points, |position, bytes| position == 1064 && bytes == 4096), MemoFind::Copy(MemoSource { offset: 64, room: id }));
+        assert_eq!(memo.find(&job, at, &points, |_, _| false), MemoFind::Same);
+        let next = memo.room_id();
+        memo.note_room(&job, at, &room(128, next), 4096);
+        // -0.0 is not 0.0 for the GE's lerp (its sign): changed points.
+        let mut changed = points.clone();
+        changed[3].position[2] = -0.0;
+        let mut zero = points.clone();
+        zero[3].position[2] = 0.0;
+        assert_eq!(memo.find(&job, at, &zero, held), MemoFind::New);
+        assert_eq!(memo.find(&job, at, &changed, held), MemoFind::New);
+        assert_eq!(memo.find(&job, at, &changed, held), MemoFind::Same, "remembered as changed, no room");
+        // Another division or address is another curve.
+        let finer = CurveJob::new(true, 0x0507, 0x1411, sampled, VertexFormat(0x11F));
+        assert_eq!(memo.find(&finer, at, &changed, held), MemoFind::New);
+        assert_eq!(memo.find(&job, (0x08AC_8000, 0), &changed, held), MemoFind::New);
+        // More points than it keeps: never.
+        let many: Vec<ControlPoint> = (0..54).map(|i| point(i as f32, 0.0, 0.0)).collect();
+        let arc = CurveJob::new(true, 0x0906, 0x0210, sampled, VertexFormat(0x11F));
+        assert_eq!(memo.find(&arc, at, &many, held), MemoFind::New);
+        assert_eq!(memo.find(&arc, at, &many, held), MemoFind::New);
+        // The oldest entry gives way: nine other curves push the first out.
+        let mut memo = CurveMemo::new();
+        memo.find(&job, at, &points, held);
+        for n in 0..MEMO_ENTRIES as u32 {
+            memo.find(&job, (0x0900_0000 + 0x100 * n, 0), &points, held);
+        }
+        assert_eq!(memo.find(&job, at, &points, held), MemoFind::New);
+    }
+
+    /// `CurveScratch::finished`: only rooms written whole, the last
+    /// `FINISHED_ROOMS` of them.
+    #[test]
+    fn only_finished_rooms_are_copied() {
+        let mut scratch = CurveScratch::new();
+        assert!(!scratch.is_finished(0) && !scratch.is_finished(1));
+        scratch.note_finished(0);
+        assert!(!scratch.is_finished(0));
+        for room in 1..=FINISHED_ROOMS as u32 + 1 {
+            scratch.note_finished(room);
+        }
+        assert!(!scratch.is_finished(1), "pushed out");
+        assert!(scratch.is_finished(2) && scratch.is_finished(FINISHED_ROOMS as u32 + 1));
+    }
+
+    /// `evaluate_after` (`CARRY_ROWS`): every tile the same vertices as
+    /// `evaluate` makes it alone, for a spline cut into bands (the word game's
+    /// arcs and swirl) and a Bezier of several patches.
+    #[test]
+    fn a_carried_row_gives_the_tiles_evaluate_makes() {
+        let sampled = Sampled { normals: true, colors: true, texcoords: true, facing: false };
+        // The last: two pieces a band (the tile before is the band's other
+        // piece), nothing carried.
+        for (spline, data, division, carry) in [(true, 0x0906, 0x0210, true), (true, 0x0507, 0x1410, true), (false, 0x0707, 0x0504, false), (true, 0x0414, 0x0306, false)] {
+            let surface = Surface::of(spline, data, division).unwrap();
+            let count = (surface.points_u * surface.points_v) as usize;
+            let points: Vec<ControlPoint> = (0..count)
+                .map(|i| {
+                    let (u, v) = ((i as u32 % surface.points_u) as f32, (i as u32 / surface.points_u) as f32);
+                    ControlPoint { position: [u * 1.25 - 3.0, v * 0.75 + u * u * 0.37, 0.1 * u * v], texcoord: [u / 7.0, v / 5.0], color: [(i * 37) as u8, 200, (i * 11) as u8, 255] }
+                })
+                .collect();
+            let mut carried = [0u32; TILE_VERTICES * MAX_VERTEX_WORDS];
+            let mut indices = [0u16; TILE_INDICES];
+            let mut previous: Option<Tile> = None;
+            let mut carries = 0;
+            for tile in tiles(&surface) {
+                carries += previous.is_some_and(|previous| carries_row(&previous, &tile)) as u32;
+                let (n, _) = evaluate_after(&surface, &points, sampled, &tile, previous.as_ref(), &mut carried, &mut indices);
+                let mut alone = [0u32; TILE_VERTICES * MAX_VERTEX_WORDS];
+                let (m, _) = evaluate(&surface, &points, sampled, &tile, &mut alone, &mut indices);
+                let words = n * vertex_words(sampled);
+                assert_eq!((n, &carried[..words]), (m, &alone[..words]), "{data:x} {tile:?}");
+                previous = Some(tile);
+            }
+            assert_eq!(carries > 0, carry, "{data:x}: {carries} rows carried");
+            assert_eq!(spline || !carry, true);
+        }
+    }
+
+    /// `tile_indices` is what `evaluate` writes.
+    #[test]
+    fn tile_indices_are_evaluates() {
+        let surface = Surface::of(true, 0x0507, 0x1410).unwrap();
+        let points: Vec<ControlPoint> = (0..35).map(|i| point(i as f32, (i / 7) as f32, 0.0)).collect();
+        let sampled = Sampled { normals: false, colors: true, texcoords: true, facing: false };
+        for tile in tiles(&surface) {
+            let mut vertices = [0u32; TILE_VERTICES * MAX_VERTEX_WORDS];
+            let (mut a, mut b) = ([0u16; TILE_INDICES], [0u16; TILE_INDICES]);
+            let (count, indices) = evaluate(&surface, &points, sampled, &tile, &mut vertices, &mut a);
+            assert_eq!((count, indices), (tile.vertex_count(), tile.index_count()));
+            assert_eq!(tile_indices(&tile, &mut b), indices);
+            assert_eq!(a[..indices], b[..indices]);
+        }
     }
 
     #[test]

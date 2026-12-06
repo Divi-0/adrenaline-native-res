@@ -113,6 +113,8 @@ pub struct Capture {
     builder: FrameBuilder,
     /// Where curves are tessellated (`recorder::record_curve`).
     curves: crate::patch::CurveScratch,
+    /// Curves whose tiles the next same one copies (`patch::MEMO`).
+    curve_memo: crate::patch::CurveMemo,
 }
 
 impl Capture {
@@ -135,6 +137,7 @@ impl Capture {
             contexts: ContextTable::new(),
             builder: FrameBuilder::new(),
             curves: crate::patch::CurveScratch::new(),
+            curve_memo: crate::patch::CurveMemo::new(),
         }
     }
 
@@ -514,6 +517,7 @@ impl Capture {
                     stream: &mut self.stream,
                     builder: Some(&mut self.builder),
                     curves: Some(&mut self.curves),
+                    curve_memo: Some(&mut self.curve_memo),
                 };
                 let mut visitors = Both(recorder, &mut *tracer);
                 walk(&mut self.queue[0], &mut self.ge, overlaid, &mut visitors, MAX_COMMANDS_PER_WALK, &mut commands)
