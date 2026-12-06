@@ -73,6 +73,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-lines") {
         nativeres_core::line::LINES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-line-range`: 3D lines and points with a vertex off the GE's
+    // screen range drawn anyway, as before 2026-12-07 (core
+    // `line::SCREEN_RANGE`, debug `linerange 0`).
+    if args.iter().any(|arg| arg == "--no-line-range") {
+        nativeres_core::line::SCREEN_RANGE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-curves`: BEZIER / SPLINE commands left out, as before 2026-11-28
     // (core `patch::CURVES`, debug `curves 0`).
     if args.iter().any(|arg| arg == "--no-curves") {

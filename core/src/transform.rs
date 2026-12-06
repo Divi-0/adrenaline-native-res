@@ -163,6 +163,8 @@ pub struct Transform {
     viewport_scale: (f32, f32),
     /// Viewport centre minus the screen offset.
     viewport_origin: (f32, f32),
+    /// The screen offset in pixels (`in_screen_range`).
+    screen_offset: (f32, f32),
     /// Depth = depth_center + depth_scale * z / w (0..65535).
     depth_scale: f32,
     depth_center: f32,
@@ -891,6 +893,7 @@ impl Transform {
         fog: None,
         viewport_scale: (0.0, 0.0),
         viewport_origin: (0.0, 0.0),
+        screen_offset: (0.0, 0.0),
         depth_scale: 0.0,
         depth_center: 0.0,
         position_scale: 0.0,
@@ -929,8 +932,8 @@ impl Transform {
         let fog_on = inputs.has_fog();
         self.fog = fog_on.then(|| (finite(float(op::FOG_END)), finite(float(op::FOG_SCALE))));
         self.viewport_scale = (float(op::VIEWPORT_X_SCALE), float(op::VIEWPORT_Y_SCALE));
-        self.viewport_origin =
-            (float(op::VIEWPORT_X_CENTER) - offset(op::SCREEN_OFFSET_X), float(op::VIEWPORT_Y_CENTER) - offset(op::SCREEN_OFFSET_Y));
+        self.screen_offset = (offset(op::SCREEN_OFFSET_X), offset(op::SCREEN_OFFSET_Y));
+        self.viewport_origin = (float(op::VIEWPORT_X_CENTER) - self.screen_offset.0, float(op::VIEWPORT_Y_CENTER) - self.screen_offset.1);
         self.depth_scale = float(op::VIEWPORT_Z_SCALE);
         self.depth_center = float(op::VIEWPORT_Z_CENTER);
         self.position_scale = format.position_scale();
@@ -1348,6 +1351,18 @@ impl Transform {
             color: Some(clip.color),
             ..Vertex::default()
         }
+    }
+
+    /// Whether a vertex on the screen (`to_screen`) lies in the GE's screen
+    /// range: x and y before the screen offset in 0 .. 4095 + 15.5/16 (the
+    /// 12.4 fixed-point positions' range, rounding included; ppsspp-ref
+    /// GPU/Software/TransformUnit.cpp `ClipToScreenInternal`, from hardware
+    /// tests). The GE throws a line or point with a vertex outside it away
+    /// whole (Clipper.cpp `ProcessLine`). A NaN position is outside.
+    pub fn in_screen_range(&self, screen: &Vertex) -> bool {
+        const BOUND: f32 = 4095.0 + 15.5 / 16.0;
+        let (x, y) = (screen.x + self.screen_offset.0, screen.y + self.screen_offset.1);
+        x >= 0.0 && x < BOUND && y >= 0.0 && y < BOUND
     }
 
     /// True if this draw has fog.

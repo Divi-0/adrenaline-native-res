@@ -2106,7 +2106,8 @@ fn record_on_cpu(
                 };
                 Ok(line_end(transform, prepared, &vertex, color))
             };
-            record_lines(geometry, first_vertex, primitive_type, count, &mut end)
+            let scissor = (draw.scissor_left as i32, draw.scissor_top as i32, draw.scissor_right as i32, draw.scissor_bottom as i32);
+            record_lines(geometry, first_vertex, primitive_type, count, scissor, &mut end)
         }
         primitive::RECTANGLES => {
             // Each pair of vertices gives opposite corners; the second
@@ -2263,14 +2264,17 @@ fn texgen_check(fast: u32, general: u32, vertices: u32) {
 /// at the quad's edges so that the GPU's interpolation gives the line's
 /// value at each pixel's centre; w = 1, flat on the screen like rectangles.
 /// LINES pairs vertices, LINE_STRIP joins each to the one before; a last
-/// odd vertex of LINES is ignored (as PPSSPP). Not generic (`dyn`): one
-/// copy for all the memory types `record_on_cpu` is made for.
+/// odd vertex of LINES is ignored (as PPSSPP). Only pixels inside the
+/// `scissor` (left, top, right, bottom, inclusive) are lit, as on the GE,
+/// which also bounds the work for a line far off the screen. Not generic
+/// (`dyn`): one copy for all the memory types `record_on_cpu` is made for.
 #[inline(never)]
 fn record_lines(
     geometry: &mut Geometry,
     first_vertex: u32,
     primitive_type: u32,
     count: u32,
+    scissor: (i32, i32, i32, i32),
     end: &mut dyn FnMut(u32) -> Result<Option<FrameVertex>, Failure>,
 ) -> Result<(), Failure> {
     use crate::line::{line_runs, point_pixel, subpixel, Run};
@@ -2285,6 +2289,9 @@ fn record_lines(
         for i in 0..count {
             let Some(point) = end(i)? else { continue };
             let (x, y) = point_pixel(subpixel(point.x), subpixel(point.y));
+            if !(scissor.0..=scissor.2).contains(&x) || !(scissor.1..=scissor.3).contains(&y) {
+                continue;
+            }
             quad(geometry, (x, y, x + 1, y + 1), &|x, y| FrameVertex { x, y, ..point })?;
         }
         return Ok(());
@@ -2292,7 +2299,7 @@ fn record_lines(
     let segment = |geometry: &mut Geometry, a: FrameVertex, b: FrameVertex| -> Result<(), Failure> {
         let (x0, y0, x1, y1) = (subpixel(a.x), subpixel(a.y), subpixel(b.x), subpixel(b.y));
         let mut result = Ok(());
-        line_runs(x0, y0, x1, y1, &mut |run| {
+        line_runs(x0, y0, x1, y1, scissor, &mut |run| {
             if result.is_err() {
                 return;
             }
@@ -2331,7 +2338,13 @@ fn record_lines(
 fn line_end(transform: Option<&Transform>, prepared: &Prepared, vertex: &Vertex, color: u32) -> Option<FrameVertex> {
     let (screen, fog) = match transform {
         None => (*vertex, 1.0),
-        Some(transform) => transform.apply_with_fog(vertex, color)?,
+        // Outside the GE's screen range: the GE drops its segments whole
+        // (`Transform::in_screen_range`). A vertex just in front of the
+        // camera (w near 0) lands far off: Kenka Bancho's fight effects
+        // once made a 9-vertex line strip step millions of pixels (234 ms).
+        Some(transform) => transform
+            .apply_with_fog(vertex, color)
+            .filter(|(screen, _)| transform.in_screen_range(screen) || !crate::line::SCREEN_RANGE.load(core::sync::atomic::Ordering::Relaxed))?,
     };
     Some(FrameVertex {
         x: screen.x,
@@ -5122,6 +5135,8 @@ mod tests {
         let mut ge = GeState::new();
         ge.set_register(cmd(op::VERTEX_TYPE, SPRITE_FORMAT));
         ge.set_register(cmd(op::ALPHA_BLEND_ENABLE, 1));
+        // The whole 480x272 screen (lines and points light no pixel outside).
+        ge.set_register(cmd(op::SCISSOR_2, 479 | (271 << 10)));
         ge.vertex_address = VERTICES;
         ge
     }
@@ -5522,7 +5537,42 @@ mod tests {
         for (opcode, value) in [(op::VIEWPORT_X_SCALE, 10.0), (op::VIEWPORT_Y_SCALE, 10.0), (op::VIEWPORT_X_CENTER, 100.0), (op::VIEWPORT_Y_CENTER, 100.0)] {
             ge.set_register(cmd(opcode, float(value)));
         }
+        ge.set_register(cmd(op::SCISSOR_2, 479 | (271 << 10)));
         ge
+    }
+
+    /// A 3D line with an end outside the GE's screen range (0..4096 before
+    /// the screen offset) is thrown away whole, as on the GE (PPSSPP
+    /// `ProcessLine`). Kenka Bancho's fight effects: a 9-vertex line strip
+    /// with an end just in front of the camera stepped millions of pixels in
+    /// the recorder (234 ms, the capture 700 ms behind).
+    #[test]
+    fn a_3d_line_with_an_end_off_the_ge_screen_is_left_out() {
+        let mut memory = TestMemory::default();
+        let mut ge = ge_for_3d();
+        // Screen x = 100 + 10 x: 100, 110, then 1e7 (off the GE's screen).
+        positions_3d(&mut memory, &mut ge, VERTICES, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0e6, 0.5, 0.0]]);
+        let mut frame = new_boxed_frame();
+        let mut stats = FrameStats::new();
+        record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, (primitive::LINE_STRIP << 16) | 3);
+        let corners: Vec<(f32, f32)> = frame.vertices().iter().map(|v| (v.x, v.y)).collect();
+        assert_eq!(corners.len(), 6, "only the first segment: {corners:?}");
+        assert!(corners.iter().all(|&(x, y)| (100.0..=110.0).contains(&x) && (100.0..=101.0).contains(&y)), "{corners:?}");
+
+        // The range counts before the screen offset: with an offset of 4000,
+        // GE x 4100 (x = 400) is framebuffer x 100, on the framebuffer but
+        // off the GE's screen; GE x 4095 (x = 399.5) is still on it.
+        let mut ge = ge_for_3d();
+        ge.set_register(cmd(op::SCREEN_OFFSET_X, 4000 << 4));
+        positions_3d(&mut memory, &mut ge, VERTICES, &[[398.0, 0.0, 0.0], [400.0, 0.0, 0.0]]);
+        let mut frame = new_boxed_frame();
+        record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, (primitive::LINES << 16) | 2);
+        assert_eq!(frame.vertices().len(), 0);
+        positions_3d(&mut memory, &mut ge, VERTICES, &[[398.0, 0.0, 0.0], [399.5, 0.0, 0.0]]);
+        let mut frame = new_boxed_frame();
+        record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, (primitive::LINES << 16) | 2);
+        let xs: Vec<f32> = frame.vertices().iter().map(|v| v.x).collect();
+        assert!(!xs.is_empty() && xs.iter().all(|&x| (80.0..=95.0).contains(&x)), "framebuffer x 80 .. 95: {xs:?}");
     }
 
     /// Writes float positions to `address` and points the GE at them.

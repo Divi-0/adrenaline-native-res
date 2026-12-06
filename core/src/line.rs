@@ -24,13 +24,23 @@ pub fn enabled() -> bool {
     LINES.load(Ordering::Relaxed)
 }
 
+/// 3D lines and points with a vertex off the GE's screen range left out, as
+/// the GE does (`Transform::in_screen_range`; debug `linerange 1`, the
+/// default; replay `--no-line-range`); off: drawn as far as the scissor
+/// shows them, as before 2026-12-07.
+pub static SCREEN_RANGE: AtomicBool = AtomicBool::new(true);
+
 /// 1/16 pixel units per pixel (the GE's screen coordinates).
 const SUB: i64 = 16;
+/// Pixels from the origin that `subpixel` keeps a position within.
+const LIMIT: f32 = (1 << 20) as f32;
 
 /// A screen coordinate in pixels as the GE's 1/16 pixel units: floored
 /// (PPSSPP TransformUnit.cpp ClipToScreen: `floorf(x * 16.0f)`).
 pub fn subpixel(pixels: f32) -> i64 {
-    let scaled = pixels * SUB as f32;
+    // Far beyond any screen (a through-mode float can be anything): kept
+    // where the line arithmetic's products stay inside i64.
+    let scaled = pixels.clamp(-LIMIT, LIMIT) * SUB as f32;
     let truncated = scaled as i64;
     if (truncated as f32) > scaled { truncated - 1 } else { truncated }
 }
@@ -130,18 +140,29 @@ fn crosses_diamond(cx: i64, cy: i64, (x0, y0, x1, y1): (i64, i64, i64, i64), y_m
 
 /// Calls `pixel(x, y, t)` for every pixel the GE lights for a line from
 /// (x0, y0) to (x1, y1) (1/16 pixels), in order along the line (PPSSPP
-/// `LinePixels`; a diagonal line, |dx| == |dy|, is y-major: gpu/probe exp137).
-pub fn line_pixels(x0: i64, y0: i64, x1: i64, y1: i64, pixel: &mut dyn FnMut(i32, i32, f32)) {
+/// `LinePixels`; a diagonal line, |dx| == |dy|, is y-major: gpu/probe exp137),
+/// inside `scissor` (left, top, right, bottom in pixels, inclusive): the GE
+/// lights no pixel outside it. Each column (row) along the line is decided
+/// on its own, so the pixels inside are those of the whole line; the steps
+/// are only the scissor's, however far off the line's ends lie.
+pub fn line_pixels(x0: i64, y0: i64, x1: i64, y1: i64, scissor: (i32, i32, i32, i32), pixel: &mut dyn FnMut(i32, i32, f32)) {
     if x0 == x1 && y0 == y1 {
         return;
     }
     let x_major = (x1 - x0).abs() > (y1 - y0).abs();
     let (a0, a1, b0, b1) = if x_major { (x0, x1, y0, y1) } else { (y0, y1, x0, x1) };
+    let (major_lo, major_hi, minor_lo, minor_hi) =
+        if x_major { (scissor.0, scissor.2, scissor.1, scissor.3) } else { (scissor.1, scissor.3, scissor.0, scissor.2) };
     let dir: i64 = if a1 >= a0 { 1 } else { -1 };
     let bdir: i64 = if b1 >= b0 { 1 } else { -1 };
     // PPSSPP divides with C's truncation here.
-    let first = a0 / SUB - dir;
-    let last = a1 / SUB + dir;
+    let (first, last) = (a0 / SUB - dir, a1 / SUB + dir);
+    // The steps inside the scissor's major range, in the line's direction.
+    let (lo, hi) = (i64::from(major_lo), i64::from(major_hi));
+    let (first, last) = if dir > 0 { (first.max(lo), last.min(hi)) } else { (first.min(hi), last.max(lo)) };
+    if (last - first) * dir < 0 {
+        return;
+    }
     let mut c = first;
     while c != last + dir {
         let ac = c * SUB + SUB / 2;
@@ -151,6 +172,9 @@ pub fn line_pixels(x0: i64, y0: i64, x1: i64, y1: i64, pixel: &mut dyn FnMut(i32
         let r = floor_div(num, den).div_euclid(SUB);
         for k in -1..=1i64 {
             let rr = r + k * bdir;
+            if rr < i64::from(minor_lo) || rr > i64::from(minor_hi) {
+                continue;
+            }
             let (px, py) = if x_major { (c, rr) } else { (rr, c) };
             let (cx, cy) = (px * SUB + SUB / 2, py * SUB + SUB / 2);
             if in_diamond(cx, cy, x1, y1, !x_major) {
@@ -173,10 +197,10 @@ fn floor_div(num: i64, den: i64) -> i64 {
 
 /// `line_pixels` merged into runs: consecutive pixels on the same row
 /// (x-major) or column (y-major) next to each other along the major axis.
-pub fn line_runs(x0: i64, y0: i64, x1: i64, y1: i64, run: &mut dyn FnMut(Run)) {
+pub fn line_runs(x0: i64, y0: i64, x1: i64, y1: i64, scissor: (i32, i32, i32, i32), run: &mut dyn FnMut(Run)) {
     let x_major = (x1 - x0).abs() > (y1 - y0).abs();
     let mut current: Option<Run> = None;
-    line_pixels(x0, y0, x1, y1, &mut |px, py, t| {
+    line_pixels(x0, y0, x1, y1, scissor, &mut |px, py, t| {
         let (major, minor) = if x_major { (px, py) } else { (py, px) };
         if let Some(open) = current.as_mut() {
             let step = if open.last == open.first { (major - open.last).abs() == 1 } else { major - open.last == (open.last - open.first).signum() };
@@ -200,16 +224,60 @@ mod tests {
     use super::*;
     use std::vec::Vec;
 
-    fn pixels(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<(i32, i32)> {
+    /// A scissor wider than any line in these tests.
+    const WIDE: (i32, i32, i32, i32) = (-4096, -4096, 8191, 8191);
+
+    fn pixels_in(x0: f32, y0: f32, x1: f32, y1: f32, scissor: (i32, i32, i32, i32)) -> Vec<(i32, i32, u32)> {
         let mut out = Vec::new();
-        line_pixels(subpixel(x0), subpixel(y0), subpixel(x1), subpixel(y1), &mut |x, y, _| out.push((x, y)));
+        line_pixels(subpixel(x0), subpixel(y0), subpixel(x1), subpixel(y1), scissor, &mut |x, y, t| out.push((x, y, t.to_bits())));
         out
+    }
+
+    fn pixels(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<(i32, i32)> {
+        pixels_in(x0, y0, x1, y1, WIDE).into_iter().map(|(x, y, _)| (x, y)).collect()
     }
 
     fn runs(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<(i32, i32, i32, i32)> {
         let mut out = Vec::new();
-        line_runs(subpixel(x0), subpixel(y0), subpixel(x1), subpixel(y1), &mut |run| out.push(run.rect()));
+        line_runs(subpixel(x0), subpixel(y0), subpixel(x1), subpixel(y1), WIDE, &mut |run| out.push(run.rect()));
         out
+    }
+
+    /// The scissor only leaves out the pixels outside it: those inside, and
+    /// their positions along the line, are the whole line's.
+    #[test]
+    fn a_scissor_keeps_exactly_the_lines_pixels_inside_it() {
+        let lines = [(3.3, 7.9, 41.2, 19.4), (41.2, 19.4, 3.3, 7.9), (10.5, 2.25, 13.0, 30.7), (13.0, 30.7, 10.5, 2.25), (0.5, 0.5, 20.5, 20.5)];
+        let scissors = [(0, 0, 479, 271), (5, 8, 30, 15), (12, 0, 12, 40), (0, 20, 50, 20), (20, 20, 10, 10)];
+        for &(x0, y0, x1, y1) in &lines {
+            let whole = pixels_in(x0, y0, x1, y1, WIDE);
+            for &(l, t, r, b) in &scissors {
+                let inside: Vec<_> = whole.iter().copied().filter(|&(x, y, _)| (l..=r).contains(&x) && (t..=b).contains(&y)).collect();
+                assert_eq!(pixels_in(x0, y0, x1, y1, (l, t, r, b)), inside, "line {:?} scissor {:?}", (x0, y0, x1, y1), (l, t, r, b));
+            }
+        }
+    }
+
+    /// A line far off the screen (an end just in front of the camera, or a
+    /// wild through-mode float) takes only the scissor's steps.
+    #[test]
+    fn a_line_far_off_takes_only_the_scissors_steps() {
+        let mut steps = 0;
+        line_pixels(subpixel(240.0), subpixel(136.0), subpixel(9.0e8), subpixel(4.0e8), (0, 0, 479, 271), &mut |x, y, _| {
+            assert!((0..=479).contains(&x) && (0..=271).contains(&y));
+            steps += 1;
+        });
+        assert!(steps > 0 && steps <= 3 * 480, "{steps}");
+        let mut none = 0;
+        line_pixels(subpixel(-1.0e30), subpixel(f32::INFINITY), subpixel(1.0e30), subpixel(f32::NEG_INFINITY), (0, 0, 479, 271), &mut |_, _, _| none += 1);
+        assert!(none <= 3 * 272, "{none}");
+    }
+
+    #[test]
+    fn subpixels_of_far_positions_stay_in_range() {
+        assert_eq!(subpixel(f32::INFINITY), (LIMIT as i64) * SUB);
+        assert_eq!(subpixel(-1.0e30), -(LIMIT as i64) * SUB);
+        assert_eq!(subpixel(f32::NAN), 0);
     }
 
     #[test]
@@ -267,7 +335,7 @@ mod tests {
     #[test]
     fn diagonal_is_y_major() {
         let mut x_major = None;
-        line_runs(subpixel(0.5), subpixel(0.5), subpixel(4.5), subpixel(4.5), &mut |run| x_major = Some(run.x_major));
+        line_runs(subpixel(0.5), subpixel(0.5), subpixel(4.5), subpixel(4.5), WIDE, &mut |run| x_major = Some(run.x_major));
         assert_eq!(x_major, Some(false));
     }
 
