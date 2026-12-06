@@ -95,6 +95,11 @@ pub trait BlockSource {
     fn defer(&mut self, _address: u32, _bytes: u32) -> bool {
         false
     }
+
+    /// `PspMemory::defer_exact` for this source. Default: `defer`.
+    fn defer_exact(&mut self, address: u32, bytes: u32) -> bool {
+        self.defer(address, bytes)
+    }
     /// The words at physical, word-aligned `address + 4 * positions[i]`
     /// into `out[i]`, read straight from the source (`PspMemory::read_samples`;
     /// the palette store's samples), if this source can. False: they are
@@ -569,6 +574,11 @@ impl<S: BlockSource, const BLOCKS: usize> PspMemory for BlockCache<'_, S, BLOCKS
     fn defer(&mut self, address: u32, bytes: u32) -> bool {
         let address = capture_address(address);
         address % 4 == 0 && memory::is_readable(address, bytes) && self.source.defer(address, bytes)
+    }
+
+    fn defer_exact(&mut self, address: u32, bytes: u32) -> bool {
+        let address = capture_address(address);
+        address % 4 == 0 && memory::is_readable(address, bytes) && self.source.defer_exact(address, bytes)
     }
 
     #[inline]

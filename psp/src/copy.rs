@@ -46,6 +46,13 @@
 //! (core `psp_copy::hold_needed`): it draws only blocks that got no changed
 //! bytes for `STABLE_FLIPS` flips (`STABILITY`), so a block the game
 //! rewrites every frame (MTX's race lists) is copied and never holds.
+//!
+//! **Exact spans (`SPANS`).** Besides the ranges, the Vita side lists small
+//! spans (palettes in VRAM, core `vram_requests::SpanRequests`) in our
+//! `SPAN_LIST`: copied in full when a generation brings them, and all of
+//! them again at every list enqueue (a few KiB), never by samples. Kenka
+//! Bancho's palettes sit in its framebuffers' padding: as ranges, the screen
+//! pixels around them made the change check copy 300-650 blocks a frame.
 
 use core::ffi::c_void;
 use core::ptr::{addr_of, read_volatile, write_volatile};
@@ -55,8 +62,8 @@ use nativeres_core::psp_copy::{
     best_method, cache_line_span, copy_pieces, copy_span, ge_probe_list, hold_needed, reached, BlockStability, CopyHold, KnownRanges, Refresh,
     CACHE_LINE_BYTES, CHECK_BLOCK_BYTES, GE_PROBE_LIST_WORDS, HOLD_TIMEOUT_US, REFRESH_BYTES_PER_FRAME,
 };
-use nativeres_core::psp_link::{copy_method, VRAM_CACHED, VRAM_COPY_ADDRESS, VRAM_COPY_CACHED_ADDRESS, VRAM_UNCACHED};
-use nativeres_core::vram_requests::{VramRange, MAX_RANGES, VRAM_SIZE};
+use nativeres_core::psp_link::{copy_method, SpanTable, VRAM_CACHED, VRAM_COPY_ADDRESS, VRAM_COPY_CACHED_ADDRESS, VRAM_UNCACHED};
+use nativeres_core::vram_requests::{VramRange, MAX_RANGES, MAX_SPANS, VRAM_SIZE};
 
 use crate::sys::*;
 use crate::{add, get, now_us, set, table, without_interrupts, Global, CHECK_AT_FLIP, COPY_WAKEUP, SYNCED_SINCE_FLIP};
@@ -595,6 +602,98 @@ fn copy_new_range(offset: u32, size: u32) {
     }
 }
 
+/// The span list the Vita side writes (`psp_link::SpanTable`), published at
+/// module start (`VramRequestTable::span_address`).
+static SPAN_LIST: Global<SpanTable> = Global::new(SpanTable::new());
+/// The copy thread's read of `SPAN_LIST`, checked before it is taken.
+static SPAN_STAGING: Global<SpanTable> = Global::new(SpanTable::new());
+/// The spans taken: written by the copy thread with interrupts off, read by
+/// the game's threads at their enqueues (as `KNOWN`).
+static SPANS: Global<SpanTable> = Global::new(SpanTable::new());
+/// The generation `SPANS` is from.
+static SPAN_GENERATION: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// `SPAN_LIST` through its uncached address, as the Vita side writes it.
+fn span_list() -> *mut SpanTable {
+    ((SPAN_LIST.0.get() as u32 & 0x1FFF_FFFF) | 0xA000_0000) as *mut SpanTable
+}
+
+/// Publishes where the span list is (module start).
+pub fn publish_spans() {
+    set!(span_changes, 0);
+    set!(last_span_us, 0);
+    set!(span_address, span_list() as u32);
+}
+
+fn spans() -> &'static [VramRange] {
+    // Safe: see `SPANS`.
+    let spans = unsafe { SPANS.get() };
+    &spans.spans[..(spans.count as usize).min(MAX_SPANS)]
+}
+
+/// One span copied: under the hold only if it differs (then after the hold,
+/// counted in `span_changes`), else as it is.
+fn copy_one_span(offset: u32, size: u32) {
+    let Some((offset, size)) = copy_span(offset, size) else { return };
+    if !hold_active() {
+        copy_vram(offset, size);
+        return;
+    }
+    if copy_differs(offset, size) {
+        add!(span_changes, 1);
+        hold_for_gpu(offset, size);
+        copy_vram(offset, size);
+        mark_changed(offset, size);
+    }
+}
+
+/// Copy thread: takes the Vita side's span list for `generation` if it is
+/// new, and copies every span in full. True once `SPANS` is from
+/// `generation`; false if the list was being written meanwhile (taken at
+/// the next run: `copied_generation` stays where it was).
+fn take_spans(generation: u32) -> bool {
+    if SPAN_GENERATION.load(Relaxed) == generation {
+        return true;
+    }
+    let list = span_list();
+    // Safe: our statics; the shared one read volatile (the Vita side writes
+    // it), the staging one by the copy thread only.
+    unsafe {
+        let staging = SPAN_STAGING.get();
+        let before = read_volatile(addr_of!((*list).sequence));
+        let count = (read_volatile(addr_of!((*list).count)) as usize).min(MAX_SPANS);
+        for i in 0..count {
+            staging.spans[i] = read_volatile((addr_of!((*list).spans) as *const VramRange).add(i));
+        }
+        staging.count = count as u32;
+        if !SpanTable::stable_sequence(before, read_volatile(addr_of!((*list).sequence))) {
+            return false;
+        }
+        without_interrupts(|| {
+            let spans = SPANS.get();
+            spans.count = staging.count;
+            spans.spans[..count].copy_from_slice(&staging.spans[..count]);
+        });
+    }
+    for span in spans() {
+        copy_one_span(span.offset, span.size);
+    }
+    SPAN_GENERATION.store(generation, Relaxed);
+    true
+}
+
+/// At a list's enqueue (game's thread): every span copied again.
+fn copy_spans_at_enqueue() {
+    if spans().is_empty() {
+        return;
+    }
+    let start = now_us();
+    for span in spans() {
+        copy_one_span(span.offset, span.size);
+    }
+    set!(last_span_us, now_us().wrapping_sub(start));
+}
+
 /// The ranges copied in full and kept up to date. Written only by the copy
 /// thread (or the flip hook when there is none), with interrupts off; the
 /// game's threads read it at their GE syncs and enqueues, which run at a
@@ -645,6 +744,7 @@ fn check_ranges_for_changes(recent_mask: u32, recent: bool) {
 /// `psp_copy::WHOLE_AT_ENQUEUE_BYTES`: the change check's samples missed
 /// moved vertices), the others' changed blocks (game's thread).
 pub fn refresh_before_walk() {
+    copy_spans_at_enqueue();
     if known().count == 0 {
         return;
     }
@@ -711,12 +811,17 @@ pub fn copy_requested_vram() {
     if count == 0 {
         // Safe: see `KNOWN`.
         without_interrupts(|| unsafe { KNOWN.get().count = 0 });
-        set!(copied_generation, get!(generation)); // nothing to copy
+        let generation = get!(generation);
+        if take_spans(generation) {
+            set!(copied_generation, generation); // no ranges to copy
+        }
         return;
     }
     let start = now_us();
     let generation = get!(generation);
-    if generation != KNOWN_GENERATION.load(Relaxed) {
+    // The spans first: a list being written leaves the whole generation for
+    // the next run.
+    if generation != KNOWN_GENERATION.load(Relaxed) && take_spans(generation) {
         let mut ranges = [VramRange::default(); MAX_RANGES];
         for (i, range) in ranges.iter_mut().enumerate().take(count) {
             // Safe: the table is fixed, mapped PSP memory; i < MAX_RANGES.

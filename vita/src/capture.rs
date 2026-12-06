@@ -22,7 +22,7 @@ use nativeres_core::draw_stream;
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
 use nativeres_core::frame::{Frame, FrameVertex};
 use nativeres_core::memory::{RAM_END, RAM_START};
-use nativeres_core::psp_link::{copy_method, VramRequestTable, VRAM_REQUESTS_ADDRESS};
+use nativeres_core::psp_link::{copy_method, SpanTable, VramRequestTable, VRAM_REQUESTS_ADDRESS};
 use nativeres_core::early_frame::EarlyBoard;
 use nativeres_core::frame_builder::DirectLists;
 use nativeres_core::index_memo::IndexMemo;
@@ -31,7 +31,7 @@ use nativeres_core::report::{self, TextBuffer};
 use nativeres_core::stats::FrameStats;
 use nativeres_core::texture_cache::VramState;
 use nativeres_core::texture;
-use nativeres_core::vram_requests::{Plan, VramRange, VramRequests, MAX_RANGES, VRAM_SIZE, VRAM_START};
+use nativeres_core::vram_requests::{Plan, SpanRequests, VramRange, VramRequests, MAX_RANGES, MAX_SPANS, VRAM_SIZE, VRAM_START};
 
 use crate::dump::DumpRecorder;
 use crate::{copy_thread, ext, frames, log, platform, recorder_thread, sys, SingleThreaded};
@@ -715,6 +715,76 @@ pub fn set_screen_from_target(on: u32) {
     SCREEN_FROM_TARGET.store(on != 0, Ordering::Relaxed);
 }
 
+/// Debug `vramspans`: palettes in VRAM asked for as exact spans where the
+/// plugin takes them (1, default; core `vram_requests::SpanRequests`); 0 =
+/// their 1 KiB blocks, as before (Kenka Bancho's palettes in its
+/// framebuffers' padding: ~100 screen blocks a frame in the plugin's change
+/// check, ~4-5 ms of the game's thread).
+static VRAM_SPANS: AtomicBool = AtomicBool::new(true);
+
+pub fn set_vram_spans(on: u32) {
+    VRAM_SPANS.store(on != 0, Ordering::Relaxed);
+}
+
+/// Debug `spanwait`: a palette span just requested is waited for in the walk
+/// (`VitaBlocks::wait_for_span`; 1, default); 0 = the frame is held back.
+static SPAN_WAIT: AtomicBool = AtomicBool::new(true);
+
+pub fn set_span_wait(on: u32) {
+    SPAN_WAIT.store(on != 0, Ordering::Relaxed);
+}
+
+/// The span address the requests were last set up for (0: none).
+static SPAN_ADDRESS_SEEN: AtomicU32 = AtomicU32::new(0);
+
+/// The plugin's span list, if spans are wanted (`VRAM_SPANS`).
+fn span_list() -> Option<*mut SpanTable> {
+    plugin_span_list().filter(|_| VRAM_SPANS.load(Ordering::Relaxed))
+}
+
+/// The plugin's span list (`VramRequestTable::span_address`), if it has one:
+/// an address in PSP RAM (a plugin from before the spans, e.g. a
+/// savestate's, never wrote the word).
+fn plugin_span_list() -> Option<*mut SpanTable> {
+    // Safe: a field of the mapped table.
+    let address = unsafe { read_volatile(addr_of!((*vram_table()).span_address)) };
+    let physical = address & 0x1FFF_FFFF;
+    let fits = (0x0800_0000..0x0C00_0000 - core::mem::size_of::<SpanTable>() as u32).contains(&physical);
+    (address & 3 == 0 && fits).then(|| sys::psp_to_vita(address) as *mut SpanTable)
+}
+
+/// Before a frame's plan: spans on while the plugin has a span list (a new
+/// one, e.g. after Adrenaline restarted the plugin, starts them afresh).
+fn update_spans(vram: &mut VramRequests) {
+    let address = span_list().map_or(0, |list| list as u32);
+    if SPAN_ADDRESS_SEEN.swap(address, Ordering::Relaxed) != address {
+        vram.set_spans_on(false);
+    }
+    vram.set_spans_on(address != 0);
+}
+
+/// Writes `spans` into the plugin's list (`SpanTable`: the sequence odd
+/// while the lines go out, each step written back before the next).
+///
+/// Safety: `list` is the plugin's mapped span list.
+unsafe fn write_spans(list: *mut SpanTable, spans: &SpanRequests) {
+    use crate::adrenaline::writeback;
+    let sequence = addr_of_mut!((*list).sequence);
+    let writing = SpanTable::begin_write(read_volatile(sequence));
+    write_volatile(sequence, writing);
+    writeback(sequence as *mut c_void, 4);
+    let entries = addr_of_mut!((*list).spans) as *mut VramRange;
+    let mut count = 0;
+    for (i, span) in spans.ranges().take(MAX_SPANS).enumerate() {
+        write_volatile(entries.add(i), span);
+        count += 1;
+    }
+    write_volatile(addr_of_mut!((*list).count), count as u32);
+    writeback(list as *mut c_void, core::mem::size_of::<SpanTable>() as u32);
+    write_volatile(sequence, SpanTable::end_write(writing));
+    writeback(sequence as *mut c_void, 4);
+}
+
 /// Whether the plugin is asked to copy VRAM ranges
 /// (textures, display lists in VRAM) for us (1, default). 0 is a measuring
 /// aid: the plugin's copies run in the game's own (emulated) CPU time; without
@@ -1236,6 +1306,38 @@ impl VitaBlocks<'_> {
     }
 }
 
+impl VitaBlocks<'_> {
+    /// A span just requested (`VramRequests::span_ready` said not yet): if
+    /// a wait is allowed, the table published mid-frame and its copy waited
+    /// for, as for a distrusted block (`vram_ready`). The plugin's copy
+    /// thread, woken while the game waits in its GE sync, takes a new span
+    /// list in microseconds. Without the wait the frame was held back at the
+    /// start of each of Kenka Bancho's hit effects (a palette never read
+    /// before, at a new place in the framebuffers' padding; as blocks it lay
+    /// in runs already requested).
+    fn wait_for_span(&mut self, address: u32, bytes: u32) -> bool {
+        if !SPAN_WAIT.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(wait) = self.wait.as_mut() else {
+            return false;
+        };
+        let started = sys::now_us();
+        if wait.first_stop == 0 {
+            wait.first_stop = started;
+        }
+        let copied = wait_for_vram_copy(self.vram, wait.ring, wait.first_stop, wait.timeouts);
+        VRAM_DATA_WAITS.fetch_add(1, Ordering::Relaxed);
+        VRAM_DATA_WAIT_US.fetch_add((sys::now_us() - started) as u32, Ordering::Relaxed);
+        if copied && self.vram.span_ready(address, bytes) == Some(true) {
+            // The first read's miss is made good.
+            self.vram.set_missing(self.vram.missing().saturating_sub(1));
+            return true;
+        }
+        false
+    }
+}
+
 impl BlockSource for VitaBlocks<'_> {
     fn walk_should_stop(&mut self) -> bool {
         self.moved_on.as_mut().is_some_and(MovedOn::went_on)
@@ -1292,6 +1394,21 @@ impl BlockSource for VitaBlocks<'_> {
             block += BLOCK_SIZE;
         }
         true
+    }
+
+    /// `defer` for a palette: in VRAM an exact span of the plugin's copy
+    /// (`VramRequests::span_ready`, not its blocks) where the plugin takes
+    /// spans.
+    fn defer_exact(&mut self, address: u32, bytes: u32) -> bool {
+        let in_vram = address >= VRAM_START && address.checked_add(bytes).is_some_and(|end| end <= VRAM_START + VRAM_SIZE);
+        if in_vram && self.check_vram && !self.dump.is_active() {
+            match self.vram.span_ready(address, bytes) {
+                Some(true) => return true,
+                Some(false) => return self.wait_for_span(address, bytes),
+                None => {}
+            }
+        }
+        self.defer(address, bytes)
     }
 
     /// The palette store's samples: single loads straight from PSP RAM or
@@ -1533,6 +1650,7 @@ impl CaptureState {
         let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
         nativeres_core::raw_arena::ADDED_BLOCKS.settle(copied);
         let frame = frame.filter(|_| VRAM_REQUESTS_WANTED.load(Ordering::Relaxed));
+        update_spans(&mut self.vram);
         let plan = match frame {
             Some(frame) => {
                 // Textures the display draws from its own targets need no copy,
@@ -1568,6 +1686,7 @@ impl CaptureState {
         // Safe: as in request_vram.
         let copied = unsafe { read_volatile(addr_of!((*vram_table()).copied_generation)) };
         nativeres_core::raw_arena::ADDED_BLOCKS.settle(copied);
+        update_spans(&mut self.vram);
         let plan = if VRAM_REQUESTS_WANTED.load(Ordering::Relaxed) {
             self.vram.plan(Some(&mut core::iter::empty()), copied)
         } else {
@@ -1629,7 +1748,7 @@ impl CaptureState {
     fn send_vram_plan(&mut self, plan: &Plan) {
         let table = vram_table();
         // Safe: the table is mapped PSP memory the plugin also uses.
-        if let Some(generation) = unsafe { publish_vram_plan(table, plan) } {
+        if let Some(generation) = unsafe { publish_vram_plan(table, plan, self.vram.spans()) } {
             self.vram.published(generation);
             VRAM_PLANS.fetch_add(1, Ordering::Relaxed);
         }
@@ -1660,7 +1779,7 @@ fn wait_for_vram_copy(vram: &mut VramRequests, ring: &SharedRing, first_stop: u6
     let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
     let plan = vram.plan_mid_frame(copied);
     // Safe: the table is mapped PSP memory the plugin also uses.
-    let Some(generation) = (unsafe { publish_vram_plan(table, &plan) }) else {
+    let Some(generation) = (unsafe { publish_vram_plan(table, &plan, vram.spans()) }) else {
         return false;
     };
     vram.published(generation);
@@ -1742,7 +1861,7 @@ static RANGE_COVERAGE: SingleThreaded<nativeres_core::opaque_memo::RangeCoverage
 ///
 /// # Safety
 /// `table` must point to the mapped request table.
-unsafe fn publish_vram_plan(table: *mut VramRequestTable, plan: &Plan) -> Option<u32> {
+unsafe fn publish_vram_plan(table: *mut VramRequestTable, plan: &Plan, spans: &SpanRequests) -> Option<u32> {
     let whole = VRAM_WHOLE_BYTES.load(Ordering::Relaxed);
     if read_volatile(addr_of!((*table).whole_bytes)) != whole {
         write_volatile(addr_of_mut!((*table).whole_bytes), whole);
@@ -1762,8 +1881,14 @@ unsafe fn publish_vram_plan(table: *mut VramRequestTable, plan: &Plan) -> Option
     for (i, range) in plan.ranges().iter().enumerate() {
         changed |= read_volatile(ranges.add(i)) != *range;
     }
-    if !changed {
+    // The spans go out first: the plugin takes them with the generation
+    // (an empty list too, when spans were turned off).
+    let span_list = plugin_span_list().filter(|_| spans.changed());
+    if !changed && span_list.is_none() {
         return None;
+    }
+    if let Some(list) = span_list {
+        write_spans(list, spans);
     }
     write_volatile(addr_of_mut!((*table).range_count), 0);
     for (i, range) in plan.ranges().iter().enumerate() {
@@ -2000,7 +2125,7 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
     let method = copy_method::name(method);
     let _ = write!(
         text,
-        "frame={} rec={} dt={}.{}ms cpu={}us run={}us copy={}us/{}x/{}direct/{}k stream={}waited/{}busy waits={}/{}/{}/{}/{} badread={}@{:08x}+{:x} vram={}x/{}k/{}us/{} sync={}/{}us enq={}/{}us changes={} thread={}/{:08x} vramlist={}k/{}missing@{:08x} vdata={}/{}us vplans={}/{}/{} free={}k ours={}k wakes={} copier={}us/{}/{}/{} helped={}/{}/{}/{}/{} gesync={}/{}ms/{} behind={}.{}ms ",
+        "frame={} rec={} dt={}.{}ms cpu={}us run={}us copy={}us/{}x/{}direct/{}k stream={}waited/{}busy waits={}/{}/{}/{}/{} badread={}@{:08x}+{:x} vram={}x/{}k/{}us/{} sync={}/{}us enq={}/{}us changes={} spans={}/{}us/{} thread={}/{:08x} vramlist={}k/{}missing@{:08x} vdata={}/{}us vplans={}/{}/{} free={}k ours={}k wakes={} copier={}us/{}/{}/{} helped={}/{}/{}/{}/{} gesync={}/{}ms/{} behind={}.{}ms ",
         timing.frame_number,
         recorded as u8,
         frame_time / 1000,
@@ -2032,6 +2157,10 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
         enqueue_checks,
         last_enqueue_us,
         changes,
+        state.vram.spans().len(),
+        // Safe: the mapped table, volatile reads.
+        unsafe { read_volatile(addr_of!((*table).last_span_us)) },
+        unsafe { read_volatile(addr_of!((*table).span_changes)) },
         runs,
         error,
         vram_counts.0,

@@ -81,6 +81,20 @@ pub const REFRESH_RUNS: usize = 4;
 /// gets few ranges (doubled until the ranges fit into the table).
 pub const GAP_BLOCKS: usize = 8;
 
+/// Exact spans in the plugin's span list at most ([`SpanRequests`],
+/// `psp_link::SpanTable`).
+pub const MAX_SPANS: usize = 128;
+/// A read of at most this many bytes, inside one block, may be a span (a
+/// 256-colour palette of 32-bit colours is 1 KiB).
+pub const MAX_SPAN_BYTES: u32 = 1024;
+/// All spans together at most: the plugin copies every one of them at each
+/// list enqueue, in the game's thread (~7 us per KiB).
+pub const SPAN_LIST_BYTES: u32 = 16 * 1024;
+
+/// Unready spans' blocks remembered per frame (`VramRequests::span_ready`);
+/// past that, their reads ask for the blocks.
+const SPAN_WAIT_BLOCKS: usize = 16;
+
 /// One table entry: bytes from the start of VRAM (NativeResVramRange).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -106,9 +120,151 @@ impl Plan {
     }
 }
 
+/// **Exact spans**: small reads (palettes) the plugin copies byte for byte
+/// instead of in 1 KiB blocks.
+///
+/// Kenka Bancho keeps ~110 palettes of 16 colours in its framebuffers'
+/// padding (x 480-495 of 512-pixel rows). Requested as blocks, each palette
+/// brought 224-256 screen pixels with it, and the block runs joined over the
+/// gaps covered most of both framebuffers: the plugin's change check found
+/// 300-650 blocks changed a frame (the GE redraws the screen) and compared
+/// and copied them in the game's thread, 6-10 ms a frame, and every change
+/// made the display re-check its VRAM textures. As spans, the plugin copies
+/// just the palettes' bytes (~7 KiB) at each enqueue.
+///
+/// A span is an exact (offset, size) pair, as the read asked for it: ready
+/// once a generation that lists it is copied. The plugin copies every span
+/// whole at each list enqueue, so a listed span is never stale (no
+/// distrust after a pause, unlike blocks). Spans unread for [`KEEP_FRAMES`]
+/// frames leave the list. A read that can't be a span (too big, across a
+/// block, list full) is not handled here: the caller asks for its blocks.
+pub struct SpanRequests {
+    entries: [SpanEntry; MAX_SPANS],
+    /// Entries in use, sorted by (offset, size).
+    count: usize,
+    /// Bytes of the spans in use.
+    bytes: u32,
+    /// The list differs from the one last published.
+    changed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SpanEntry {
+    range: VramRange,
+    /// `frame + 1` of the frame that last read it (as `block_last_used`).
+    last_used: u32,
+    /// The plugin's copy holds it and keeps it up to date.
+    ready: bool,
+    /// Published, copy not confirmed yet.
+    pending: bool,
+}
+
+impl SpanRequests {
+    const EMPTY: SpanEntry = SpanEntry { range: VramRange { offset: 0, size: 0 }, last_used: 0, ready: false, pending: false };
+
+    pub const fn new() -> Self {
+        SpanRequests { entries: [Self::EMPTY; MAX_SPANS], count: 0, bytes: 0, changed: false }
+    }
+
+    /// The spans to publish, sorted.
+    pub fn ranges(&self) -> impl Iterator<Item = VramRange> + '_ {
+        self.entries[..self.count].iter().map(|entry| entry.range)
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The list differs from the one last published.
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// The span `range` read in the frame marked `mark` (`frame + 1`):
+    /// Some(true) if the plugin's copy holds it, Some(false) if it is
+    /// requested now (or still on its way), None if it can't be a span.
+    fn read(&mut self, range: VramRange, mark: u32) -> Option<bool> {
+        let key = |entry: &SpanEntry| (entry.range.offset, entry.range.size);
+        let found = self.entries[..self.count].binary_search_by_key(&(range.offset, range.size), key);
+        match found {
+            Ok(index) => {
+                let entry = &mut self.entries[index];
+                entry.last_used = mark;
+                Some(entry.ready)
+            }
+            Err(index) => {
+                if self.count == MAX_SPANS || self.bytes + range.size > SPAN_LIST_BYTES {
+                    return None;
+                }
+                self.entries.copy_within(index..self.count, index + 1);
+                self.entries[index] = SpanEntry { range, last_used: mark, ready: false, pending: false };
+                self.count += 1;
+                self.bytes += range.size;
+                self.changed = true;
+                Some(false)
+            }
+        }
+    }
+
+    /// Drops the spans not read for [`KEEP_FRAMES`] frames before `frame`.
+    fn forget_old(&mut self, frame: u32) {
+        let mut kept = 0;
+        for i in 0..self.count {
+            let entry = self.entries[i];
+            if frame.wrapping_sub(entry.last_used) < KEEP_FRAMES {
+                self.entries[kept] = entry;
+                kept += 1;
+            } else {
+                self.bytes -= entry.range.size;
+                self.changed = true;
+            }
+        }
+        self.count = kept;
+    }
+
+    /// The list was published: its unready spans get ready once that
+    /// generation is copied. True if any is pending.
+    fn published(&mut self) -> bool {
+        self.changed = false;
+        let mut any = false;
+        for entry in &mut self.entries[..self.count] {
+            entry.pending = !entry.ready;
+            any |= entry.pending;
+        }
+        any
+    }
+
+    /// The published generation was copied.
+    fn note_copied(&mut self) {
+        for entry in &mut self.entries[..self.count] {
+            entry.ready |= entry.pending;
+            entry.pending = false;
+        }
+    }
+}
+
+impl Default for SpanRequests {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct VramRequests {
     /// Counts `plan` calls.
     frame: u32,
+    /// Exact spans (palettes), if the plugin takes them ([`SpanRequests`]).
+    spans: SpanRequests,
+    spans_on: bool,
+    /// Blocks of spans found unready in this frame (`span_ready`): the
+    /// caller then reads the span at once, through its blocks, and that read
+    /// must fail without asking for the block (it would stay requested for
+    /// KEEP_FRAMES frames, screen pixels and all).
+    span_wait_blocks: [u16; SPAN_WAIT_BLOCKS],
+    span_wait_count: usize,
     texture_ranges: [VramRange; MAX_TEXTURE_RANGES],
     texture_last_used: [u32; MAX_TEXTURE_RANGES],
     texture_count: usize,
@@ -163,6 +319,10 @@ impl VramRequests {
     pub const fn new() -> Self {
         VramRequests {
             frame: 0,
+            spans: SpanRequests::new(),
+            spans_on: false,
+            span_wait_blocks: [0; SPAN_WAIT_BLOCKS],
+            span_wait_count: 0,
             texture_ranges: [VramRange { offset: 0, size: 0 }; MAX_TEXTURE_RANGES],
             texture_last_used: [0; MAX_TEXTURE_RANGES],
             texture_count: 0,
@@ -189,10 +349,64 @@ impl VramRequests {
 
     /// Forgets everything (not recording; the next plan is empty).
     pub fn reset(&mut self) {
-        let (frame, pre_refresh) = (self.frame, self.pre_refresh);
+        let (frame, pre_refresh, spans_on) = (self.frame, self.pre_refresh, self.spans_on);
         *self = Self::new();
         self.frame = frame;
         self.pre_refresh = pre_refresh;
+        self.spans_on = spans_on;
+        // The plugin may still hold spans: the next publish empties them.
+        self.spans.changed = true;
+    }
+
+    /// Whether the plugin takes exact spans (its span list is there: a
+    /// plugin from before them, e.g. a savestate's, has none). Off forgets
+    /// them; their reads then ask for blocks again.
+    pub fn set_spans_on(&mut self, on: bool) {
+        if on != self.spans_on {
+            self.spans_on = on;
+            self.spans = SpanRequests::new();
+            // An empty list differs from the one the plugin may hold.
+            self.spans.changed = true;
+        }
+    }
+
+    pub fn spans_on(&self) -> bool {
+        self.spans_on
+    }
+
+    /// The exact spans to publish with the plan ([`SpanRequests`]).
+    pub fn spans(&self) -> &SpanRequests {
+        &self.spans
+    }
+
+    /// A small read (a palette) of `bytes` at physical `address` in VRAM, as
+    /// an exact span ([`SpanRequests`]): Some(true) if the plugin's copy
+    /// holds it, Some(false) if not yet (requested now; counted as missing,
+    /// as an unready block), None if it can't be a span (spans off, too big,
+    /// across a block, the list full): then ask for its blocks
+    /// ([`VramRequests::block_ready`]).
+    pub fn span_ready(&mut self, address: u32, bytes: u32) -> Option<bool> {
+        if !self.spans_on || bytes == 0 || bytes > MAX_SPAN_BYTES {
+            return None;
+        }
+        let offset = address.checked_sub(VRAM_START)?;
+        let last = offset.checked_add(bytes - 1)?;
+        if last >= VRAM_SIZE || offset / BLOCK_SIZE != last / BLOCK_SIZE {
+            return None;
+        }
+        let ready = self.spans.read(VramRange { offset, size: bytes }, self.frame + 1)?;
+        if !ready {
+            if self.first_missing == 0 {
+                self.first_missing = address;
+            }
+            self.missing += 1;
+            let block = (offset / BLOCK_SIZE) as u16;
+            if self.span_wait_count < SPAN_WAIT_BLOCKS && !self.span_wait_blocks[..self.span_wait_count].contains(&block) {
+                self.span_wait_blocks[self.span_wait_count] = block;
+                self.span_wait_count += 1;
+            }
+        }
+        Some(ready)
     }
 
     /// Kept blocks the capture hasn't read for `frames` frames are copied
@@ -229,6 +443,10 @@ impl VramRequests {
             return false;
         };
         if block >= BLOCKS {
+            return false;
+        }
+        if !self.ready[block] && self.span_wait_blocks[..self.span_wait_count].contains(&(block as u16)) {
+            // The read of a span just requested (counted missing there).
             return false;
         }
         let stale = self.stale(block);
@@ -398,6 +616,7 @@ impl VramRequests {
     /// it covers become ready. True if nothing published is still pending.
     pub fn note_copied(&mut self, copied_generation: u32) -> bool {
         if self.any_pending && copied_generation.wrapping_sub(self.pending_generation) as i32 >= 0 {
+            self.spans.note_copied();
             for block in 0..BLOCKS {
                 self.ready[block] |= self.pending[block];
                 self.pending[block] = false;
@@ -424,6 +643,8 @@ impl VramRequests {
             }
         }
         self.forget_old_texture_ranges();
+        self.spans.forget_old(self.frame);
+        self.span_wait_count = 0;
 
         // Texture ranges first, then the capture's blocks.
         let mut plan = Plan { ranges: [VramRange::default(); MAX_RANGES], count: 0, recent_mask: 0 };
@@ -504,6 +725,9 @@ impl VramRequests {
     /// The last plan was written to the shared table as `generation`: its
     /// blocks get ready once the plugin has copied that generation.
     pub fn published(&mut self, generation: u32) {
+        if self.spans.published() {
+            self.any_pending = true;
+        }
         for block in 0..BLOCKS {
             if self.covered[block] && !self.ready[block] {
                 self.pending[block] = true;
@@ -727,6 +951,111 @@ mod tests {
         let plan = requests.plan(Some(&mut no_textures()), copied);
         requests.published(generation);
         plan
+    }
+
+    /// Kenka Bancho's palette rows: 64 bytes at x 480 of 2 KiB rows.
+    fn palette(row: u32) -> u32 {
+        VRAM_START + 0x0A_8000 + row * 0x800 + 0x780
+    }
+
+    #[test]
+    fn a_palette_is_a_span_ready_after_its_generation_was_copied() {
+        let mut requests = Box::new(VramRequests::new());
+        requests.set_spans_on(true);
+        assert_eq!(requests.span_ready(palette(0), 64), Some(false), "requested now");
+        assert_eq!(requests.take_missing(), 1, "the frame lacks it, as an unready block");
+        let plan = frame(&mut requests, 0, 1);
+        assert_eq!(plan.count, 0, "no block for it");
+        assert_eq!(requests.spans().ranges().collect::<Vec<_>>(), [VramRange { offset: 0x0A_8780, size: 64 }]);
+        assert!(!requests.spans().changed(), "published");
+        assert_eq!(requests.span_ready(palette(0), 64), Some(false), "generation 1 not copied yet");
+        frame(&mut requests, 1, 2);
+        assert_eq!(requests.span_ready(palette(0), 64), Some(true));
+        assert_eq!(requests.span_ready(palette(0), 32), Some(false), "another size is another span");
+    }
+
+    #[test]
+    fn an_unready_span_is_not_read_through_its_block() {
+        let mut requests = Box::new(VramRequests::new());
+        requests.set_spans_on(true);
+        let block = palette(0) & !(BLOCK_SIZE - 1);
+        assert_eq!(requests.span_ready(palette(0), 64), Some(false));
+        assert!(!requests.block_ready(block), "the caller's read at once fails");
+        assert_eq!(requests.take_missing(), 1, "counted once");
+        assert_eq!(frame(&mut requests, 0, 1).count, 0, "the block isn't requested");
+        assert!(!requests.block_ready(block), "a later frame's read of the block asks for it");
+        assert_eq!(frame(&mut requests, 1, 2).count, 1);
+    }
+
+    #[test]
+    fn spans_keep_their_blocks_out_of_the_plan() {
+        let mut requests = Box::new(VramRequests::new());
+        requests.set_spans_on(true);
+        for row in 0..42 {
+            assert_eq!(requests.span_ready(palette(row), 64), Some(false));
+        }
+        let plan = frame(&mut requests, 0, 1);
+        assert_eq!((plan.count, requests.capture_blocks()), (0, 0));
+        assert_eq!(requests.spans().len(), 42);
+        let ranges: Vec<_> = requests.spans().ranges().collect();
+        assert!(ranges.windows(2).all(|pair| pair[0].offset < pair[1].offset), "sorted");
+    }
+
+    #[test]
+    fn reads_that_cant_be_spans_go_to_blocks() {
+        let mut requests = Box::new(VramRequests::new());
+        assert_eq!(requests.span_ready(palette(0), 64), None, "spans off (an older plugin)");
+        requests.set_spans_on(true);
+        assert_eq!(requests.span_ready(palette(0), MAX_SPAN_BYTES + 4), None, "too big");
+        assert_eq!(requests.span_ready(block_address(3) + 0x3F0, 32), None, "across a block");
+        assert_eq!(requests.span_ready(0x0880_0000, 64), None, "not VRAM");
+        assert_eq!(requests.span_ready(block_address(BLOCKS as u32 - 1) + 0x3C0, 64), Some(false), "VRAM's last bytes");
+        assert_eq!(requests.span_ready(block_address(BLOCKS as u32 - 1) + 0x3C4, 64), None, "past VRAM");
+        let mut full = Box::new(VramRequests::new());
+        full.set_spans_on(true);
+        for i in 0..MAX_SPANS as u32 {
+            assert_eq!(full.span_ready(block_address(i) + 0x100, 64), Some(false));
+        }
+        assert_eq!(full.span_ready(block_address(MAX_SPANS as u32) + 0x100, 64), None, "list full");
+        let mut big = Box::new(VramRequests::new());
+        big.set_spans_on(true);
+        for i in 0..SPAN_LIST_BYTES / MAX_SPAN_BYTES {
+            assert_eq!(big.span_ready(block_address(i), MAX_SPAN_BYTES), Some(false));
+        }
+        assert_eq!(big.span_ready(block_address(100), 4), None, "byte budget spent");
+    }
+
+    #[test]
+    fn unread_spans_leave_the_list() {
+        let mut requests = Box::new(VramRequests::new());
+        requests.set_spans_on(true);
+        requests.span_ready(palette(0), 64);
+        requests.span_ready(palette(1), 64);
+        frame(&mut requests, 0, 1);
+        frame(&mut requests, 1, 2);
+        // Plans 3..=KEEP_FRAMES + 1: palette 0 was read in the first frame.
+        for generation in 3..=KEEP_FRAMES + 1 {
+            assert_eq!(requests.spans().len(), 2, "plan {}", generation - 1);
+            assert_eq!(requests.span_ready(palette(1), 64), Some(true));
+            frame(&mut requests, generation - 1, generation);
+        }
+        assert_eq!(requests.spans().len(), 1, "palette 0 unread for KEEP_FRAMES frames");
+        assert_eq!(requests.span_ready(palette(1), 64), Some(true), "the other stays ready");
+    }
+
+    #[test]
+    fn spans_off_forgets_them() {
+        let mut requests = Box::new(VramRequests::new());
+        requests.set_spans_on(true);
+        requests.span_ready(palette(0), 64);
+        frame(&mut requests, 0, 1);
+        requests.set_spans_on(false);
+        assert!(requests.spans().is_empty());
+        requests.set_spans_on(true);
+        assert_eq!(requests.span_ready(palette(0), 64), Some(false), "requested again");
+        requests.reset();
+        assert!(requests.spans_on(), "a reset keeps the plugin's ability");
+        assert!(requests.spans().changed(), "and empties the plugin's list at the next publish");
     }
 
     #[test]

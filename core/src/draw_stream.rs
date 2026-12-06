@@ -740,7 +740,12 @@ impl DrawStream {
         let (Some(copier), Some(reader)) = (self.copier, self.reader) else {
             return false;
         };
-        if !memory.defer(start, span.next_multiple_of(4)) {
+        // A palette is asked for exactly in VRAM (`PspMemory::defer_exact`).
+        let deferred = match task.layout {
+            crate::copy_tasks::Layout::Palette { .. } => memory.defer_exact(start, span.next_multiple_of(4)),
+            _ => memory.defer(start, span.next_multiple_of(4)),
+        };
+        if !deferred {
             return false;
         }
         if (crate::memory::VRAM_START..crate::memory::VRAM_END).contains(&physical(start)) {
@@ -1005,8 +1010,9 @@ impl DrawStream {
         let first_call = self.take(Ring::Calls, draw.calls.len());
         rings.calls[first_call..first_call + draw.calls.len()].copy_from_slice(draw.calls);
         let mut ranges = [CopiedRange::NONE; 3];
-        for (range, &(address, bytes)) in ranges.iter_mut().zip(draw.memory.iter().chain([&palette_memory])) {
-            *range = self.copy(&mut rings.words, memory, address, bytes);
+        for (i, (range, &(address, bytes))) in ranges.iter_mut().zip(draw.memory.iter().chain([&palette_memory])).enumerate() {
+            // The third range is the palette: asked for exactly in VRAM.
+            *range = self.copy(&mut rings.words, memory, address, bytes, i == 2);
         }
         // The vertices are the second range after an indexed draw's indices.
         let vertex_range = if draw.memory[1].1 > 0 { 1 } else { 0 };
@@ -1277,14 +1283,16 @@ impl DrawStream {
 
     /// Copies the words holding [address, address + bytes) into the word
     /// ring: all of them, or those up to the first that can't be read.
-    fn copy(&mut self, ring: &mut [u32; MAX_WORDS], memory: &mut impl PspMemory, address: u32, bytes: u32) -> CopiedRange {
+    /// `exact`: a palette (`PspMemory::defer_exact`).
+    fn copy(&mut self, ring: &mut [u32; MAX_WORDS], memory: &mut impl PspMemory, address: u32, bytes: u32, exact: bool) -> CopiedRange {
         let count = words_for(address, bytes);
         if count == 0 {
             return CopiedRange::NONE;
         }
         let start = physical(address) & !3;
         let first_word = self.take(Ring::Words, count);
-        if self.reader.is_some() && memory.defer(start, 4 * count as u32) {
+        let bytes = 4 * count as u32;
+        if self.reader.is_some() && (if exact { memory.defer_exact(start, bytes) } else { memory.defer(start, bytes) }) {
             // The consumer copies them (`record_published`).
             return CopiedRange { address: start, first_word: first_word as u32, word_count: count as u32, deferred: true, ..CopiedRange::NONE };
         }
@@ -1518,10 +1526,10 @@ mod tests {
         let mut stream = Box::new(DrawStream::new());
         let mut ring = Box::new([0u32; MAX_WORDS]);
         // 6 bytes from an unaligned start: the 2 words holding them.
-        let range = stream.copy(&mut ring, &mut memory, 0x0890_0002, 6);
+        let range = stream.copy(&mut ring, &mut memory, 0x0890_0002, 6, false);
         assert_eq!((range.address, range.word_count), (0x0890_0000, 2));
         // Asked for more than can be read: what can be.
-        let partial = stream.copy(&mut ring, &mut memory, 0x0890_0008, 16);
+        let partial = stream.copy(&mut ring, &mut memory, 0x0890_0008, 16, false);
         assert_eq!(partial.word_count, 2);
 
         let mut copied =
@@ -1549,7 +1557,7 @@ mod tests {
         let mut stream = Box::new(DrawStream::new());
         let mut ring = Box::new([0u32; MAX_WORDS]);
         stream.reader = Some(FAKE_READER);
-        let range = stream.copy(&mut ring, &mut memory, 0x0890_0000, 16);
+        let range = stream.copy(&mut ring, &mut memory, 0x0890_0000, 16, false);
         assert!(range.deferred);
         let mut copied = CopiedMemory {
             words: ring.as_mut_ptr(),
@@ -1581,9 +1589,9 @@ mod tests {
         let mut stream = Box::new(DrawStream::new());
         stream.reader = Some(FAKE_READER);
         let ring = unsafe { &mut (*stream.rings.get()).words };
-        let mut vertices = stream.copy(ring, &mut memory, 0x0890_0000, 4096);
+        let mut vertices = stream.copy(ring, &mut memory, 0x0890_0000, 4096, false);
         vertices.zero_copy = true;
-        let indices = stream.copy(ring, &mut memory, 0x0891_0000, 16);
+        let indices = stream.copy(ring, &mut memory, 0x0891_0000, 16, false);
         unsafe { (*stream.rings.get()).jobs[0].ranges = [vertices, indices, CopiedRange::NONE] };
         stream.published.store(1, Ordering::Release);
         assert!(stream.copy_one());
@@ -1729,19 +1737,54 @@ mod tests {
         let mut stream = Box::new(DrawStream::new());
         let mut ring = Box::new([0u32; MAX_WORDS]);
         // Without a reader: copied now, as before.
-        let copied = stream.copy(&mut ring, &mut memory, 0x0890_0000, 16);
+        let copied = stream.copy(&mut ring, &mut memory, 0x0890_0000, 16, false);
         assert!(!copied.deferred);
         assert_eq!(ring[copied.first_word as usize..][..4], [1, 2, 3, 4]);
         // With one: only its place reserved, the whole range promised.
         stream.reader = Some(FAKE_READER);
-        let deferred = stream.copy(&mut ring, &mut memory, 0x4890_0004, 8);
+        let deferred = stream.copy(&mut ring, &mut memory, 0x4890_0004, 8, false);
         assert!(deferred.deferred);
         assert_eq!((deferred.address, deferred.word_count), (0x0890_0004, 2));
         assert_eq!(ring[deferred.first_word as usize..][..2], [0, 0], "not copied by the producer");
         // Memory that isn't deferrable (here VRAM) is still copied now.
-        let vram = stream.copy(&mut ring, &mut memory, 0x0400_0000, 8);
+        let vram = stream.copy(&mut ring, &mut memory, 0x0400_0000, 8, false);
         assert!(!vram.deferred);
         assert_eq!(ring[vram.first_word as usize..][..2], [5, 6]);
+    }
+
+    /// Test memory whose VRAM may be deferred only as exact spans.
+    struct ExactOnly(TestMemory, u32);
+
+    impl PspMemory for ExactOnly {
+        fn read_u32(&mut self, address: u32) -> Option<u32> {
+            self.0.read_u32(address)
+        }
+        fn defer_exact(&mut self, _address: u32, _bytes: u32) -> bool {
+            self.1 += 1;
+            true
+        }
+    }
+
+    #[test]
+    fn a_palette_is_deferred_as_an_exact_span() {
+        let mut memory = ExactOnly(TestMemory::default(), 0);
+        memory.0.write(0x0400_0780, &[5, 6]);
+        let mut stream = Box::new(DrawStream::new());
+        let mut ring = Box::new([0u32; MAX_WORDS]);
+        stream.reader = Some(FAKE_READER);
+        let vertices = stream.copy(&mut ring, &mut memory, 0x0400_0780, 8, false);
+        assert!(!vertices.deferred, "other ranges: `defer`");
+        assert_eq!(memory.1, 0);
+        let palette = stream.copy(&mut ring, &mut memory, 0x0400_0780, 8, true);
+        assert!(palette.deferred);
+        assert_eq!(memory.1, 1);
+        // A palette's copy task too.
+        static HOOKS: CopierHooks = CopierHooks { wake: || {} };
+        stream.copier = Some(&HOOKS);
+        let (mut words, mut hash) = ([0u32; 2], 0u32);
+        let task = crate::copy_tasks::CopyTask { source: 0x0400_0780, length: 8, destination: words.as_mut_ptr() as *mut u8, layout: crate::copy_tasks::Layout::Palette { words: 2, hash: &mut hash } };
+        assert!(stream.hand_over_task(&mut memory, task));
+        assert_eq!(memory.1, 2);
     }
 
     /// Memory the game is writing: each read (or sample) sees the next

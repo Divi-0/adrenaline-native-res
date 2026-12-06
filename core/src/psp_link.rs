@@ -223,9 +223,66 @@ pub struct VramRequestTable {
     pub walk_waits: u32,
     /// Plugin: copy runs so raised, so far.
     pub copy_boosts: u32,
+    /// **Exact spans (`vram_requests::SpanRequests`).** Plugin, at its
+    /// start: the uncached PSP address of its [`SpanTable`], which the Vita
+    /// side fills (0: a plugin without one, e.g. a savestate's; the Vita
+    /// side then asks for whole blocks).
+    pub span_address: u32,
+    /// Plugin: span copies at enqueues that found changed bytes, so far.
+    pub span_changes: u32,
+    /// Plugin: the last enqueue's span copy (us).
+    pub last_span_us: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<VramRequestTable>() == 712);
+/// The exact spans the plugin copies byte for byte (palettes in VRAM, core
+/// `vram_requests::SpanRequests`), in the plugin's memory
+/// (`VramRequestTable::span_address`). The Vita side writes it before the
+/// table's new `generation`; the plugin takes it with that generation:
+/// copies every span in full then, and at every list enqueue after.
+///
+/// The Vita side writes through its cache, and the lines reach memory in no
+/// set order: `sequence` is odd while the list is being written
+/// ([`SpanTable::begin_write`], [`SpanTable::end_write`]), and the plugin
+/// takes the list only if `sequence` was the same even value before and
+/// after it read it ([`SpanTable::stable_sequence`]); otherwise it tries
+/// again at its next run and leaves `copied_generation` where it was.
+#[repr(C)]
+pub struct SpanTable {
+    pub sequence: u32,
+    pub count: u32,
+    pub spans: [VramRange; crate::vram_requests::MAX_SPANS],
+}
+
+impl SpanTable {
+    pub const fn new() -> Self {
+        SpanTable { sequence: 0, count: 0, spans: [VramRange { offset: 0, size: 0 }; crate::vram_requests::MAX_SPANS] }
+    }
+
+    /// The sequence while a writer changes the list (odd).
+    pub const fn begin_write(sequence: u32) -> u32 {
+        sequence.wrapping_add(1) | 1
+    }
+
+    /// The sequence once the list is written (even, past `begin_write`'s).
+    pub const fn end_write(writing: u32) -> u32 {
+        writing.wrapping_add(1)
+    }
+
+    /// A reader's check: the sequence `before` and `after` reading the
+    /// list; true if no write was going on or came in between.
+    pub const fn stable_sequence(before: u32, after: u32) -> bool {
+        before == after && before & 1 == 0
+    }
+}
+
+impl Default for SpanTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<VramRequestTable>() == 724);
+const _: () = assert!(core::mem::size_of::<SpanTable>() == 8 + 8 * crate::vram_requests::MAX_SPANS);
 // The ring fits before the table, the table into the page.
 const _: () = assert!(
     core::mem::size_of::<RingHeader>() + CAPACITY as usize * core::mem::size_of::<RawEvent>()
@@ -243,6 +300,27 @@ mod tests {
     /// The offsets the C plugin (psp-plugin/main.c, nativeres_ring.h) used:
     /// a Rust plugin and an old Vita side (or the other way round) must
     /// still understand each other.
+    #[test]
+    fn the_span_list_is_taken_only_between_writes() {
+        let mut sequence = 0;
+        assert!(SpanTable::stable_sequence(sequence, sequence), "never written");
+        let writing = SpanTable::begin_write(sequence);
+        assert_eq!(writing & 1, 1);
+        assert!(!SpanTable::stable_sequence(writing, writing), "being written");
+        sequence = SpanTable::end_write(writing);
+        assert!(!SpanTable::stable_sequence(0, sequence), "written while read");
+        assert!(SpanTable::stable_sequence(sequence, sequence));
+        // A write the plugin saw begin but never end (the Vita side quit)
+        // starts from the odd value: a new odd, then a new even one.
+        let again = SpanTable::begin_write(writing);
+        assert!(again & 1 == 1 && again != writing);
+        assert!(SpanTable::end_write(again) & 1 == 0 && SpanTable::end_write(again) != sequence);
+        assert_eq!(SpanTable::begin_write(u32::MAX - 1), u32::MAX, "wraps");
+        assert_eq!(SpanTable::end_write(u32::MAX), 0);
+        // The new fields after the C ones.
+        assert_eq!(offset_of!(VramRequestTable, span_address), 712);
+    }
+
     #[test]
     fn table_layout_is_the_c_one() {
         assert_eq!(offset_of!(VramRequestTable, recent_mask), 40);

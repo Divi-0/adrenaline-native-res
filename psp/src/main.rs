@@ -589,6 +589,7 @@ fn init_ring() {
     set!(stable_only, 0);
     set!(placed, [0; nativeres_core::psp_copy::STABILITY_WORDS]);
     copy::publish_stability();
+    copy::publish_spans();
 
     header_set(header!(magic), MAGIC);
 }

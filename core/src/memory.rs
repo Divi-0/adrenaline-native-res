@@ -92,6 +92,13 @@ pub trait PspMemory {
         false
     }
 
+    /// `defer` for a palette: in VRAM the plugin's copy is asked for exactly
+    /// these bytes (`vram_requests::SpanRequests`), not their 1 KiB blocks.
+    /// Default: `defer`.
+    fn defer_exact(&mut self, address: u32, bytes: u32) -> bool {
+        self.defer(address, bytes)
+    }
+
     /// Where the `bytes` bytes at `address` came from if a GE block transfer
     /// from main RAM wrote them this frame, all of them from one source
     /// (`ge_writes::Overlaid`, its redirects): reading the source gives the

@@ -353,6 +353,10 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
         !self.writes.overlaps(physical(address), bytes) && self.inner.defer(address, bytes)
     }
 
+    fn defer_exact(&mut self, address: u32, bytes: u32) -> bool {
+        !self.writes.overlaps(physical(address), bytes) && self.inner.defer_exact(address, bytes)
+    }
+
     #[inline]
     fn walk_should_stop(&mut self) -> bool {
         self.inner.walk_should_stop()
