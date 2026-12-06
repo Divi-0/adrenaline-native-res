@@ -113,6 +113,18 @@ pub trait PspMemory {
         None
     }
 
+    /// Whether the game went on while its lists are walked (the Vita: the
+    /// plugin stopped holding it in its GE sync): it may be rewriting what
+    /// the walk reads, so the walk stops (`display_list::walk`); the frame
+    /// is torn and never shown anyway (`frame_gate`). Asked every
+    /// `display_list::STOP_CHECK_ROUNDS` rounds of the walk's loop: an
+    /// answer that costs (an uncached load) is the memory's to space out
+    /// further. Default: never.
+    #[inline]
+    fn walk_should_stop(&mut self) -> bool {
+        false
+    }
+
     /// Whether the `bytes` bytes at `address`, which a `kept_fill` answered
     /// with `kept`, are still those bytes: each slot still at its number
     /// (after this frame's check of the block). Counts as a read of the

@@ -1074,6 +1074,19 @@ pub struct CaptureState {
     vram: VramRequests,
     reader: RingReader,
     copies: CopyStats,
+    /// The frame being walked, for the walk's stop (`MovedOn`).
+    frame_walk: FrameWalk,
+}
+
+/// What `MovedOn` knows of the frame being walked.
+struct FrameWalk {
+    /// The plugin's given-up GE sync waits when the frame started.
+    timeouts: u32,
+    /// When its first event was handled (`sys::now_us`; 0: none yet).
+    started_us: u64,
+    /// How far the capture was behind the game at its first event (PSP
+    /// time of the ring's newest event minus that event's).
+    behind_us: u32,
 }
 
 static STATE: SingleThreaded<CaptureState> = SingleThreaded::new(CaptureState {
@@ -1083,6 +1096,7 @@ static STATE: SingleThreaded<CaptureState> = SingleThreaded::new(CaptureState {
     vram: VramRequests::new(),
     reader: RingReader::new(),
     copies: CopyStats { us: 0, count: 0, direct: 0, direct_bytes: 0 },
+    frame_walk: FrameWalk { timeouts: 0, started_us: 0, behind_us: 0 },
 });
 
 /// PSP memory as the capture reads it (see `nativeres_core::block_cache`).
@@ -1097,6 +1111,68 @@ pub struct VitaBlocks<'a> {
     /// Wait right where a read finds its VRAM block not ready
     /// (`VRAM_DATA_WAIT`); `None`: such a read fails.
     wait: Option<DataWait<'a>>,
+    /// Stop the walk once the plugin stopped holding the game
+    /// (`WALK_STOP`); `None`: never.
+    moved_on: Option<MovedOn<'a>>,
+}
+
+/// The walk's check whether the game went on (`PspMemory::walk_should_stop`):
+/// the plugin counted a GE sync wait it gave up since the frame's
+/// recording started, so the frame is torn (`frame_gate`) and the game may
+/// be rewriting the lists. Kenka Bancho's word game (2026-12-06): the walk
+/// waited for the recorder past the 50 ms, then ran 0.3-2 s through the
+/// rewritten list (500,000 commands, garbage targets) with the picture
+/// held. The walk asks every `display_list::STOP_CHECK_ROUNDS` rounds; the
+/// ring is uncached and the clock a system call (~1 us each): the ring is
+/// read at the event's first check (an earlier event of the frame may have
+/// found it), then only once the frame's walk is late (`WALK_LATE_US` after
+/// its first event, less how far the capture was behind the game then), at
+/// every check: no timeout comes earlier, since the plugin waits
+/// `event_ring::SYNC_TIMEOUT_US` from the game's GE sync, which follows its
+/// enqueue. The clock is read every `WALK_CLOCK_EVERY` checks and after
+/// each wait for the draw stream. (A ring read only every ~256 rounds came
+/// late: the walk had read ~500 draws of the game's next list.)
+struct MovedOn<'a> {
+    ring: &'a SharedRing,
+    /// The plugin's sync timeouts when the frame's recording started.
+    timeouts: u32,
+    /// From when on (`sys::now_us`) the ring is read at every check.
+    late_at: u64,
+    checks: u32,
+    stream_waited_us: u32,
+    late: bool,
+    went_on: bool,
+}
+
+/// In checks (each `display_list::STOP_CHECK_ROUNDS` walk rounds): ~256 rounds.
+const WALK_CLOCK_EVERY: u32 = 16;
+const WALK_LATE_US: u64 = 35_000;
+
+/// Debug `walkstop 0|1`: the walk stops once the plugin stopped holding the
+/// game in its GE sync (1, default) or walks on as before (0). Capture log
+/// `left_moved_on=`.
+pub static WALK_STOP: AtomicBool = AtomicBool::new(true);
+
+impl MovedOn<'_> {
+    fn went_on(&mut self) -> bool {
+        if self.went_on {
+            return true;
+        }
+        self.checks += 1;
+        if !self.late && self.checks != 1 {
+            let waited = recorder_thread::producer_waited_us();
+            if waited == self.stream_waited_us && self.checks % WALK_CLOCK_EVERY != 0 {
+                return false;
+            }
+            self.stream_waited_us = waited;
+            if sys::now_us() < self.late_at {
+                return false;
+            }
+            self.late = true;
+        }
+        self.went_on = self.ring.sync_timeouts() != self.timeouts;
+        self.went_on
+    }
 }
 
 /// A walk's wait for a VRAM block where it reads it: vertices, indices,
@@ -1151,6 +1227,10 @@ impl VitaBlocks<'_> {
 }
 
 impl BlockSource for VitaBlocks<'_> {
+    fn walk_should_stop(&mut self) -> bool {
+        self.moved_on.as_mut().is_some_and(MovedOn::went_on)
+    }
+
     fn copy_block(&mut self, address: u32, out: &mut [u32; BLOCK_WORDS]) -> bool {
         // VRAM is read from the plugin's copy, which may not hold this block
         // yet: it would read as zeros (NOP commands, for a list in VRAM).
@@ -1390,7 +1470,8 @@ impl BlockSource for VitaBlocks<'_> {
 
 impl CaptureState {
     fn memory(&mut self, check_vram: bool) -> BlockCache<'_, VitaBlocks<'_>, CAPTURE_BLOCKS> {
-        let source = VitaBlocks { dump: &mut self.dump, vram: &mut self.vram, copies: &mut self.copies, check_vram, wait: None };
+        let source =
+            VitaBlocks { dump: &mut self.dump, vram: &mut self.vram, copies: &mut self.copies, check_vram, wait: None, moved_on: None };
         BlockCache::new(self.capture.store(), source)
     }
 
@@ -1406,12 +1487,13 @@ impl CaptureState {
         if self.dump.is_active() {
             self.dump.record_event(event.event_type, &event.args);
         }
-        let CaptureState { capture, last_frame, dump, vram, copies, .. } = self;
+        let CaptureState { capture, last_frame, dump, vram, copies, frame_walk, .. } = self;
         let wait = ring
             .filter(|_| capture.vram_waits && VRAM_DATA_WAIT.load(Ordering::Relaxed))
             .map(|ring| DataWait { ring, timeouts: ring.header().sync_timeouts, first_stop: 0 });
+        let moved_on = walk_stop(ring, frame_walk);
         let (capture, store) = capture.with_store();
-        let mut memory = BlockCache::new(store, VitaBlocks { dump, vram, copies, check_vram: true, wait });
+        let mut memory = BlockCache::new(store, VitaBlocks { dump, vram, copies, check_vram: true, wait, moved_on });
         memory.whole_blocks = COPY_LINES.load(Ordering::Relaxed) == 0;
         let result = match capture.handle(parsed, &mut memory, frame) {
             Some(stats) => {
@@ -1503,9 +1585,10 @@ impl CaptureState {
             // Safe: the capture thread, recording (frames allocated); used
             // before the frame's publish.
             let frame = if recording { Some(unsafe { frames::building() }) } else { None };
-            let CaptureState { capture, dump, vram, copies, .. } = self;
+            let CaptureState { capture, dump, vram, copies, frame_walk, .. } = self;
+            let moved_on = walk_stop(Some(ring), frame_walk);
             let (capture, store) = capture.with_store();
-            let mut memory = BlockCache::new(store, VitaBlocks { dump, vram, copies, check_vram: true, wait: None });
+            let mut memory = BlockCache::new(store, VitaBlocks { dump, vram, copies, check_vram: true, wait: None, moved_on });
             memory.whole_blocks = COPY_LINES.load(Ordering::Relaxed) == 0;
             if copied {
                 capture.resume_after_vram(&mut memory, frame, waited);
@@ -1538,6 +1621,21 @@ impl CaptureState {
         }
         VRAM_AHEAD_BLOCKS.fetch_add(self.vram.take_pre_refreshed(), Ordering::Relaxed);
     }
+}
+
+/// The walk's check against the frame's sync timeouts (`MovedOn`), if on.
+fn walk_stop<'a>(ring: Option<&'a SharedRing>, frame: &FrameWalk) -> Option<MovedOn<'a>> {
+    let ring = ring.filter(|_| WALK_STOP.load(Ordering::Relaxed))?;
+    let late_at = (frame.started_us + WALK_LATE_US).saturating_sub(frame.behind_us as u64);
+    Some(MovedOn {
+        ring,
+        timeouts: frame.timeouts,
+        late_at,
+        checks: 0,
+        stream_waited_us: recorder_thread::producer_waited_us(),
+        late: false,
+        went_on: false,
+    })
 }
 
 /// Publishes the table with the blocks the walk just missed and waits until
@@ -1674,6 +1772,12 @@ unsafe fn publish_vram_plan(table: *mut VramRequestTable, plan: &Plan) -> Option
 struct SharedRing(*const Ring);
 
 impl SharedRing {
+    /// The plugin's count of GE sync waits it gave up (one volatile load).
+    fn sync_timeouts(&self) -> u32 {
+        // Safe: the mapped ring, a volatile read.
+        unsafe { read_volatile(addr_of!((*self.0).header.sync_timeouts)) }
+    }
+
     /// GE sync (core psp_link): the events read, walked and copied.
     fn set_handled(&self, count: u32) {
         // Safe: the ring is mapped PSP memory we may write (as the VRAM
@@ -2314,6 +2418,14 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 debug_hooks::call(debug_hooks::Point::RingEvent, event.event_type | shown << 8, event.psp_time_us);
             }
             let handle_start = sys::now_us();
+            if state.frame_walk.started_us == 0 {
+                // How far the game is ahead now: the capture may have waited
+                // for the recorder at the frame before's end (KB's word game:
+                // ~45 ms, behind 0.5 ms at that end, ~65 ms at this one's).
+                let newest = ring.event(ring.header().write_count.wrapping_sub(1) % event_ring::CAPACITY);
+                state.frame_walk.started_us = handle_start;
+                state.frame_walk.behind_us = newest.psp_time_us.wrapping_sub(event.psp_time_us).min(10_000_000);
+            }
             debug_hooks::call(debug_hooks::Point::FrameEnd, 9, 0);
             let stream_waited_before = recorder_thread::producer_waited_us();
             let missing_before = state.vram.missing();
@@ -2471,6 +2583,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             let wanted = have_frames && renderer_enabled();
             recording = wanted && (ext::dump_requested() || !state.reader.newer_frame_waiting(&ring));
             timeouts_at_start = ring.header().sync_timeouts;
+            state.frame_walk = FrameWalk { timeouts: timeouts_at_start, started_us: 0, behind_us: 0 };
             skipping = wanted && !recording;
             ext::dump_start(state, recording);
             // Stage C: the board names the frame slot the next frame is

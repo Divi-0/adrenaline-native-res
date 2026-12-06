@@ -163,6 +163,7 @@ pub fn write_frame(out: &mut impl Write, stats: &FrameStats) -> fmt::Result {
         ("flips_resumed", stats.flips_resumed),
         ("bad_addr", stats.bad_addresses),
         ("endless", stats.endless_lists),
+        ("left_moved_on", stats.lists_left_moved_on),
         ("abandoned", stats.lists_abandoned),
         ("queue_full", stats.queue_overflows),
         ("dropped", stats.dropped_events),

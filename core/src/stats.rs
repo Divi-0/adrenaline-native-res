@@ -167,6 +167,9 @@ pub struct FrameStats {
     /// The list address the last walk that stopped at a bad address couldn't read.
     pub last_bad_address: u32,
     pub endless_lists: u32,
+    /// Lists left unwalked (from where the walk was) because the game went
+    /// on meanwhile (`PspMemory::walk_should_stop`).
+    pub lists_left_moved_on: u32,
     /// Where the last of them stopped.
     pub last_endless_pc: u32,
     /// Lists replaced by a new list with the same id before we saw them finish.
@@ -257,7 +260,8 @@ pub struct FrameStats {
 
 impl FrameStats {
     /// The walk didn't run every command the GE ran (stopped at a bad
-    /// address, or a list ran away): registers those commands set are
+    /// address, a list ran away, or the game went on meanwhile and the walk
+    /// left its lists): registers those commands set are
     /// missing from ours, maybe for good if the game sets them once (MHF's
     /// field upside down after a stop at a VRAM sub-list, 2026-11-18). The
     /// Vita side then asks for the GE's own state (`EVENT_GE_STATE`).
@@ -267,6 +271,7 @@ impl FrameStats {
     pub fn walk_stopped_early(&self) -> bool {
         self.bad_addresses > 0
             || self.endless_lists > 0
+            || self.lists_left_moved_on > 0
             || (self.unreadable_draws > 0 && !is_valid_address(self.last_unreadable_address))
     }
 
@@ -298,6 +303,7 @@ impl FrameStats {
             bad_addresses: 0,
             last_bad_address: 0,
             endless_lists: 0,
+            lists_left_moved_on: 0,
             last_endless_pc: 0,
             lists_abandoned: 0,
             queue_overflows: 0,

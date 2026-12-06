@@ -530,6 +530,10 @@ impl Capture {
                         self.restore_context(context);
                     }
                 }
+                // The frame is torn (the gate never shows it): the rest of
+                // this list and the lists after it are left, not walked
+                // through what the game may be rewriting.
+                WalkResult::GameWentOn => self.current_frame.lists_left_moved_on += 1,
                 WalkResult::TooManyCommands => {
                     self.current_frame.endless_lists += 1;
                     self.current_frame.last_endless_pc = self.queue[0].pc;
@@ -1275,6 +1279,55 @@ mod tests {
         capture.handle(Event::ListEnqueued { list, stall: 0, id: 1, context: 0 }, &mut memory, None);
         assert_eq!(capture.waiting_for_vram(), None);
         assert_eq!(capture.queue_len, 0);
+    }
+
+    /// Memory whose game goes on (the plugin stopped holding it in its GE
+    /// sync) after `checks_left` of the walk's checks.
+    #[derive(Default)]
+    struct GameGoesOn {
+        inner: TestMemory,
+        checks_left: u32,
+        checks: u32,
+    }
+
+    impl PspMemory for GameGoesOn {
+        fn read_u32(&mut self, address: u32) -> Option<u32> {
+            self.inner.read_u32(address)
+        }
+        fn walk_should_stop(&mut self) -> bool {
+            self.checks += 1;
+            self.checks > self.checks_left
+        }
+    }
+
+    /// Kenka Bancho's word game (2026-12-06): the walk waited for the
+    /// recorder past the plugin's 50 ms GE sync wait, the game went on and
+    /// rewrote its list, and the walk ran on through the new words (a loop,
+    /// 500,000 commands, 0.3-2 s, garbage targets): the frame was dropped as
+    /// torn anyway, the picture held meanwhile. The walk stops once the game
+    /// went on, and the frame's lists are left.
+    #[test]
+    fn a_walk_stops_once_the_game_went_on() {
+        let mut memory = GameGoesOn { checks_left: 3, ..GameGoesOn::default() };
+        let list = 0x0890_0000;
+        let other = 0x0891_0000;
+        memory.inner.write(
+            list,
+            &[cmd(op::BASE, 0x08_0000), cmd(op::FOG_COLOR, 0x10), cmd(op::JUMP, 0x90_0004), cmd(op::FINISH, 0), cmd(op::END, 0)],
+        );
+        memory.inner.write(other, &[cmd(op::FOG_COLOR, 0x20), cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        let mut capture = Capture::new();
+        capture.handle(Event::ListEnqueued { list, stall: 0, id: 1, context: 0 }, &mut memory, None);
+        assert_eq!(capture.queue_len, 0, "the list is left");
+        capture.handle(Event::ListEnqueued { list: other, stall: 0, id: 2, context: 0 }, &mut memory, None);
+        assert_eq!(capture.ge.register(op::FOG_COLOR), 0x10, "nothing of the frame is walked once the game went on");
+        let stats = capture.handle(shown(), &mut memory, None).expect("a frame");
+        assert_eq!(stats.endless_lists, 0, "not a runaway walk");
+        let bound = 4 * crate::display_list::STOP_CHECK_ROUNDS * 2;
+        assert!(stats.commands <= bound, "{} commands, at most {bound}", stats.commands);
+        assert_eq!(stats.lists_left_moved_on, 2);
+        assert_eq!(stats.lists_finished, 0);
+        assert!(stats.walk_stopped_early(), "the GE's own state is asked for then");
     }
 
     #[test]

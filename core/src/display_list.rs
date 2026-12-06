@@ -200,6 +200,9 @@ pub enum WalkResult {
     TooManyCommands,
     /// A command or jump target was outside readable memory.
     BadAddress(u32),
+    /// The game went on while the list was walked and may be rewriting it
+    /// (`PspMemory::walk_should_stop`): stopped at the list's pc.
+    GameWentOn,
 }
 
 /// Receives the commands the GE would execute, after the GE state has been
@@ -352,6 +355,11 @@ impl DisplayList {
     }
 }
 
+/// How often `walk` asks `PspMemory::walk_should_stop`, in rounds of its
+/// loop (a special command or a batch of PRIMs, with the plain commands
+/// before it).
+pub const STOP_CHECK_ROUNDS: u32 = 16;
+
 /// Executes `list` from its current position until it stalls, finishes,
 /// fails, or `max_commands` commands have run.
 /// `commands` counts the commands executed.
@@ -387,7 +395,18 @@ fn walk_list(
     let mut executed = 0;
     let mut windows: [ListWindow; KEPT_WINDOWS] = core::array::from_fn(|_| ListWindow::new());
     let actions = PlainActions::for_visitor(visitor);
+    // The memory is asked every STOP_CHECK_ROUNDS rounds of this loop (the
+    // first included): an answer costs a call and its own check (~8
+    // instructions a round in MHF's ~15,000 a frame otherwise).
+    let mut stop_check = 0;
     while executed < max_commands {
+        if stop_check == 0 {
+            stop_check = STOP_CHECK_ROUNDS;
+            if memory.walk_should_stop() {
+                return WalkResult::GameWentOn;
+            }
+        }
+        stop_check -= 1;
         let mut transferred = false;
         let plain_started = crate::cycles::start(crate::cycles::PLAIN);
         let (ran, stopped_at) =

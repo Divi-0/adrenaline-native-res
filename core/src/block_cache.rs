@@ -76,6 +76,12 @@ pub trait BlockSource {
     /// (it may hold another cached block).
     fn copy_block(&mut self, address: u32, out: &mut [u32; BLOCK_WORDS]) -> bool;
 
+    /// `PspMemory::walk_should_stop`, for the cache's walk. Default: never.
+    #[inline]
+    fn walk_should_stop(&mut self) -> bool {
+        false
+    }
+
     /// Copies `out.len()` words at physical, word-aligned `address` (all in
     /// one block) straight into `out`, if this source can (see
     /// `DIRECT_READ_MIN_BYTES`; also used for single lines). False: the
@@ -563,6 +569,11 @@ impl<S: BlockSource, const BLOCKS: usize> PspMemory for BlockCache<'_, S, BLOCKS
     fn defer(&mut self, address: u32, bytes: u32) -> bool {
         let address = capture_address(address);
         address % 4 == 0 && memory::is_readable(address, bytes) && self.source.defer(address, bytes)
+    }
+
+    #[inline]
+    fn walk_should_stop(&mut self) -> bool {
+        self.source.walk_should_stop()
     }
 
     /// The fill numbers of the (at most two) kept blocks holding the bytes,

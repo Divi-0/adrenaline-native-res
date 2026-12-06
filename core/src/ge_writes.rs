@@ -353,6 +353,11 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
         !self.writes.overlaps(physical(address), bytes) && self.inner.defer(address, bytes)
     }
 
+    #[inline]
+    fn walk_should_stop(&mut self) -> bool {
+        self.inner.walk_should_stop()
+    }
+
     /// Not where a transfer wrote: reads there come from the transfer.
     fn kept_fill(&mut self, address: u32, bytes: u32) -> Option<crate::memory::KeptFill> {
         if self.writes.overlaps(physical(address), bytes) {
