@@ -235,6 +235,19 @@ pub enum Lookup {
     RenderTarget,
 }
 
+/// What `TextureCache::prefetch` did with a texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefetched {
+    /// Decoded now: its frame finds it ready.
+    Decoded,
+    /// The cache holds it already (its frame's lookup re-checks it as due).
+    Cached,
+    /// Left to its frame's lookup (VRAM, a render target, another mode).
+    Skipped,
+    /// Couldn't be decoded (its frame's lookup will say why).
+    Failed,
+}
+
 /// How many render targets `FrameStart::render_targets` can name: the
 /// display side's two screen targets and six off-screen ones (8 since
 /// 2026-11-22, was 4: God of War's title names six, and the two left out
@@ -626,6 +639,77 @@ impl TextureCache {
             self.looked_up[index / 32] |= 1 << (index % 32);
         }
         lookup
+    }
+
+    /// Decodes `texture`, a texture of the frame the capture is still
+    /// recording, ahead of that frame's lookups, if the cache doesn't hold
+    /// it yet: its lookups then find it ready. Arguments as `look_up_one`;
+    /// `start` is the coming frame's (its filter mode and render targets).
+    ///
+    /// The display thread calls it while it waits for that frame (Vita
+    /// frame_loop/early.rs `prefetch_step`). Kenka Bancho's train brings
+    /// ~32 new textures in its first frame (~20 ms of decodes), whose walk
+    /// takes the capture ~37 ms with the display idle: decoded at the
+    /// publish, they passed the deadline and the frame was shown two
+    /// refreshes late.
+    ///
+    /// Only new textures in RAM, as `look_up` decodes them at a frame's
+    /// lookup, minus the deadline (the display has nothing else to do). Nothing of
+    /// the frame state the lookups keep changes (frame number, re-check
+    /// budget, textures looked up): a cached texture is left to its frame's
+    /// lookup (re-checks, mode switches), so is VRAM (its copy comes with
+    /// the frame's requests), a render target and a texture in another
+    /// filter mode than the cache's (or wide). The decode counts as used by
+    /// the last frame begun (`render_count`): the budget doesn't evict it for
+    /// another prefetch, and its frame's lookup finds it verified.
+    ///
+    /// Exact as the frame's own decode: the same bytes from PSP memory,
+    /// read earlier; if the game rewrote them after the GE drew with them,
+    /// the frame's lookup compares the capture's sample (`sample`) with the
+    /// decoded data's as it does for every cached texture, and re-checks it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefetch<H: Host>(
+        &mut self,
+        host: &mut H,
+        staging: &mut [u8],
+        palette_words: &[u32],
+        textures: &[TextureDescriptor],
+        texture: &TextureDescriptor,
+        levels: &crate::frame::TextureLevels,
+        sample: u32,
+        start: &FrameStart,
+    ) -> Prefetched {
+        // (Before the first frame's lookups the arena isn't made yet.)
+        if !self.arena_asked
+            || start.smooth != self.smooth
+            || start.wide
+            || self.wide
+            || is_in_vram(texture)
+            || is_render_target(start, textures, texture)
+        {
+            return Prefetched::Skipped;
+        }
+        if self.find(texture).is_some() {
+            return Prefetched::Cached;
+        }
+        // No hash kept from the last frame's lookups: the game may have
+        // loaded new data at those addresses since (a train's textures
+        // where the loading screen's were).
+        self.frame_hash_count = 0;
+        // Not past any deadline (`past_deadline`); the frame's lookups set
+        // their own start again.
+        self.loop_start_us = host.now_us() as u32;
+        self.lookup_levels = *levels;
+        self.lookup_sample = sample;
+        let decodes = self.stats.decodes;
+        let lookup = self.look_up(host, staging, palette_words, texture);
+        self.frame_hash_count = 0;
+        self.lookup_sample = 0;
+        match lookup {
+            Lookup::Ready(_) if self.stats.decodes != decodes => Prefetched::Decoded,
+            Lookup::Ready(_) => Prefetched::Cached,
+            _ => Prefetched::Failed,
+        }
     }
 
     /// How many rows from the top of the last `textures_for_frame`'s

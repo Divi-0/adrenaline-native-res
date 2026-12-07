@@ -52,10 +52,17 @@ use crate::frames::wait_for_frame;
 use crate::render_stats::stats;
 use crate::targets::{self, Targets};
 use crate::{frame_pool, gxm, options, palettes, textures};
+use nativeres_core::texture_cache::Prefetched;
 
 /// Debug `earlydraw`: 1 = frames are drawn while the capture records them
 /// where they qualify (default); 0 = off.
 pub static EARLY_DRAW: AtomicU32 = AtomicU32::new(1);
+
+/// Debug `texprefetch`: 1 = while the display waits with no early scene
+/// open, the new textures of the frame being recorded are decoded as the
+/// capture's board makes their draws ready (`prefetch_step`, default); 0 =
+/// off (decoded at the frame's lookups).
+pub static TEXTURE_PREFETCH: AtomicU32 = AtomicU32::new(1);
 
 /// How long a wait with an early scene open is held past its refresh (once):
 /// one PSP refresh. The pass it skips would only show the last frame again
@@ -133,12 +140,29 @@ pub struct EarlyScene {
     part_draws: u32,
 }
 
+/// The textures of the frame the capture records, looked up ahead
+/// (`FrameLoop::prefetch`).
+pub struct Prefetch {
+    cursor: EarlyCursor,
+    /// A run the cursor handed out whose draws aren't all looked at yet.
+    pending: Option<EarlyRun>,
+    /// Texture indices looked up (one bit per index).
+    looked_up: [u32; MAX_TEXTURES / 32],
+    /// The frame's end began (or its data couldn't be read): nothing more.
+    stopped: bool,
+}
+
 /// Display thread, in the LCD-sync hook's sleep toward the next refresh:
 /// `wait_for_frame(timeout_us)`, drawing the frame being recorded meanwhile
 /// as far as it is ready (`EARLY_DRAW`). 1 if a new frame was published.
 /// A scene still open when the time is up is given up.
+///
+/// With no early scene open, the frame's new textures are decoded meanwhile
+/// (`TEXTURE_PREFETCH`, `prefetch_step`).
 pub fn wait_drawing_early(timeout_us: u32) -> i32 {
-    if EARLY_DRAW.load(Ordering::Relaxed) == 0 || !early_frame::ENABLED.load(Ordering::Relaxed) {
+    let early_draw = EARLY_DRAW.load(Ordering::Relaxed) != 0;
+    let prefetch = TEXTURE_PREFETCH.load(Ordering::Relaxed) != 0;
+    if !(early_draw || prefetch) || !early_frame::ENABLED.load(Ordering::Relaxed) {
         return wait_for_frame(timeout_us);
     }
     // Safe: the display thread, as `render_frame`; the references end here.
@@ -156,7 +180,12 @@ pub fn wait_drawing_early(timeout_us: u32) -> i32 {
         if wait_for_frame(0) == 1 {
             return 1;
         }
-        state.early_step(targets, deadline, may_start);
+        if early_draw {
+            state.early_step(targets, deadline, may_start);
+        }
+        if prefetch && state.early.is_none() {
+            state.prefetch_step(targets, deadline);
+        }
         let time = now();
         if time >= deadline {
             // An early scene with draws in it stays open over this refresh
@@ -317,6 +346,154 @@ impl FrameLoop {
         }
         early.draw_us += now() - step_start;
         self.early = Some(early);
+    }
+
+    /// Decodes the new textures of the frame being recorded whose draws the
+    /// board says are ready (core `TextureCache::prefetch`), until
+    /// `deadline` or a publish: its lookups then find them in the cache. The
+    /// display has nothing else to do in the wait, and the frame's own
+    /// lookups would decode the same textures on this thread, so the frame
+    /// starts sooner (KB's train: its first frame's ~32 new textures
+    /// passed the texture deadline twice while the capture walked the frame
+    /// for 37 ms). Read as `texture_early` reads them: the descriptors
+    /// (palette hashes resolved) of draws whose copies are done, trusted
+    /// only while the frame's end hasn't begun.
+    fn prefetch_step(&mut self, targets: &Targets, deadline: u64) {
+        let Some(board) = crate::capture::early_board() else {
+            return;
+        };
+        // A frame waiting to be drawn looks its textures up itself.
+        if self.frame_pending || options::renderer_enabled() == 0 || GPU_DRAW.load(Ordering::Relaxed) == 0 || !textures::ready() {
+            return;
+        }
+        // A cursor for the frame the board holds now.
+        if !self.prefetch.as_ref().is_some_and(|prefetch| prefetch.cursor.current(board)) {
+            self.prefetch = EarlyCursor::start(board).map(|cursor| Prefetch { cursor, pending: None, looked_up: [0; MAX_TEXTURES / 32], stopped: false });
+        }
+        let Some(mut prefetch) = self.prefetch.take() else {
+            return;
+        };
+        if prefetch.stopped {
+            self.prefetch = Some(prefetch);
+            return;
+        }
+        let start = now();
+        // The coming frame's, as `draw_frame` will give them; made once a
+        // run of ready draws comes (most looks find none).
+        let mut info: Option<FrameInfo> = None;
+        let mut since_clock = 0;
+        'runs: loop {
+            let run = match prefetch.pending.take() {
+                Some(run) => run,
+                None => match prefetch.cursor.poll(board) {
+                    Poll::Run(run) => run,
+                    Poll::Wait(_) => break,
+                    Poll::Gone => {
+                        prefetch.stopped = true;
+                        break;
+                    }
+                },
+            };
+            let (frame, _, _) = board.frame();
+            if frame.is_null() {
+                prefetch.stopped = true;
+                break;
+            }
+            let info = info.get_or_insert_with(|| self.prefetch_info(targets, start));
+            // The cache prefetches nothing in the wide mode (God of War's
+            // PSP-depth set).
+            if info.wide {
+                prefetch.stopped = true;
+                break;
+            }
+            // Safe: the slot the board named for the cursor's frame (it gave
+            // a run of it); only what its checkpoint made final is read, as
+            // in `start_early`.
+            let frame = unsafe { &*frame };
+            let (first, end) = match run {
+                EarlyRun::Direct(ref range) | EarlyRun::Recorded(ref range) => (range.start, range.end),
+            };
+            for k in first..end {
+                // A decode, or every `CLOCK_EVERY` draws: the publish (or the
+                // refresh) isn't kept waiting.
+                since_clock += 1;
+                if since_clock >= CLOCK_EVERY && k > first {
+                    since_clock = 0;
+                    if now() >= deadline || crate::frames::has_new_frame() {
+                        prefetch.pending = Some(match run {
+                            EarlyRun::Direct(_) => EarlyRun::Direct(k..end),
+                            EarlyRun::Recorded(_) => EarlyRun::Recorded(k..end),
+                        });
+                        break 'runs;
+                    }
+                }
+                let draw = match run {
+                    // Safe: below the checkpoint's direct draw count.
+                    EarlyRun::Direct(_) => unsafe { *board.direct_draws().add(k as usize) },
+                    EarlyRun::Recorded(_) => match frame.draws.get(k as usize) {
+                        Some(&draw) => draw,
+                        None => {
+                            prefetch.stopped = true;
+                            break 'runs;
+                        }
+                    },
+                };
+                let t = draw.texture as usize;
+                if draw.flags & draw_flags::TEXTURED == 0 || t >= MAX_TEXTURES || prefetch.looked_up[t / 32] & (1 << (t % 32)) != 0 {
+                    continue;
+                }
+                let textures = frame.textures();
+                let Some(descriptor) = textures.get(t) else {
+                    continue;
+                };
+                let palette_count = (frame.palette_count as usize).min(MAX_FRAME_PALETTES);
+                let resolved = resolved_palette_hash(descriptor, &frame.palette_hashes[..palette_count]);
+                // The draw and descriptor read before the frame's end began
+                // (it moves draws and resolves descriptors in place).
+                if !prefetch.cursor.still_open(board) {
+                    prefetch.stopped = true;
+                    break 'runs;
+                }
+                prefetch.looked_up[t / 32] |= 1 << (t % 32);
+                let words = palettes::frame_palette_words(frame);
+                let result = textures::prefetch(words, textures, &resolved, frame.texture_levels(t), frame.texture_sample(t), info);
+                let stats = stats();
+                match result {
+                    Prefetched::Decoded => stats.prefetch_decodes += 1,
+                    Prefetched::Cached => stats.prefetch_cached += 1,
+                    Prefetched::Skipped | Prefetched::Failed => stats.prefetch_skipped += 1,
+                }
+                if result == Prefetched::Decoded && (now() >= deadline || crate::frames::has_new_frame()) {
+                    if k + 1 < end {
+                        prefetch.pending = Some(match run {
+                            EarlyRun::Direct(_) => EarlyRun::Direct(k + 1..end),
+                            EarlyRun::Recorded(_) => EarlyRun::Recorded(k + 1..end),
+                        });
+                    }
+                    break 'runs;
+                }
+            }
+        }
+        stats().prefetch_us += now() - start;
+        self.prefetch = Some(prefetch);
+    }
+
+    /// `prefetch_step`'s frame information for the coming frame.
+    fn prefetch_info(&self, targets: &Targets, start: u64) -> FrameInfo {
+        let mut info = FrameInfo {
+            render_count: self.render_count.wrapping_add(1),
+            smooth: SMOOTH_TEXTURES.load(Ordering::Relaxed) != 0,
+            wide: WIDE_TEXTURES.load(Ordering::Relaxed) != 0 && crate::shaders::psp_depth() && crate::shaders::has_wide_twins(),
+            trace_address: TRACE_TEXTURE.load(Ordering::Relaxed),
+            loop_start_us: start as u32,
+            render_targets: [0; super::MAX_RENDER_TARGETS],
+        };
+        // Every target is one (a texture there is left to the frame).
+        let all_targets = targets.targets.iter().chain(targets.offscreen.iter()).filter(|t| t.exists() && t.psp_address != 0);
+        for (slot, t) in info.render_targets.iter_mut().zip(all_targets) {
+            *slot = t.psp_address;
+        }
+        info
     }
 
     /// The first scene ends at the first look (every `CLOCK_EVERY` draws,

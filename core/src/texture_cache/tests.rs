@@ -1509,3 +1509,129 @@ fn textures_looked_up_early_and_the_rest_later_match_one_pass() {
         assert_eq!(run(early), one_pass, "early {early:?}");
     }
 }
+
+impl Test {
+    /// The display waits for the next frame and looks up `wanted`, a
+    /// texture of it the capture has recorded, ahead (`prefetch`), with the
+    /// capture's sample of its data as it is now.
+    fn prefetch(&mut self, wanted: &TextureDescriptor) -> Prefetched {
+        self.prefetch_with_targets(wanted, [0; MAX_RENDER_TARGETS])
+    }
+
+    fn prefetch_with_targets(&mut self, wanted: &TextureDescriptor, render_targets: [u32; MAX_RENDER_TARGETS]) -> Prefetched {
+        let start = FrameStart {
+            frame_number: self.frame_number + 1,
+            render_count: self.render_count + 1,
+            smooth: self.smooth,
+            wide: self.wide,
+            trace_address: 0,
+            loop_start_us: self.host.now as u32,
+            render_targets,
+        };
+        let sample = staging::quick_hash(&self.host, wanted);
+        let levels = crate::frame::TextureLevels { address: [0; 8], buffer_width: [0; 8], log2_size: [0; 8] };
+        self.cache.prefetch(&mut self.host, &mut self.staging, &[], core::slice::from_ref(wanted), wanted, &levels, sample, &start)
+    }
+}
+
+/// KB's train start: its first frame's new textures, decoded while the
+/// capture still walked the frame, are ready at the frame's lookups, not
+/// decoded again, and not waited for past the deadline.
+#[test]
+fn a_prefetched_texture_is_ready_for_its_frame_without_another_decode() {
+    let mut test = Test::new();
+    test.idle_frames(1);
+    let wanted = texture(RAM_START, 64, 64, format::CLUT8);
+    load_new_picture(&mut test, 3);
+    assert_eq!(test.prefetch(&wanted), Prefetched::Decoded);
+    assert_eq!(test.host.decodes, 1);
+    // The frame's lookups come late: the deadline doesn't matter any more.
+    test.late_us = TEXTURE_DEADLINE_US as u64 + 1;
+    let lookup = test.use_texture_captured(&wanted);
+    assert_eq!(test.host.shows(lookup), test.host.data_hash(&wanted));
+    assert_eq!(test.host.decodes, 1, "found in the cache");
+    // A second look ahead finds it too.
+    assert_eq!(test.prefetch(&wanted), Prefetched::Cached);
+    assert_eq!(test.host.decodes, 1);
+}
+
+/// The game rewrites a prefetched texture before the GE draws its frame
+/// with it: the frame's capture sample differs from the decoded data's,
+/// so the frame's lookup decodes it again.
+#[test]
+fn a_texture_rewritten_after_its_prefetch_is_decoded_again_for_its_frame() {
+    let mut test = Test::new();
+    test.idle_frames(1);
+    let wanted = texture(RAM_START, 64, 64, format::CLUT8);
+    load_new_picture(&mut test, 3);
+    assert_eq!(test.prefetch(&wanted), Prefetched::Decoded);
+    load_new_picture(&mut test, 5);
+    let lookup = test.use_texture_captured(&wanted);
+    assert_eq!(test.host.shows(lookup), test.host.data_hash(&wanted));
+    assert_eq!(test.host.decodes, 2);
+}
+
+/// A prefetch leaves the frame state of the lookups alone: game frames we
+/// didn't draw still make every cached texture due at the next frame
+/// (`textures_are_rechecked_after_game_frames_we_did_not_draw`).
+#[test]
+fn a_prefetch_keeps_the_recheck_after_game_frames_we_did_not_draw() {
+    let mut test = Test::new();
+    let old_texture = small_texture(RAM_START);
+    let old = test.use_texture(&old_texture);
+    test.host.write(RAM_START + 100, 0x1234_5678);
+    test.frame_number += 3 * VERIFY_INTERVAL;
+    let new_texture = small_texture(RAM_START + 0x10000);
+    assert_eq!(test.prefetch(&new_texture), Prefetched::Decoded);
+    let lookups = test.frame(&[old_texture, new_texture]);
+    assert_ne!(lookups[0], old, "re-checked and decoded again after the gap");
+    assert_eq!(test.host.shows(lookups[0]), test.host.data_hash(&old_texture));
+    assert_eq!(test.host.decodes, 3, "the old texture twice, the new one once");
+}
+
+/// The last frame's lookups hashed the data at an address; the game then
+/// loaded other data there (the train's textures where the loading
+/// screen's were). The prefetch hashes what it decodes, not the last
+/// frame's hash: its re-checks find it unchanged, no second decode.
+#[test]
+fn a_prefetch_does_not_take_the_last_frames_hash_of_the_same_memory() {
+    let mut test = Test::new();
+    let before = texture(RAM_START, 64, 64, format::CLUT8);
+    load_new_picture(&mut test, 1);
+    test.use_texture(&before);
+    load_new_picture(&mut test, 2);
+    // Another texture over the same bytes (swizzled), new to the cache.
+    let after = TextureDescriptor { swizzled: 1, ..before };
+    assert_eq!(test.prefetch(&after), Prefetched::Decoded);
+    let lookup = test.use_texture_captured(&after);
+    assert_eq!(test.host.shows(lookup), test.host.data_hash(&after));
+    // Its regular re-checks find the data it was decoded from.
+    for _ in 0..2 * VERIFY_INTERVAL {
+        assert_eq!(test.use_texture_captured(&after), lookup);
+    }
+    assert_eq!(test.host.decodes, 2, "the first texture and the prefetch");
+}
+
+/// VRAM textures wait for their copy with their frame, render targets are
+/// the display's, and a texture in another filter mode would be decoded
+/// again by its frame: all left to the frame's lookup. Before the first
+/// frame there is no arena yet.
+#[test]
+fn a_prefetch_leaves_vram_targets_and_other_modes_to_the_frame() {
+    let mut test = Test::new();
+    let in_ram = small_texture(RAM_START);
+    assert_eq!(test.prefetch(&in_ram), Prefetched::Skipped, "no frame begun yet");
+    test.idle_frames(1);
+    assert_eq!(test.prefetch(&small_texture(VRAM_START)), Prefetched::Skipped);
+    let mut targets = [0; MAX_RENDER_TARGETS];
+    targets[0] = RAM_START;
+    assert_eq!(test.prefetch_with_targets(&in_ram, targets), Prefetched::Skipped);
+    test.smooth = true;
+    assert_eq!(test.prefetch(&in_ram), Prefetched::Skipped);
+    test.smooth = false;
+    test.wide = true;
+    assert_eq!(test.prefetch(&in_ram), Prefetched::Skipped);
+    test.wide = false;
+    assert_eq!(test.host.decodes, 0);
+    assert_eq!(test.prefetch(&in_ram), Prefetched::Decoded);
+}

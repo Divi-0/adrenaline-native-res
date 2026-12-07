@@ -32,7 +32,7 @@ use crate::draw::{self, REDRAW_SKIP};
 use crate::frames::{acquire_frame, wait_for_frame};
 
 mod early;
-pub use early::{wait_drawing_early, EARLY_DRAW};
+pub use early::{wait_drawing_early, EARLY_DRAW, TEXTURE_PREFETCH};
 use crate::gpu_textures::TextureObject;
 use crate::render_stats::stats;
 use crate::targets::{self, Targets, SONY_PICTURE, SONY_PICTURE_STRIDE, TARGET_COUNT, TARGET_HEIGHT, TARGET_WIDTH};
@@ -386,6 +386,9 @@ pub struct FrameLoop {
     last_simple: bool,
     /// The scene of a frame the capture still records (early.rs), open.
     early: Option<early::EarlyScene>,
+    /// The textures of the frame the capture records, looked up ahead
+    /// while no early scene is open (early.rs `prefetch_step`).
+    prefetch: Option<early::Prefetch>,
 }
 
 /// The part of an off-screen target a texture reads: the target's index
@@ -447,6 +450,7 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     read_parts: [ReadPart::NONE; MAX_TEXTURES],
     last_simple: false,
     early: None,
+    prefetch: None,
 });
 
 /// True if the GE can have drawn framebuffer `psp_address` (physical, see
@@ -1225,12 +1229,17 @@ impl FrameLoop {
             }
         }
         if missing != 0 {
+            let times = textures::frame_times();
             render_log::line(format_args!(
-                "frame {}: {} draws without texture, {} waiting (textures {} us, {} us after loop start)\n",
+                "frame {}: {} draws without texture, {} waiting (textures {} us: trim {}, hash {}, allocate {}, decode {}; {} us after loop start)\n",
                 render_count,
                 missing,
                 waiting_draws,
                 textures_us,
+                times.trim_us,
+                times.hash_us,
+                times.allocate_us,
+                times.decode_us,
                 (now() as u32).wrapping_sub(LOOP_START_US.load(Ordering::Relaxed))
             ));
             if let Some(t) = first_missing {

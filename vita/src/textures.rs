@@ -23,7 +23,7 @@ use nativeres_core::texture::{self, DecodeError};
 use nativeres_core::texture_cache::gpu::{GpuFormat, GpuTexture, TextureShape};
 use nativeres_core::texture_cache::refresh::{run_refresh, RefreshJob, RefreshResult};
 use nativeres_core::texture_cache::staging::STAGING_SIZE;
-use nativeres_core::texture_cache::{FrameStart, FrameTimes, Host, Lookup, TextureCache, TextureStats, VramState, MAX_RENDER_TARGETS};
+use nativeres_core::texture_cache::{FrameStart, FrameTimes, Host, Lookup, Prefetched, TextureCache, TextureStats, VramState, MAX_RENDER_TARGETS};
 
 use crate::capture::{self, CAPTURED_FRAME_NUMBER};
 use crate::platform::{psp_copy, psp_memory};
@@ -221,6 +221,32 @@ pub fn texture_early(
     let lookup = display.cache.look_up_one(&mut VitaHost, staging, palette_words, textures, texture, levels, sample, index, &start);
     display.lookups[index] = lookup;
     lookup
+}
+
+/// Display thread, while it waits for the frame the capture records
+/// (frame_loop/early.rs `prefetch_step`): decodes its texture `index`'s
+/// `texture` (palette hash resolved) now if the cache doesn't hold it (core
+/// `TextureCache::prefetch`); arguments as `texture_early`, `info` the
+/// coming frame's. `Prefetched::Skipped` before `ready`.
+pub fn prefetch(
+    palette_words: &[u32],
+    textures: &[TextureDescriptor],
+    texture: &TextureDescriptor,
+    levels: &TextureLevels,
+    sample: u32,
+    info: &FrameInfo,
+) -> Prefetched {
+    // Safe: only the display thread calls this; the reference ends here.
+    let display = unsafe { DISPLAY.get() };
+    if display.staging.is_null() {
+        return Prefetched::Skipped;
+    }
+    // Safe: the staging buffer holds STAGING_SIZE bytes, used only here.
+    let staging = unsafe { core::slice::from_raw_parts_mut(display.staging, STAGING_SIZE) };
+    // (The frame number is the cache's business only at its lookups.)
+    let start = frame_start(0, info);
+    // (Its counters stay in the cache until the frame's `for_frame`.)
+    display.cache.prefetch(&mut VitaHost, staging, palette_words, textures, texture, levels, sample, &start)
 }
 
 /// Display thread, after `for_frame`: how many rows from the top of the

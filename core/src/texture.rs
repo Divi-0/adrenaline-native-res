@@ -940,14 +940,71 @@ pub fn decode_palette_indices(
             continue;
         }
         read_row(data, texture, row, y as u32, bytes);
-        for (pair, byte) in out.chunks_mut(2).zip(bytes.iter()) {
-            pair[0] = byte & 0xF;  // low nibble first
-            if let Some(second) = pair.get_mut(1) {
-                *second = byte >> 4;
-            }
-        }
+        spread_nibbles(bytes, out);
     }
     Ok(())
+}
+
+/// 4-bit indices (two a byte, the low nibble first) one a byte, as many as
+/// `out` holds: `out[2 i]` = `bytes[i] & 0xF`, `out[2 i + 1]` = `bytes[i] >>
+/// 4` (an odd width ends on a low nibble). One byte at a time it took two
+/// byte stores per input byte: the train start's 17 CLUT4 textures in Kenka
+/// Bancho spent 5.9 ms here (a 128x128 one ~0.35 ms, a CLUT8 one of that
+/// size, a plain copy, ~0.06 ms; 2026-12-07); NEON spreads 16 bytes at once.
+pub fn spread_nibbles(bytes: &[u8], out: &mut [u8]) {
+    let pairs = (out.len() / 2).min(bytes.len());
+    let (whole, last) = out.split_at_mut(2 * pairs);
+    nibbles::spread_pairs(&bytes[..pairs], whole);
+    if let (Some(texel), Some(&byte)) = (last.first_mut(), bytes.get(pairs)) {
+        *texel = byte & 0xF;
+    }
+}
+
+/// `spread_nibbles` for whole bytes: `out` is twice as long as `bytes`.
+#[cfg(target_arch = "arm")]
+mod nibbles {
+    use core::arch::arm::*;
+
+    pub(super) fn spread_pairs(bytes: &[u8], out: &mut [u8]) {
+        let count = bytes.len();
+        if count < 16 || out.len() != 2 * count {
+            super::spread_pairs_one_by_one(bytes, out);
+            return;
+        }
+        let mut at = 0;
+        loop {
+            // The last vector redone at `count - 16` (stores the same bytes
+            // again) instead of a byte-by-byte tail.
+            let start = at.min(count - 16);
+            // Safe: 16 bytes from `start <= count - 16` of `bytes`, 32 from
+            // `2 start` of `out` (twice as long, checked above).
+            unsafe {
+                let v = vld1q_u8(bytes.as_ptr().add(start));
+                let low_high = uint8x16x2_t(vandq_u8(v, vdupq_n_u8(0x0F)), vshrq_n_u8::<4>(v));
+                // Interleaved: low 0, high 0, low 1, high 1, ...
+                vst2q_u8(out.as_mut_ptr().add(2 * start), low_high);
+            }
+            if start == count - 16 {
+                break;
+            }
+            at += 16;
+        }
+    }
+}
+
+/// Without NEON (the PC): one byte at a time.
+#[cfg(not(target_arch = "arm"))]
+mod nibbles {
+    pub(super) fn spread_pairs(bytes: &[u8], out: &mut [u8]) {
+        super::spread_pairs_one_by_one(bytes, out);
+    }
+}
+
+fn spread_pairs_one_by_one(bytes: &[u8], out: &mut [u8]) {
+    for (pair, &byte) in out.chunks_exact_mut(2).zip(bytes) {
+        pair[0] = byte & 0xF;
+        pair[1] = byte >> 4;
+    }
 }
 
 /// The 256 colours (RGBA) for `decode_palette_indices` output: entry i is
@@ -1735,5 +1792,34 @@ mod dxt_tests {
         // Buffer width 0 counts as 16 bytes: 32 DXT1 texels.
         assert_eq!(data_size(&dxt(format::DXT1, 32, 4, 0)), Some(8 * 8));
         assert_eq!(compact_layout(&dxt(format::DXT1, 32, 32, 64)), None);
+    }
+
+    /// The old byte-by-byte spread (before 2026-12-07), the reference.
+    fn spread_reference(bytes: &[u8], out: &mut [u8]) {
+        for (pair, byte) in out.chunks_mut(2).zip(bytes.iter()) {
+            pair[0] = byte & 0xF;
+            if let Some(second) = pair.get_mut(1) {
+                *second = byte >> 4;
+            }
+        }
+    }
+
+    /// Every width up to a few vectors past the NEON width, odd ones too,
+    /// with every byte value: the same indices as the old loop, and nothing
+    /// past the width written.
+    #[test]
+    fn nibbles_spread_as_the_old_loop() {
+        let bytes: Vec<u8> = (0..300u32).map(|k| (k.wrapping_mul(167) ^ (k >> 3)) as u8).collect();
+        let all: Vec<u8> = (0..=255u8).collect();
+        for source in [&bytes[..], &all[..]] {
+            for width in 0..2 * source.len() + 2 {
+                let used = &source[..width.div_ceil(2).min(source.len())];
+                let mut new = vec![0xAAu8; width + 3];
+                let mut old = new.clone();
+                spread_nibbles(used, &mut new[..width]);
+                spread_reference(used, &mut old[..width]);
+                assert_eq!(new, old, "width {width}");
+            }
+        }
     }
 }
