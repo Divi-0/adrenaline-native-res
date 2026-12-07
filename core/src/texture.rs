@@ -418,15 +418,34 @@ pub fn compact_layout(texture: &TextureDescriptor) -> Option<CompactLayout> {
 /// One lane would make every step wait for the previous multiply; four
 /// independent ones let the Vita's CPU overlap them (Final Fantasy's battle
 /// intro re-checks 512 KiB textures every few frames).
+///
+/// Staged textures of 16 KiB and more arrive by DMA, so none of their lines
+/// is in the data cache: without help each 32-byte line waited for memory,
+/// ~4 cycles a byte (Kenka Bancho's train, 2026-12-07: hashing its VRAM
+/// textures took 3.5x their DMA). Each 64 bytes ask for the lines
+/// `HASH_PREFETCH_AHEAD` bytes on (ARM `pld`), so the misses overlap.
 pub fn hash_texture(data: &[u8]) -> u32 {
     const PRIME: u32 = 0x0100_0193;
     let mut lanes = [0x811C_9DC5u32; 4];
-    let blocks = data.chunks_exact(16);
-    let rest = blocks.remainder();
-    for block in blocks {
+    let mut hash_block = |block: &[u8]| {
         for (lane, word) in lanes.iter_mut().zip(block.chunks_exact(4)) {
             *lane = (*lane ^ u32::from_le_bytes([word[0], word[1], word[2], word[3]])).wrapping_mul(PRIME);
         }
+    };
+    let chunks = data.chunks_exact(64);
+    let tail = chunks.remainder();
+    for chunk in chunks {
+        prefetch_line(chunk.as_ptr().wrapping_add(HASH_PREFETCH_AHEAD));
+        prefetch_line(chunk.as_ptr().wrapping_add(HASH_PREFETCH_AHEAD + 32));
+        for block in chunk.chunks_exact(16) {
+            hash_block(block);
+        }
+    }
+    // The same blocks in the same order as without the 64-byte steps.
+    let blocks = tail.chunks_exact(16);
+    let rest = blocks.remainder();
+    for block in blocks {
+        hash_block(block);
     }
     for (lane, word) in lanes.iter_mut().zip(rest.chunks(4)) {
         let mut bytes = [0u8; 4];
@@ -434,6 +453,24 @@ pub fn hash_texture(data: &[u8]) -> u32 {
         *lane = (*lane ^ u32::from_le_bytes(bytes)).wrapping_mul(PRIME);
     }
     lanes.iter().fold(0x811C_9DC5u32, |hash, lane| (hash ^ lane).wrapping_mul(PRIME))
+}
+
+/// How far ahead `hash_texture` asks for lines: 8 lines of 32 bytes, about
+/// one memory latency of hashing at the speed of cached data.
+const HASH_PREFETCH_AHEAD: usize = 512;
+
+/// Asks the CPU to load the 32-byte line at `address` into its data cache
+/// (ARM `pld`, a hint: it never faults, past the end of a buffer too);
+/// nothing elsewhere.
+#[inline(always)]
+fn prefetch_line(address: *const u8) {
+    // Safe: `pld` only hints; it never faults or changes memory.
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        core::arch::asm!("pld [{0}]", in(reg) address, options(nostack, preserves_flags, readonly))
+    };
+    #[cfg(not(target_arch = "arm"))]
+    let _ = address;
 }
 
 /// Longest texel row in bytes: 512 texels of 32 bits.
@@ -819,6 +856,10 @@ pub fn texel_mask(data: &[u8], texture: &TextureDescriptor) -> Option<TexelMask>
     let mut mask = TexelMask { cell_shift: [cell_x as u8, cell_y as u8], grid_shift: [across as u8, (height_log - cell_y) as u8], used: [0; MASK_CELLS] };
     let mut bytes = [0u8; MAX_ROW_BYTES];
     let bytes = &mut bytes[..texel_bytes(width as usize, bits)];
+    if texture.format == format::CLUT4 && cell_x > 0 {
+        clut4_cells(data, texture, row, bytes, &mut mask);
+        return Some(mask);
+    }
     for y in 0..height {
         read_row(data, texture, row, y, bytes);
         let cells = &mut mask.used[((y >> cell_y) << across) as usize..][..1 << across];
@@ -836,6 +877,89 @@ pub fn texel_mask(data: &[u8], texture: &TextureDescriptor) -> Option<TexelMask>
         }
     }
     Some(mask)
+}
+
+/// `texel_mask`'s cells for 4-bit indices at least 2 texels wide (cells
+/// of whole bytes). Each row's bytes become the bits of their two indices
+/// per byte position (`nibble_bits::or_bits`), OR'd over the rows of a band
+/// of cells; each cell then takes its byte positions' bits once per band.
+/// The same cells as one fold per cell and row (`used | 1 << low | 1 <<
+/// high` per byte), which cost ~60 instructions per 4-byte cell: a 128x128
+/// texture took 0.35-0.86 ms at Kenka Bancho's train start, six of them in
+/// VRAM at the publish (2026-12-07).
+fn clut4_cells(data: &[u8], texture: &TextureDescriptor, row: u32, bytes: &mut [u8], mask: &mut TexelMask) {
+    let [cell_x, cell_y] = mask.cell_shift.map(u32::from);
+    let across = mask.grid_shift[0] as u32;
+    let cell_bytes = 1usize << (cell_x - 1);
+    // Bit k of `bits[i]`: a byte at position i in the band's rows so far
+    // holds index k. Rows are at most MAX_SIZE / 2 bytes.
+    let mut bits = [0u16; MAX_SIZE as usize / 2];
+    let bits = &mut bits[..bytes.len()];
+    let band_end = (1u32 << cell_y) - 1;
+    for y in 0..texture.height as u32 {
+        read_row(data, texture, row, y, bytes);
+        nibble_bits::or_bits(bytes, bits);
+        if y & band_end == band_end {
+            let cells = &mut mask.used[((y >> cell_y) << across) as usize..][..1 << across];
+            for (cell, positions) in cells.iter_mut().zip(bits.chunks_exact(cell_bytes)) {
+                *cell = positions.iter().fold(0, |used, &position| used | position);
+            }
+            bits.fill(0);
+        }
+    }
+}
+
+/// `bits[i] |= 1 << (bytes[i] & 0xF) | 1 << (bytes[i] >> 4)` for every
+/// byte (`bits` as long as `bytes`). NEON: 16 bytes at a time, each nibble
+/// widened to a 16-bit lane and shifted into a bit.
+#[cfg(target_arch = "arm")]
+mod nibble_bits {
+    use core::arch::arm::*;
+
+    pub(super) fn or_bits(bytes: &[u8], bits: &mut [u16]) {
+        let count = bytes.len();
+        if count < 16 || bits.len() != count {
+            super::or_bits_one_by_one(bytes, bits);
+            return;
+        }
+        let mut at = 0;
+        loop {
+            // The last vector redone at `count - 16` instead of a tail:
+            // OR-ing the same bits again changes nothing.
+            let start = at.min(count - 16);
+            // Safe: 16 bytes from `start <= count - 16` of `bytes`, 16
+            // halfwords from there of `bits` (as long, checked above).
+            unsafe {
+                let v = vld1q_u8(bytes.as_ptr().add(start));
+                let (low, high) = (vandq_u8(v, vdupq_n_u8(0x0F)), vshrq_n_u8::<4>(v));
+                let one = vdupq_n_u16(1);
+                let bit = |indices: uint8x8_t| vshlq_u16(one, vreinterpretq_s16_u16(vmovl_u8(indices)));
+                let first = vorrq_u16(bit(vget_low_u8(low)), bit(vget_low_u8(high)));
+                let second = vorrq_u16(bit(vget_high_u8(low)), bit(vget_high_u8(high)));
+                let out = bits.as_mut_ptr().add(start);
+                vst1q_u16(out, vorrq_u16(vld1q_u16(out), first));
+                vst1q_u16(out.add(8), vorrq_u16(vld1q_u16(out.add(8)), second));
+            }
+            if start == count - 16 {
+                break;
+            }
+            at += 16;
+        }
+    }
+}
+
+/// Without NEON (the PC): one byte at a time.
+#[cfg(not(target_arch = "arm"))]
+mod nibble_bits {
+    pub(super) fn or_bits(bytes: &[u8], bits: &mut [u16]) {
+        super::or_bits_one_by_one(bytes, bits);
+    }
+}
+
+fn or_bits_one_by_one(bytes: &[u8], bits: &mut [u16]) {
+    for (bit, &byte) in bits.iter_mut().zip(bytes) {
+        *bit |= 1 << (byte & 0xF) | 1 << (byte >> 4);
+    }
 }
 
 /// A DXT block's four colours (`0xAABBGGRR`), PPSSPP's DecodeColors.
@@ -1801,6 +1925,131 @@ mod dxt_tests {
             if let Some(second) = pair.get_mut(1) {
                 *second = byte >> 4;
             }
+        }
+    }
+
+    /// The texel mask as made before 2026-12-07 (one fold per cell and
+    /// row), the reference for `clut4_cells`.
+    fn texel_mask_reference(data: &[u8], texture: &TextureDescriptor) -> Option<TexelMask> {
+        let (width, height) = (texture.width as u32, texture.height as u32);
+        if texture.flags & texture_flags::IGNORE_ALPHA != 0
+            || !width.is_power_of_two()
+            || !height.is_power_of_two()
+            || width * height > MASK_MOST_TEXELS
+            || !matches!(texture.format, format::CLUT4 | format::ABGR4444 | format::ABGR5551 | format::ABGR8888)
+        {
+            return None;
+        }
+        let (bits, row) = check_decode(data, texture, width as usize * height as usize, width as usize).ok()?;
+        let (width_log, height_log) = (width.trailing_zeros(), height.trailing_zeros());
+        let cell_x = width_log.min(3).max(width_log.saturating_sub(5));
+        let across = width_log - cell_x;
+        let cell_y = height_log.min(3).max(height_log.saturating_sub(MASK_CELLS.trailing_zeros() - across));
+        let mut mask = TexelMask { cell_shift: [cell_x as u8, cell_y as u8], grid_shift: [across as u8, (height_log - cell_y) as u8], used: [0; MASK_CELLS] };
+        let mut bytes = [0u8; MAX_ROW_BYTES];
+        let bytes = &mut bytes[..texel_bytes(width as usize, bits)];
+        for y in 0..height {
+            read_row(data, texture, row, y, bytes);
+            let cells = &mut mask.used[((y >> cell_y) << across) as usize..][..1 << across];
+            let texels_per_cell = 1usize << cell_x;
+            let cell_bytes = (texels_per_cell * bits as usize).div_ceil(8);
+            for (cell, chunk) in cells.iter_mut().zip(bytes.chunks(cell_bytes)) {
+                *cell |= match texture.format {
+                    format::CLUT4 if texels_per_cell == 1 => 1 << (chunk[0] & 0xF),
+                    format::CLUT4 => chunk.iter().fold(0u16, |used, &byte| used | 1 << (byte & 0xF) | 1 << (byte >> 4)),
+                    format::ABGR4444 => chunk.chunks_exact(2).any(|texel| texel[1] & 0xF0 != 0) as u16,
+                    format::ABGR5551 => chunk.chunks_exact(2).any(|texel| texel[1] & 0x80 != 0) as u16,
+                    _ => chunk.chunks_exact(4).any(|texel| texel[3] != 0) as u16,
+                };
+            }
+        }
+        Some(mask)
+    }
+
+    /// Every power-of-two size a mask is made for, swizzled or not, as wide
+    /// as its buffer or narrower, with few and with many indices per cell:
+    /// the same mask as the old fold per cell.
+    #[test]
+    fn clut4_texel_masks_are_the_old_fold_per_cell() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let mut checked = 0;
+        for width_log in 0..=9u32 {
+            for height_log in 0..=9u32 {
+                let (width, height) = (1u16 << width_log, 1u16 << height_log);
+                if width as u32 * height as u32 > MASK_MOST_TEXELS {
+                    continue;
+                }
+                for swizzled in [0u8, 1] {
+                    for buffer_width in [width as u32, (width as u32 * 2).min(1024), 32u32.max(width as u32)] {
+                        let texture = TextureDescriptor {
+                            address: 0x0890_0000,
+                            buffer_width,
+                            width,
+                            height,
+                            format: format::CLUT4,
+                            swizzled,
+                            flags: 0,
+                            clut_format: 0,
+                            palette_offset: 0,
+                            palette_word_count: 0,
+                            palette_hash: 0,
+                        };
+                        let Some(size) = data_size(&texture) else { continue };
+                        for density in [64, 4, 1] {
+                            let data: Vec<u8> = (0..size).map(|_| if next(density) == 0 { next(256) as u8 } else { 0 }).collect();
+                            let old = texel_mask_reference(&data, &texture);
+                            assert_eq!(texel_mask(&data, &texture), old, "{width}x{height} buffer {buffer_width} swizzled {swizzled}");
+                            checked += old.is_some() as u32;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 300, "{checked} masks");
+    }
+
+    /// `hash_texture` with its prefetching 64-byte steps: the hash of the
+    /// loop before (2026-12-07) for every length around the steps.
+    #[test]
+    fn texture_hashes_are_the_old_loop_s() {
+        fn reference(data: &[u8]) -> u32 {
+            const PRIME: u32 = 0x0100_0193;
+            let mut lanes = [0x811C_9DC5u32; 4];
+            let blocks = data.chunks_exact(16);
+            let rest = blocks.remainder();
+            for block in blocks {
+                for (lane, word) in lanes.iter_mut().zip(block.chunks_exact(4)) {
+                    *lane = (*lane ^ u32::from_le_bytes([word[0], word[1], word[2], word[3]])).wrapping_mul(PRIME);
+                }
+            }
+            for (lane, word) in lanes.iter_mut().zip(rest.chunks(4)) {
+                let mut bytes = [0u8; 4];
+                bytes[..word.len()].copy_from_slice(word);
+                *lane = (*lane ^ u32::from_le_bytes(bytes)).wrapping_mul(PRIME);
+            }
+            lanes.iter().fold(0x811C_9DC5u32, |hash, lane| (hash ^ lane).wrapping_mul(PRIME))
+        }
+        let data: Vec<u8> = (0..20_000u32).map(|k| (k.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for length in (0..600).chain([4096, 16_384, 16_385, 19_999]) {
+            assert_eq!(hash_texture(&data[..length]), reference(&data[..length]), "{length} bytes");
+        }
+    }
+
+    /// `nibble_bits::or_bits` (NEON on ARM) for every length up to a few
+    /// vectors, over bits already set: what the byte-by-byte loop gives.
+    #[test]
+    fn nibble_bits_are_or_ed_as_one_by_one() {
+        let bytes: Vec<u8> = (0..300u32).map(|k| (k.wrapping_mul(167) ^ (k >> 3)) as u8).collect();
+        for count in 0..bytes.len() {
+            let before: Vec<u16> = (0..count as u32).map(|k| (k.wrapping_mul(40503) & 0x8421) as u16).collect();
+            let (mut new, mut old) = (before.clone(), before);
+            nibble_bits::or_bits(&bytes[..count], &mut new);
+            or_bits_one_by_one(&bytes[..count], &mut old);
+            assert_eq!(new, old, "{count} bytes");
         }
     }
 
