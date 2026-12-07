@@ -31,7 +31,7 @@ use nativeres_core::frame::{
 };
 use nativeres_core::texture;
 use nativeres_core::opaque_source::{
-    alpha_test_is_one_sided, alpha_test_lets_255_pass, for_opaque_source, lowest_vertex_alpha, raw_vertex_span, samples_only_rows, used_alphas_reach,
+    alpha_test_is_one_sided, alpha_test_lets_255_pass, for_opaque_source, lowest_vertex_alpha, raw_vertex_span, samples_only_rows, used_alphas_reach, used_alphas_reach_batched,
 
     alpha_test_passes_from, vertex_alpha_needed,
 };
@@ -823,13 +823,26 @@ fn vertices_reach(frame: &Frame, draw: &Draw, indices: DrawIndices, target: u8) 
     // the GPU reads the draw from (checked above).
     let window = unsafe { core::slice::from_raw_parts(base as *const u8, stop - base) };
     stats().opaque_checked_draws += 1;
-    let reaches = used_alphas_reach(format, window, stored, draw.flags & draw_flags::INDEX_RUNS != 0, (first, end), least, seen);
+    let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
+    let reaches = match OPAQUE_BATCH.load(Ordering::Relaxed) {
+        4 => used_alphas_reach_batched::<4>(format, window, stored, runs, (first, end), least, seen),
+        8 => used_alphas_reach_batched::<8>(format, window, stored, runs, (first, end), least, seen),
+        _ => used_alphas_reach(format, window, stored, runs, (first, end), least, seen),
+    };
     if memo_said_yes && !reaches {
         stats().opaque_memo_mismatches += 1;
     }
     reaches
 }
 
+
+/// The opaque-source check's loads of used vertices' alphas from PSP RAM:
+/// 8 (default) or 4 = that many issued back to back before any is compared
+/// (core `used_alphas_reach_batched`), so that uncached loads overlap; 0 =
+/// one at a time, each compared before the next (as before). The same
+/// answers. Kenka Bancho's train: the check 15.4 -> 9.45 ms a frame,
+/// display thread 27.1 -> 20.1 ms. Debug `opaquebatch`.
+pub static OPAQUE_BATCH: AtomicI32 = AtomicI32::new(8);
 
 /// The opaque-source check's memo (core `opaque_memo::SpanMemo`): raw
 /// draws from the plugin's VRAM copy take their span's remembered lowest

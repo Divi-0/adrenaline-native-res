@@ -214,6 +214,97 @@ pub fn used_alphas_reach(
     }
 }
 
+/// `used_alphas_reach` with the alpha bytes loaded `BATCH` at a time:
+/// the used vertices' offsets are gathered first, then `BATCH` loads are
+/// issued back to back before any is compared, so that loads from uncached
+/// memory can be in flight together instead of each waiting for the one
+/// before (vita draw.rs `OPAQUE_BATCH`). The same answer: it is "every used
+/// vertex lies in `window`, `first..end` and `seen` and has an alpha of at
+/// least `least`", whatever the order; at most `BATCH - 1` vertices more are
+/// read before a scan that fails stops.
+pub fn used_alphas_reach_batched<const BATCH: usize>(
+    format: VertexFormat,
+    window: &[u8],
+    stored: &[u16],
+    runs: bool,
+    (first, end): (u32, u32),
+    least: u8,
+    seen: &mut [u32],
+) -> bool {
+    let layout = format.layout();
+    let Some(at) = layout.color_offset else {
+        return false; // no colour: the caller asks the rules alone
+    };
+    let bits = format.color_format_bits();
+    if least == 0 || bits == 4 {
+        return true; // every alpha reaches 0; 565 has none: 255
+    }
+    let stride = layout.size as usize;
+    let byte = at as usize + if bits == 7 { 3 } else { 1 };
+    let alpha = |high: u8| -> u8 {
+        match bits {
+            5 => if high & 0x80 != 0 { 0xFF } else { 0 },
+            6 => (high >> 4) * 17,
+            _ => high,
+        }
+    };
+    let mut batch = [0usize; BATCH];
+    let mut count = 0usize;
+    // Loads the batch (padded with its first offset: every load is one
+    // inside the window), then compares.
+    let flush = |batch: &mut [usize; BATCH], count: usize| -> bool {
+        for slot in count..BATCH {
+            batch[slot] = batch[0];
+        }
+        let base = window.as_ptr();
+        let mut highs = [0u8; BATCH];
+        for (high, &offset) in highs.iter_mut().zip(batch.iter()) {
+            // Safe: every offset was checked against the window's length.
+            *high = unsafe { core::ptr::read_volatile(base.add(offset)) };
+        }
+        highs.iter().all(|&high| alpha(high) >= least)
+    };
+    let mut check = |vertex: u32| -> bool {
+        let Some(slot) = vertex.checked_sub(first).filter(|_| vertex < end) else {
+            return false;
+        };
+        let (word, bit) = ((slot / 32) as usize, 1u32 << (slot % 32));
+        let Some(seen_word) = seen.get_mut(word) else {
+            return false;
+        };
+        if *seen_word & bit != 0 {
+            return true;
+        }
+        *seen_word |= bit;
+        let offset = vertex as usize * stride + byte;
+        if offset >= window.len() {
+            return false;
+        }
+        batch[count] = offset;
+        count += 1;
+        if count == BATCH {
+            count = 0;
+            return flush(&mut batch, BATCH);
+        }
+        true
+    };
+    let all = if runs {
+        let mut all = true;
+        for run in stored.chunks_exact(3) {
+            let count = if run[0] as u32 == crate::command::primitive::RECTANGLES { 2 * run[1] as u32 } else { run[1] as u32 };
+            let start = run[2] as u32;
+            if !(start..start + count).all(&mut check) {
+                all = false;
+                break;
+            }
+        }
+        all
+    } else {
+        stored.iter().all(|&index| check(index as u32))
+    };
+    all && (count == 0 || flush(&mut batch, count))
+}
+
 /// The variant for a draw whose every fragment has alpha 255: a normal
 /// alpha blend (frame read or GXM's) becomes no blending, the same picture
 /// (module comment); anything else stays.
@@ -827,6 +918,10 @@ mod tests {
                         expected,
                         "bits {bits} round {round} least {least} runs {are_runs}"
                     );
+                    let mut seen = [0u32; 7];
+                    assert_eq!(used_alphas_reach_batched::<4>(format, &window, stored, are_runs, (0, 200), least, &mut seen), expected);
+                    let mut seen = [0u32; 7];
+                    assert_eq!(used_alphas_reach_batched::<8>(format, &window, stored, are_runs, (0, 200), least, &mut seen), expected);
                     // A span that starts later (the bits count from it).
                     let first = stored.iter().copied().min().unwrap_or(0) as u32;
                     if !are_runs {
@@ -855,6 +950,13 @@ mod tests {
         assert!(!used_alphas_reach(f4444, &window, &all, false, (0, 40), 0xEE, &mut []));
         // No colour field: the caller asks the rules.
         assert!(!used_alphas_reach(VertexFormat(2 | 2 << 7), &[0u8; 64], &all, false, (0, 4), 0xFF, &mut [0]));
+        // Batched: the same edge answers.
+        assert!(!used_alphas_reach_batched::<8>(f4444, &window, &all, false, (0, 4), 0xFF, &mut [0]));
+        assert!(used_alphas_reach_batched::<8>(f4444, &window, &all, false, (0, 4), 0xEE, &mut [0]));
+        assert!(used_alphas_reach_batched::<4>(f4444, &window, &[0, 1, 3, 3, 1], false, (0, 4), 0xFF, &mut [0]));
+        assert!(!used_alphas_reach_batched::<4>(f4444, &window[..window.len() - f4444.layout().size as usize], &all, false, (0, 4), 0xEE, &mut [0]));
+        assert!(!used_alphas_reach_batched::<8>(f4444, &window, &all, false, (0, 3), 0xEE, &mut [0]));
+        assert!(!used_alphas_reach_batched::<8>(f4444, &window, &all, false, (0, 40), 0xEE, &mut []));
     }
 
     #[test]
