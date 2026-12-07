@@ -323,10 +323,12 @@ embed_gxp!(nativeres_textured_read_addwidekeeptestsnap_f);
 embed_gxp!(nativeres_textured_read_addwidekeepnofogsnap_f);
 embed_gxp!(nativeres_textured_read_addwidekeepnofogtestsnap_f);
 embed_gxp!(nativeres_textured_read_fixbwidekeepsnap_f);
-// 8-bit targets: the normal blend that writes the draw's stencil value
-// (READ_STENCIL), without and with the alpha test.
+// 8-bit targets: the normal and additive blends that write the draw's
+// stencil value (READ_STENCIL), without and with the alpha test.
 embed_gxp!(nativeres_textured_read_normalwidestencil_f);
 embed_gxp!(nativeres_textured_read_normalwidestenciltest_f);
+embed_gxp!(nativeres_textured_read_addwidestencil_f);
+embed_gxp!(nativeres_textured_read_addwidestenciltest_f);
 embed_gxp!(nativeres_textured_read_snap_f);
 // ... and of the 5551 normal and off ways (frame-read programs below).
 embed_gxp!(nativeres_textured_read_normalsnap_f);

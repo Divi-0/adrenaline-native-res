@@ -472,8 +472,7 @@ pub fn wide_stencil_write(flags: u32, blend: u32, state: Option<crate::blend::St
 /// draw's stencil value as the alpha (nativeres_textured_read_f.cg
 /// READ_STENCIL, uStencilWrite), the same pixels as the generic program.
 /// One program per way, with fog: a draw without fog gets its colour back
-/// from the fog's formula (f = 255). Only the normal way has programs so
-/// far (programs.rs `read_gxp`); the additive one takes the generic program.
+/// from the fog's formula (f = 255).
 /// Kenka Bancho, GPU per frame, generic -> fast: temple yard 41.3 -> 17.4 ms
 /// (frozen frame, 156 such draws), train 63 -> 18 ms (2026-12-05).
 pub fn wide_stencil_variant(flags: u32, blend: u32) -> Option<ReadVariant> {

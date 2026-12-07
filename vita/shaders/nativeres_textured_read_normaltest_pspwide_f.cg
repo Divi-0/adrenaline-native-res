@@ -116,9 +116,10 @@
 // full-screen stencil-tested pass and its bloom downsampling; the same
 // pixels as the generic program, which costs ~2.4x the instructions.
 //
-// READ_STENCIL (textured, 8-bit targets, with READ_NORMAL and READ_WIDE, in
-// place of READ_KEEP_ALPHA: core frame.rs `wide_stencil_variant`): the
-// normal blend of a draw whose stencil state writes a value without a test;
+// READ_STENCIL (textured, 8-bit targets, with READ_NORMAL or READ_ADD and
+// READ_WIDE, in place of READ_KEEP_ALPHA: core frame.rs
+// `wide_stencil_variant`): the normal or additive blend of a draw whose
+// stencil state writes a value without a test;
 // the value (uStencilWrite.x, 0..255) is written as the alpha, the PSP's
 // stencil. Kenka Bancho draws its whole world so (ZERO; REPLACE 0x20 for
 // its people): the same pixels as the generic program in a quarter of its
@@ -619,6 +620,10 @@ __nativecolor __regformat unsigned char4 main(
 	// above leave it their last floor).
 #ifdef READ_ADD_SAT
 	unsigned char4 cut = __add_sat(target, (unsigned char4)value);
+#ifdef READ_STENCIL
+	// The stencil value as the alpha (whole: the conversion leaves it).
+	cut.a = (unsigned char)uStencilWrite.x;
+#endif
 #else
 	unsigned char4 cut = (unsigned char4)value;
 #ifdef READ_KEEP_ALPHA

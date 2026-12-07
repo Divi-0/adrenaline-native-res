@@ -989,6 +989,8 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             return match (textured && !shaders::psp_depth(), way, tested) {
                 (true, Normal, false) => gxp(&nativeres_textured_read_normalwidestencil_f),
                 (true, Normal, true) => gxp(&nativeres_textured_read_normalwidestenciltest_f),
+                (true, Add, false) => gxp(&nativeres_textured_read_addwidestencil_f),
+                (true, Add, true) => gxp(&nativeres_textured_read_addwidestenciltest_f),
                 _ => null(),
             };
         }

@@ -208,6 +208,7 @@ pub fn fence_frame(now: u32) {
     if segment_done(state.done(), segment) {
         return;
     }
+    let _hook = nativeres_core::debug_hooks::span(nativeres_core::debug_hooks::Point::PoolWait);
     let start = sys::now_us();
     while !segment_done(state.done(), segment) {
         if sys::now_us() - start > FENCE_WAIT_US {
