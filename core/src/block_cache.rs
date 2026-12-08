@@ -82,6 +82,13 @@ pub trait BlockSource {
         false
     }
 
+    /// `PspMemory::walk_should_stop_now`, for the cache's walk. Default:
+    /// `walk_should_stop`.
+    #[inline]
+    fn walk_should_stop_now(&mut self) -> bool {
+        self.walk_should_stop()
+    }
+
     /// Copies `out.len()` words at physical, word-aligned `address` (all in
     /// one block) straight into `out`, if this source can (see
     /// `DIRECT_READ_MIN_BYTES`; also used for single lines). False: the
@@ -584,6 +591,11 @@ impl<S: BlockSource, const BLOCKS: usize> PspMemory for BlockCache<'_, S, BLOCKS
     #[inline]
     fn walk_should_stop(&mut self) -> bool {
         self.source.walk_should_stop()
+    }
+
+    #[inline]
+    fn walk_should_stop_now(&mut self) -> bool {
+        self.source.walk_should_stop_now()
     }
 
     /// The fill numbers of the (at most two) kept blocks holding the bytes,

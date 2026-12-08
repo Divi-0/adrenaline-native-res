@@ -1253,6 +1253,16 @@ impl MovedOn<'_> {
         self.went_on = self.ring.sync_timeouts() != self.timeouts;
         self.went_on
     }
+
+    /// `went_on` before PRIMs with many vertices
+    /// (`display_list::HEAVY_PRIM_VERTICES`): the ring read at once (~1 us,
+    /// rare in a real frame), not only once the walk is late.
+    fn went_on_now(&mut self) -> bool {
+        if !self.went_on {
+            self.went_on = self.ring.sync_timeouts() != self.timeouts;
+        }
+        self.went_on
+    }
 }
 
 /// A walk's wait for a VRAM block where it reads it: vertices, indices,
@@ -1341,6 +1351,10 @@ impl VitaBlocks<'_> {
 impl BlockSource for VitaBlocks<'_> {
     fn walk_should_stop(&mut self) -> bool {
         self.moved_on.as_mut().is_some_and(MovedOn::went_on)
+    }
+
+    fn walk_should_stop_now(&mut self) -> bool {
+        self.moved_on.as_mut().is_some_and(MovedOn::went_on_now)
     }
 
     fn copy_block(&mut self, address: u32, out: &mut [u32; BLOCK_WORDS]) -> bool {

@@ -242,6 +242,21 @@ pub trait CommandVisitor {
 /// Most PRIM commands `walk` hands over at once.
 pub const MAX_PRIM_BATCH: usize = 32;
 
+/// A batch of PRIMs with at least this many vertices in all asks
+/// `PspMemory::walk_should_stop_now` before it is visited. A walk that reads
+/// a rewritten list as commands meets PRIMs of up to 65,535 garbage vertices,
+/// each costing tens of ms on the CPU paths; the round check
+/// (`STOP_CHECK_ROUNDS`) comes too late there (Kenka Bancho's fight, 2026-12-08:
+/// 1.23 s in one frame). Real frames rarely have such batches (an extra
+/// answer costs ~1 us).
+pub const HEAVY_PRIM_VERTICES: u32 = 4096;
+
+/// The batch's PRIMs have `HEAVY_PRIM_VERTICES` or more vertices in all.
+#[inline]
+fn is_heavy(batch: &[Command]) -> bool {
+    batch.iter().map(|prim| prim.data() & 0xFFFF).sum::<u32>() >= HEAVY_PRIM_VERTICES
+}
+
 impl DisplayList {
     /// Placeholder for unused queue slots. All zeros, so a static array of
     /// them costs no space in the module file.
@@ -461,6 +476,11 @@ fn walk_list(
                     break;
                 }
             }
+            // Many vertices: ask first (the plain run leaves such batches
+            // here). Stopped at the first PRIM, as at a round's check.
+            if is_heavy(&batch[..len]) && memory.walk_should_stop_now() {
+                return WalkResult::GameWentOn;
+            }
             *commands += len as u32 - 1;
             ge.set_register(batch[len - 1]);
             visitor.visit_prims(&batch[..len], ge, memory);
@@ -673,7 +693,8 @@ fn run_plain_commands(
                 }
                 PlainAction::Prims => {
                     // The PRIMs from here, as the main loop batches them;
-                    // a batch that may go on past this piece goes there.
+                    // a batch that may go on past this piece goes there, and
+                    // so does one with many vertices (it asks the memory first).
                     let rest = &words[done..];
                     let count = rest.iter().take(MAX_PRIM_BATCH).take_while(|&&word| Command(word).opcode() == op::PRIM).count();
                     if count == rest.len() && count < MAX_PRIM_BATCH {
@@ -683,6 +704,10 @@ fn run_plain_commands(
                     let mut batch = [command; MAX_PRIM_BATCH];
                     for (slot, &word) in batch.iter_mut().zip(&rest[..count]) {
                         *slot = Command(word);
+                    }
+                    if is_heavy(&batch[..count]) {
+                        stopped_at = Some(command.0);
+                        break;
                     }
                     ge.set_register(batch[count - 1]);
                     visitor.visit_prims(&batch[..count], ge, memory);

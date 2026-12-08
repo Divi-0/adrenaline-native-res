@@ -1334,6 +1334,31 @@ mod tests {
         assert!(stats.walk_stopped_early(), "the GE's own state is asked for then");
     }
 
+    /// Kenka Bancho's first street fight (2026-12-08): a walk resumed at a
+    /// flip read a list the game had rewritten, as commands: PRIMs of up to
+    /// 65,535 garbage vertices each through the CPU paths (792,682 vertices,
+    /// 162,637 commands), 1.23 s of one frame with the picture held. The
+    /// plugin had counted its sync timeout, but the walk asked only every
+    /// `STOP_CHECK_ROUNDS` rounds, and 16 such rounds take seconds. A batch of
+    /// PRIMs with many vertices asks first.
+    #[test]
+    fn a_walk_asks_before_prims_with_many_vertices() {
+        let mut memory = GameGoesOn { checks_left: 1, ..GameGoesOn::default() };
+        let list = 0x0890_0000;
+        let mut words = vec![cmd(op::BASE, 0x08_0000)];
+        for round in 0..40 {
+            words.push(cmd(op::PRIM, (3 << 16) | 0xFFFF));
+            words.push(cmd(op::FOG_COLOR, round));
+        }
+        words.extend([cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        memory.inner.write(list, &words);
+        let mut capture = Capture::new();
+        capture.handle(Event::ListEnqueued { list, stall: 0, id: 1, context: 0 }, &mut memory, None);
+        let stats = capture.handle(shown(), &mut memory, None).expect("a frame");
+        assert_eq!(stats.lists_left_moved_on, 1);
+        assert!(stats.commands <= 2, "{} commands: PRIMs walked after the game went on", stats.commands);
+    }
+
     #[test]
     fn state_survives_save_and_load() {
         let mut memory = TestMemory::default();

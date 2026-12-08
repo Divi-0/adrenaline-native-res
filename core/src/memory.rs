@@ -132,6 +132,15 @@ pub trait PspMemory {
         false
     }
 
+    /// `walk_should_stop`, asked right before PRIMs with many vertices
+    /// (`display_list::HEAVY_PRIM_VERTICES`): the answer of now, not spaced
+    /// out (one such batch costs far more than the answer). Default: the
+    /// spaced-out answer.
+    #[inline]
+    fn walk_should_stop_now(&mut self) -> bool {
+        self.walk_should_stop()
+    }
+
     /// Whether the `bytes` bytes at `address`, which a `kept_fill` answered
     /// with `kept`, are still those bytes: each slot still at its number
     /// (after this frame's check of the block). Counts as a read of the
