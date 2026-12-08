@@ -438,7 +438,7 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
     }
     let dither = flags & draw_flags::DITHER != 0;
     let writes_alpha = !keep_target_alpha || blend & BLEND_WRITES_ALPHA != 0;
-    if writes_alpha && keep_target_alpha {
+    if writes_alpha && keep_target_alpha && !(green6 && FAST_565_ALPHA.load(core::sync::atomic::Ordering::Relaxed)) {
         return ReadVariant::Generic;
     }
     let way = if blend & BLEND_ENABLED == 0 {
@@ -465,6 +465,17 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
     let fogless = green6 && flags & draw_flags::TEXTURED != 0 && flags & draw_flags::FOG == 0;
     ReadVariant::Fast { way, keep_alpha: !writes_alpha, dither, green6, fogless, wide: false }
 }
+
+/// Whether 565 draws that write the alpha while the game reads its targets'
+/// alpha take the fast 565 programs (`read_variant`) rather than the generic
+/// one. The same pixels: 565 has no alpha bits, so the generic program's cut
+/// leaves the blended alpha as it is (step 1), and without a stencil value
+/// it writes that, as the fast ones do (`cut.a = value.a`). Draws with a
+/// stencil state still take the generic one (vita draw.rs `stencil_way`).
+/// Kenka Bancho's fight afterimage draws a 256x256 trail sprite into a 565
+/// framebuffer: frozen frame GPU 56.2 -> 42.5 ms, 0 px in all four channels
+/// (2026-12-08). Debug `fast565alpha 0|1`.
+pub static FAST_565_ALPHA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Whether normal and additive blends into 8-bit targets whose stencil
 /// state writes a value without a test go through a frame-read program
@@ -3687,6 +3698,15 @@ mod tests {
         assert_eq!(read_variant(f565 | draw_flags::TEXTURED, zero_one, false, true), ReadVariant::Generic);
         // Keeping the alpha: generic (565 has none to keep).
         assert_eq!(read_variant(f565, normal, true, true), ReadVariant::Generic);
+        // Writing it while a game reads its targets' alpha: the fast ones,
+        // which write the blended alpha as the generic one does into 565
+        // (no alpha bits: no cut). Kenka Bancho's fight afterimage, its
+        // 256x256 trail sprite (2026-12-08): 13.7 ms of GPU less a frame.
+        let writes = normal | crate::blend::BLEND_WRITES_ALPHA;
+        assert_eq!(read_variant(f565 | draw_flags::TEXTURED, writes, true, true), fogless(ReadWay::Normal, false));
+        assert_eq!(read_variant(f565, writes, true, true), fast(ReadWay::Normal, false));
+        let f5551 = draw_flags::TARGET_5551 << draw_flags::TARGET_FORMAT_SHIFT;
+        assert_eq!(read_variant(f5551, writes, true, true), ReadVariant::Generic, "5551's alpha bit is read");
         // NFS UR's trail fade: one, one, reverse subtract, alpha written,
         // untextured and undithered only.
         let fade = BLEND_ENABLED | crate::blend::BLEND_WRITES_ALPHA | 1 | 1 << 4 | 2 << 8;
