@@ -832,8 +832,9 @@ const WIDE_WAYS: usize = 3;
 /// alpha kept or not x dithered or not), 565 (ways x dithered or not x
 /// fogless or not; 565 keeps no alpha), 8-bit targets (`wide`: their ways
 /// x fogless or not with the alpha kept, never dithered; then the normal
-/// and the add way that write the stencil value, `writes_stencil`).
-const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2 + 2;
+/// and the add way that write the stencil value, `writes_stencil`, each
+/// fogless or not).
+const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2 + 4;
 
 /// Whether `variant` is one of the 8-bit targets' programs that write the
 /// draw's stencil value as the alpha (core `wide_stencil_variant`,
@@ -872,8 +873,9 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
     // then the 8-bit ones (never dithered).
     let fast = |way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool| {
         if wide && !keep_alpha {
-            // The stencil-writing ones (`writes_stencil`): normal, add.
-            READ_WAYS * 8 + 2 * WIDE_WAYS + (wide_way(way) & 1)
+            // The stencil-writing ones (`writes_stencil`): normal, add,
+            // each fogless or not.
+            READ_WAYS * 8 + 2 * WIDE_WAYS + 2 * (wide_way(way) & 1) + fogless as usize
         } else if wide {
             READ_WAYS * 8 + 2 * wide_way(way) + fogless as usize
         } else if green6 {
@@ -986,11 +988,17 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             // The stencil value written (`writes_stencil`): textured, the
             // normal set only (the PSP-depth set has no twins of them: its
             // draws take the generic program).
-            return match (textured && !shaders::psp_depth(), way, tested) {
-                (true, Normal, false) => gxp(&nativeres_textured_read_normalwidestencil_f),
-                (true, Normal, true) => gxp(&nativeres_textured_read_normalwidestenciltest_f),
-                (true, Add, false) => gxp(&nativeres_textured_read_addwidestencil_f),
-                (true, Add, true) => gxp(&nativeres_textured_read_addwidestenciltest_f),
+            // `fogless`: for draws whose fog changes nothing (core
+            // fog_proof.rs, draw.rs `fog_proven`).
+            return match (textured && !shaders::psp_depth(), way, fogless, tested) {
+                (true, Normal, false, false) => gxp(&nativeres_textured_read_normalwidestencil_f),
+                (true, Normal, false, true) => gxp(&nativeres_textured_read_normalwidestenciltest_f),
+                (true, Normal, true, false) => gxp(&nativeres_textured_read_normalwidestencilnofog_f),
+                (true, Normal, true, true) => gxp(&nativeres_textured_read_normalwidestencilnofogtest_f),
+                (true, Add, false, false) => gxp(&nativeres_textured_read_addwidestencil_f),
+                (true, Add, false, true) => gxp(&nativeres_textured_read_addwidestenciltest_f),
+                (true, Add, true, false) => gxp(&nativeres_textured_read_addwidestencilnofog_f),
+                (true, Add, true, true) => gxp(&nativeres_textured_read_addwidestencilnofogtest_f),
                 _ => null(),
             };
         }

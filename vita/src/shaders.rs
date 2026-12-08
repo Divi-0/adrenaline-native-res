@@ -329,6 +329,11 @@ embed_gxp!(nativeres_textured_read_normalwidestencil_f);
 embed_gxp!(nativeres_textured_read_normalwidestenciltest_f);
 embed_gxp!(nativeres_textured_read_addwidestencil_f);
 embed_gxp!(nativeres_textured_read_addwidestenciltest_f);
+// ... and without the fog step (draws whose fog changes nothing, core fog_proof.rs).
+embed_gxp!(nativeres_textured_read_normalwidestencilnofog_f);
+embed_gxp!(nativeres_textured_read_normalwidestencilnofogtest_f);
+embed_gxp!(nativeres_textured_read_addwidestencilnofog_f);
+embed_gxp!(nativeres_textured_read_addwidestencilnofogtest_f);
 embed_gxp!(nativeres_textured_read_snap_f);
 // ... and of the 5551 normal and off ways (frame-read programs below).
 embed_gxp!(nativeres_textured_read_normalsnap_f);

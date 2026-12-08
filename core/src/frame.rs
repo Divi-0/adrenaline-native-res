@@ -345,7 +345,8 @@ pub enum ReadVariant {
     /// `wide`: an 8-bit target (`wide_variant`): no cut, the alpha kept,
     /// never dithered or `green6`; `fogless` as for 565. `wide` without
     /// `keep_alpha` (`wide_stencil_variant`): the draw's stencil value is
-    /// written as the alpha (never `fogless`: one program per way).
+    /// written as the alpha. A textured draw with fog whose fog is proven
+    /// to change nothing (`fogless_twin`, core `fog_proof`) is `fogless` too.
     Fast { way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool },
 }
 
@@ -360,6 +361,29 @@ impl ReadVariant {
                 ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, dither: true, green6: false, fogless, wide: false }
             }
             other => other,
+        }
+    }
+
+    /// The same program without the fog step, for a textured draw whose
+    /// fog changes nothing (every vertex's factor cut to 255: core
+    /// `fog_proof`), if there is one: the 8-bit targets' normal and add
+    /// ways (alpha kept or stencil written) and the 565 ones; None for the
+    /// others (5551, FIX B, the generic program) and for one already
+    /// fogless.
+    pub fn fogless_twin(self) -> Option<ReadVariant> {
+        match self {
+            ReadVariant::Fast { way: way @ (ReadWay::Normal | ReadWay::Add), keep_alpha, dither: false, green6: false, fogless: false, wide: true } => {
+                Some(ReadVariant::Fast { way, keep_alpha, dither: false, green6: false, fogless: true, wide: true })
+            }
+            ReadVariant::Fast {
+                way: way @ (ReadWay::Normal | ReadWay::Invisible | ReadWay::Add | ReadWay::Off | ReadWay::Precut),
+                keep_alpha,
+                dither,
+                green6: true,
+                fogless: false,
+                wide: false,
+            } => Some(ReadVariant::Fast { way, keep_alpha, dither, green6: true, fogless: true, wide: false }),
+            _ => None,
         }
     }
 
@@ -3521,6 +3545,25 @@ mod tests {
         assert_eq!(wide_stencil_variant(textured, add), fast(ReadWay::Add));
         assert_eq!(wide_stencil_variant(draw_flags::TEXTURED, normal), fast(ReadWay::Normal), "no fog: the same program");
         assert_eq!(wide_stencil_variant(textured, BLEND_ENABLED | BLEND_WRITES_ALPHA | 2 | 3 << 4), None);
+    }
+
+    #[test]
+    fn only_programs_with_a_twin_without_fog_get_one() {
+        let fast = |way, keep_alpha, dither, green6, fogless, wide| ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide };
+        // 8-bit targets: normal and add, alpha kept or the stencil written.
+        for way in [ReadWay::Normal, ReadWay::Add] {
+            for keep in [true, false] {
+                assert_eq!(fast(way, keep, false, false, false, true).fogless_twin(), Some(fast(way, keep, false, false, true, true)));
+            }
+        }
+        assert_eq!(fast(ReadWay::FixB, true, false, false, false, true).fogless_twin(), None);
+        // 565: every textured way with programs.
+        assert_eq!(fast(ReadWay::Off, false, true, true, false, false).fogless_twin(), Some(fast(ReadWay::Off, false, true, true, true, false)));
+        assert_eq!(fast(ReadWay::Subtract, false, false, true, false, false).fogless_twin(), None);
+        // 5551, the generic one, already fogless: none.
+        assert_eq!(fast(ReadWay::Normal, true, false, false, false, false).fogless_twin(), None);
+        assert_eq!(ReadVariant::Generic.fogless_twin(), None);
+        assert_eq!(fast(ReadWay::Normal, false, false, false, true, true).fogless_twin(), None);
     }
 
     #[test]

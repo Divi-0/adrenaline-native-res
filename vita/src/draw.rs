@@ -901,6 +901,181 @@ static STAMP_SNAPSHOT: SingleThreaded<StampSnapshot> =
 /// the memo's next lookup is this render's first.
 pub fn opaque_memo_render_started() {
     SPAN_MEMO_NEW_RENDER.store(true, Ordering::Relaxed);
+    FOG_PROOF_RENDERS.fetch_add(1, Ordering::Relaxed);
+    // Reads that prove nothing for a while (a game whose fog is real: God
+    // of War, ~12,000 draws a frame, kept the whole budget busy every
+    // render): only a probe's worth until a read proves something again.
+    let idle = FOG_PROOF_IDLE.fetch_add(1, Ordering::Relaxed);
+    let budget = FOG_PROOF_BUDGET.load(Ordering::Relaxed);
+    FOG_PROOF_LEFT.store(if idle > FOG_PROOF_IDLE_RENDERS { budget.min(FOG_PROOF_PROBE) } else { budget }, Ordering::Relaxed);
+}
+
+/// Renders since a read last proved a draw's fog unchanged (`fog_proven`);
+/// past `FOG_PROOF_IDLE_RENDERS` a render reads at most `FOG_PROOF_PROBE`
+/// positions of draws the memo doesn't know.
+static FOG_PROOF_IDLE: AtomicU32 = AtomicU32::new(0);
+const FOG_PROOF_IDLE_RENDERS: u32 = 32;
+const FOG_PROOF_PROBE: u32 = 128;
+
+/// Draws whose fog changes nothing take their program's twin without the
+/// fog step (core `fog_proof`, `ReadVariant::fogless_twin`): the same
+/// pixels, ~11 instructions less a fragment. Kenka Bancho fogs every 3D
+/// draw, but only its sky has a vertex below factor 1: the train close-up's
+/// full-screen layers paid ~5.5 ms of GPU a frame for the fog step.
+/// 1 = on (default): proven from the format's range, else by reading the
+/// used vertices' positions of draws worth it (`fog_proof::ReadMemo`); 2 =
+/// every float-position draw read (measuring the reads); 0 = off, as before.
+/// Debug `fogproof`.
+pub static FOG_PROOF: AtomicI32 = AtomicI32::new(1);
+
+/// Positions a render may read for draws the memo doesn't know yet (or
+/// not any more); the draws it knows as worth reading are always read.
+/// Debug `fogbudget`.
+pub static FOG_PROOF_BUDGET: AtomicU32 = AtomicU32::new(2048);
+
+/// Box pixels per position read that make a draw worth reading again
+/// (core `fog_proof::worth_reading`). Debug `fogratio`.
+pub static FOG_PROOF_RATIO: AtomicU32 = AtomicU32::new(nativeres_core::fog_proof::DEFAULT_RATIO);
+
+/// Left of `FOG_PROOF_BUDGET` in this render; renders so far (the memo's clock).
+static FOG_PROOF_LEFT: AtomicU32 = AtomicU32::new(0);
+static FOG_PROOF_RENDERS: AtomicU32 = AtomicU32::new(0);
+
+/// Display thread only (`fog_proven`).
+static FOG_PROOF_MEMO: SingleThreaded<nativeres_core::fog_proof::ReadMemo> =
+    SingleThreaded::new(nativeres_core::fog_proof::ReadMemo::new());
+
+/// The pixels of our screen target (960 x 544), for `worth_reading`.
+const SCREEN_PIXELS: u32 = 960 * 544;
+
+/// `fog_proven`'s copy of the vertices' memory: `len` bytes from Vita
+/// address `start` (0: none yet).
+#[repr(C, align(8))]
+struct Window {
+    words: [u32; WINDOW_WORDS],
+    start: usize,
+    len: usize,
+}
+
+/// One VLDM burst (`platform::psp_copy`'s bulk step).
+const WINDOW_BYTES: usize = 128;
+const WINDOW_WORDS: usize = WINDOW_BYTES / 4;
+
+/// True if raw `draw` (with fog) has every used vertex at a fog factor that
+/// cuts to 255, so that its fog step changes nothing (core `fog_proof`):
+/// from its position format's range and matrices alone where that answers
+/// (8- and 16-bit positions, skinned or not), else, for float positions,
+/// from its used vertices' positions read from where the GPU reads them
+/// (PSP RAM or the raw arena), each once, for draws worth it.
+fn fog_proven(frame: &Frame, draw: &Draw, indices: DrawIndices) -> bool {
+    use nativeres_core::fog_proof::{clip_rows, draw_key, fog_is_identity, format_view_z, used_view_z, view_z_row, worth_reading, Advice};
+    let mode = FOG_PROOF.load(Ordering::Relaxed);
+    if mode == 0 || draw.flags & draw_flags::RAW_VERTICES == 0 || draw.flags & draw_flags::RAW_SPRITES != 0 {
+        return false;
+    }
+    let Some((transform, camera)) = frame.raw_transform_of(draw) else {
+        return false;
+    };
+    let format = VertexFormat(draw.vertex_format);
+    let row = view_z_row(transform, camera);
+    let bones = frame.bones_of(draw);
+    if format_view_z(format, &row, bones).is_some_and(|range| fog_is_identity(camera, range)) {
+        stats().fog_proof_format += 1;
+        return true;
+    }
+    // Float positions, unskinned: read.
+    if (format.0 >> 7) & 3 != 3 || !bones.is_empty() || format.is_through() || format.morph_count() != 1 {
+        return false;
+    }
+    let (Some(stored), Some((base, region_end)), Some((first, end))) = (indices.stored, raw_window(frame, draw), raw_vertex_span(frame, draw)) else {
+        return false;
+    };
+    let layout = format.layout();
+    let stride = layout.size as usize;
+    let at = layout.position_offset as usize;
+    // Every used vertex's position lies inside the window up to the span's end.
+    let stop = base + end as usize * stride;
+    if stride == 0 || at + 12 > stride || stop > region_end {
+        return false;
+    }
+    let key = draw_key(base, draw.vertex_format, stored);
+    // Safe: display thread only.
+    let memo = unsafe { FOG_PROOF_MEMO.get() };
+    let now = FOG_PROOF_RENDERS.load(Ordering::Relaxed);
+    let advice = if mode == 2 { Advice::Read } else { memo.ask(key, now) };
+    match advice {
+        Advice::Read => {}
+        Advice::Skip => {
+            stats().fog_proof_skipped += 1;
+            return false;
+        }
+        Advice::Unknown => {
+            let left = FOG_PROOF_LEFT.load(Ordering::Relaxed);
+            let asked = stored.len() as u32;
+            if asked > left {
+                stats().fog_proof_skipped += 1;
+                return false;
+            }
+            FOG_PROOF_LEFT.store(left - asked, Ordering::Relaxed);
+        }
+    }
+    let start = draw_clock();
+    // One bit per vertex of the span, on the stack (16-bit indices: at most
+    // 8 KiB); only the span's words are zeroed.
+    let mut seen = [core::mem::MaybeUninit::<u32>::uninit(); 2048];
+    let words = ((end - first) as usize).div_ceil(32).min(seen.len());
+    for word in &mut seen[..words] {
+        word.write(0);
+    }
+    // Safe: the first `words` words were just written.
+    let seen = unsafe { core::slice::from_raw_parts_mut(seen.as_mut_ptr() as *mut u32, words) };
+    // The positions from 128-byte windows of the vertices' memory, each
+    // copied with one VLDM burst (uncached PSP RAM: ~1 us a transaction, a
+    // lone position as long as a window; the used vertices lie ~4 to a
+    // window in Kenka Bancho's train). `used_view_z` asks in rising order.
+    let mut window = Window { words: [0; WINDOW_WORDS], start: 0, len: 0 };
+    let position = |vertex: u32| -> Option<[u32; 3]> {
+        let place = base + vertex as usize * stride + at;
+        if place + 12 > stop {
+            return None;
+        }
+        if place < window.start || place + 12 > window.start + window.len {
+            let start = place & !3;
+            if start + WINDOW_BYTES <= region_end {
+                // Safe: inside the block the GPU reads the draw from
+                // (`raw_window`), word-aligned, into our aligned words.
+                unsafe { crate::platform::psp_copy(window.words.as_mut_ptr() as *mut u8, start as *const u8, WINDOW_BYTES as u32) };
+                window.start = start;
+                window.len = WINDOW_BYTES;
+            } else {
+                // The block's last bytes: this position alone.
+                // Safe: inside the block (checked above).
+                return Some(unsafe {
+                    let bytes = core::ptr::read_volatile(place as *const [u8; 12]);
+                    [0, 4, 8].map(|k| u32::from_le_bytes([bytes[k], bytes[k + 1], bytes[k + 2], bytes[k + 3]]))
+                });
+            }
+        }
+        let offset = place - window.start;
+        // Safe: `offset + 12 <= len <= WINDOW_BYTES` (checked above).
+        let bytes = unsafe { (window.words.as_ptr() as *const u8).add(offset) };
+        Some([0, 4, 8].map(|k| unsafe { (bytes.add(k) as *const u32).read_unaligned() }))
+    };
+    let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
+    let extent = used_view_z(stored, runs, (first, end), seen, (&row, &clip_rows(transform, camera)), position);
+    let proven = extent.is_some_and(|extent| fog_is_identity(camera, (extent.low, extent.high)));
+    let worth = proven && extent.is_some_and(|extent| worth_reading(extent.area, SCREEN_PIXELS, extent.read, FOG_PROOF_RATIO.load(Ordering::Relaxed)));
+    memo.tell(key, now, worth);
+    let stats = stats();
+    stats.fog_proof_reads += extent.map_or(0, |extent| extent.read);
+    if proven {
+        FOG_PROOF_IDLE.store(0, Ordering::Relaxed);
+        stats.fog_proof_read += 1;
+    } else {
+        stats.fog_proof_failed += 1;
+    }
+    stats.fog_proof_us += draw_clock().wrapping_sub(start);
+    proven
 }
 
 /// The lowest alpha of all vertices of raw `draw`'s span `start..stop`
@@ -3180,6 +3355,14 @@ impl Draws {
         // The draw's stencil test and value, exactly (core
         // `blend::stencil_way`), while the game reads the target's alpha.
         let (stencil_state, stencil_way) = self.stencil_way(frame, draw, true, tested, &mut choice, programs_ready);
+        // Fog that changes nothing (every used vertex's factor cut to 255,
+        // `fog_proven`): the program's twin without the fog step, the same
+        // pixels.
+        if let Some(twin) = choice.and_then(ReadVariant::fogless_twin) {
+            if draw.flags & (draw_flags::FOG | draw_flags::TEXTURED) == draw_flags::FOG | draw_flags::TEXTURED && fog_proven(frame, draw, source) {
+                choice = Some(twin);
+            }
+        }
         let read_variant = choice.unwrap_or(ReadVariant::Generic);
         let (read_program, read_tex_size) = match choice {
             Some(variant) if programs_ready => match self.programs.read_program(true, tested, variant) {

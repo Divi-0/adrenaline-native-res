@@ -300,6 +300,9 @@ pub fn print(frame: &Frame) {
                 counts.alpha_kills, counts.written, counts.shaded, counts.shaded_pixel, counts.tiles, counts.new_tiles, issued_indices(frame, draw), counts.scale, counts.class,
                 counts.fog_min_plus_one - 1.0, (draw.flags & draw_flags::FOG != 0) as u8
             );
+            if std::env::var_os("REPLAY_FOG_PROOF").is_some() {
+                fog_proof(frame, *index, draw);
+            }
         }
         for ((by, hidden), count) in state.hides.iter() {
             println!("frag hides: draw {by} over {hidden} {count}");
@@ -311,4 +314,87 @@ pub fn print(frame: &Frame) {
             );
         }
     });
+}
+
+/// REPLAY_FOG_PROOF=1 (with REPLAY_FRAG_STATS=1): per raw draw with fog,
+/// the per-draw proof that its fog step changes nothing (core `fog_proof`:
+/// from the position format's range, else from its used vertices'
+/// positions) against the exact per-vertex factors of the raw path
+/// (`raw_vertex`: every used vertex cut to 255). A draw the proof accepts
+/// with a vertex below 255 is a mismatch (`fog proof mismatch`).
+fn fog_proof(frame: &Frame, index: usize, draw: &Draw) {
+    use nativeres_core::fog_proof::{clip_rows, fog_is_identity, format_view_z, used_view_z, view_z_row};
+    use nativeres_core::opaque_source::raw_vertex_span;
+    use nativeres_core::raw_blocks;
+    use nativeres_core::raw_vertex::decode_raw;
+    use nativeres_core::transform::ge_fog_factor;
+    use nativeres_core::vertex::VertexFormat;
+    if draw.flags & draw_flags::FOG == 0 {
+        return;
+    }
+    let Some((transform, camera)) = frame.raw_transform_of(draw) else { return };
+    if camera.fog[0] == 0.0 {
+        return;
+    }
+    let format = VertexFormat(draw.vertex_format);
+    let layout = format.layout();
+    let bones = frame.bones_of(draw);
+    let bytes = frame.raw_bytes();
+    let stride = layout.size as usize;
+    // Exact: every used vertex's factor as the raw path cuts it.
+    let (mut least, mut used) = (f32::MAX, 0u32);
+    for vertex in frame.draw_indices(draw) {
+        let offset = draw.first_vertex as usize + vertex as usize * stride;
+        let Some(fields) = decode_raw(bytes, offset, format, &layout) else { continue };
+        let (model, _) = raw_blocks::model_space(format, bones, fields.position, &fields.weights, fields.normal);
+        let (_, view_z) = raw_blocks::clip_position(transform, camera, model);
+        least = least.min(ge_fog_factor((view_z * camera.fog[0] + camera.fog[1]) * camera.fog[2]));
+        used += 1;
+    }
+    let exact = used > 0 && least >= 255.0 / 256.0;
+    // The proof.
+    let row = view_z_row(transform, camera);
+    let by_format = format_view_z(format, &row, bones).is_some_and(|range| fog_is_identity(camera, range));
+    let mut read = None;
+    if !by_format && format.0 >> 7 & 3 == 3 && bones.is_empty() && !format.is_through() && format.morph_count() == 1 {
+        if let (Some(stored), Some((first, end))) = (frame.stored_indices(draw), raw_vertex_span(frame, draw)) {
+            let mut seen = vec![0u32; ((end - first) as usize).div_ceil(32)];
+            let at = layout.position_offset as usize;
+            let load = |vertex: u32| -> Option<[u32; 3]> {
+                let start = draw.first_vertex as usize + vertex as usize * stride + at;
+                let field = bytes.get(start..start + 12)?;
+                Some([0, 4, 8].map(|k| u32::from_le_bytes(field[k..k + 4].try_into().unwrap())))
+            };
+            let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
+            read = used_view_z(stored, runs, (first, end), &mut seen, (&row, &clip_rows(transform, camera)), load);
+        }
+    }
+    let by_read = read.is_some_and(|extent| fog_is_identity(camera, (extent.low, extent.high)));
+    // Density: the span, and the 128-byte blocks (from the span's start) holding a used vertex.
+    let (span, blocks) = match raw_vertex_span(frame, draw) {
+        Some((first, end)) => {
+            let mut touched = std::collections::BTreeSet::new();
+            for vertex in frame.draw_indices(draw) {
+                let start = (vertex as usize - first as usize) * stride;
+                touched.insert(start / 128);
+                touched.insert((start + stride - 1) / 128);
+            }
+            (end - first, touched.len())
+        }
+        None => (0, 0),
+    };
+    let proven = by_format || by_read;
+    println!(
+        "fog proof: draw {index} fmt {:x} bones {} used {used} span {span} blocks128 {blocks} least_factor {least:.4} exact {} by_format {} by_read {} read {} area {:.3}",
+        draw.vertex_format,
+        bones.len() / 12,
+        exact as u8,
+        by_format as u8,
+        by_read as u8,
+        read.map_or(0, |extent| extent.read),
+        read.map_or(0.0, |extent| extent.area),
+    );
+    if proven && !exact {
+        println!("fog proof mismatch: draw {index}");
+    }
 }

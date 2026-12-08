@@ -279,6 +279,16 @@ pub struct RenderStats {
     pub prefetch_us: u64,
     /// The display thread's time finding them (vertex alphas read).
     pub opaque_us: u64,
+    /// Draws whose fog changes nothing (draw.rs `fog_proven`) proven from
+    /// their format's range, proven by reading their positions, read and
+    /// not proven, not read (too small last time, or past the budget); the
+    /// positions read and the display's time for it.
+    pub fog_proof_format: u32,
+    pub fog_proof_read: u32,
+    pub fog_proof_failed: u32,
+    pub fog_proof_skipped: u32,
+    pub fog_proof_reads: u32,
+    pub fog_proof_us: u64,
     /// Raw draws left out: no vertex program for their format (all
     /// `programs::RAW_PROGRAMS` places taken, or the shaders not ready).
     pub raw_no_program: u32,
@@ -420,6 +430,12 @@ impl RenderStats {
         prefetch_skipped: 0,
         prefetch_us: 0,
         opaque_us: 0,
+        fog_proof_format: 0,
+        fog_proof_read: 0,
+        fog_proof_failed: 0,
+        fog_proof_skipped: 0,
+        fog_proof_reads: 0,
+        fog_proof_us: 0,
         lookup_us: 0,
         palette_us: 0,
         begin_tex_us: 0,
@@ -607,6 +623,16 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.prefetch_skipped,
         s.prefetch_us,
         per_frame(s.opaque_us)
+    );
+    let _ = write!(
+        text,
+        "fogless_format={} fogless_read={} fog_kept={} fog_unread={} fog_reads={} fog_proof={}us ",
+        s.fog_proof_format / frames,
+        s.fog_proof_read / frames,
+        s.fog_proof_failed / frames,
+        s.fog_proof_skipped / frames,
+        s.fog_proof_reads / frames,
+        per_frame(s.fog_proof_us)
     );
     let _ = write!(
         text,
