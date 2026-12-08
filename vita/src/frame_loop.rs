@@ -506,6 +506,7 @@ impl FrameLoop {
         }
 
         LOOP_START_US.store(now() as u32, Ordering::Relaxed);
+        targets::destroy_finished_render_targets();
         // Distant textures (options.rs) to the capture (texture::MIP_MODE).
         set_mip_mode(options::mip_mode() as u32);
         if options::renderer_enabled() == 0 {
@@ -806,7 +807,7 @@ impl FrameLoop {
             self.find_screen_lit(targets, frame);
             let split = self.split_window(frame, target);
             if split.is_some() {
-                targets.targets[target].ensure_scenes(2);
+                targets.targets[target].ensure_scenes(2, render_count);
                 targets.begin_split_scene(target, false);
             } else {
                 targets.begin_scene(target);
@@ -1492,10 +1493,10 @@ impl FrameLoop {
             framebuffers[1..].copy_from_slice(&with_target);
             let mut scenes = [0u32; targets::OFFSCREEN_COUNT + 1];
             offscreen::runs_into(draws, &framebuffers, &mut scenes, base);
-            targets.targets[target].ensure_scenes(scenes[0]);
+            targets.targets[target].ensure_scenes(scenes[0], self.render_count);
             for ((offscreen_target, &address), &count) in targets.offscreen.iter_mut().zip(&with_target).zip(&scenes[1..]) {
                 if address != 0 {
-                    offscreen_target.ensure_scenes(count);
+                    offscreen_target.ensure_scenes(count, self.render_count);
                 }
             }
             let drawn = |framebuffer: u32| framebuffer == shown || has_target(framebuffer);

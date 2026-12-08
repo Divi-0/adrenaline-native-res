@@ -36,7 +36,8 @@ use crate::gpu_memory::{self, GpuBlock};
 use crate::gpu_textures::TextureObject;
 use crate::render_stats::stats;
 use crate::basic_programs::{self, TextureVertex};
-use crate::{draw, gxm, render_log, sys, SingleThreaded};
+use crate::{draw, frame_pool, gxm, render_log, sys, SingleThreaded};
+use nativeres_core::frame_pool::RetiredObjects;
 
 /// Double buffering. Was 3 ("plus one for games that use more"); 2 since
 /// 2026-11-05 to save 2 MiB of main memory. A game that draws into more
@@ -336,9 +337,11 @@ impl Target {
     /// GPU (2026-11-22). Made for one scene first, because each one more
     /// costs GXM's driver memory (main memory: 480x272 84 -> 124 -> 216 KiB
     /// for 1/2/4 scenes, 960x544 180 -> 284 -> 504 KiB), and most games
-    /// draw each target once. The GPU is drained first (the old render
-    /// target may be in use); the colour memory stays.
-    pub fn ensure_scenes(&mut self, scenes: u32) {
+    /// draw each target once. The old render target may still be in use by
+    /// queued scenes: it is destroyed once the GPU has finished display
+    /// frame `render_count` (the current one; `retire_render_target`). The
+    /// colour memory stays.
+    pub fn ensure_scenes(&mut self, scenes: u32, render_count: u32) {
         let wanted = scenes.min(MAX_SCENES_PER_FRAME as u32) as u16;
         if !self.exists() || wanted <= self.scenes {
             return;
@@ -354,12 +357,7 @@ impl Target {
             self.scenes = MAX_SCENES_PER_FRAME; // not tried again
             return;
         }
-        // Safe: the display thread's context; nothing uses the old render
-        // target once the GPU is done.
-        unsafe {
-            gxm::sceGxmFinish(gxm::context());
-            gxm::sceGxmDestroyRenderTarget(self.render_target);
-        }
+        retire_render_target(self.render_target, render_count);
         self.render_target = bigger;
         render_log::line(format_args!(
             "render target {:08x} ({}x{}): {} scenes per frame (was {})
@@ -388,6 +386,52 @@ pub struct Targets {
     /// Log lines left: targets reused too early, failed scenes.
     eviction_logs: u32,
     begin_logs: u32,
+}
+
+/// Debug `rtretire`: 1 (default) = a render target replaced by
+/// `Target::ensure_scenes` is destroyed once the GPU has finished the
+/// frames that used it; 0 = the GPU is drained at once and it is destroyed
+/// then (the old way: Kenka Bancho's train start, the first frame drawn in
+/// two scenes, took the display thread 53-57 ms instead of 27-29).
+pub static RETIRE_RENDER_TARGETS: AtomicU32 = AtomicU32::new(1);
+
+/// Render targets waiting for the GPU to finish with them.
+static RETIRED_RENDER_TARGETS: SingleThreaded<RetiredObjects> = SingleThreaded::new(RetiredObjects::new());
+
+/// Destroys `render_target`, which display frame `render_count` (the
+/// current one) no longer draws with, once the GPU has finished that frame
+/// (`destroy_finished_render_targets`). At once, after draining the GPU,
+/// without the frame pool (no frame known finished), with the list full or
+/// `RETIRE_RENDER_TARGETS` 0.
+fn retire_render_target(render_target: *mut gxm::RenderTarget, render_count: u32) {
+    // Safe: display thread only.
+    let retired = unsafe { RETIRED_RENDER_TARGETS.get() };
+    let later = RETIRE_RENDER_TARGETS.load(Ordering::Relaxed) != 0 && frame_pool::tracks_frames();
+    if later && retired.retire(render_target as usize, render_count) {
+        return;
+    }
+    // Safe: the display thread's context; nothing uses the render target
+    // once the GPU is done.
+    unsafe {
+        gxm::sceGxmFinish(gxm::context());
+        gxm::sceGxmDestroyRenderTarget(render_target);
+    }
+}
+
+/// Once per display pass: destroys the retired render targets the GPU has
+/// finished with (`retire_render_target`).
+pub fn destroy_finished_render_targets() {
+    // Safe: display thread only.
+    let retired = unsafe { RETIRED_RENDER_TARGETS.get() };
+    if retired.is_empty() {
+        return;
+    }
+    let finished = frame_pool::newest_finished_frame();
+    while let Some(render_target) = retired.take_finished(finished) {
+        // Safe: the display thread's context; the GPU has finished every
+        // scene that drew with it.
+        unsafe { gxm::sceGxmDestroyRenderTarget(render_target as *mut gxm::RenderTarget) };
+    }
 }
 
 static TARGETS: SingleThreaded<Targets> =

@@ -620,7 +620,7 @@ impl FrameLoop {
         // A first scene of a split (the surfaces made on the first
         // `can_split`), else the frame's only scene.
         let split = if SCENE_SPLIT.load(Ordering::Relaxed) != 0 && Targets::can_split() {
-            targets.targets[target].ensure_scenes(2);
+            targets.targets[target].ensure_scenes(2, render_count);
             targets.begin_split_scene(target, false);
             SplitState::First
         } else {

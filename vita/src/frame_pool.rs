@@ -237,6 +237,12 @@ pub fn newest_finished_frame() -> Option<u32> {
     state.fence.newest_finished(state.done())
 }
 
+/// Whether the pool exists, so `newest_finished_frame` follows the GPU.
+pub fn tracks_frames() -> bool {
+    // Safe: display thread only.
+    !unsafe { STATE.get() }.memory.is_null()
+}
+
 /// Whether the GPU has finished every frame of ours sent to it so far
 /// (`FrameFence::all_finished`; true without a frame pool). One uncached
 /// read of the notification word.

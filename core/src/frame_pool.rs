@@ -232,6 +232,66 @@ impl Default for FrameFence {
     }
 }
 
+/// GPU objects waiting to be destroyed: `RetiredObjects` holds this many.
+pub const RETIRED_OBJECTS: usize = 8;
+
+/// GPU objects (their addresses) the display stopped using, each destroyed
+/// once the GPU has finished the display frame it was retired in.
+///
+/// Why: a render target remade for more scenes per frame (Vita
+/// `Target::ensure_scenes`) used to be destroyed right away, after
+/// sceGxmFinish drained the GPU, since queued scenes may still draw with it.
+/// The drain costs as much GPU time as is queued: Kenka Bancho's train start
+/// (the first frame drawn in two scenes) took 53-57 ms of the display thread
+/// instead of 27-29, at every start. Retired in frame `frame` (before that
+/// frame's scenes use the new one), an object is only read by scenes of
+/// frames up to `frame`, so it is free once the GPU has finished `frame`
+/// (GXM finishes scenes in order: `FrameFence::newest_finished`).
+pub struct RetiredObjects {
+    /// (object, frame retired in), oldest first.
+    objects: [(usize, u32); RETIRED_OBJECTS],
+    count: usize,
+}
+
+impl RetiredObjects {
+    pub const fn new() -> Self {
+        RetiredObjects { objects: [(0, 0); RETIRED_OBJECTS], count: 0 }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Keeps `object`, retired in display frame `frame`. False if the list
+    /// is full: the caller drains the GPU and destroys it now.
+    pub fn retire(&mut self, object: usize, frame: u32) -> bool {
+        if self.count == RETIRED_OBJECTS {
+            return false;
+        }
+        self.objects[self.count] = (object, frame);
+        self.count += 1;
+        true
+    }
+
+    /// Takes out one object the GPU is done with, `finished` being the
+    /// newest display frame the GPU has finished (None: none known, nothing
+    /// is taken). Frame numbers wrap.
+    pub fn take_finished(&mut self, finished: Option<u32>) -> Option<usize> {
+        let finished = finished?;
+        let at = self.objects[..self.count].iter().position(|&(_, frame)| finished.wrapping_sub(frame) as i32 >= 0)?;
+        let object = self.objects[at].0;
+        self.objects.copy_within(at + 1..self.count, at);
+        self.count -= 1;
+        Some(object)
+    }
+}
+
+impl Default for RetiredObjects {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,5 +482,44 @@ mod tests {
         assert!(!fence.all_finished(u32::MAX - 1));
         assert!(fence.all_finished(u32::MAX));
         assert!(fence.all_finished(0));
+    }
+
+    #[test]
+    fn retired_objects_leave_once_their_frame_is_finished() {
+        let mut retired = RetiredObjects::new();
+        assert!(retired.is_empty());
+        assert!(retired.retire(0xa000, 10));
+        assert!(retired.retire(0xb000, 11));
+        // Nothing known finished, or only older frames: both stay.
+        assert_eq!(retired.take_finished(None), None);
+        assert_eq!(retired.take_finished(Some(9)), None);
+        // Frame 10 finished: the first one, then nothing.
+        assert_eq!(retired.take_finished(Some(10)), Some(0xa000));
+        assert_eq!(retired.take_finished(Some(10)), None);
+        // A newer frame finished covers older ones (scenes finish in order).
+        assert_eq!(retired.take_finished(Some(30)), Some(0xb000));
+        assert!(retired.is_empty());
+        assert_eq!(retired.take_finished(Some(30)), None);
+    }
+
+    #[test]
+    fn retired_objects_wrap_and_fill_up() {
+        let mut retired = RetiredObjects::new();
+        assert!(retired.retire(1, u32::MAX));
+        assert_eq!(retired.take_finished(Some(u32::MAX - 1)), None);
+        assert_eq!(retired.take_finished(Some(2)), Some(1));
+        for object in 0..RETIRED_OBJECTS {
+            assert!(retired.retire(object + 100, 5));
+        }
+        // Full: the caller destroys it the old way.
+        assert!(!retired.retire(999, 5));
+        // Taken out in order, the rest kept.
+        assert_eq!(retired.take_finished(Some(5)), Some(100));
+        assert!(retired.retire(999, 6));
+        let mut left = 0;
+        while retired.take_finished(Some(6)).is_some() {
+            left += 1;
+        }
+        assert_eq!(left, RETIRED_OBJECTS);
     }
 }
