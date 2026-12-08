@@ -17,6 +17,7 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use nativeres_core::black_texels::{self, BlackOutside, TargetContents};
+use nativeres_core::debug_hooks::drain;
 use nativeres_core::blend::{self, BLEND_ENABLED};
 use nativeres_core::display_loop::AfterQuit;
 use nativeres_core::frame::{draw_flags, Frame, TextureDescriptor, MAX_TEXTURES};
@@ -171,7 +172,7 @@ pub static SCENE_FINISH: AtomicI32 = AtomicI32::new(0);
 fn finish_scene_if_wanted() {
     if SCENE_FINISH.load(Ordering::Relaxed) != 0 {
         // Safe: the display thread's context.
-        unsafe { gxm::sceGxmFinish(gxm::context()) };
+        unsafe { gxm::finish(drain::SCENE_FINISH) };
     }
 }
 /// Process time (low 32 bits) when the last drawn frame's rendering
@@ -789,7 +790,7 @@ impl FrameLoop {
             // time the GPU spent on or waiting for earlier scenes. Costs the
             // overlap.
             // Safe: the display thread's context.
-            unsafe { gxm::sceGxmFinish(gxm::context()) };
+            unsafe { gxm::finish(drain::MEASURE_BEFORE) };
         }
         self.refresh_stale_targets(targets, frame, target);
 
@@ -865,7 +866,7 @@ impl FrameLoop {
         if MEASURE_GPU.load(Ordering::Relaxed) != 0 {
             let gpu_start = now();
             // Safe: the display thread's context.
-            unsafe { gxm::sceGxmFinish(gxm::context()) };
+            unsafe { gxm::finish(drain::MEASURE_AFTER) };
             stats().gpu_us += now() - gpu_start;
             crate::capture::check_drawn_hash(frame);
             crate::capture::check_inputs_after_draw(self.input_hash(frame).0);

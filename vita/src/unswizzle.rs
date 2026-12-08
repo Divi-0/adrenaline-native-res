@@ -25,6 +25,7 @@
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicI32, Ordering};
 
+use nativeres_core::debug_hooks::drain;
 use nativeres_core::frame::TextureDescriptor;
 
 use crate::gpu_textures::{self, TextureObject};
@@ -168,7 +169,7 @@ pub fn check_unswizzled(texture: &TextureDescriptor, raw: *const u16, target: &T
     // Safe: the display thread's context; `raw` holds width x height 16-bit
     // texels, `target` as many of its format.
     unsafe {
-        gxm::sceGxmFinish(gxm::context());
+        gxm::finish(drain::UNSWIZZLE_CHECK);
         let target_format = gxm::sceGxmTextureGetFormat(&target.gxm);
         let data = gxm::sceGxmTextureGetData(&target.gxm);
         let texel_at = |index: usize| {
@@ -346,7 +347,7 @@ pub fn filter_test(psp_format: u8, control: bool) -> Option<(u32, u32)> {
             let drawn = draw_filtered(&*out_raw, &mut (*raw).gxm, gxm::TEXTURE_FILTER_LINEAR, quad)
                 && draw_filtered(&*out_wide, &mut (*wide).gxm, wide_filter, quad);
             if drawn {
-                gxm::sceGxmFinish(gxm::context());
+                gxm::finish(drain::UNSWIZZLE_CHECK);
                 let a = gpu_textures::data(out_raw) as *const u32;
                 let b = gpu_textures::data(out_wide) as *const u32;
                 let (mut differ, mut largest, mut first) = (0u32, 0u32, None);

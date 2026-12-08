@@ -10,6 +10,7 @@ use core::fmt;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use nativeres_core::debug_hooks::drain;
 use nativeres_core::frame::{MAX_INDICES, MAX_VERTICES};
 use nativeres_core::frame_pool::{segment_done, Allocation, FramePool, FrameFence};
 
@@ -146,7 +147,7 @@ impl State {
     /// done.
     fn finish_everything(&mut self) {
         // Safe: display thread, the context is vita2d's.
-        unsafe { gxm::sceGxmFinish(gxm::context()) };
+        unsafe { gxm::finish(drain::FRAME_POOL) };
         let all_closed = self.pool.open_segment().wrapping_sub(1);
         self.set_done(all_closed);
     }

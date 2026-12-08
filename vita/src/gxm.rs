@@ -426,3 +426,19 @@ extern "C" {
 pub unsafe fn context() -> *mut Context {
     crate::display_hooks::context()
 }
+
+/// Drains the GPU: `sceGxmFinish` on the display thread's context, which
+/// returns once all queued GPU work is done (a dropped frame where the GPU
+/// is the limit). `site` names the caller for the debug hook `GpuDrain`
+/// (`nativeres_core::debug_hooks::drain`); without the hooks this is the
+/// plain call.
+///
+/// # Safety
+/// Display thread only, outside a scene.
+#[inline(always)]
+pub unsafe fn finish(site: u32) {
+    use nativeres_core::debug_hooks::{self, Point};
+    let start = if debug_hooks::hooked(Point::GpuDrain) { crate::sys::now_us() as u32 } else { 0 };
+    sceGxmFinish(context());
+    debug_hooks::call(Point::GpuDrain, site, start);
+}

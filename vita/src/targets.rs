@@ -37,6 +37,7 @@ use crate::gpu_textures::TextureObject;
 use crate::render_stats::stats;
 use crate::basic_programs::{self, TextureVertex};
 use crate::{draw, frame_pool, gxm, render_log, sys, SingleThreaded};
+use nativeres_core::debug_hooks::drain;
 use nativeres_core::frame_pool::RetiredObjects;
 
 /// Double buffering. Was 3 ("plus one for games that use more"); 2 since
@@ -313,7 +314,7 @@ impl Target {
         // Safe: the display thread's context; nothing uses the render target
         // or the memory once the GPU is done, and this target forgets them.
         unsafe {
-            gxm::sceGxmFinish(gxm::context());
+            gxm::finish(drain::TARGET_DESTROY);
             gxm::sceGxmDestroyRenderTarget(self.render_target);
             gxm::sceGxmUnmapMemory(self.pixels as *mut _);
             sys::free_block(self.block);
@@ -413,7 +414,7 @@ fn retire_render_target(render_target: *mut gxm::RenderTarget, render_count: u32
     // Safe: the display thread's context; nothing uses the render target
     // once the GPU is done.
     unsafe {
-        gxm::sceGxmFinish(gxm::context());
+        gxm::finish(drain::TARGET_RETIRE);
         gxm::sceGxmDestroyRenderTarget(render_target);
     }
 }
@@ -558,7 +559,7 @@ pub fn release_split_depth() -> bool {
     };
     // Safe: the display thread's context; nothing uses the block once the GPU is done.
     unsafe {
-        gxm::sceGxmFinish(gxm::context());
+        gxm::finish(drain::SPLIT_DEPTH);
         gxm::sceGxmUnmapMemory(block.base as *mut _);
         sys::free_block(block.uid);
     }
@@ -927,7 +928,7 @@ impl Targets {
             return;
         }
         // Safe: the display thread's context.
-        unsafe { gxm::sceGxmFinish(gxm::context()) };
+        unsafe { gxm::finish(drain::SEED_FROM_SONY) };
         // Safe: display thread only.
         let row = unsafe { SEED_ROW.get() };
         let width = TARGET_WIDTH as usize;

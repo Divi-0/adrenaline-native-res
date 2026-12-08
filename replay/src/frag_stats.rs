@@ -70,6 +70,10 @@ struct Counts {
     new_tiles: u32,
     scale: u32,
     class: u8,
+    /// The smallest fog factor of its drawn triangles' corners (+ 1; 0:
+    /// none seen). Its fog changes no pixel where every corner's GE factor
+    /// is 255 / 256 (`fog_identity`).
+    fog_min_plus_one: f32,
 }
 
 struct Scene {
@@ -266,6 +270,20 @@ pub fn written(x: usize, y: usize) {
     });
 }
 
+/// A triangle of the current draw is rasterized, with these corner fog
+/// factors (1 without fog).
+pub fn corners_fog(fogs: [f32; 3]) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let current = state.current;
+        let counts = state.draws.entry(current).or_default();
+        let least = fogs[0].min(fogs[1]).min(fogs[2]) + 1.0;
+        if counts.fog_min_plus_one == 0.0 || least < counts.fog_min_plus_one {
+            counts.fog_min_plus_one = least;
+        }
+    });
+}
+
 pub fn print(frame: &Frame) {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
@@ -276,10 +294,11 @@ pub fn print(frame: &Frame) {
             let address = texture.map_or(0, |texture| texture.address);
             let texels = texture.filter(|_| draw.flags & draw_flags::TEXTURED != 0).map_or(0, |texture| texture.width as u32 * texture.height as u32);
             println!(
-                "frag stats: draw {index} fragments {} at_start_depth {} depth_fail {} stencil_fail {} fb {:08x} tex {address:08x} blend {:08x} tests {:x} flags {:x} verts {} idx {} alpha_kill {} written {} shaded {} shaded_px {} tiles {} new_tiles {} issue {} texels {texels} scale {} class {}",
+                "frag stats: draw {index} fragments {} at_start_depth {} depth_fail {} stencil_fail {} fb {:08x} tex {address:08x} blend {:08x} tests {:x} flags {:x} verts {} idx {} alpha_kill {} written {} shaded {} shaded_px {} tiles {} new_tiles {} issue {} texels {texels} scale {} class {} fogmin {:.4} fogon {}",
                 counts.fragments, counts.at_start, counts.depth_fails, counts.stencil_fails,
                 draw.framebuffer, draw.blend, draw.tests, draw.flags, draw.vertex_count, draw.index_count,
-                counts.alpha_kills, counts.written, counts.shaded, counts.shaded_pixel, counts.tiles, counts.new_tiles, issued_indices(frame, draw), counts.scale, counts.class
+                counts.alpha_kills, counts.written, counts.shaded, counts.shaded_pixel, counts.tiles, counts.new_tiles, issued_indices(frame, draw), counts.scale, counts.class,
+                counts.fog_min_plus_one - 1.0, (draw.flags & draw_flags::FOG != 0) as u8
             );
         }
         for ((by, hidden), count) in state.hides.iter() {

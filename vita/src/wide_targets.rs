@@ -41,6 +41,7 @@
 use core::ptr::{null, null_mut};
 use core::sync::atomic::AtomicU8;
 
+use nativeres_core::debug_hooks::drain;
 use crate::basic_programs::{self, TextureVertex};
 use crate::gpu_textures::TextureObject;
 use crate::render_stats::stats;
@@ -284,7 +285,7 @@ fn write_quad(copies: &mut WideCopies, c: usize, s: usize, x: u32, source: (u32,
     let corners = [(0.0, top, left, 0.0), (TARGET_WIDTH as f32, top, right, 0.0), (0.0, bottom, left, v), (TARGET_WIDTH as f32, bottom, right, v)];
     if drain {
         // Safe: the display thread's context, outside any scene.
-        unsafe { gxm::sceGxmFinish(gxm::context()) };
+        unsafe { gxm::finish(drain::WIDE_QUAD) };
     }
     let first = (c * MAX_SLOTS + s) * 4;
     for (k, &(x, y, u, v)) in corners.iter().enumerate() {

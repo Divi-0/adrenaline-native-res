@@ -18,6 +18,7 @@ use core::fmt;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
+use nativeres_core::debug_hooks::drain;
 use nativeres_core::frame::{Frame, TextureDescriptor, TextureLevels, MAX_TEXTURES};
 use nativeres_core::texture::{self, DecodeError};
 use nativeres_core::texture_cache::gpu::{GpuFormat, GpuTexture, TextureShape};
@@ -571,7 +572,7 @@ impl Host for VitaHost {
 
     fn wait_for_gpu(&mut self) {
         // Safe: plain call on the display thread.
-        unsafe { gxm::sceGxmFinish(gxm::context()) };
+        unsafe { gxm::finish(drain::TEXTURE_RETIRED) };
     }
 
     fn free_memory(&self) -> u32 {

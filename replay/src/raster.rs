@@ -982,6 +982,9 @@ fn draw_triangle(
     } else {
         (corners, p1, p2, area)
     };
+    if frag_stats::on() {
+        frag_stats::corners_fog(corners.map(|corner| corner.fog));
+    }
 
     let (scissor_left, scissor_top, scissor_right, scissor_bottom) = scissor(draw);
     let min_x = (p0.0.min(p1.0).min(p2.0).floor() as i32).max(scissor_left).max(0);
