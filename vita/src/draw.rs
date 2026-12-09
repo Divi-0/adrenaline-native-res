@@ -243,11 +243,30 @@ pub static FIX_B_PROGRAM: AtomicI32 = AtomicI32::new(1);
 /// `widestencil 2|1`.
 pub static WIDE_STENCIL_FAST: AtomicI32 = AtomicI32::new(1);
 
+/// Normal blends into 8-bit targets whose stencil state tests the target's
+/// alpha and writes nothing (Kenka Bancho's HUD flames over a fight) by the
+/// fast program's twin that does the test (1, default; core
+/// `wide_stencil_test_variant`: 39 instructions per pixel) or, as before,
+/// the generic one (0; 180: the same pixels). Debug `widestest`.
+pub static WIDE_STENCIL_TEST: AtomicI32 = AtomicI32::new(1);
+
 /// Textured normal alpha blends into 5551 whose every fragment is opaque
 /// (an opaque texture, vertex alphas 255: core `opaque_source`) are drawn
 /// with the unblended frame-read program (no frame read; the same
 /// picture). 1 = on (default), 0 = the normal one.
 pub static OPAQUE_SOURCES: AtomicI32 = AtomicI32::new(1);
+
+/// With `OPAQUE_SOURCES`, additive blends (source alpha, one) into 8-bit
+/// targets whose every fragment is opaque go to GXM's blending, as the
+/// normal ones there: the GE's source term t(c, 255) = ((2c + 1) 511) >> 10
+/// is c for every c in 0..255 (1022c + 511 lies between 1024c and
+/// 1024c + 1023), so the GE adds c + d saturated; GXM's factor is 1.0 and
+/// its add of two bytes, saturated, is exact. The program without a frame
+/// read (one vertex colour: nativeres_textured_const_f.cg, 9 instructions)
+/// instead of the 8-bit add one (22): Kenka Bancho's afterimage trail laid
+/// over the whole screen. 1 = on, 0 = the frame-read program (debug
+/// `opaqueadd`).
+pub static OPAQUE_ADD: AtomicI32 = AtomicI32::new(1);
 
 /// Alpha-tested textured draws whose every fragment is opaque (as for
 /// `OPAQUE_SOURCES`, any target) drop a test that lets alpha 255 pass:
@@ -511,6 +530,13 @@ fn index_room(room: &mut core::mem::MaybeUninit<[u16; ZERO_ALPHA_MOST_INDICES]>,
 /// -> 29 instructions per pixel, the same pixels). 1 = on (default), 0 = the
 /// flat program. Debug `constcolor`.
 pub static CONST_COLOR: AtomicI32 = AtomicI32::new(1);
+
+/// The constant-colour program in the plain program set too (the games
+/// without the PSP depth): nativeres_textured_const_f.cg without GE_FILTER,
+/// 9 instructions per pixel instead of the plain flat program's 15, the same
+/// texel rounding and the same product (its comment). 1 = on, 0 = the flat
+/// program there, as before (debug `constplain`).
+pub static CONST_PLAIN: AtomicI32 = AtomicI32::new(1);
 
 /// Draws without depth test of the PSP-depth set take their program's
 /// sibling without the PSP depth output where there is one
@@ -1357,11 +1383,18 @@ fn wide_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool) -> Option<Re
     }
     // A stencil state: done by the generic program or GXM's alpha factors
     // (`stencil_way`); the FIX B program tests the stencil itself (a value
-    // written: the generic one).
+    // written: the generic one), so does the normal blend's tested twin
+    // (`WIDE_STENCIL_TEST`).
     if keep_target_alpha {
         if let Some(state) = frame.stencil_state_of(draw) {
             let fix_b = matches!(variant, ReadVariant::Fast { way: ReadWay::FixB, .. });
-            return (fix_b && state.write().is_none()).then_some(variant);
+            if fix_b {
+                return state.write().is_none().then_some(variant);
+            }
+            if WIDE_STENCIL_TEST.load(Ordering::Relaxed) != 0 {
+                return nativeres_core::frame::wide_stencil_test_variant(draw.flags, draw.blend, Some(state));
+            }
+            return None;
         }
     }
     Some(variant)
@@ -2296,6 +2329,14 @@ impl Draws {
             stats().stencil_read_draws += 1;
             return (state, way);
         }
+        // The normal blend's twin with the stencil test (uStencilTest).
+        if let Some(variant) = choice.filter(|variant| matches!(variant, ReadVariant::Fast { stencil_test: true, .. })) {
+            if known.write().is_none() && programs_ready && self.programs.read_program(textured, tested, variant).is_some() {
+                stats().stencil_read_draws += 1;
+                stats().stencil_fast_draws += 1;
+                return (state, way);
+            }
+        }
         // An 8-bit target's fast program that writes the value (uStencilWrite).
         if let Some(variant) = choice.filter(|variant| crate::programs::writes_stencil(*variant)) {
             if programs_ready && self.programs.read_program(textured, tested, variant).is_some() {
@@ -2364,8 +2405,9 @@ impl Draws {
     /// FIX B. Set into a fresh default uniform buffer only when something
     /// changed. `mask`: the alpha-test program is the one with the mask
     /// (`Kind::TexturedTestMask`). `flat`: the draw took the flat program (`Kind::TexturedFlat`).
-    /// `const_tint`: it took the constant-colour one (`Kind::TexturedConst`,
-    /// only with `ge_size`): its uTint, in place of fog and colour scale.
+    /// `const_tint`: it took the constant-colour one (`Kind::TexturedConst`):
+    /// its uTint, in place of fog and colour scale (uTexSize too in the
+    /// PSP-depth set).
     ///
     /// `stencil_value`: the draw took a BLEND_FIX program for its stencil
     /// value (`StencilWay::FixProgram`): written as its alpha, the colour
@@ -2418,11 +2460,14 @@ impl Draws {
             self.state.tint = None; // the cached default buffer is no longer the one in use
             return;
         }
-        if let (Some(size), Some(tint)) = (ge_size, const_tint) {
-            // The constant-colour program: its tint and the texture's size.
+        if let Some(tint) = const_tint {
+            // The constant-colour program: its tint, and the texture's size
+            // where it filters as the GE (the PSP-depth set's).
             let buffer = reserve_fragment_uniforms();
             set_uniform(buffer, textured.tint_const, 4, tint.as_ptr());
-            set_uniform(buffer, textured.tex_size_const, 4, size.as_ptr());
+            if let Some(size) = ge_size {
+                set_uniform(buffer, textured.tex_size_const, 4, size.as_ptr());
+            }
             self.state.tint = None; // the cached default buffer is no longer the one in use
             stats().const_draws += 1;
             return;
@@ -3286,7 +3331,9 @@ impl Draws {
         // (An 8-bit target's normal blend of an opaque source: GXM's normal
         // blend is exact then, s x 1 + d x 0; no program needed.)
         let wide_normal = |variant: ReadVariant| {
-            matches!(variant, ReadVariant::Fast { wide: true, way: ReadWay::Normal, .. })
+            matches!(variant, ReadVariant::Fast { wide: true, way: ReadWay::Normal, stencil_test: false, .. })
+                || (matches!(variant, ReadVariant::Fast { wide: true, keep_alpha: true, way: ReadWay::Add, .. })
+                    && OPAQUE_ADD.load(Ordering::Relaxed) != 0)
         };
         // (A program that writes a stencil value, `writes_stencil`: only
         // the value 0 goes back to GXM, by its alpha factors,
@@ -3347,9 +3394,11 @@ impl Draws {
                 }
             });
         }
-        // The stencil-writing fast programs have no TEXEL_SNAP twins: a
-        // draw on the texel grid takes the generic one, which has.
-        if snap.is_some() && choice.is_some_and(crate::programs::writes_stencil) {
+        // The stencil-writing and stencil-tested fast programs have no
+        // TEXEL_SNAP twins: a draw on the texel grid takes the generic one,
+        // which has.
+        let stencil_tested = |variant: ReadVariant| matches!(variant, ReadVariant::Fast { stencil_test: true, .. });
+        if snap.is_some() && choice.is_some_and(|variant| crate::programs::writes_stencil(variant) || stencil_tested(variant)) {
             choice = Some(ReadVariant::Generic);
         }
         // The draw's stencil test and value, exactly (core
@@ -3430,13 +3479,15 @@ impl Draws {
             } else if self.programs.textured.have_flat && flat_shading(frame, draw) {
                 flat = true;
                 // One vertex colour and no depth: the constant-colour program
-                // (only where it filters as the GE: the PSP-depth set; the
-                // plain one is not in use yet). Not with FIX B, which goes
-                // through the BLEND_FIX programs.
+                // (the PSP-depth set's filters as the GE, uTexSize; the plain
+                // one samples as the plain flat one: `CONST_PLAIN`). Not with
+                // FIX B, which goes through the BLEND_FIX programs.
                 let fix_b = draw.blend & BLEND_ENABLED != 0 && draw.blend & BLEND_FIX_B_ALPHA != 0;
                 let textured = &self.programs.textured;
+                let have_const = textured.have_const
+                    && (!textured.tex_size_const.is_null() || CONST_PLAIN.load(Ordering::Relaxed) != 0);
                 match const_color(frame, draw) {
-                    Some(color) if textured.have_const && !textured.tex_size_const.is_null() && !fix_b => {
+                    Some(color) if have_const && !fix_b => {
                         const_tint = Some(nativeres_core::opaque_source::const_tint(color, fog_and_scale(draw)[3]));
                         Kind::TexturedConst
                     }
@@ -4365,11 +4416,11 @@ impl Draws {
         let tested = case.tested && self.programs.textured.have_test;
         // As the draws: the fast program for one-sided tests, else the generic one.
         let off = if matches!(program, ShadeProgram::Wide) {
-            ReadVariant::Fast { way: ReadWay::Normal, keep_alpha: true, dither: false, green6: false, fogless: false, wide: true }
+            ReadVariant::Fast { way: ReadWay::Normal, keep_alpha: true, dither: false, green6: false, fogless: false, wide: true, stencil_test: false }
         } else if tested && !alpha_test_is_one_sided(alpha_test) {
             ReadVariant::Generic
         } else {
-            ReadVariant::Fast { way: ReadWay::Off, keep_alpha: false, dither: false, green6: false, fogless: false, wide: false }
+            ReadVariant::Fast { way: ReadWay::Off, keep_alpha: false, dither: false, green6: false, fogless: false, wide: false, stencil_test: false }
         };
         let fragment = match program {
             ShadeProgram::EightBit => {

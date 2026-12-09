@@ -347,7 +347,12 @@ pub enum ReadVariant {
     /// `keep_alpha` (`wide_stencil_variant`): the draw's stencil value is
     /// written as the alpha. A textured draw with fog whose fog is proven
     /// to change nothing (`fogless_twin`, core `fog_proof`) is `fogless` too.
-    Fast { way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool },
+    ///
+    /// `stencil_test`: with `wide` and `keep_alpha`, the normal way only: the
+    /// program also does the draw's stencil test on the target's alpha (its
+    /// stencil state tests and writes nothing: `wide_stencil_test_variant`),
+    /// as the generic program does; false everywhere else.
+    Fast { way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool, stencil_test: bool },
 }
 
 impl ReadVariant {
@@ -357,8 +362,8 @@ impl ReadVariant {
     /// else stays as it is.
     pub fn for_white_source(self) -> ReadVariant {
         match self {
-            ReadVariant::Fast { way: ReadWay::Normal, keep_alpha, dither: true, green6: false, fogless, wide: false } => {
-                ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, dither: true, green6: false, fogless, wide: false }
+            ReadVariant::Fast { way: ReadWay::Normal, keep_alpha, dither: true, green6: false, fogless, wide: false, stencil_test: false } => {
+                ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, dither: true, green6: false, fogless, wide: false, stencil_test: false }
             }
             other => other,
         }
@@ -372,8 +377,8 @@ impl ReadVariant {
     /// fogless.
     pub fn fogless_twin(self) -> Option<ReadVariant> {
         match self {
-            ReadVariant::Fast { way: way @ (ReadWay::Normal | ReadWay::Add), keep_alpha, dither: false, green6: false, fogless: false, wide: true } => {
-                Some(ReadVariant::Fast { way, keep_alpha, dither: false, green6: false, fogless: true, wide: true })
+            ReadVariant::Fast { way: way @ (ReadWay::Normal | ReadWay::Add), keep_alpha, dither: false, green6: false, fogless: false, wide: true, stencil_test } => {
+                Some(ReadVariant::Fast { way, keep_alpha, dither: false, green6: false, fogless: true, wide: true, stencil_test })
             }
             ReadVariant::Fast {
                 way: way @ (ReadWay::Normal | ReadWay::Invisible | ReadWay::Add | ReadWay::Off | ReadWay::Precut),
@@ -381,8 +386,8 @@ impl ReadVariant {
                 dither,
                 green6: true,
                 fogless: false,
-                wide: false,
-            } => Some(ReadVariant::Fast { way, keep_alpha, dither, green6: true, fogless: true, wide: false }),
+                wide: false, stencil_test: false
+            } => Some(ReadVariant::Fast { way, keep_alpha, dither, green6: true, fogless: true, wide: false, stencil_test: false }),
             _ => None,
         }
     }
@@ -393,8 +398,8 @@ impl ReadVariant {
     /// else stays as it is.
     pub fn for_invisible_source(self) -> ReadVariant {
         match self {
-            ReadVariant::Fast { way: ReadWay::Normal, keep_alpha, dither, green6, fogless, wide: false } => {
-                ReadVariant::Fast { way: ReadWay::Invisible, keep_alpha, dither, green6, fogless, wide: false }
+            ReadVariant::Fast { way: ReadWay::Normal, keep_alpha, dither, green6, fogless, wide: false, stencil_test: false } => {
+                ReadVariant::Fast { way: ReadWay::Invisible, keep_alpha, dither, green6, fogless, wide: false, stencil_test: false }
             }
             other => other,
         }
@@ -463,7 +468,7 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
     }
     // Textured 565 draws without fog: the fog-free programs.
     let fogless = green6 && flags & draw_flags::TEXTURED != 0 && flags & draw_flags::FOG == 0;
-    ReadVariant::Fast { way, keep_alpha: !writes_alpha, dither, green6, fogless, wide: false }
+    ReadVariant::Fast { way, keep_alpha: !writes_alpha, dither, green6, fogless, wide: false, stencil_test: false }
 }
 
 /// Whether 565 draws that write the alpha while the game reads its targets'
@@ -513,7 +518,7 @@ pub fn wide_stencil_write(flags: u32, blend: u32, state: Option<crate::blend::St
 pub fn wide_stencil_variant(flags: u32, blend: u32) -> Option<ReadVariant> {
     match wide_variant(flags, blend, false) {
         Some(ReadVariant::Fast { way: way @ (ReadWay::Normal | ReadWay::Add), .. }) => {
-            Some(ReadVariant::Fast { way, keep_alpha: false, dither: false, green6: false, fogless: false, wide: true })
+            Some(ReadVariant::Fast { way, keep_alpha: false, dither: false, green6: false, fogless: false, wide: true, stencil_test: false })
         }
         _ => None,
     }
@@ -560,7 +565,7 @@ pub fn wide_variant(flags: u32, blend: u32, keep_target_alpha: bool) -> Option<R
             return None;
         }
         if (blend & 0xF, (blend >> 4) & 0xF, (blend >> 8) & 7) == (1, 4, 0) {
-            return Some(ReadVariant::Fast { way: ReadWay::FixB, keep_alpha: true, dither: false, green6: false, fogless: false, wide: true });
+            return Some(ReadVariant::Fast { way: ReadWay::FixB, keep_alpha: true, dither: false, green6: false, fogless: false, wide: true, stencil_test: false });
         }
         return Some(ReadVariant::Generic);
     }
@@ -570,7 +575,34 @@ pub fn wide_variant(flags: u32, blend: u32, keep_target_alpha: bool) -> Option<R
         _ => return None,
     };
     let fogless = flags & draw_flags::TEXTURED != 0 && flags & draw_flags::FOG == 0;
-    Some(ReadVariant::Fast { way, keep_alpha: true, dither: false, green6: false, fogless, wide: true })
+    Some(ReadVariant::Fast { way, keep_alpha: true, dither: false, green6: false, fogless, wide: true, stencil_test: false })
+}
+
+/// The fast program for a textured draw into an 8-bit target whose stencil
+/// state (`state`) tests the target's alpha (the PSP's stencil) and writes
+/// nothing, while the game reads that alpha: the normal blend of
+/// `wide_variant` with the stencil test (nativeres_textured_read_f.cg
+/// READ_STENCIL_TEST, uStencilTest as the generic program's), the same
+/// pixels as the generic program, which these draws took before. None for
+/// anything else (other blends, a stencil value written, FIX B).
+/// Kenka Bancho's HUD flames (12 sprites over the fight, the generic program
+/// costing ~2.2 ms of GPU a frame).
+pub fn wide_stencil_test_variant(flags: u32, blend: u32, state: Option<crate::blend::StencilState>) -> Option<ReadVariant> {
+    if flags & draw_flags::TEXTURED == 0 || !state.is_some_and(|state| state.test().is_some() && state.write().is_none()) {
+        return None;
+    }
+    match wide_variant(flags, blend, true) {
+        Some(ReadVariant::Fast { way: ReadWay::Normal, keep_alpha: true, fogless, wide: true, .. }) => Some(ReadVariant::Fast {
+            way: ReadWay::Normal,
+            keep_alpha: true,
+            dither: false,
+            green6: false,
+            fogless,
+            wide: true,
+            stencil_test: true,
+        }),
+        _ => None,
+    }
 }
 
 /// Whether a draw filters its texture as the GE does (the GE_FILTER
@@ -3551,7 +3583,7 @@ mod tests {
 
         // Their fast programs: the way of the blend, the alpha not kept
         // (the stencil value is written), one program with fog per way.
-        let fast = |way| Some(ReadVariant::Fast { way, keep_alpha: false, dither: false, green6: false, fogless: false, wide: true });
+        let fast = |way| Some(ReadVariant::Fast { way, keep_alpha: false, dither: false, green6: false, fogless: false, wide: true, stencil_test: false });
         assert_eq!(wide_stencil_variant(textured, normal), fast(ReadWay::Normal));
         assert_eq!(wide_stencil_variant(textured, add), fast(ReadWay::Add));
         assert_eq!(wide_stencil_variant(draw_flags::TEXTURED, normal), fast(ReadWay::Normal), "no fog: the same program");
@@ -3560,7 +3592,7 @@ mod tests {
 
     #[test]
     fn only_programs_with_a_twin_without_fog_get_one() {
-        let fast = |way, keep_alpha, dither, green6, fogless, wide| ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide };
+        let fast = |way, keep_alpha, dither, green6, fogless, wide| ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test: false };
         // 8-bit targets: normal and add, alpha kept or the stencil written.
         for way in [ReadWay::Normal, ReadWay::Add] {
             for keep in [true, false] {
@@ -3578,12 +3610,35 @@ mod tests {
     }
 
     #[test]
+    fn stencil_tests_without_a_write_take_the_tested_twin() {
+        use crate::blend::{StencilState, BLEND_ENABLED, BLEND_WRITES_ALPHA};
+        let normal = BLEND_ENABLED | 4 | 5 << 4;
+        let add = BLEND_ENABLED | 4 | 1 << 4;
+        let fogged = draw_flags::TEXTURED | draw_flags::FOG;
+        let tested = Some(StencilState::new(Some((3, 0x10, 0xFF)), None)); // not equal 0x10
+        let twin = |fogless| Some(ReadVariant::Fast { way: ReadWay::Normal, keep_alpha: true, dither: false, green6: false, fogless, wide: true, stencil_test: true });
+        assert_eq!(wide_stencil_test_variant(fogged, normal, tested), twin(false));
+        assert_eq!(wide_stencil_test_variant(draw_flags::TEXTURED, normal, tested), twin(true));
+        // Its fog-free twin keeps the test.
+        assert_eq!(twin(false).unwrap().fogless_twin(), twin(true));
+        // Not: no test, a value written too, untextured, the add way (no
+        // program), an alpha the game reads written, 16-bit targets.
+        assert_eq!(wide_stencil_test_variant(fogged, normal, None), None);
+        assert_eq!(wide_stencil_test_variant(fogged, normal, Some(StencilState::new(None, Some(0x20)))), None);
+        assert_eq!(wide_stencil_test_variant(fogged, normal, Some(StencilState::new(Some((3, 0x10, 0xFF)), Some(0x20)))), None);
+        assert_eq!(wide_stencil_test_variant(draw_flags::FOG, normal, tested), None);
+        assert_eq!(wide_stencil_test_variant(fogged, add, tested), None);
+        assert_eq!(wide_stencil_test_variant(fogged, normal | BLEND_WRITES_ALPHA, tested), None);
+        assert_eq!(wide_stencil_test_variant(fogged | 2 << draw_flags::TARGET_FORMAT_SHIFT, normal, tested), None);
+    }
+
+    #[test]
     fn eight_bit_targets_blend_as_the_ge_by_mode() {
         use crate::blend::{BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
         let normal = BLEND_ENABLED | 4 | 5 << 4;
         let add = BLEND_ENABLED | 4 | 1 << 4;
         let fogged = draw_flags::TEXTURED | draw_flags::FOG;
-        let wide = |way, fogless| Some(ReadVariant::Fast { way, keep_alpha: true, dither: false, green6: false, fogless, wide: true });
+        let wide = |way, fogless| Some(ReadVariant::Fast { way, keep_alpha: true, dither: false, green6: false, fogless, wide: true, stencil_test: false });
         // Read and blended as the GE does; the alpha kept (read or not).
         assert_eq!(wide_variant(fogged, normal, true), wide(ReadWay::Normal, false));
         assert_eq!(wide_variant(fogged, add, true), wide(ReadWay::Add, false));
@@ -3595,7 +3650,7 @@ mod tests {
         // other source factors the generic program, which blends any
         // factors as the GE.
         let fix_b = BLEND_ENABLED | BLEND_FIX_B_ALPHA | 1 | 4 << 4 | 0x55 << crate::blend::BLEND_FIX_B_SHIFT;
-        let fix_way = Some(ReadVariant::Fast { way: ReadWay::FixB, keep_alpha: true, dither: false, green6: false, fogless: false, wide: true });
+        let fix_way = Some(ReadVariant::Fast { way: ReadWay::FixB, keep_alpha: true, dither: false, green6: false, fogless: false, wide: true, stencil_test: false });
         assert_eq!(wide_variant(fogged, fix_b, true), fix_way);
         assert_eq!(wide_variant(draw_flags::TEXTURED, fix_b, false), fix_way, "fog or not: one program");
         let fix_b_dest_color = BLEND_ENABLED | BLEND_FIX_B_ALPHA | 6 | 4 << 4 | 0x55 << crate::blend::BLEND_FIX_B_SHIFT;
@@ -3640,8 +3695,8 @@ mod tests {
         let target = |format: u32| format << draw_flags::TARGET_FORMAT_SHIFT;
         let normal = BLEND_ENABLED | 4 | 5 << 4;
         let add = BLEND_ENABLED | 4 | 1 << 4;
-        let fast = |way, keep_alpha| ReadVariant::Fast { way, keep_alpha, dither: false, green6: false, fogless: false, wide: false };
-        let dithered = |way, keep_alpha| ReadVariant::Fast { way, keep_alpha, dither: true, green6: false, fogless: false, wide: false };
+        let fast = |way, keep_alpha| ReadVariant::Fast { way, keep_alpha, dither: false, green6: false, fogless: false, wide: false, stencil_test: false };
+        let dithered = |way, keep_alpha| ReadVariant::Fast { way, keep_alpha, dither: true, green6: false, fogless: false, wide: false, stencil_test: false };
         let f5551 = target(draw_flags::TARGET_5551);
         // Nobody reads the alpha: every draw writes it.
         assert_eq!(read_variant(f5551, normal, false, true), fast(ReadWay::Normal, false));
@@ -3682,8 +3737,8 @@ mod tests {
         let normal = BLEND_ENABLED | 4 | 5 << 4;
         let add = BLEND_ENABLED | 4 | 1 << 4;
         let zero_one = BLEND_ENABLED | 1 << 4;
-        let fast = |way, dither| ReadVariant::Fast { way, keep_alpha: false, dither, green6: true, fogless: false, wide: false };
-        let fogless = |way, dither| ReadVariant::Fast { way, keep_alpha: false, dither, green6: true, fogless: true, wide: false };
+        let fast = |way, dither| ReadVariant::Fast { way, keep_alpha: false, dither, green6: true, fogless: false, wide: false, stencil_test: false };
+        let fogless = |way, dither| ReadVariant::Fast { way, keep_alpha: false, dither, green6: true, fogless: true, wide: false, stencil_test: false };
         // NFS UR's title: dithered normal (logo, cars), add (trail buffer),
         // zero/one (untextured).
         let dithered = f565 | draw_flags::DITHER;
@@ -3761,7 +3816,7 @@ mod tests {
 
     #[test]
     fn only_dithered_normal_5551_blends_take_the_white_program() {
-        let fast = |way, keep_alpha, dither, green6, wide| ReadVariant::Fast { way, keep_alpha, dither, green6, fogless: false, wide };
+        let fast = |way, keep_alpha, dither, green6, wide| ReadVariant::Fast { way, keep_alpha, dither, green6, fogless: false, wide, stencil_test: false };
         for keep_alpha in [false, true] {
             assert_eq!(fast(ReadWay::Normal, keep_alpha, true, false, false).for_white_source(), fast(ReadWay::NormalWhite, keep_alpha, true, false, false));
             for unchanged in [
@@ -3846,7 +3901,7 @@ mod tests {
 
     #[test]
     fn only_normal_blends_become_invisible() {
-        let fast = |way, keep_alpha, dither| ReadVariant::Fast { way, keep_alpha, dither, green6: false, fogless: false, wide: false };
+        let fast = |way, keep_alpha, dither| ReadVariant::Fast { way, keep_alpha, dither, green6: false, fogless: false, wide: false, stencil_test: false };
         for keep_alpha in [false, true] {
             for dither in [false, true] {
                 let normal = fast(ReadWay::Normal, keep_alpha, dither);

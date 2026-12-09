@@ -786,7 +786,8 @@ pub struct ReadProgram {
     pub alpha_test: *const ProgramParameter,
     /// The generic one and the FIX B one (`ReadWay::FixB`), else null.
     pub blend_fix: *const ProgramParameter,
-    /// uStencilTest of the FIX B one, uStencilWrite of the 8-bit targets'
+    /// uStencilTest of the FIX B one and the stencil-tested ones
+    /// (`ReadVariant::Fast::stencil_test`), uStencilWrite of the 8-bit targets'
     /// stencil-writing ones (`writes_stencil`; the generic one's:
     /// `GenericUniforms`), else null.
     pub stencil_test: *const ProgramParameter,
@@ -833,8 +834,9 @@ const WIDE_WAYS: usize = 3;
 /// fogless or not; 565 keeps no alpha), 8-bit targets (`wide`: their ways
 /// x fogless or not with the alpha kept, never dithered; then the normal
 /// and the add way that write the stencil value, `writes_stencil`, each
-/// fogless or not).
-const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2 + 4;
+/// fogless or not; then the normal way with the stencil test,
+/// `ReadVariant::Fast::stencil_test`, fogless or not).
+const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2 + 4 + 2;
 
 /// Whether `variant` is one of the 8-bit targets' programs that write the
 /// draw's stencil value as the alpha (core `wide_stencil_variant`,
@@ -871,8 +873,11 @@ const READ_TEXTURED: usize = 1 + READ_FAST_SLOTS;
 fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
     // 5551: 0..READ_WAYS * 4; 565 after them (never keeping the alpha);
     // then the 8-bit ones (never dithered).
-    let fast = |way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool| {
-        if wide && !keep_alpha {
+    let fast = |way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool, stencil_test: bool| {
+        if stencil_test {
+            // The normal way with the stencil test, fogless or not.
+            READ_WAYS * 8 + 2 * WIDE_WAYS + 4 + fogless as usize
+        } else if wide && !keep_alpha {
             // The stencil-writing ones (`writes_stencil`): normal, add,
             // each fogless or not.
             READ_WAYS * 8 + 2 * WIDE_WAYS + 2 * (wide_way(way) & 1) + fogless as usize
@@ -888,16 +893,16 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
         // Untextured dithered 5551 only (`ReadVariant::for_white_source`);
         // a textured one takes the normal program's slot (`read_gxp`).
         (false, ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, .. }) => READ_PROGRAMS - READ_WHITE_SLOTS + keep_alpha as usize,
-        (true, ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, dither, green6, fogless, wide }) => {
-            read_index(true, tested, ReadVariant::Fast { way: ReadWay::Normal, keep_alpha, dither, green6, fogless, wide })
+        (true, ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, dither, green6, fogless, wide, stencil_test }) => {
+            read_index(true, tested, ReadVariant::Fast { way: ReadWay::Normal, keep_alpha, dither, green6, fogless, wide, stencil_test })
         }
         (false, ReadVariant::Generic) => 0,
-        (false, ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide }) => {
-            1 + fast(way, keep_alpha, dither, green6, fogless, wide)
+        (false, ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test }) => {
+            1 + fast(way, keep_alpha, dither, green6, fogless, wide, stencil_test)
         }
         (true, ReadVariant::Generic) => READ_TEXTURED,
-        (true, ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide }) => {
-            READ_TEXTURED + 1 + 2 * fast(way, keep_alpha, dither, green6, fogless, wide) + tested as usize
+        (true, ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test }) => {
+            READ_TEXTURED + 1 + 2 * fast(way, keep_alpha, dither, green6, fogless, wide, stencil_test) + tested as usize
         }
     }
 }
@@ -920,9 +925,14 @@ fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Progr
         // uniforms; for draws without depth test only (draw.rs).
         return shaders::snap_twin(read_gxp(true, tested, variant));
     }
-    let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide } = variant else {
+    let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test } = variant else {
         return Some(gxp(&nativeres_textured_read_snap_f));
     };
+    // (The stencil-tested ones have none: draw.rs sends their grid draws to
+    // the generic program.)
+    if stencil_test {
+        return None;
+    }
     if !wide && !green6 && way == Normal {
         // 5551 (Monster Hunter Freedom's menu backgrounds: sprites on the grid).
         return Some(match (keep_alpha, tested, dither) {
@@ -967,9 +977,23 @@ fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Progr
 fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::Program {
     use ReadWay::{Add, FixB, Invisible, Normal, NormalWhite, Off, Precut, Subtract};
     use shaders::*;
-    let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide } = variant else {
+    let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test } = variant else {
         return if textured { gxp(&nativeres_textured_read_f) } else { gxp(&nativeres_color_read_f) };
     };
+    // The 8-bit targets' normal way with the stencil test (core
+    // `wide_stencil_test_variant`): textured, the normal set only (the
+    // PSP-depth set's draws take the generic program).
+    if stencil_test {
+        if !textured || shaders::psp_depth() || !wide || !keep_alpha || way != Normal || dither || green6 {
+            return null();
+        }
+        return match (fogless, tested) {
+            (false, false) => gxp(&nativeres_textured_read_normalwidestest_f),
+            (false, true) => gxp(&nativeres_textured_read_normalwidestesttest_f),
+            (true, false) => gxp(&nativeres_textured_read_normalwidestestnofog_f),
+            (true, true) => gxp(&nativeres_textured_read_normalwidestestnofogtest_f),
+        };
+    }
     // `ReadWay::NormalWhite`: untextured dithered 5551 only
     // (`for_white_source` gives it no other draw); null otherwise.
     if way == NormalWhite {
@@ -1186,7 +1210,8 @@ impl ReadProgram {
                 self.blend_fix = parameter(fragment_gxp, b"uBlendFix\0");
                 missing |= self.blend_fix.is_null();
             }
-            if fix_b {
+            let stencil_tested = matches!(variant, ReadVariant::Fast { stencil_test: true, .. });
+            if fix_b || stencil_tested {
                 self.stencil_test = parameter(fragment_gxp, b"uStencilTest\0");
                 missing |= self.stencil_test.is_null();
             }

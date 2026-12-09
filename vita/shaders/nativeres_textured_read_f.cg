@@ -109,6 +109,13 @@
 // full-screen stencil-tested pass and its bloom downsampling; the same
 // pixels as the generic program, which costs ~2.4x the instructions.
 //
+// READ_STENCIL_TEST (textured, 8-bit targets, with READ_NORMAL, READ_WIDE and
+// READ_KEEP_ALPHA: core frame.rs `ReadVariant::Fast::stencil_test`): the
+// stencil test as the generic program does it (uStencilTest as above) on the
+// target's alpha the blend reads anyway, the stencil kept. Draws whose
+// stencil state tests and writes nothing (Kenka Bancho's HUD flames): the
+// same pixels as the generic program in a quarter of its instructions.
+//
 // READ_STENCIL (textured, 8-bit targets, with READ_NORMAL or READ_ADD and
 // READ_WIDE, in place of READ_KEEP_ALPHA: core frame.rs
 // `wide_stencil_variant`): the normal or additive blend of a draw whose
@@ -398,6 +405,9 @@ __nativecolor __regformat unsigned char4 main(
 #ifdef READ_STENCIL
 	uniform float4 uStencilWrite,
 #endif
+#ifdef READ_STENCIL_TEST
+	uniform float4 uStencilTest,
+#endif
 #ifdef UNTEXTURED
 	float4 vColor : COLOR
 #else
@@ -437,7 +447,7 @@ __nativecolor __regformat unsigned char4 main(
 {
 	// c: the colour as whole values 0..255 (textured: the GE's own;
 	// untextured: rounded, as GXM writes a colour).
-#if !defined(READ_FAST) || defined(READ_FIXB)
+#if !defined(READ_FAST) || defined(READ_FIXB) || defined(READ_STENCIL_TEST)
 	// The stencil test (uStencilTest above).
 	float stored = (float)(target.a & (unsigned char)uStencilTest.w);
 	float stencilPasses = (stored - uStencilTest.x) * (uStencilTest.y - stored) * uStencilTest.z;
@@ -462,7 +472,11 @@ __nativecolor __regformat unsigned char4 main(
 	// The separate specular colour after texturing, then the doubling (PPSSPP:
 	// v = p * t + s, then the colour doubling, clamped), then fog.
 	float4 c = GeShade(SAMPLE(tex, vTexcoord), vColor * overW, vSpecular * overW, vFog.x * overW, uFogAndScale);
-#if defined(READ_FAST) && defined(READ_TEST)
+#if defined(READ_FAST) && defined(READ_TEST) && defined(READ_STENCIL_TEST)
+	// Both tests (below), one discard: the generic program's.
+	if (min(c.a - uAlphaTest.x, stencilPasses) < 0.0f)
+		discard;
+#elif defined(READ_FAST) && defined(READ_TEST)
 	// The alpha test on the whole alpha, one-sided: only tests that pass
 	// the alphas from lo up (greater, greater or equal: core opaque_source.rs
 	// `alpha_test_is_one_sided`; the others take the generic program), for
@@ -471,7 +485,7 @@ __nativecolor __regformat unsigned char4 main(
 	// 39 -> 36; 2026-11-19).
 	if (c.a < uAlphaTest.x)
 		discard;
-#elif defined(READ_FIXB)
+#elif defined(READ_FIXB) || defined(READ_STENCIL_TEST)
 	if (stencilPasses < 0.0f)
 		discard;
 #elif !defined(READ_FAST)

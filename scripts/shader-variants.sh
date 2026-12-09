@@ -49,6 +49,9 @@
 #   nativeres_textured_read_{normal,add}widestencil[nofog][test]_f.cg
 #                                   8-bit targets, READ_STENCIL: the normal / additive blend that
 #                                   writes the draw's stencil value as the alpha
+#   nativeres_textured_read_normalwidestest[nofog][test]_f.cg
+#                                   8-bit targets, READ_STENCIL_TEST: the normal blend of a draw that
+#                                   tests the stencil (the target's alpha) and keeps it
 # Run after changing a source, then compile the shaders on the Vita
 # (README.md "Shaders").
 cd "$(dirname "$0")/../vita/shaders"
@@ -204,6 +207,14 @@ for way in normal add; do
   variant nativeres_textured_read_f "$WAY READ_WIDE READ_STENCIL NO_FOG" nativeres_textured_read_${way}widestencilnofog_f
   variant nativeres_textured_read_f "$WAY READ_WIDE READ_STENCIL NO_FOG READ_TEST" nativeres_textured_read_${way}widestencilnofogtest_f
 done
+# 8-bit targets: the normal blend of a draw whose stencil state tests the
+# target's alpha and writes nothing (READ_STENCIL_TEST with READ_KEEP_ALPHA:
+# core frame.rs `ReadVariant::Fast::stencil_test`; Kenka Bancho's HUD flames),
+# with and without fog and alpha test. No PSP-depth twins.
+variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_KEEP_ALPHA READ_STENCIL_TEST" nativeres_textured_read_normalwidestest_f
+variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_KEEP_ALPHA READ_STENCIL_TEST READ_TEST" nativeres_textured_read_normalwidestesttest_f
+variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_KEEP_ALPHA READ_STENCIL_TEST NO_FOG" nativeres_textured_read_normalwidestestnofog_f
+variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_KEEP_ALPHA READ_STENCIL_TEST NO_FOG READ_TEST" nativeres_textured_read_normalwidestestnofogtest_f
 # FIX B onto 8-bit targets with the stencil test (READ_FIXB, core frame.rs
 # `ReadWay::FixB`): God of War's full-screen stencil pass and bloom downsampling.
 variant nativeres_textured_read_f "READ_FIXB READ_WIDE READ_KEEP_ALPHA" nativeres_textured_read_fixbwidekeep_f

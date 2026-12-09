@@ -334,6 +334,12 @@ embed_gxp!(nativeres_textured_read_normalwidestencilnofog_f);
 embed_gxp!(nativeres_textured_read_normalwidestencilnofogtest_f);
 embed_gxp!(nativeres_textured_read_addwidestencilnofog_f);
 embed_gxp!(nativeres_textured_read_addwidestencilnofogtest_f);
+// The 8-bit targets' normal blend with the stencil test, the stencil kept
+// (core frame.rs `wide_stencil_test_variant`; no PSP-depth twins).
+embed_gxp!(nativeres_textured_read_normalwidestest_f);
+embed_gxp!(nativeres_textured_read_normalwidestesttest_f);
+embed_gxp!(nativeres_textured_read_normalwidestestnofog_f);
+embed_gxp!(nativeres_textured_read_normalwidestestnofogtest_f);
 embed_gxp!(nativeres_textured_read_snap_f);
 // ... and of the 5551 normal and off ways (frame-read programs below).
 embed_gxp!(nativeres_textured_read_normalsnap_f);
