@@ -91,9 +91,15 @@ fn sample_texture(catalog: &mut Catalog, stats: &mut FrameStats, memory: &mut im
 }
 
 fn sample_texture_now(catalog: &mut Catalog, stats: &mut FrameStats, memory: &mut impl PspMemory, stream: &mut DrawStream, prepared: &Prepared) {
-    let index = prepared.draw.texture;
-    if prepared.draw.flags & draw_flags::TEXTURED == 0
-        || crate::bench::experiment(crate::bench::SKIP_TEXTURE_SAMPLES)
+    if prepared.draw.flags & draw_flags::TEXTURED != 0 {
+        sample_texture_at(catalog, stats, memory, stream, prepared.draw.texture);
+    }
+}
+
+/// Samples the frame's texture `index` (RAM textures, once a frame:
+/// `Catalog::is_sampled`), by a copier task or here.
+pub(crate) fn sample_texture_at(catalog: &mut Catalog, stats: &mut FrameStats, memory: &mut impl PspMemory, stream: &mut DrawStream, index: u32) {
+    if crate::bench::experiment(crate::bench::SKIP_TEXTURE_SAMPLES)
         || catalog.is_sampled(index)
         || !crate::texture_cache::QUICK_CHECKS.load(core::sync::atomic::Ordering::Relaxed)
     {
@@ -127,7 +133,7 @@ fn sample_texture_now(catalog: &mut Catalog, stats: &mut FrameStats, memory: &mu
     }
     let mut words = [0u32; crate::texture::QUICK_SAMPLES];
     if memory.read_samples(address, &positions, &mut words).is_some() {
-        catalog.set_texture_sample(prepared.draw.texture, crate::texture::quick_sample(&words));
+        catalog.set_texture_sample(index, crate::texture::quick_sample(&words));
         stats.texture_samples_taken += 1;
     }
 }

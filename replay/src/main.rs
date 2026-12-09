@@ -160,6 +160,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-ge-pause") {
         nativeres_core::display_list::GE_PAUSE.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-pause-walk`: a walk that reaches a GE PAUSE waits there and the
+    // flip walks on, as before 2026-12-10 (core
+    // `capture::WALK_ON_AT_PAUSE`, debug `pausewalk 0`).
+    if args.iter().any(|arg| arg == "--no-pause-walk") {
+        nativeres_core::capture::WALK_ON_AT_PAUSE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-depth-carry`: every frame's screen starts at depth 1, as before
     // 2026-12-09 (core `depth_carry::DEPTH_CARRY`, debug `depthcarry 0`).
     if args.iter().any(|arg| arg == "--no-depth-carry") {

@@ -35,6 +35,21 @@ const MAX_COMMANDS_PER_WALK: u32 = 500_000;
 /// first draw's sample, as before 2026-12-09.
 pub static RESAMPLE_AFTER_RESUME: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
+/// Debug switch `pausewalk` (1, the default): a walk that reaches a GE PAUSE
+/// (`WalkResult::Paused`) walks on at once, in the same frame, and the flip
+/// samples the frame's textures again (`RESAMPLE_AFTER_RESUME`). The GE
+/// draws the list's rest only after sceGeContinue, after the flip, but the
+/// game holds the list's memory unchanged only until then: Kenka Bancho
+/// writes its list for two frames later into the same memory right after
+/// the flip (2026-12-09, measured per 1 KiB block between the plugin's events), and the plugin holds the game
+/// only at its GE sync, which comes before the flip and waits for this
+/// walk. Walked at the flip, the rest raced the game's writer: its new
+/// head's PAUSE read as a second one, lavender frames. 0: the walk waits at
+/// the pause and the flip walks on (as from 2026-12-05 to 2026-12-09). A
+/// game that wrote the commands after the pause point while the GE waits
+/// would need the flip's way.
+pub static WALK_ON_AT_PAUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 /// A physical address in VRAM or one of its mirrors.
 fn is_vram(address: u32) -> bool {
     (0x0400_0000..0x0480_0000).contains(&physical(address))
@@ -129,6 +144,10 @@ pub struct Capture {
     curves: crate::patch::CurveScratch,
     /// Curves whose tiles the next same one copies (`patch::MEMO`).
     curve_memo: crate::patch::CurveMemo,
+    /// `WALK_ON_AT_PAUSE` for this capture (tests); None: the switch.
+    pub walk_on_at_pause: Option<bool>,
+    /// The frame walked on at a PAUSE: its flip samples the textures again.
+    sample_at_flip: bool,
 }
 
 impl Capture {
@@ -153,6 +172,8 @@ impl Capture {
             builder: FrameBuilder::new(),
             curves: crate::patch::CurveScratch::new(),
             curve_memo: crate::patch::CurveMemo::new(),
+            walk_on_at_pause: None,
+            sample_at_flip: false,
         }
     }
 
@@ -228,6 +249,7 @@ impl Capture {
         self.waiting_for_ge_state = false;
         self.vram_wait = None;
         self.depth_carry = f32::NAN;
+        self.sample_at_flip = false;
     }
 
     /// The PSP put back the GE state saved at `address` (`ge_context`).
@@ -254,6 +276,8 @@ impl Capture {
         // 2026-11-16 a zeroed one read as an empty arena: every raw run
         // "didn't fit"). Small, so written whole.
         core::ptr::addr_of_mut!((*place).builder).write(FrameBuilder::new());
+        // Zero bytes needn't be `None` either (Option<bool>: `Some(false)`).
+        core::ptr::addr_of_mut!((*place).walk_on_at_pause).write(None);
         (*place).reset();
     }
 
@@ -461,6 +485,8 @@ impl Capture {
                         self.sample_textures_again(frame.as_deref_mut());
                     }
                     self.run_queue(memory, frame.as_deref_mut(), tracer);
+                } else if core::mem::take(&mut self.sample_at_flip) && RESAMPLE_AFTER_RESUME.load(core::sync::atomic::Ordering::Relaxed) {
+                    self.sample_textures_at_flip(memory, frame.as_deref_mut());
                 }
                 return Some(self.end_frame(displayed, frame));
             }
@@ -489,6 +515,32 @@ impl Capture {
         }
         self.stream.wait_for_tasks();
         frame.texture_sampled = [0; crate::frame::MAX_TEXTURES / 32];
+    }
+
+    /// A walk that reaches a PAUSE walks on (`WALK_ON_AT_PAUSE`).
+    fn walks_on_at_pause(&self) -> bool {
+        self.walk_on_at_pause.unwrap_or_else(|| WALK_ON_AT_PAUSE.load(core::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The frame walked on at a PAUSE: every texture it draws with is
+    /// sampled again now, at its flip, as the game left it while the GE
+    /// waited (`RESAMPLE_AFTER_RESUME`, the trail copy of Kenka Bancho's
+    /// afterimage). As in `sample_textures_again`, the earlier sample tasks
+    /// are finished first.
+    fn sample_textures_at_flip(&mut self, memory: &mut impl PspMemory, frame: Option<&mut Frame>) {
+        let Some(frame) = frame else { return };
+        if frame.texture_sampled.iter().all(|&bits| bits == 0) {
+            return;
+        }
+        self.stream.wait_for_tasks();
+        frame.texture_sampled = [0; crate::frame::MAX_TEXTURES / 32];
+        let frame: *mut Frame = frame;
+        // Safe: only the producer (this thread) uses the catalog.
+        let mut catalog = unsafe { Frame::catalog_raw(frame) };
+        let overlaid = &mut Overlaid { writes: &mut self.ge_writes, inner: &mut *memory };
+        for index in 0..catalog.textures().len() as u32 {
+            crate::recorder::sample_texture_at(&mut catalog, &mut self.current_frame, overlaid, &mut self.stream, index);
+        }
     }
 
     /// The front list waits at a PAUSE for sceGeContinue.
@@ -564,8 +616,18 @@ impl Capture {
             crate::phase::enter(crate::phase::OTHER);
             self.current_frame.commands += commands;
             match result {
-                // Paused: the GE waits in this list for sceGeContinue (we
-                // go on at the next flip); the lists after it wait too.
+                // A PAUSE: the GE waits here for sceGeContinue, after the
+                // flip. Its rest is walked now, while the game can't touch
+                // the list yet (`WALK_ON_AT_PAUSE`), into this frame as on
+                // the PSP; the flip samples the textures again.
+                WalkResult::Paused if self.walks_on_at_pause() => {
+                    self.queue[0].resume();
+                    self.current_frame.flips_resumed += 1;
+                    self.sample_at_flip = true;
+                    continue;
+                }
+                // Paused the flip's way: the next flip walks on; the lists
+                // after it wait too.
                 WalkResult::Stalled | WalkResult::Paused => return,
                 WalkResult::Finished => {
                     self.current_frame.lists_finished += 1;
@@ -885,7 +947,8 @@ mod tests {
     /// FINISH), the game flips, then sceGeContinue lets the same list draw
     /// the scene into the buffer it flipped to. A list queued meanwhile waits
     /// behind the paused one. The flip walks on in the paused list (its draws
-    /// are in memory already), so the frame it ends holds the scene.
+    /// are in memory already), so the frame it ends holds the scene. The
+    /// flip's way (`pausewalk 0`).
     #[test]
     fn a_flip_walks_on_in_a_list_paused_by_a_pause_signal() {
         let mut memory = TestMemory::default();
@@ -908,6 +971,7 @@ mod tests {
         memory.write(second, &[cmd(op::PRIM, 3), cmd(op::FINISH, 0), cmd(op::END, 0)]);
 
         let mut capture = Capture::new();
+        capture.walk_on_at_pause = Some(false);
         capture.handle(Event::ListEnqueued { list: first, stall: 0, id: 1, context: 0 }, &mut memory, None);
         capture.handle(Event::ListEnqueued { list: second, stall: 0, id: 2, context: 0 }, &mut memory, None);
         assert_eq!(capture.current_frame.draws, 1, "the GE waits at the pause, the second list behind it");
@@ -920,8 +984,40 @@ mod tests {
         assert_eq!((stats.flips_resumed, stats.lists_finished, stats.lists_pending), (1, 2, 0));
     }
 
+    /// Kenka Bancho's fight (2026-12-09): right after a
+    /// frame's flip the game writes its list for two frames later into the
+    /// same memory, while nothing holds it (the plugin holds the game only
+    /// at its GE sync, before the flip). A walk of the paused list's rest at
+    /// the flip read that new list where the old one's commands were: its
+    /// head's PAUSE as a second one (the frame lost its scene, the next
+    /// frames drew only lavender clears). Here the game's next list lies over
+    /// the paused one before the flip is handled: the frame must still hold
+    /// the paused list's own rest.
+    #[test]
+    fn a_paused_list_is_walked_before_the_game_rewrites_it() {
+        let mut memory = TestMemory::default();
+        let list = 0x0890_0000;
+        let pause = [cmd(op::SIGNAL, 0x03_0000), cmd(op::END, 0), cmd(op::FINISH, 0), cmd(op::END, 0)];
+        let mut words = vec![cmd(op::PRIM, 3)];
+        words.extend_from_slice(&pause);
+        words.extend_from_slice(&[cmd(op::PRIM, 4), cmd(op::PRIM, 4), cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        memory.write(list, &words);
+        let mut capture = Capture::new();
+        capture.handle(Event::ListEnqueued { list, stall: 0, id: 1, context: 0 }, &mut memory, None);
+
+        // The game's next list in the same place, its head longer.
+        let mut next = vec![cmd(op::PRIM, 5); 5];
+        next.extend_from_slice(&pause);
+        next.extend_from_slice(&[cmd(op::PRIM, 6), cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        memory.write(list, &next);
+
+        let stats = capture.handle(shown(), &mut memory, None).expect("frame ends on flip");
+        assert_eq!((stats.draws, stats.vertices), (3, 3 + 4 + 4), "the head and the list's own rest");
+        assert_eq!((stats.flips_resumed, stats.lists_finished, stats.lists_pending), (1, 1, 0));
+    }
+
     /// A list that pauses again after the flip walked on waits for the next
-    /// flip.
+    /// flip (`pausewalk 0`).
     #[test]
     fn a_second_pause_waits_for_the_next_flip() {
         let mut memory = TestMemory::default();
@@ -934,6 +1030,7 @@ mod tests {
         words.extend_from_slice(&[cmd(op::PRIM, 3), cmd(op::FINISH, 0), cmd(op::END, 0)]);
         memory.write(list, &words);
         let mut capture = Capture::new();
+        capture.walk_on_at_pause = Some(false);
         capture.handle(Event::ListEnqueued { list, stall: 0, id: 1, context: 0 }, &mut memory, None);
         let stats = capture.handle(shown(), &mut memory, None).expect("frame ends on flip");
         assert_eq!((stats.draws, stats.lists_pending), (2, 1));
@@ -1884,6 +1981,7 @@ mod tests {
             memory.write(texture, &old);
             RESAMPLE_AFTER_RESUME.store(resample, core::sync::atomic::Ordering::Relaxed);
             let mut capture = Box::new(Capture::new());
+            capture.walk_on_at_pause = Some(false); // the flip's way
             let mut frame = crate::frame::new_boxed_frame();
             capture.handle(Event::ListEnqueued { list, stall: 0, id: 0, context: 0 }, &mut memory, Some(&mut frame));
             assert_eq!(capture.current_frame.draws, 1, "the GE waits at the pause");
@@ -1896,5 +1994,57 @@ mod tests {
         };
         assert_eq!(record(true), sample_of(&new), "the data the draw after the resume used");
         assert_eq!(record(false), sample_of(&old), "switched off: the first draw's, as before");
+    }
+
+    /// The list walked on at its PAUSE (`walks_on_at_pause`): its draws
+    /// after the pause are recorded before the game's copy into the RAM
+    /// texture, but the GE draws them after it (sceGeContinue, after the
+    /// flip). The flip samples the frame's textures again, so the sample is
+    /// the copy the display decodes.
+    #[test]
+    fn a_list_walked_on_at_its_pause_samples_its_textures_at_the_flip() {
+        let list = 0x0890_0000;
+        let texture = 0x0895_0000;
+        let textured = [
+            cmd(op::BASE, 0x08_0000),
+            cmd(op::VERTEX_TYPE, (1 << 23) | (2 << 7) | (7 << 2) | 2), // through, s16, 8888, u16 texture
+            cmd(op::VERTEX_ADDRESS, 0x91_0000),
+            cmd(op::FRAMEBUFFER_POINTER, 0x08_8000),
+            cmd(op::TEXTURE_MAP_ENABLE, 1),
+            cmd(op::TEXTURE_FORMAT, 3), // 8888
+            cmd(op::TEXTURE_SIZE_0, 4 | (4 << 8)),
+            cmd(op::TEXTURE_ADDRESS_0, 0x95_0000),
+            cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x08_0010),
+            cmd(op::PRIM, (6 << 16) | 2),
+            cmd(op::SIGNAL, 0x03_0000),
+            cmd(op::END, 0),
+            cmd(op::FINISH, 0),
+            cmd(op::END, 0),
+            cmd(op::PRIM, (6 << 16) | 2),
+            cmd(op::FINISH, 0),
+            cmd(op::END, 0),
+        ];
+        let sample_of = |words: &[u32]| {
+            let positions = crate::texture::quick_sample_positions_in(words.len());
+            crate::texture::quick_sample(&positions.map(|position| words[position]))
+        };
+        let old: Vec<u32> = (0..256u32).map(|n| n.wrapping_mul(0x9E37_79B9) | 1).collect();
+        let new: Vec<u32> = old.iter().map(|word| !word).collect();
+        let mut memory = TestMemory::default();
+        memory.write(list, &textured);
+        let corner = |at: u32| [0, 0xFFFF_FFFF, at | (at << 16), 0];
+        for (n, at) in [0u32, 16, 0, 16].into_iter().enumerate() {
+            memory.write(0x0891_0000 + 16 * n as u32, &corner(at));
+        }
+        memory.write(texture, &old);
+        let mut capture = Box::new(Capture::new());
+        let mut frame = crate::frame::new_boxed_frame();
+        capture.handle(Event::ListEnqueued { list, stall: 0, id: 0, context: 0 }, &mut memory, Some(&mut frame));
+        assert_eq!(capture.current_frame.draws, 2, "walked on at the pause");
+        memory.write(texture, &new); // the game's copy while the GE waits
+        let stats = capture.handle(shown(), &mut memory, Some(&mut frame)).unwrap();
+        assert_eq!((stats.draws, stats.flips_resumed, stats.lists_finished), (2, 1, 1));
+        assert_eq!(frame.textures().len(), 1);
+        assert_eq!(frame.texture_sample(0), sample_of(&new), "the copy the draw after the pause reads on the GE");
     }
 }
