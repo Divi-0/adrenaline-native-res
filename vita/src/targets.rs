@@ -457,6 +457,46 @@ pub unsafe fn targets() -> &'static mut Targets {
 /// made on first use; null if it can't be.
 static SHARED_DEPTH: SingleThreaded<Option<gxm::DepthStencilSurface>> = SingleThreaded::new(None);
 
+/// A depth surface with the background depth of a scene that starts from a
+/// known depth (`with_background`).
+static BACKGROUND_DEPTH: SingleThreaded<gxm::DepthStencilSurface> = SingleThreaded::new(gxm::DepthStencilSurface { words: [0; 5] });
+
+/// Clears a new target's colour in the scene just begun; with a known
+/// `start_depth` (`with_background`) without writing depth, which the
+/// clear's triangle (at depth 1, GXM's default state) would overwrite.
+fn clear_new_target(start_depth: Option<f32>) {
+    // Safe: the display thread's context, inside the scene; the caller
+    // forgets the GXM state after.
+    unsafe {
+        if start_depth.is_some() {
+            gxm::sceGxmSetFrontDepthWriteEnable(gxm::context(), gxm::DEPTH_WRITE_DISABLED);
+        }
+        basic_programs::clear_screen();
+        if start_depth.is_some() {
+            gxm::sceGxmSetFrontDepthWriteEnable(gxm::context(), gxm::DEPTH_WRITE_ENABLED);
+        }
+    }
+}
+
+/// `depth` (null: none), or for a scene starting at depth `start` (core
+/// copy_back / depth_carry: what the PSP's depth buffer holds there) a copy
+/// of it, the same memory, with that background depth. GXM copies the
+/// surface at sceGxmBeginScene, so one copy serves every scene in turn.
+fn with_background(depth: *const gxm::DepthStencilSurface, start: Option<f32>) -> *const gxm::DepthStencilSurface {
+    match start {
+        Some(value) if !depth.is_null() => {
+            // Safe: display thread only; `depth` points at a live surface.
+            unsafe {
+                let surface = BACKGROUND_DEPTH.get();
+                *surface = *depth;
+                gxm::sceGxmDepthStencilSurfaceSetBackgroundDepth(surface, value);
+                surface as *const gxm::DepthStencilSurface
+            }
+        }
+        _ => depth,
+    }
+}
+
 /// The depth of a frame split into two scenes (`Targets::begin_split_scene`):
 /// 32-bit float depth without stencil, stored at the first scene's end
 /// (`surfaces[0]`) and loaded at the second's start (`surfaces[1]`).
@@ -791,6 +831,20 @@ impl Targets {
         Some(index)
     }
 
+    /// The off-screen targets of `a` and `b` (either may have none) trade
+    /// places: what was `a`'s picture is `b`'s now and the other way round.
+    /// A copy the game makes of a framebuffer each frame (core copy_back):
+    /// the target drawn last frame keeps that picture as the previous one.
+    pub fn swap_offscreen(&mut self, a: u32, b: u32) {
+        let (index_a, index_b) = (self.find_offscreen(a), self.find_offscreen(b));
+        if let Some(index) = index_a {
+            self.offscreen[index].psp_address = b;
+        }
+        if let Some(index) = index_b {
+            self.offscreen[index].psp_address = a;
+        }
+    }
+
     /// The target holding PSP framebuffer `psp_address` (ours or an
     /// off-screen one), for drawing with it as a texture.
     pub fn sampled(&mut self, psp_address: u32) -> Option<&mut Target> {
@@ -805,15 +859,17 @@ impl Targets {
     /// first if new), with the draws set up for its size and their x 0 at
     /// `origin_x` (a tile, core `offscreen::placement`; else 0)
     /// (`draw::set_target_size`). Before its end the caller sets the size
-    /// back to 960x544.
-    pub fn begin_offscreen_scene(&mut self, index: usize, render_count: u32, origin_x: u32) {
+    /// back to 960x544. `start_depth`: the depth the scene starts with
+    /// (core `copy_back::start_depth`); None: GXM's default, 1.
+    pub fn begin_offscreen_scene(&mut self, index: usize, render_count: u32, origin_x: u32, start_depth: Option<f32>) {
         let target = &mut self.offscreen[index];
         target.last_used = render_count;
         target.generation = next_generation();
+        let depth = with_background(shared_depth(), start_depth);
         // Safe: the display thread's context; a target that exists has the
         // shared depth surface (960 wide, so it covers 480x272).
         let result = unsafe {
-            gxm::sceGxmBeginScene(gxm::context(), 0, target.render_target, null(), null_mut(), null_mut(), &target.surface, shared_depth())
+            gxm::sceGxmBeginScene(gxm::context(), 0, target.render_target, null(), null_mut(), null_mut(), &target.surface, depth)
         };
         if result < 0 && self.begin_logs > 0 {
             self.begin_logs -= 1;
@@ -822,29 +878,30 @@ impl Targets {
         draw::forget_gxm_state();
         draw::set_target_size(OFFSCREEN_WIDTH, OFFSCREEN_HEIGHT, target.width, target.height, origin_x);
         if target.needs_clear {
-            // Safe: inside the scene.
-            unsafe { basic_programs::clear_screen() };
+            clear_new_target(start_depth);
             target.needs_clear = false;
             draw::forget_gxm_state();
         }
     }
 
     /// Starts a scene drawing into target `index` (cleared first if new).
-    pub fn begin_scene(&mut self, index: usize) {
+    /// `start_depth`: the depth the scene starts with (core depth_carry);
+    /// None: GXM's default, 1.
+    pub fn begin_scene(&mut self, index: usize, start_depth: Option<f32>) {
         let target = &mut self.targets[index];
         target.generation = next_generation();
+        let depth = with_background(shared_depth(), start_depth);
         // Safe: the display thread's context; a target that exists has the
         // shared depth surface.
         let result = unsafe {
-            gxm::sceGxmBeginScene(gxm::context(), 0, target.render_target, null(), null_mut(), null_mut(), &target.surface, shared_depth())
+            gxm::sceGxmBeginScene(gxm::context(), 0, target.render_target, null(), null_mut(), null_mut(), &target.surface, depth)
         };
         if result < 0 && self.begin_logs > 0 {
             self.begin_logs -= 1;
             render_log::line(format_args!("sceGxmBeginScene (target {:08x}) failed: {:08x}\n", target.psp_address, result));
         }
         if target.needs_clear {
-            // Safe: inside the scene.
-            unsafe { basic_programs::clear_screen() };
+            clear_new_target(start_depth);
             target.needs_clear = false;
         }
         draw::forget_gxm_state();
@@ -863,12 +920,14 @@ impl Targets {
     /// true: the depth loaded, the colour as the first left it, no clear).
     /// Both take the float surfaces (`SplitDepth`; `can_split` first). The
     /// target must take two scenes per frame (`Target::ensure_scenes`).
-    pub fn begin_split_scene(&mut self, index: usize, second: bool) {
+    pub fn begin_split_scene(&mut self, index: usize, second: bool, start_depth: Option<f32>) {
         // Both scenes take the surfaces `can_split` chose before them.
         let depth = match current_split_depth() {
             Some(surfaces) => &surfaces[second as usize] as *const gxm::DepthStencilSurface,
             None => shared_depth(),
         };
+        // The second loads the first's depth.
+        let depth = if second { depth } else { with_background(depth, start_depth) };
         let target = &mut self.targets[index];
         target.generation = next_generation();
         // Safe: the display thread's context; GXM copies what it needs.
@@ -878,8 +937,7 @@ impl Targets {
             render_log::line(format_args!("sceGxmBeginScene (split {} {:08x}) failed: {:08x}\n", second as u32, target.psp_address, result));
         }
         if !second && target.needs_clear {
-            // Safe: inside the scene.
-            unsafe { basic_programs::clear_screen() };
+            clear_new_target(start_depth);
             target.needs_clear = false;
         }
         draw::forget_gxm_state();

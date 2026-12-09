@@ -161,6 +161,8 @@ pub fn write_frame(out: &mut impl Write, stats: &FrameStats) -> fmt::Result {
     let problems = [
         ("pending", stats.lists_pending),
         ("flips_resumed", stats.flips_resumed),
+        ("copy_back", stats.copy_back),
+        ("depth_start", stats.depth_start),
         ("bad_addr", stats.bad_addresses),
         ("endless", stats.endless_lists),
         ("left_moved_on", stats.lists_left_moved_on),

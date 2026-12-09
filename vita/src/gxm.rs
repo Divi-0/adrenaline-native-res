@@ -149,6 +149,8 @@ extern "C" {
     ) -> i32;
     pub fn sceGxmDepthStencilSurfaceSetForceLoadMode(surface: *mut DepthStencilSurface, mode: u32);
     pub fn sceGxmDepthStencilSurfaceSetForceStoreMode(surface: *mut DepthStencilSurface, mode: u32);
+    /// The depth a scene starts with where it doesn't load the surface.
+    pub fn sceGxmDepthStencilSurfaceSetBackgroundDepth(surface: *mut DepthStencilSurface, depth: f32);
     /// Starts a scene drawing into `color_surface` (of `target`'s size).
     pub fn sceGxmBeginScene(
         context: *mut Context,

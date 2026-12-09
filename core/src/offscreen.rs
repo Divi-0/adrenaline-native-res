@@ -55,6 +55,47 @@ impl Iterator for Runs<'_> {
     }
 }
 
+/// `runs`, the draws in `apart` left out of them (they get a scene of
+/// their own, before the others: `copy_back`'s run, which nothing before
+/// it reads): the runs on either side into the same framebuffer join, their
+/// ranges spanning `apart`. Kenka Bancho's afterimage frame (clear, trail
+/// run, scene) then keeps the clear and the scene in one scene: GXM keeps
+/// no depth from one scene to the next, and the scene's depth tests read
+/// the clear's (2026-12-09).
+pub fn runs_without(draws: &[Draw], apart: Range<usize>) -> RunsWithout<'_> {
+    RunsWithout { draws, apart, at: 0 }
+}
+
+pub struct RunsWithout<'a> {
+    draws: &'a [Draw],
+    apart: Range<usize>,
+    at: usize,
+}
+
+impl Iterator for RunsWithout<'_> {
+    type Item = (u32, Range<usize>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.apart.contains(&self.at) {
+            self.at = self.apart.end;
+        }
+        let first = self.draws.get(self.at)?;
+        let start = self.at;
+        let framebuffer = first.framebuffer;
+        loop {
+            self.at += 1;
+            if self.apart.contains(&self.at) {
+                self.at = self.apart.end;
+            }
+            if !self.draws.get(self.at).is_some_and(|draw| draw.framebuffer == framebuffer) {
+                break;
+            }
+        }
+        // (A range may span `apart`: its draws go into another framebuffer.)
+        Some((framebuffer, start..self.at))
+    }
+}
+
 /// How many runs (`runs`: one GXM scene each when drawn in GE order) go
 /// into each of `framebuffers`: `counts[i]` for `framebuffers[i]` (the
 /// first `framebuffers.len()` places). A render target drawn in more scenes
@@ -182,9 +223,13 @@ pub fn draws_tiles(draws: &[Draw], textures: &[TextureDescriptor]) -> bool {
 /// second scene on the same render target waited for the GPU (sceGxmEndScene
 /// ~50 ms per frame on NFS UR's title).
 pub fn offscreen_first(draws: &[Draw], textures: &[TextureDescriptor], shown: u32, drawn: impl Fn(u32) -> bool) -> bool {
+    // A read of the copy of the frame before (`copy_back`) reads the
+    // target's last picture, not what this frame draws.
     let samples = |draw: &Draw, framebuffer: u32| {
         draw.flags & crate::frame::draw_flags::TEXTURED != 0
-            && textures.get(draw.texture as usize).is_some_and(|texture| reads_framebuffer(texture, framebuffer))
+            && textures.get(draw.texture as usize).is_some_and(|texture| {
+                texture.flags & crate::frame::texture_flags::PREVIOUS == 0 && reads_framebuffer(texture, framebuffer)
+            })
     };
     let mut seen = [0u32; MAX_OFFSCREEN];
     let mut seen_count = 0;
@@ -443,6 +488,22 @@ mod tests {
         assert!(!offscreen_first(&twice, &textures, SHOWN, has_target));
         // Framebuffers without targets don't count.
         assert!(offscreen_first(&twice, &textures, SHOWN, |_| false));
+    }
+
+    /// Kenka Bancho's afterimage frame: the screen's clear, the trail run
+    /// into the copy (drawn apart, first), the scene, the glow, the HUD.
+    #[test]
+    fn runs_without_the_copy_run_join_around_it() {
+        const COPY: u32 = 0x0943_A080;
+        const GLOW: u32 = 0x0415_4000;
+        let draws: Vec<Draw> = [SHOWN, COPY, COPY, SHOWN, SHOWN, GLOW, SHOWN].iter().map(|&framebuffer| draw(framebuffer)).collect();
+        let joined: Vec<_> = runs_without(&draws, 1..3).collect();
+        assert_eq!(joined, vec![(SHOWN, 0..5), (GLOW, 5..6), (SHOWN, 6..7)]);
+        assert_eq!(runs_without(&draws, 0..0).collect::<Vec<_>>(), runs(&draws).collect::<Vec<_>>(), "nothing apart: the runs");
+        // Apart at the start or the end.
+        assert_eq!(runs_without(&draws[1..], 0..2).collect::<Vec<_>>(), vec![(SHOWN, 2..4), (GLOW, 4..5), (SHOWN, 5..6)]);
+        let tail: Vec<Draw> = [SHOWN, SHOWN, COPY].iter().map(|&framebuffer| draw(framebuffer)).collect();
+        assert_eq!(runs_without(&tail, 2..3).collect::<Vec<_>>(), vec![(SHOWN, 0..3)]);
     }
 
     #[test]

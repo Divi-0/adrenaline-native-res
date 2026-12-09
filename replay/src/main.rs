@@ -160,6 +160,17 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-ge-pause") {
         nativeres_core::display_list::GE_PAUSE.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-depth-carry`: every frame's screen starts at depth 1, as before
+    // 2026-12-09 (core `depth_carry::DEPTH_CARRY`, debug `depthcarry 0`).
+    if args.iter().any(|arg| arg == "--no-depth-carry") {
+        nativeres_core::depth_carry::DEPTH_CARRY.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    // `--no-copy-back`: the run the game copies to RAM drawn into its
+    // framebuffer, the copy's RAM bytes as the texture, as before 2026-12-09
+    // (core `copy_back::COPY_BACK`, debug `copyback 0`).
+    if args.iter().any(|arg| arg == "--no-copy-back") {
+        nativeres_core::copy_back::COPY_BACK.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-logic-ops`: draws with a logic op drawn as their blend alone, as
     // before 2026-12-05 (core `blend::LOGIC_OPS`, debug `logicops 0`).
     if args.iter().any(|arg| arg == "--no-logic-ops") {
@@ -563,6 +574,9 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     } else {
         None
     };
+    if std::env::args().any(|arg| arg == "--grain") {
+        compare::print_grain(&image, raster::WIDTH, raster::HEIGHT);
+    }
     if let Some(original) = vram_reference.as_ref().or(dump.original.as_ref()) {
         let enlarged = compare::enlarge(original, raster::WIDTH, raster::HEIGHT);
         let base = png_path.trim_end_matches(".png");

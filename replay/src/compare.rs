@@ -97,3 +97,26 @@ pub fn print_region_differences(ours: &[u32], original: &[u32], width: usize, he
         println!("{line}");
     }
 }
+
+/// `--grain`: how much neighbouring PSP pixels of our picture differ (our
+/// picture box-averaged 2x2 to 480x272, the mean absolute difference of
+/// horizontal neighbours over the three channels, 0..255), as one line
+/// `grain G`. Kenka Bancho's afterimage frames with the RAM copy of the
+/// trail as Sony's emulator leaves it (old 8888 bytes read as 565): ~32;
+/// the plain scene ~6 (core copy_back).
+pub fn print_grain(ours: &[u32], width: usize, height: usize) {
+    let (psp_width, psp_height) = (width / 2, height / 2);
+    let psp = |x: usize, y: usize, channel: usize| -> i32 {
+        [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|&(dx, dy)| channels(ours[(2 * y + dy) * width + 2 * x + dx])[channel]).sum()
+    };
+    let (mut total, mut count) = (0i64, 0i64);
+    for y in 0..psp_height {
+        for x in 1..psp_width {
+            for channel in 0..3 {
+                total += (psp(x, y, channel) - psp(x - 1, y, channel)).abs() as i64;
+                count += 4;
+            }
+        }
+    }
+    println!("grain {:.2}", total as f64 / count.max(1) as f64);
+}

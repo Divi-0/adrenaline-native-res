@@ -20,7 +20,8 @@ use nativeres_core::black_texels::{self, BlackOutside, TargetContents};
 use nativeres_core::debug_hooks::drain;
 use nativeres_core::blend::{self, BLEND_ENABLED};
 use nativeres_core::display_loop::AfterQuit;
-use nativeres_core::frame::{draw_flags, Frame, TextureDescriptor, MAX_TEXTURES};
+use nativeres_core::copy_back;
+use nativeres_core::frame::{draw_flags, texture_flags, Frame, TextureDescriptor, MAX_TEXTURES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
 use nativeres_core::opaque_source::{palette_texture_lowest_alpha, palette_texture_opaque};
@@ -312,6 +313,11 @@ pub struct FrameLoop {
     split_backoff: u32,
     /// The last two framebuffers frames showed, newest first.
     shown_history: [u32; 2],
+    /// The frame whose copy run (core copy_back) is drawn into the copy's
+    /// target; a new frame makes that picture the previous one first.
+    copy_back_frame: u32,
+    /// `draw_runs`: the shown framebuffer's first scene of the frame has begun.
+    shown_scene_begun: bool,
     moved_on_held: u32,
     /// `render_count` when the game last read our targets' alpha; 0: never.
     target_alpha_read: u32,
@@ -424,6 +430,8 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     last_loop_us: 0,
     split_backoff: 0,
     shown_history: [0; 2],
+    copy_back_frame: u32::MAX,
+    shown_scene_begun: false,
     moved_on_held: 0,
     target_alpha_read: 0,
     end_logs: 5,
@@ -694,6 +702,14 @@ impl FrameLoop {
         crate::capture::note_parts_before_draw(frame);
 
         self.prepare_sampled_targets(targets, frame);
+        // A framebuffer the game copies to RAM (core copy_back): a new
+        // frame's copy run goes into the copy's target, last frame's picture
+        // stays as the previous one (the frame redrawn draws the same).
+        let copy = frame.copy_back.address;
+        if copy != 0 && frame.frame_number != self.copy_back_frame {
+            targets.swap_offscreen(copy, copy_back::previous_key(copy));
+            self.copy_back_frame = frame.frame_number;
+        }
         // Off-screen framebuffers this frame samples (core offscreen.rs):
         // targets of their own, so their textures come from there.
         for &framebuffer in offscreen::sampled(frame.draws(), frame.textures(), frame.shown_framebuffer).iter() {
@@ -809,9 +825,9 @@ impl FrameLoop {
             let split = self.split_window(frame, target);
             if split.is_some() {
                 targets.targets[target].ensure_scenes(2, render_count);
-                targets.begin_split_scene(target, false);
+                targets.begin_split_scene(target, false, start_depth(frame));
             } else {
-                targets.begin_scene(target);
+                targets.begin_scene(target, start_depth(frame));
             }
             let loop_start = now();
             stats().begin_us += loop_start - begin_start;
@@ -940,6 +956,25 @@ impl FrameLoop {
             self.read_parts[i] = ReadPart::NONE;
             let drawn_into = wanted.address == frame.shown_framebuffer && !self.screen_from_target;
             if !self.textures[i].is_null() || wanted.format >= 4 || drawn_into {
+                continue;
+            }
+            // The copy as the frame before drew it (core copy_back): that
+            // picture's target; none yet: the draws reading it are left out
+            // (a new target is black: the same for the trail's additive
+            // reads).
+            if wanted.flags & texture_flags::PREVIOUS != 0 {
+                let key = copy_back::previous_key(wanted.address);
+                let Some(index) = targets.find_offscreen(key) else { continue };
+                let target = &mut targets.offscreen[index];
+                target.last_used = render_count;
+                target.opaque_view.gxm = target.texture.gxm;
+                // Safe: a texture description of ours.
+                unsafe { gxm::sceGxmTextureSetFormat(&mut target.opaque_view.gxm, gxm::TEXTURE_FORMAT_X8U8U8U8_1BGR) };
+                self.textures[i] = if wanted.format == texture_format::BGR5650 { &target.opaque_view } else { &target.texture };
+                let (psp_width, psp_height) = target.psp_size();
+                self.uv_scales[i] = [wanted.width as f32 / psp_width as f32, wanted.height as f32 / psp_height as f32];
+                self.from_targets[i] = true;
+                stats().target_textures += 1;
                 continue;
             }
             let whole_offscreen = targets.find_offscreen(wanted.address);
@@ -1331,7 +1366,7 @@ impl FrameLoop {
                                     self.end_logs -= 1;
                                     render_log::line(format_args!("sceGxmEndScene (first of a split) failed: {:08x}\n", result));
                                 }
-                                targets.begin_split_scene(window.target, true);
+                                targets.begin_split_scene(window.target, true, None);
                                 stats().split_scenes += 1;
                                 was_split = true;
                             }
@@ -1465,6 +1500,7 @@ impl FrameLoop {
     /// order). Returns the last failed sceGxmEndScene's result, or 0.
     fn draw_runs(&mut self, targets: &mut Targets, frame: &Frame, target: usize) -> i32 {
         let shown = frame.shown_framebuffer;
+        self.shown_scene_begun = false;
         // The framebuffers with off-screen targets now (copied: the scenes
         // below change the targets' ages).
         let mut with_target = [0u32; targets::OFFSCREEN_COUNT];
@@ -1500,9 +1536,19 @@ impl FrameLoop {
                     offscreen_target.ensure_scenes(count, self.render_count);
                 }
             }
+            // The run the game copies to RAM (core copy_back) first, in a
+            // scene of its own: nothing before it reads what it draws (those
+            // reads take the copy of the frame before), and the runs around
+            // it join (the screen's clear and the scene after the trail stay
+            // in one scene, with their depths).
+            let copy = &frame.copy_back;
+            let apart = if copy.address != 0 && has_target(copy.address) { copy.run_start as usize..copy.run_end as usize } else { 0..0 };
+            if !apart.is_empty() {
+                end_result = self.draw_scene(targets, frame, target, copy.address, apart.clone(), false).min(end_result);
+            }
             let drawn = |framebuffer: u32| framebuffer == shown || has_target(framebuffer);
-            let last = offscreen::runs(draws).filter(|(framebuffer, _)| drawn(*framebuffer)).count();
-            for (number, (framebuffer, range)) in offscreen::runs(draws).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {
+            let last = offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).count();
+            for (number, (framebuffer, range)) in offscreen::runs_without(draws, apart).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {
                 end_result = self.draw_scene(targets, frame, target, framebuffer, range, number + 1 == last).min(end_result);
             }
         }
@@ -1527,9 +1573,19 @@ impl FrameLoop {
                 if targets.offscreen[k].needs_clear {
                     self.contents[k].forget(); // cleared as the scene begins
                 }
-                targets.begin_offscreen_scene(k, self.render_count, origin_x);
+                // The copy run (core copy_back) tests depths from the clear
+                // before it, as on the PSP.
+                let copy = &frame.copy_back;
+                let start_depth = (copy.address != 0 && copy.address == base && !copy.start_depth.is_nan()).then_some(copy.start_depth);
+                targets.begin_offscreen_scene(k, self.render_count, origin_x, start_depth);
             }
-            None => targets.begin_scene(target),
+            // The shown framebuffer's first scene starts with the depth
+            // the frame before left (core depth_carry); later ones at 1.
+            None => {
+                let first = !self.shown_scene_begun;
+                self.shown_scene_begun = true;
+                targets.begin_scene(target, if first { start_depth(frame) } else { None });
+            }
         }
         self.scene_offscreen = offscreen_target.map(|k| (k, origin_x as i32));
         let loop_start = now();
@@ -1556,6 +1612,13 @@ impl FrameLoop {
         stats().end_us += now() - end_start;
         result
     }
+}
+
+/// The depth `frame` starts with where the frame before left one (core
+/// depth_carry), for its shown framebuffer's first scene. The switch
+/// (`depthcarry`) also at drawing, so a paused frame redraws both ways.
+fn start_depth(frame: &Frame) -> Option<f32> {
+    (!frame.start_depth.is_nan() && nativeres_core::depth_carry::enabled()).then_some(frame.start_depth)
 }
 
 /// Pictures the CPU wrote into a GE framebuffer.

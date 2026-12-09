@@ -241,7 +241,9 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     // Vita starts (the depth surface's background depth): God of War draws
     // its sky before it resets the depth, against the PSP's depth of the
     // frame before; at 0 the sky failed its "<=" test here (2026-11-22).
-    let mut depth = vec![1.0f32; WIDTH * HEIGHT];
+    // Where the frame before left one depth everywhere (core depth_carry,
+    // dumps since snapshot version 9), that depth, as the Vita's first scene.
+    let mut depth = vec![if frame.start_depth.is_nan() { 1.0f32 } else { frame.start_depth }; WIDTH * HEIGHT];
     // Debugging: REPLAY_MAX_DRAWS=n draws only the first n draws.
     let max_draws = std::env::var("REPLAY_MAX_DRAWS").ok().and_then(|value| value.parse().ok()).unwrap_or(usize::MAX);
     // Debugging: REPLAY_PIXEL=x,y (960x544 picture) prints every draw that
@@ -258,7 +260,13 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     let mut offscreen: Vec<(u32, Vec<u32>, Vec<f32>)> = offscreen_framebuffers
         .iter()
         .filter(|&&framebuffer| framebuffer != 0)
-        .map(|&framebuffer| (framebuffer, vec![0xFF00_0000u32; WIDTH * HEIGHT], vec![1.0f32; WIDTH * HEIGHT]))
+        .map(|&framebuffer| {
+            // The run the game copies to RAM (core copy_back) starts with
+            // the depth the clear before it left, as the Vita's scene.
+            let copy = &frame.copy_back;
+            let start = if copy.address != 0 && copy.address == framebuffer && !copy.start_depth.is_nan() { copy.start_depth } else { 1.0 };
+            (framebuffer, vec![0xFF00_0000u32; WIDTH * HEIGHT], vec![start; WIDTH * HEIGHT])
+        })
         .collect();
     // Normal and additive blends into 8-bit targets blend as the GE does
     // while the game reads its targets' alpha, as the Vita's default
@@ -393,6 +401,11 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             .then(|| frame.textures().get(draw.texture as usize))
             .flatten()
             .and_then(|texture| {
+                // The copy of the frame before (core copy_back): a dump has
+                // no frame before; opaque black, as the Vita's new target.
+                if texture.flags & texture_flags::PREVIOUS != 0 {
+                    return Some(target_texture(texture, &vec![0xFF00_0000u32; WIDTH * HEIGHT]));
+                }
                 if screen_from_target && texture.address == frame.shown_framebuffer {
                     return Some(target_texture(texture, &screen));
                 }

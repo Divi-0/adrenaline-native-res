@@ -105,6 +105,9 @@ pub struct Capture {
     frames_completed: u32,
     /// SCREEN_OFFSET_X at the last frame's end (`FrameStats::screen_offset_x_changed`).
     last_screen_offset_x: u32,
+    /// The depth the last frame left everywhere in the depth buffer
+    /// (`depth_carry::end_depth`); NaN: unknown.
+    depth_carry: f32,
     /// A new session started and the GE's own state hasn't come yet
     /// (`start_session`, `Event::GeStateTaken`).
     waiting_for_ge_state: bool,
@@ -141,6 +144,7 @@ impl Capture {
             current_frame: FrameStats::new(),
             frames_completed: 0,
             last_screen_offset_x: 0,
+            depth_carry: f32::NAN,
             waiting_for_ge_state: false,
             vram_waits: false,
             vram_wait: None,
@@ -223,6 +227,7 @@ impl Capture {
         self.contexts.clear();
         self.waiting_for_ge_state = false;
         self.vram_wait = None;
+        self.depth_carry = f32::NAN;
     }
 
     /// The PSP put back the GE state saved at `address` (`ge_context`).
@@ -262,6 +267,7 @@ impl Capture {
         for list in &self.queue[..self.queue_len] {
             list.save(out);
         }
+        out.u32(self.depth_carry.to_bits());
     }
 
     /// Restores a state saved by `save_state`. `None` if the data is
@@ -282,6 +288,9 @@ impl Capture {
             self.queue[index] = DisplayList::load(input, version, self.ge.offset)?;
         }
         self.queue_len = queue_len;
+        if version >= 9 {
+            self.depth_carry = f32::from_bits(input.u32()?);
+        }
         Some(())
     }
 
@@ -681,6 +690,16 @@ impl Capture {
                 let count = frame.palettes().len();
                 self.palette.early.note_frame(frame.palettes(), &frame.palette_hashes[..count]);
                 frame.resolve_palette_hashes();
+                // A run the game copies to RAM with its CPU: drawn into a
+                // framebuffer at the copy (Kenka Bancho's afterimage trail).
+                // The depth buffer as the frame before left it, and as this
+                // one leaves it for the next.
+                frame.start_depth = if crate::depth_carry::enabled() { self.depth_carry } else { f32::NAN };
+                stats.depth_start = !frame.start_depth.is_nan() as u32;
+                self.depth_carry =
+                    crate::depth_carry::end_depth(frame.draws(), &frame.vertices[..frame.vertex_count as usize], self.depth_carry);
+                let copied = crate::copy_back::apply(frame, crate::copy_back::enabled());
+                stats.copy_back = copied as u32;
                 crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 3, 0);
             }
             None => self.stream.clear(),
@@ -1411,6 +1430,17 @@ mod tests {
         assert_eq!(restored.queue[0].id, 3);
         assert_eq!(restored.queue[0].pc, list + 8);
         assert_eq!(restored.ge.register(op::BASE), 0x08_0000);
+        assert!(restored.depth_carry.is_nan(), "nothing carried yet");
+
+        // The depth the last frame left (depth_carry) comes back with it,
+        // so a dump's frame starts where the frame before left the depth.
+        capture.depth_carry = 0.25;
+        let mut writer = Writer::new(&mut bytes);
+        capture.save_state(&mut writer);
+        let len = writer.len();
+        let mut restored = Capture::new();
+        restored.load_state(&mut Reader::new(&bytes[..len])).unwrap();
+        assert_eq!(restored.depth_carry, 0.25);
     }
 
     #[test]

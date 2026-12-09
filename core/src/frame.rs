@@ -695,6 +695,9 @@ pub mod texture_flags {
     /// The draw ignores the texture's alpha (texture function "RGB"): decode
     /// it fully opaque so only the vertex alpha counts.
     pub const IGNORE_ALPHA: u16 = 1 << 0;
+    /// The game's CPU copy of a framebuffer as it was a frame before
+    /// (`copy_back`): the display reads it from its target's last picture.
+    pub const PREVIOUS: u16 = 1 << 1;
     /// Mip levels beyond level 0 (bits 8..11, 0 = none): the texture comes
     /// with `levels + 1` levels, described in `Frame::texture_levels` at
     /// the texture's index. Part of the texture's identity, so a texture
@@ -1279,6 +1282,12 @@ pub struct Frame {
     /// thread, a cache miss per draw). Part of the geometry. At the end: the
     /// offsets above stay.
     pub occluders_end: u32,
+    /// The run the game copies to RAM with its CPU, drawn into a
+    /// framebuffer at the copy (`copy_back::apply`, at the frame's end).
+    pub copy_back: crate::copy_back::CopyBack,
+    /// The depth the PSP's depth buffer holds everywhere as the frame
+    /// begins, what the frame before left (`depth_carry`); NaN: unknown.
+    pub start_depth: f32,
 }
 
 /// The bytes of `words` as they lie in memory: on this little-endian
@@ -1402,6 +1411,8 @@ impl Frame {
     /// Empties the frame so it can be filled again.
     pub fn clear(&mut self) {
         self.frame_number = 0;
+        self.copy_back = crate::copy_back::CopyBack::NONE;
+        self.start_depth = f32::NAN;
         self.shown_framebuffer = 0;
         self.vertex_count = 0;
         self.index_count = 0;

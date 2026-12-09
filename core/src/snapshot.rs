@@ -77,6 +77,6 @@ impl<'a> Reader<'a> {
 /// (`DisplayList::offset`); 6: each list's context (`ge_context`; the
 /// saved states themselves are not in the snapshot); 7: the texture
 /// generation matrix (`ge_state::Matrices::texgen`); 8: each list's PAUSE
-/// signal and pause (`DisplayList::paused`). Dumps of older versions still
-/// load.
-pub const SNAPSHOT_VERSION: u32 = 8;
+/// signal and pause (`DisplayList::paused`); 9: the depth the last frame
+/// left (`depth_carry`). Dumps of older versions still load.
+pub const SNAPSHOT_VERSION: u32 = 9;

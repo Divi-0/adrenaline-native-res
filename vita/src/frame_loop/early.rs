@@ -524,7 +524,7 @@ impl FrameLoop {
             crate::render_log::line(format_args!("sceGxmEndScene (early first scene) failed: {:08x}
 ", result));
         }
-        targets.begin_split_scene(early.target, true);
+        targets.begin_split_scene(early.target, true, None);
         early.split = SplitState::Second;
         let stats = stats();
         stats.split_scenes += 1;
@@ -621,10 +621,12 @@ impl FrameLoop {
         // `can_split`), else the frame's only scene.
         let split = if SCENE_SPLIT.load(Ordering::Relaxed) != 0 && Targets::can_split() {
             targets.targets[target].ensure_scenes(2, render_count);
-            targets.begin_split_scene(target, false);
+            // Early: the frame's start depth isn't known yet (the frame's
+            // end gives it; `early_frame_fits` takes only frames without).
+            targets.begin_split_scene(target, false, None);
             SplitState::First
         } else {
-            targets.begin_scene(target);
+            targets.begin_scene(target, None);
             SplitState::Whole
         };
         let parts = MID_FLUSH_PARTS.load(Ordering::Relaxed);
@@ -872,6 +874,7 @@ impl FrameLoop {
         let idle_us = now().wrapping_sub(self.last_drawn_us);
         let other = if frame.shown_framebuffer != self.shown_history[0] { self.shown_history[0] } else { self.shown_history[1] };
         frame.shown_framebuffer == early.framebuffer
+            && frame.start_depth.is_nan()
             && FrameBases::of(frame) == early.bases
             && !nativeres_core::frame::targets_outdated(self.last_drawn_frame, frame.frame_number, idle_us)
             && (other == 0 || !frame.samples_framebuffer(other))

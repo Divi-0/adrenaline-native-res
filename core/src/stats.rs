@@ -127,6 +127,12 @@ pub struct FrameStats {
     /// Flips that found the front list paused at a PAUSE signal's FINISH and
     /// walked on in it (`DisplayList::paused`).
     pub flips_resumed: u32,
+    /// 1 if the frame's run copied to RAM was drawn into a framebuffer at
+    /// the copy (`copy_back::apply`).
+    pub copy_back: u32,
+    /// 1 if the frame starts with a depth the frame before left
+    /// (`Frame::start_depth`, core depth_carry).
+    pub depth_start: u32,
     pub commands: u32,
     /// PRIM commands, i.e. draw calls.
     pub draws: u32,
@@ -288,6 +294,8 @@ impl FrameStats {
             stall_updates: 0,
             lists_finished: 0,
             flips_resumed: 0,
+            copy_back: 0,
+            depth_start: 0,
             commands: 0,
             draws: 0,
             vertices: 0,
