@@ -24,6 +24,17 @@ const QUEUE_CAPACITY: usize = 64;
 /// Safety limit for one walk, to survive endless loops in a list.
 const MAX_COMMANDS_PER_WALK: u32 = 500_000;
 
+/// Debug switch `resample` (1, the default): at a flip that walks on in a
+/// list the GE paused, the frame's textures count as not sampled yet, so a
+/// texture drawn again after the resume is sampled again
+/// (`Frame::texture_samples`): its sample is then the data the frame's last
+/// draws with it used, which the display's decode is checked against
+/// (texture_cache `shows_other_pixels`). The game runs while the GE waits
+/// and may rewrite it meanwhile (Kenka Bancho's fight afterimage: the trail
+/// copied into the RAM texture the overlay after the resume adds). 0: the
+/// first draw's sample, as before 2026-12-09.
+pub static RESAMPLE_AFTER_RESUME: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 /// A physical address in VRAM or one of its mirrors.
 fn is_vram(address: u32) -> bool {
     (0x0400_0000..0x0480_0000).contains(&physical(address))
@@ -437,6 +448,9 @@ impl Capture {
                     // again waits for the next flip.
                     self.queue[0].resume();
                     self.current_frame.flips_resumed += 1;
+                    if RESAMPLE_AFTER_RESUME.load(core::sync::atomic::Ordering::Relaxed) {
+                        self.sample_textures_again(frame.as_deref_mut());
+                    }
                     self.run_queue(memory, frame.as_deref_mut(), tracer);
                 }
                 return Some(self.end_frame(displayed, frame));
@@ -450,6 +464,22 @@ impl Capture {
     /// `REPLAY_QUEUE`).
     pub fn queued_lists(&self) -> &[DisplayList] {
         &self.queue[..self.queue_len]
+    }
+
+    /// A flip walks on in a paused list (`RESAMPLE_AFTER_RESUME`): the
+    /// frame's textures count as not sampled yet, so those the rest of the
+    /// list draws with are sampled again, as the game left them while the GE
+    /// waited. Their earlier sample tasks are finished first: one the copier
+    /// still held would write the old sample over the new one (each sample
+    /// entry has one writer at a time, `Catalog::texture_sample_place`). The
+    /// tasks were handed over before the pause, a flip ago: done by now.
+    fn sample_textures_again(&mut self, frame: Option<&mut Frame>) {
+        let Some(frame) = frame else { return };
+        if frame.texture_sampled.iter().all(|&bits| bits == 0) {
+            return;
+        }
+        self.stream.wait_for_tasks();
+        frame.texture_sampled = [0; crate::frame::MAX_TEXTURES / 32];
     }
 
     /// The front list waits at a PAUSE for sceGeContinue.
@@ -1774,5 +1804,67 @@ mod tests {
         memory.memory.write(palette, &[0x3333_3333; 8]);
         memory.writes.push((palette, vec![0x4444_4444; 8]));
         assert_eq!(record(&mut memory), [0x3333_3333; 8], "the enqueue's words, not the next frame's");
+    }
+
+    /// Kenka Bancho's fight afterimage (2026-12-09): before its PAUSE the
+    /// list draws the trail with the RAM copy of the last frame's trail;
+    /// while the GE waits the game copies the new trail into that same RAM
+    /// texture, flips, and after sceGeContinue the list adds it over the
+    /// scene. The texture's capture sample must be the data the frame's
+    /// draws after the resume used: with the first draw's, every decode the
+    /// display made (after the game's copy) "moved on" from the frame, and
+    /// two frames in three were not shown (afterimage at ~10 fps).
+    #[test]
+    fn a_texture_drawn_again_after_a_pause_is_sampled_again() {
+        let list = 0x0890_0000;
+        let texture = 0x0895_0000;
+        let textured = [
+            cmd(op::BASE, 0x08_0000),
+            cmd(op::VERTEX_TYPE, (1 << 23) | (2 << 7) | (7 << 2) | 2), // through, s16, 8888, u16 texture
+            cmd(op::VERTEX_ADDRESS, 0x91_0000),
+            cmd(op::FRAMEBUFFER_POINTER, 0x08_8000),
+            cmd(op::TEXTURE_MAP_ENABLE, 1),
+            cmd(op::TEXTURE_FORMAT, 3), // 8888
+            cmd(op::TEXTURE_SIZE_0, 4 | (4 << 8)),
+            cmd(op::TEXTURE_ADDRESS_0, 0x95_0000),
+            cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x08_0010),
+            cmd(op::PRIM, (6 << 16) | 2),
+            cmd(op::SIGNAL, 0x03_0000),
+            cmd(op::END, 0),
+            cmd(op::FINISH, 0),
+            cmd(op::END, 0),
+            cmd(op::PRIM, (6 << 16) | 2),
+            cmd(op::FINISH, 0),
+            cmd(op::END, 0),
+        ];
+        let sample_of = |words: &[u32]| {
+            let positions = crate::texture::quick_sample_positions_in(words.len());
+            crate::texture::quick_sample(&positions.map(|position| words[position]))
+        };
+        let old: Vec<u32> = (0..256u32).map(|n| n.wrapping_mul(0x9E37_79B9) | 1).collect();
+        let new: Vec<u32> = old.iter().map(|word| !word).collect();
+        assert_ne!(sample_of(&old), sample_of(&new));
+        let record = |resample: bool| {
+            let mut memory = TestMemory::default();
+            memory.write(list, &textured);
+            let corner = |at: u32| [0, 0xFFFF_FFFF, at | (at << 16), 0];
+            for (n, at) in [0u32, 16, 0, 16].into_iter().enumerate() {
+                memory.write(0x0891_0000 + 16 * n as u32, &corner(at));
+            }
+            memory.write(texture, &old);
+            RESAMPLE_AFTER_RESUME.store(resample, core::sync::atomic::Ordering::Relaxed);
+            let mut capture = Box::new(Capture::new());
+            let mut frame = crate::frame::new_boxed_frame();
+            capture.handle(Event::ListEnqueued { list, stall: 0, id: 0, context: 0 }, &mut memory, Some(&mut frame));
+            assert_eq!(capture.current_frame.draws, 1, "the GE waits at the pause");
+            memory.write(texture, &new); // the game's copy while the GE waits
+            let stats = capture.handle(shown(), &mut memory, Some(&mut frame)).unwrap();
+            RESAMPLE_AFTER_RESUME.store(true, core::sync::atomic::Ordering::Relaxed);
+            assert_eq!((stats.draws, stats.flips_resumed), (2, 1));
+            assert_eq!(frame.textures().len(), 1);
+            frame.texture_sample(0)
+        };
+        assert_eq!(record(true), sample_of(&new), "the data the draw after the resume used");
+        assert_eq!(record(false), sample_of(&old), "switched off: the first draw's, as before");
     }
 }
