@@ -193,6 +193,7 @@ impl TextureCache {
             entry.opaque_rows = result.opaque_rows;
             entry.mask = NO_MASK; // made from the old pixels
             entry.quick = 0; // copied at some point: its sample isn't known
+            entry.top_quick = 0;
             if job.hash {
                 // Same data as at the last hash: no longer volatile.
                 let changed = result.data_hash != entry.data_hash;

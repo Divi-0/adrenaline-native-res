@@ -111,9 +111,18 @@ pub fn sample_hash<H: Host>(host: &H, texture: &TextureDescriptor) -> u32 {
 /// can't be read): what a cached texture was decoded from, compared with
 /// the frame's capture-time sample (`Frame::texture_samples`).
 pub fn quick_hash<H: Host>(host: &H, texture: &TextureDescriptor) -> u32 {
-    let Some(positions) = texture::quick_sample_positions(texture) else {
-        return 0;
-    };
+    texture::quick_sample_positions(texture).map_or(0, |positions| hash_now_at(host, texture, &positions))
+}
+
+/// `quick_hash` of the texture's top sample positions
+/// (`texture::top_sample_positions`; 0 if it has none).
+pub fn top_hash<H: Host>(host: &H, texture: &TextureDescriptor) -> u32 {
+    texture::top_sample_positions(texture).map_or(0, |positions| hash_now_at(host, texture, &positions))
+}
+
+/// `texture::quick_sample` of the texture's data words at `positions`, as
+/// they are now (0 if one can't be read).
+fn hash_now_at<H: Host>(host: &H, texture: &TextureDescriptor, positions: &[usize; texture::QUICK_SAMPLES]) -> u32 {
     let size = texture::data_size(texture).unwrap_or(0);
     let Some(data) = host.psp_words(texture.address & 0x0FFF_FFFF, size) else {
         return 0;
@@ -134,9 +143,24 @@ pub fn quick_hash<H: Host>(host: &H, texture: &TextureDescriptor) -> u32 {
 /// (the gaps of a compact layout, not the texture's texels) are read from
 /// PSP memory. 0 if one can't be read.
 pub fn staged_quick_hash<H: Host>(host: &H, texture: &TextureDescriptor, layout: &StagedLayout, staged: &[u8]) -> u32 {
-    let Some(positions) = texture::quick_sample_positions(texture) else {
-        return 0;
-    };
+    texture::quick_sample_positions(texture).map_or(0, |positions| staged_hash_at(host, texture, layout, staged, &positions))
+}
+
+/// `staged_quick_hash` of the texture's top sample positions
+/// (`texture::top_sample_positions`; 0 if it has none).
+pub fn staged_top_hash<H: Host>(host: &H, texture: &TextureDescriptor, layout: &StagedLayout, staged: &[u8]) -> u32 {
+    texture::top_sample_positions(texture).map_or(0, |positions| staged_hash_at(host, texture, layout, staged, &positions))
+}
+
+/// `texture::quick_sample` of the staged words at `positions`
+/// (`staged_quick_hash`).
+fn staged_hash_at<H: Host>(
+    host: &H,
+    texture: &TextureDescriptor,
+    layout: &StagedLayout,
+    staged: &[u8],
+    positions: &[usize; texture::QUICK_SAMPLES],
+) -> u32 {
     let mut words = [0u32; texture::QUICK_SAMPLES];
     for (word, &position) in words.iter_mut().zip(positions.iter()) {
         let offset = 4 * position as u32;
@@ -167,6 +191,8 @@ pub(super) struct FrameHash {
     pub hash: u32,
     /// `staged_quick_hash` of the same staged bytes.
     pub quick: u32,
+    /// `staged_top_hash` of the same staged bytes.
+    pub top: u32,
 }
 
 impl TextureCache {
@@ -174,7 +200,7 @@ impl TextureCache {
     /// isn't known yet this frame. Sets `*staged` to the data size when
     /// `staging` now holds this texture (0 if it doesn't), and `*quick` to
     /// the quick sample of the data hashed (`staged_quick_hash`; 0 with
-    /// hash 0).
+    /// hash 0), `*top` to its top sample (`staged_top_hash`).
     pub(super) fn data_hash<H: Host>(
         &mut self,
         host: &H,
@@ -183,9 +209,11 @@ impl TextureCache {
         layout: &StagedLayout,
         staged: &mut u32,
         quick: &mut u32,
+        top: &mut u32,
     ) -> u32 {
         *staged = 0;
         *quick = 0;
+        *top = 0;
         let data_size = texture::data_size(texture).unwrap_or(0);
         let known = &self.frame_hashes[..self.frame_hash_count];
         if let Some(known) = known
@@ -193,6 +221,7 @@ impl TextureCache {
             .find(|known| known.address == texture.address && known.size == layout.size && known.data_size == data_size)
         {
             *quick = known.quick;
+            *top = known.top;
             return known.hash;
         }
         let size = stage(host, texture, layout, staging);
@@ -203,10 +232,11 @@ impl TextureCache {
         let data = &staging[..size as usize];
         let hash = texture::hash_texture(data);
         *quick = staged_quick_hash(host, texture, layout, data);
+        *top = staged_top_hash(host, texture, layout, data);
         self.stats.hashed_bytes += size as u64;
         if self.frame_hash_count < FRAME_HASHES {
             self.frame_hashes[self.frame_hash_count] =
-                FrameHash { address: texture.address, size, data_size, hash, quick: *quick };
+                FrameHash { address: texture.address, size, data_size, hash, quick: *quick, top: *top };
             self.frame_hash_count += 1;
         }
         hash

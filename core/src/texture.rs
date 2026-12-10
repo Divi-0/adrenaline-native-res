@@ -326,6 +326,38 @@ fn byte_offset(texture: &TextureDescriptor, row_bytes: u32, x_byte: u32, y: u32)
 /// Words of a texture's data read for its quick sample (`quick_sample`).
 pub const QUICK_SAMPLES: usize = 8;
 
+/// The rows a texture's top sample covers (`top_sample_words`): the PSP
+/// screen's height. A picture of the screen (a movie frame, a copy of the
+/// framebuffer) is a 480x272 image in a 512x512 texture, and the GE reads
+/// only its first 272 rows.
+pub const TOP_SAMPLE_ROWS: u32 = 272;
+
+/// For a texture taller than `TOP_SAMPLE_ROWS`: how many words its first
+/// `TOP_SAMPLE_ROWS` rows occupy from its address (swizzled too: 272 rows
+/// are whole 8-row blocks, stored first). Its top sample is the quick
+/// sample of those words (`quick_sample_positions_in`), taken next to the
+/// sample of the whole data. `None` for other textures and DXT.
+///
+/// Kenka Bancho's intro movie: two 512x272 frames back to back, each drawn
+/// as a 512x512 texture reading rows 0-271. The whole texture's sample has
+/// half its words in the other frame, which the game fills with the next
+/// movie frame while the display decodes this one: the frame counted as
+/// "moved on" and was left out, 5-14 of 30 a second. The top sample
+/// covers what the frame draws (`TextureCache::moved_on`).
+pub fn top_sample_words(texture: &TextureDescriptor) -> Option<u32> {
+    if is_dxt_format(texture.format) || texture.height as u32 <= TOP_SAMPLE_ROWS {
+        return None;
+    }
+    let bits = bits_per_pixel(texture.format)?;
+    let words = row_bytes(texture, bits) * TOP_SAMPLE_ROWS / 4;
+    (words > 0).then_some(words)
+}
+
+/// The word positions of `texture`'s top sample (`top_sample_words`).
+pub fn top_sample_positions(texture: &TextureDescriptor) -> Option<[usize; QUICK_SAMPLES]> {
+    Some(quick_sample_positions_in(top_sample_words(texture)? as usize))
+}
+
 /// The word positions (from the texture's address) the quick sample reads:
 /// the middle of each eighth of its data. `None` if it has no data.
 pub fn quick_sample_positions(texture: &TextureDescriptor) -> Option<[usize; QUICK_SAMPLES]> {

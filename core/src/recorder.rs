@@ -125,6 +125,7 @@ pub(crate) fn sample_texture_at(catalog: &mut Catalog, stats: &mut FrameStats, m
             let task = crate::copy_tasks::CopyTask { source: address, length: 4 * (last + 1), destination: place as *mut u8, layout };
             if stream.hand_over_task(memory, task) {
                 stats.texture_sample_tasks += 1;
+                sample_top_rows(catalog, stats, memory, stream, index, &texture, address);
                 return;
             }
             // Read here after all (below); a failed read leaves it unsampled.
@@ -134,6 +135,49 @@ pub(crate) fn sample_texture_at(catalog: &mut Catalog, stats: &mut FrameStats, m
     let mut words = [0u32; crate::texture::QUICK_SAMPLES];
     if memory.read_samples(address, &positions, &mut words).is_some() {
         catalog.set_texture_sample(index, crate::texture::quick_sample(&words));
+        stats.texture_samples_taken += 1;
+        sample_top_rows(catalog, stats, memory, stream, index, &texture, address);
+    }
+}
+
+/// The frame's texture `index` (sampled just now, PSP RAM `address`): its
+/// top sample too if it is taller than the screen
+/// (`texture::top_sample_words`), the same way, while the game is held.
+/// The display compares it where the frame's draws read only those rows
+/// (`TextureCache::moved_on`).
+fn sample_top_rows(
+    catalog: &mut Catalog,
+    stats: &mut FrameStats,
+    memory: &mut impl PspMemory,
+    stream: &mut DrawStream,
+    index: u32,
+    texture: &TextureDescriptor,
+    address: u32,
+) {
+    if !crate::texture_cache::TOP_SAMPLES.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(words) = crate::texture::top_sample_words(texture) else {
+        return;
+    };
+    let Some(place) = catalog.texture_top_sample_place(index) else {
+        return;
+    };
+    let positions = crate::texture::quick_sample_positions_in(words as usize);
+    if address % 4 == 0 && !crate::bench::experiment(crate::bench::NO_SAMPLE_TASKS) {
+        let last = positions[crate::texture::QUICK_SAMPLES - 1] as u32;
+        let layout = crate::copy_tasks::Layout::Sample { words };
+        let task = crate::copy_tasks::CopyTask { source: address, length: 4 * (last + 1), destination: place as *mut u8, layout };
+        if stream.hand_over_task(memory, task) {
+            stats.texture_sample_tasks += 1;
+            return;
+        }
+    }
+    let mut sampled = [0u32; crate::texture::QUICK_SAMPLES];
+    if memory.read_samples(address, &positions, &mut sampled).is_some() {
+        // Safe: the entry is in the frame and this texture's alone
+        // (`Catalog::texture_top_sample_place`).
+        unsafe { place.write(crate::texture::quick_sample(&sampled)) };
         stats.texture_samples_taken += 1;
     }
 }

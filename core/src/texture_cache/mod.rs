@@ -54,7 +54,7 @@ use gpu::{can_unswizzle_on_gpu, GpuFormat, GpuTexture, TextureShape};
 use arena::PageArena;
 use memory::Retired;
 use refresh::{PendingRefresh, RefreshJob, RefreshResult};
-use staging::{quick_hash, sample_hash, stage, staged_quick_hash, FrameHash, StagedLayout};
+use staging::{quick_hash, sample_hash, stage, staged_quick_hash, staged_top_hash, top_hash, FrameHash, StagedLayout};
 
 pub use memory::{ARENA_IDLE_FRAMES, ARENA_SLACK, BUDGET_BYTES, MEMORY_MINIMUM, MEMORY_RESERVE, RETIRE_FRAMES, SPARE_FRAMES};
 
@@ -73,6 +73,11 @@ const HINT_BUCKETS: usize = 4096;
 /// Whether cached textures are compared with the frame's capture-time
 /// samples (`Frame::texture_samples`; on by default).
 pub static QUICK_CHECKS: AtomicBool = AtomicBool::new(true);
+/// Whether textures taller than the screen get a second capture sample
+/// over their first `texture::TOP_SAMPLE_ROWS` rows, which the display
+/// compares where the frame's draws read only those rows (`moved_on`; on
+/// by default; off: the whole texture's sample decides, as before).
+pub static TOP_SAMPLES: AtomicBool = AtomicBool::new(true);
 /// Whether big palette textures are compared by `sample_hash` at every use
 /// like big direct-colour ones (on by default; off: only the capture's
 /// samples and the regular re-checks, as before 2026-11-28).
@@ -319,6 +324,9 @@ pub struct TextureStats {
     pub scans: u32,
     /// Decodes whose data no longer matched the frame's capture-time sample.
     pub moved_on: u32,
+    /// Textures kept although their whole sample changed: the frame reads
+    /// only their top rows, which hadn't (`TextureCache::moved_on`).
+    pub top_rows_kept: u32,
 }
 
 /// Where this frame's texture time went, for the slow-frame log line
@@ -361,6 +369,9 @@ struct Entry {
     /// in by the worker), compared with the frame's capture-time sample
     /// (`lookup_sample`).
     quick: u32,
+    /// The same for its top rows (`top_hash`; 0 = unknown or none),
+    /// compared with the frame's top sample (`lookup_top_sample`).
+    top_quick: u32,
     /// Rows from the top whose decoded texels all have alpha 255
     /// (`texture::opaque_rows`; with mip levels `ALL_ROWS_OPAQUE` or 0):
     /// `TextureCache::opaque_rows`.
@@ -413,6 +424,7 @@ const FREE_ENTRY: Entry = Entry {
     unhashed: 0,
     sample_hash: 0,
     quick: 0,
+    top_quick: 0,
     opaque_rows: 0,
     mask: NO_MASK,
 };
@@ -471,8 +483,16 @@ pub struct TextureCache {
     /// The frame's capture-time sample of the texture being looked up
     /// (`Frame::texture_samples`; 0 = none), set like `lookup_levels`.
     pub lookup_sample: u32,
+    /// The frame's top sample of the texture being looked up
+    /// (`Frame::texture_top_sample`; 0 = none), set like `lookup_sample`.
+    pub lookup_top_sample: u32,
     /// See `moved_on`.
     moved_on: u32,
+    /// Textures of the frame being looked up (one bit per index) whose
+    /// whole sample says "moved on" but whose top rows are what the frame
+    /// drew (`shows_same_top_rows`): left out only if one of the frame's
+    /// draws reads further down (`moved_on`).
+    top_rows_same: [u32; MAX_TEXTURES / 32],
     /// Textures of the frame being looked up that `look_up_one` has done
     /// already (one bit per index), so `look_up_rest` skips them.
     looked_up: [u32; MAX_TEXTURES / 32],
@@ -516,7 +536,7 @@ impl TextureCache {
             trace_address: 0,
             loop_start_us: 0,
             verify_budget: VERIFY_BYTES_PER_FRAME,
-            frame_hashes: [FrameHash { address: 0, size: 0, data_size: 0, hash: 0, quick: 0 }; FRAME_HASHES],
+            frame_hashes: [FrameHash { address: 0, size: 0, data_size: 0, hash: 0, quick: 0, top: 0 }; FRAME_HASHES],
             frame_hash_count: 0,
             times: FrameTimes { trim_us: 0, hash_us: 0, allocate_us: 0, decode_us: 0 },
             deferred_frames: 0,
@@ -524,7 +544,9 @@ impl TextureCache {
             failed: [None; FAILED_TEXTURES],
             lookup_levels: crate::frame::TextureLevels { address: [0; 8], buffer_width: [0; 8], log2_size: [0; 8] },
             lookup_sample: 0,
+            lookup_top_sample: 0,
             moved_on: 0,
+            top_rows_same: [0; MAX_TEXTURES / 32],
             looked_up: [0; MAX_TEXTURES / 32],
             frame_opaque_rows: [0; MAX_TEXTURES],
             last_opaque_rows: 0,
@@ -546,6 +568,7 @@ impl TextureCache {
                 finds: 0,
                 scans: 0,
                 moved_on: 0,
+                top_rows_kept: 0,
             },
         }
     }
@@ -573,6 +596,7 @@ impl TextureCache {
     pub fn begin_lookups<H: Host>(&mut self, host: &mut H, start: FrameStart) {
         self.begin_frame(host, start);
         self.moved_on = 0;
+        self.top_rows_same = [0; MAX_TEXTURES / 32];
         self.looked_up = [0; MAX_TEXTURES / 32];
     }
 
@@ -588,13 +612,16 @@ impl TextureCache {
             if self.looked_up[index / 32] & (1 << (index % 32)) != 0 {
                 continue;
             }
-            out[index] = self.look_up_one(host, staging, palette_words, textures, &textures[index], frame.texture_levels(index), frame.texture_sample(index), index, start);
+            let samples = (frame.texture_sample(index), frame.texture_top_sample(index));
+            out[index] = self.look_up_one(host, staging, palette_words, textures, &textures[index], frame.texture_levels(index), samples, index, start);
         }
     }
 
     /// Looks up texture `index` of the frame begun with `begin_lookups`:
     /// `texture` (its palette hash resolved, `Frame::resolve_palette_hashes`),
-    /// with its mip levels and capture-time sample; `palette_words` and
+    /// with its mip levels and capture-time samples (`samples`: the whole
+    /// texture's and its top rows', `Frame::texture_sample` /
+    /// `texture_top_sample`); `palette_words` and
     /// `textures` are the frame's (as far as recorded: those `texture` uses
     /// must be in place). Notes its opaque rows, mask and whether the game
     /// moved on from it, as `textures_for_frame` does; `look_up_rest` skips
@@ -608,7 +635,7 @@ impl TextureCache {
         textures: &[TextureDescriptor],
         texture: &TextureDescriptor,
         levels: &crate::frame::TextureLevels,
-        sample: u32,
+        (sample, top_sample): (u32, u32),
         index: usize,
         start: &FrameStart,
     ) -> Lookup {
@@ -623,11 +650,18 @@ impl TextureCache {
             // A texture with mip levels: their table for the lookup.
             self.lookup_levels = *levels;
             self.lookup_sample = sample;
+            self.lookup_top_sample = top_sample;
             let lookup = self.texture_for(host, staging, palette_words, texture);
             if matches!(lookup, Lookup::Ready(_)) && self.shows_other_pixels(texture) {
-                self.moved_on += 1;
-                self.stats.moved_on += 1;
+                if self.shows_same_top_rows(texture) {
+                    // Decided once the frame's draws are all known (`moved_on`).
+                    self.top_rows_same[index / 32] |= 1 << (index % 32);
+                } else {
+                    self.moved_on += 1;
+                    self.stats.moved_on += 1;
+                }
             }
+            self.lookup_top_sample = 0;
             lookup
         };
         let ready = matches!(lookup, Lookup::Ready(_));
@@ -762,8 +796,35 @@ impl TextureCache {
     /// Textures of the last `textures_for_frame` whose pixels the game had
     /// rewritten before we read them (`shows_other_pixels`): the frame can't
     /// be drawn as the GE drew it, and isn't shown (nativeres_render.c).
-    pub fn moved_on(&self) -> u32 {
+    /// `frame` is the frame looked up, complete: a texture whose top rows
+    /// are the ones it drew with (`top_rows_same`) counts only if one of
+    /// its draws may read below them (`reads_only_top_rows`).
+    pub fn moved_on(&mut self, frame: &Frame) -> u32 {
+        for word in 0..MAX_TEXTURES / 32 {
+            let mut bits = core::mem::take(&mut self.top_rows_same[word]);
+            while bits != 0 {
+                let index = word * 32 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if reads_only_top_rows(frame, index) {
+                    self.stats.top_rows_kept += 1;
+                } else {
+                    self.moved_on += 1;
+                    self.stats.moved_on += 1;
+                }
+            }
+        }
         self.moved_on
+    }
+
+    /// After `shows_other_pixels` said yes for `wanted`: true if the
+    /// frame's top sample of it (`lookup_top_sample`) is that of the
+    /// pixels we have, so only rows below `texture::TOP_SAMPLE_ROWS` may
+    /// differ from what the frame drew with.
+    fn shows_same_top_rows(&mut self, wanted: &TextureDescriptor) -> bool {
+        if self.lookup_top_sample == 0 || !TOP_SAMPLES.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.find(wanted).is_some_and(|slot| self.entries[slot].top_quick == self.lookup_top_sample)
     }
 
     /// True if the texture we have for `wanted` (just looked up) was decoded
@@ -1202,6 +1263,7 @@ impl TextureCache {
         let mut data_hash = 0;
         // The quick sample of the data hashed (`staged_quick_hash`).
         let mut hashed_quick = 0;
+        let mut hashed_top = 0;
         let mut changes = found.map_or(0, |slot| self.entries[slot].changes);
         let mut unhashed = 0u8;
         let volatile_unhashed = |entry: &Entry| {
@@ -1219,7 +1281,7 @@ impl TextureCache {
             None if big_direct => unhashed = 1,
             _ => {
                 let hash_start = host.now_us();
-                data_hash = self.data_hash(host, staging, wanted, &layout, &mut staged_size, &mut hashed_quick);
+                data_hash = self.data_hash(host, staging, wanted, &layout, &mut staged_size, &mut hashed_quick, &mut hashed_top);
                 self.times.hash_us += host.now_us() - hash_start;
                 if let Some(slot) = found {
                     let entry = &mut self.entries[slot];
@@ -1235,6 +1297,7 @@ impl TextureCache {
                         // memory now: the game may have written new pixels
                         // since (staged_quick_hash).
                         entry.quick = hashed_quick;
+                        entry.top_quick = hashed_top;
                         if !decoded_unhashed {
                             return self.ready(slot);
                         }
@@ -1289,6 +1352,7 @@ impl TextureCache {
         // CPU path (set below), of the memory before the GPU reads it on the
         // GPU path (16-bit textures only).
         let mut quick = if on_gpu { quick_hash(host, wanted) } else { 0 };
+        let mut top_quick = if on_gpu { top_hash(host, wanted) } else { 0 };
         let decode_start = host.now_us();
         let mut result = Ok(());
         // Unswizzled on the GPU: not looked at (16-bit with alpha: rarely opaque).
@@ -1299,8 +1363,11 @@ impl TextureCache {
                 // The hash came from an earlier copy this frame (or there was none).
                 staged_size = stage(host, wanted, &layout, staging);
                 quick = staged_quick_hash(host, wanted, &layout, &staging[..staged_size as usize]);
+                top_quick = staged_top_hash(host, wanted, &layout, &staging[..staged_size as usize]);
             } else {
-                quick = hashed_quick; // the bytes hashed are the ones decoded
+                // The bytes hashed are the ones decoded.
+                quick = hashed_quick;
+                top_quick = hashed_top;
             }
             let palette = texture_palette(wanted, palette_words);
             let data = &staging[..staged_size as usize];
@@ -1362,14 +1429,15 @@ impl TextureCache {
             // The game wrote other pixels there after the GE drew the frame:
             // what we decoded isn't what the frame showed.
             host.log(format_args!(
-                "moved on: {:08x} {}x{} fmt {} sampled {:08x} at capture, {:08x} decoded ({})\n",
+                "moved on: {:08x} {}x{} fmt {} sampled {:08x} at capture, {:08x} decoded ({}){}\n",
                 wanted.address,
                 wanted.width,
                 wanted.height,
                 wanted.format,
                 self.lookup_sample,
                 quick,
-                if found.is_some() { "changed" } else { "new" }
+                if found.is_some() { "changed" } else { "new" },
+                if self.lookup_top_sample != 0 && top_quick == self.lookup_top_sample { ", top rows same" } else { "" }
             ));
         }
         self.stats.decode_us += decode_us;
@@ -1400,6 +1468,7 @@ impl TextureCache {
             unhashed,
             sample_hash: new_sample_hash,
             quick,
+            top_quick,
             opaque_rows,
             mask: NO_MASK,
         };
@@ -1445,6 +1514,119 @@ impl TextureCache {
 }
 
 /// True if `texture` lies in PSP VRAM (any mirror's address).
+/// True if no draw of `frame` that uses its texture `index` can sample a
+/// row at or below `texture::TOP_SAMPLE_ROWS`: each one has its vertices
+/// on the CPU (not raw: the GPU decodes those, their texture coordinates
+/// aren't known here), V clamped and no mip levels, and the largest v its
+/// fragments can have (`largest_sampled_v`) gives a last sampled row above
+/// (`opaque_source::last_sampled_row`, nearest or bilinear). Asked only for
+/// textures whose whole sample said "moved on" (`moved_on`): a pass over
+/// the frame's draws then, never otherwise.
+fn reads_only_top_rows(frame: &Frame, index: usize) -> bool {
+    use crate::frame::draw_flags;
+    let Some(texture) = frame.textures().get(index) else {
+        return false;
+    };
+    let wanted = draw_flags::TEXTURED | draw_flags::CLAMP_V;
+    frame.draws().iter().filter(|draw| draw.flags & draw_flags::TEXTURED != 0 && draw.texture as usize == index).all(|draw| {
+        if draw.flags & (wanted | draw_flags::RAW_VERTICES | draw_flags::MIPS) != wanted {
+            return false;
+        }
+        match largest_sampled_v(frame, draw) {
+            Some(v) => {
+                let linear = draw.flags & draw_flags::LINEAR_FILTER != 0;
+                crate::opaque_source::last_sampled_row(v, texture.height, linear) < texture::TOP_SAMPLE_ROWS
+            }
+            None => false,
+        }
+    })
+}
+
+/// The scales a frame is drawn at (Vita pixels per PSP pixel): 2 on the
+/// 960x544 targets, 1 off-screen (Vita targets.rs `pixel_scale`).
+const RENDER_SCALES: [f32; 2] = [1.0, 2.0];
+
+/// The largest texture coordinate v (0..1) a fragment of `draw` can be
+/// sampled at; `f32::MIN` without corners, `None` if a v isn't finite.
+///
+/// Any draw: its largest corner v (the fragments' coordinates lie between
+/// their triangle's corners'). Screen-space rectangles (`RECTANGLES`, no
+/// transform), whose quads have one v along their top edge and one along
+/// their bottom edge: v is affine in y, and it is sampled only at the
+/// quad's pixel centres, (k + 1/2) / scale for each `RENDER_SCALES` value:
+/// from the first at or below its top edge to the last above its bottom
+/// edge (the top-left rule). Kenka Bancho's movie sprites end at v =
+/// 272/512 exactly, on the edge of row 272; their last centres are at
+/// 271.75 texels (271.5 at scale 1).
+fn largest_sampled_v(frame: &Frame, draw: &crate::frame::Draw) -> Option<f32> {
+    use crate::frame::draw_flags;
+    let mut largest = f32::MIN;
+    for corner in frame.draw_corners(draw) {
+        if !corner.v.is_finite() {
+            return None;
+        }
+        largest = largest.max(corner.v);
+    }
+    if draw.flags & draw_flags::RECTANGLES == 0 || draw.transform != 0 {
+        return Some(largest);
+    }
+    let mut quads = largest_sampled_v_of_quads(frame.draw_corners(draw));
+    if let Some(v) = quads.as_mut() {
+        // (Never above the corners' bound.)
+        *v = v.min(largest);
+    }
+    Some(quads.unwrap_or(largest))
+}
+
+/// `largest_sampled_v` for corners that are axis-aligned quads, six per
+/// quad, each with one v at its top y and one at its bottom y; `None` if
+/// one isn't (the corners' bound applies then) or there are none. A quad
+/// without a pixel centre adds nothing.
+fn largest_sampled_v_of_quads<'a>(mut corners: impl Iterator<Item = &'a crate::frame::FrameVertex>) -> Option<f32> {
+    let floor = crate::ge_math::floor;
+    let mut largest = None::<f32>;
+    loop {
+        let mut quad = [crate::frame::FrameVertex::default(); 6];
+        let mut count = 0;
+        for slot in quad.iter_mut() {
+            match corners.next() {
+                Some(corner) => {
+                    *slot = *corner;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        if count == 0 {
+            return largest;
+        }
+        if count < 6 {
+            return None;
+        }
+        let top = quad.iter().map(|corner| corner.y).fold(f32::MAX, f32::min);
+        let bottom = quad.iter().map(|corner| corner.y).fold(f32::MIN, f32::max);
+        let at = |y: f32| quad.iter().find(|corner| corner.y == y).map(|corner| corner.v);
+        let (Some(v_top), Some(v_bottom)) = (at(top), at(bottom)) else {
+            return None;
+        };
+        let affine = quad.iter().all(|corner| (corner.y == top && corner.v == v_top) || (corner.y == bottom && corner.v == v_bottom));
+        if !affine || !(bottom > top) {
+            return None;
+        }
+        let v_at = |y: f32| v_top + (v_bottom - v_top) * ((y - top) / (bottom - top));
+        for scale in RENDER_SCALES {
+            // Centre rows k: top <= (k + 1/2) / scale < bottom.
+            let first = -floor(0.5 - top * scale); // ceil(top * scale - 1/2)
+            let last = -floor(0.5 - bottom * scale) - 1.0;
+            if first > last {
+                continue;
+            }
+            let ends = v_at((first + 0.5) / scale).max(v_at((last + 0.5) / scale));
+            largest = Some(largest.map_or(ends, |v: f32| v.max(ends)));
+        }
+    }
+}
+
 fn is_in_vram(texture: &TextureDescriptor) -> bool {
     let address = texture.address & 0x0FFF_FFFF;
     (VRAM_START..VRAM_START + VRAM_SIZE).contains(&address)

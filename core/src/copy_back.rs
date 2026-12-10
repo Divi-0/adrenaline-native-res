@@ -155,6 +155,7 @@ pub fn apply(frame: &mut Frame, on: bool) -> bool {
     frame.textures[previous] = TextureDescriptor { flags: copy.flags | texture_flags::PREVIOUS, ..copy };
     frame.texture_levels[previous] = frame.texture_levels[texture];
     frame.texture_samples[previous] = frame.texture_samples[texture];
+    frame.texture_samples[MAX_TEXTURES + previous] = frame.texture_samples[MAX_TEXTURES + texture];
     frame.texture_count += 1;
     let depth = start_depth(frame.draws(), &frame.vertices[..frame.vertex_count as usize], run.start);
     let draw_count = frame.draw_count as usize;

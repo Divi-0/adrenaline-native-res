@@ -1238,7 +1238,11 @@ pub struct Frame {
     /// holds the game at this frame; 0 = not sampled (VRAM, unreadable).
     /// The texture cache compares it with the data it decoded. Part of the
     /// catalog; entries of textures not in the frame are stale.
-    pub texture_samples: [u32; MAX_TEXTURES],
+    ///
+    /// Then per texture its top sample (`texture::top_sample_words`), at
+    /// `MAX_TEXTURES + index`: taken with the first for textures taller
+    /// than `texture::TOP_SAMPLE_ROWS`, 0 otherwise.
+    pub texture_samples: [u32; 2 * MAX_TEXTURES],
     /// Per texture one bit: its sample was taken in this frame, or handed
     /// to the copier (`Catalog::texture_sample_place`). Only used while
     /// recording; a texture's bit is cleared when it is added. Part of the
@@ -1693,7 +1697,12 @@ impl Frame {
     /// have `texture_flags::LEVELS_SHIFT`).
     /// `texture_samples` of texture `index` (0 = not sampled).
     pub fn texture_sample(&self, index: usize) -> u32 {
-        self.texture_samples.get(index).copied().unwrap_or(0)
+        self.texture_samples[..MAX_TEXTURES].get(index).copied().unwrap_or(0)
+    }
+
+    /// Texture `index`'s top sample (`texture::top_sample_words`; 0 = none).
+    pub fn texture_top_sample(&self, index: usize) -> u32 {
+        self.texture_samples[MAX_TEXTURES..].get(index).copied().unwrap_or(0)
     }
 
     pub fn texture_levels(&self, index: usize) -> &TextureLevels {
@@ -3182,7 +3191,7 @@ pub struct Catalog<'a> {
     palettes: &'a mut [FramePalette; MAX_FRAME_PALETTES],
     palette_slots: &'a mut [u16; PALETTE_SLOTS],
     texture_levels: &'a mut [TextureLevels; MAX_TEXTURES],
-    /// `Frame::texture_samples` (`MAX_TEXTURES` entries), by pointer: the
+    /// `Frame::texture_samples` (`2 * MAX_TEXTURES` entries), by pointer: the
     /// copier writes the entries it was handed (`texture_sample_place`)
     /// while the catalog is in use.
     texture_samples: *mut u32,
@@ -3264,8 +3273,20 @@ impl Catalog<'_> {
             return None;
         }
         self.texture_sampled[index / 32] |= 1 << (index % 32);
-        // Safe: `texture_samples` points to `MAX_TEXTURES` entries.
+        // Safe: `texture_samples` points to `2 * MAX_TEXTURES` entries.
         Some(unsafe { self.texture_samples.add(index) })
+    }
+
+    /// Texture `index`'s top sample entry (`Frame::texture_top_sample`),
+    /// written like `texture_sample_place`'s, by the copier or the capture,
+    /// after the texture's first sample was placed. `None` out of range.
+    pub fn texture_top_sample_place(&mut self, index: u32) -> Option<*mut u32> {
+        let index = index as usize;
+        if index >= MAX_TEXTURES {
+            return None;
+        }
+        // Safe: `texture_samples` points to `2 * MAX_TEXTURES` entries.
+        Some(unsafe { self.texture_samples.add(MAX_TEXTURES + index) })
     }
 
     pub fn set_texture_levels(&mut self, index: u32, levels: &TextureLevels) {
@@ -3303,7 +3324,10 @@ impl Catalog<'_> {
         // below MAX_TEXTURES (checked above), and no task of this frame has
         // its entry yet.
         let index = *self.texture_count as usize;
-        unsafe { self.texture_samples.add(index).write(0) };
+        unsafe {
+            self.texture_samples.add(index).write(0);
+            self.texture_samples.add(MAX_TEXTURES + index).write(0);
+        }
         self.texture_sampled[index / 32] &= !(1 << (index % 32));
         *self.texture_count += 1;
         self.texture_lookup[slot] = *self.texture_count as u16;

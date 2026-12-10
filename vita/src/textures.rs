@@ -200,7 +200,8 @@ pub fn begin_early(frame_number: u32, info: &FrameInfo) -> bool {
 
 /// Display thread, after `begin_early`: looks up texture `index` of that
 /// frame, `texture` (its palette hash resolved), with its mip levels and
-/// capture-time sample; `palette_words` and `textures` as far as the frame
+/// capture-time samples (`samples`: `Frame::texture_sample` and
+/// `texture_top_sample`); `palette_words` and `textures` as far as the frame
 /// has them (with everything `texture` uses). `Lookup::Unavailable` if no
 /// frame began early.
 #[allow(clippy::too_many_arguments)]
@@ -209,7 +210,7 @@ pub fn texture_early(
     textures: &[TextureDescriptor],
     texture: &TextureDescriptor,
     levels: &TextureLevels,
-    sample: u32,
+    samples: (u32, u32),
     index: usize,
 ) -> Lookup {
     // Safe: only the display thread calls this; the reference ends here.
@@ -219,7 +220,7 @@ pub fn texture_early(
     };
     // Safe: the staging buffer holds STAGING_SIZE bytes, used only here.
     let staging = unsafe { core::slice::from_raw_parts_mut(display.staging, STAGING_SIZE) };
-    let lookup = display.cache.look_up_one(&mut VitaHost, staging, palette_words, textures, texture, levels, sample, index, &start);
+    let lookup = display.cache.look_up_one(&mut VitaHost, staging, palette_words, textures, texture, levels, samples, index, &start);
     display.lookups[index] = lookup;
     lookup
 }
@@ -274,12 +275,12 @@ pub fn frame_done(waited: bool) {
     unsafe { DISPLAY.get() }.cache.end_frame(waited);
 }
 
-/// Display thread, after `for_frame`: how many of the frame's textures the
-/// game rewrote before we read them (`TextureCache::moved_on`; the frame
-/// isn't shown then).
-pub fn moved_on() -> u32 {
+/// Display thread, after `for_frame` of `frame`: how many of its textures
+/// the game rewrote before we read them (`TextureCache::moved_on`; the
+/// frame isn't shown then).
+pub fn moved_on(frame: &Frame) -> u32 {
     // Safe: only the display thread calls this.
-    unsafe { DISPLAY.get() }.cache.moved_on()
+    unsafe { DISPLAY.get() }.cache.moved_on(frame)
 }
 
 /// Display thread: `bytes` of the texture arena for good
@@ -316,6 +317,7 @@ pub struct SharedTextureStats {
     arena_bytes: AtomicU32,
     finds: AtomicU32,
     scans: AtomicU32,
+    top_rows_kept: AtomicU32,
 }
 
 pub static STATS: SharedTextureStats = SharedTextureStats {
@@ -330,6 +332,7 @@ pub static STATS: SharedTextureStats = SharedTextureStats {
     arena_bytes: AtomicU32::new(0),
     finds: AtomicU32::new(0),
     scans: AtomicU32::new(0),
+    top_rows_kept: AtomicU32::new(0),
 };
 
 impl SharedTextureStats {
@@ -344,6 +347,7 @@ impl SharedTextureStats {
         add(&self.evictions, stats.evictions as u64);
         add(&self.finds, stats.finds as u64);
         add(&self.scans, stats.scans as u64);
+        add(&self.top_rows_kept, stats.top_rows_kept as u64);
         self.texture_bytes.store(stats.texture_bytes, Ordering::Relaxed);
         self.arena_bytes.store(stats.arena_bytes, Ordering::Relaxed);
     }
@@ -365,6 +369,9 @@ pub struct Counters {
     /// `find()` calls, and of them hint misses (scans of all entries).
     pub finds: u32,
     pub scans: u32,
+    /// Textures shown although their whole sample changed: the frame reads
+    /// only their top rows, which hadn't (`TextureCache::moved_on`).
+    pub top_rows_kept: u32,
 }
 
 /// The counters since the last call (any thread).
@@ -382,6 +389,7 @@ pub fn take_counters() -> Counters {
         arena_bytes: STATS.arena_bytes.load(Ordering::Relaxed),
         finds: take(&STATS.finds),
         scans: take(&STATS.scans),
+        top_rows_kept: take(&STATS.top_rows_kept),
     }
 }
 

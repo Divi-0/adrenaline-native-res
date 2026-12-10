@@ -784,7 +784,7 @@ impl FrameLoop {
         // tiles): the frame is left out, at most MAX_MOVED_ON_HELD in a row
         // (texture_cache moved_on; `QUICK_CHECKS` off switches the checks
         // off).
-        let moved_on = textures::moved_on();
+        let moved_on = textures::moved_on(frame);
         if moved_on != 0 && self.moved_on_held < MAX_MOVED_ON_HELD {
             self.moved_on_held += 1;
             stats().moved_on_frames += 1;

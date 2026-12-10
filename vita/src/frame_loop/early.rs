@@ -722,7 +722,7 @@ impl FrameLoop {
             return false;
         }
         let words = palettes::frame_palette_words(frame);
-        let lookup = textures::texture_early(words, textures, &resolved, frame.texture_levels(t), frame.texture_sample(t), t);
+        let lookup = textures::texture_early(words, textures, &resolved, frame.texture_levels(t), (frame.texture_sample(t), frame.texture_top_sample(t)), t);
         early.looked_up[t / 32] |= 1 << (t % 32);
         self.textures[t] = textures::object_of(&lookup);
         self.waiting[t] = 0;
@@ -825,7 +825,7 @@ impl FrameLoop {
             return Some(Outcome::NotYet);
         }
         self.find_hidden(frame);
-        let moved_on = textures::moved_on();
+        let moved_on = textures::moved_on(frame);
         if moved_on != 0 && self.moved_on_held < super::MAX_MOVED_ON_HELD {
             self.moved_on_held += 1;
             stats().moved_on_frames += 1;

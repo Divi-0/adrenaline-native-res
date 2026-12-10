@@ -1492,7 +1492,7 @@ fn textures_looked_up_early_and_the_rest_later_match_one_pass() {
             test.cache.begin_lookups(&mut test.host, start);
             for &index in early {
                 let textures = frame.textures();
-                out[index] = test.cache.look_up_one(&mut test.host, &mut test.staging, &[], textures, &textures[index], frame.texture_levels(index), 0, index, &start);
+                out[index] = test.cache.look_up_one(&mut test.host, &mut test.staging, &[], textures, &textures[index], frame.texture_levels(index), (0, 0), index, &start);
             }
             test.cache.look_up_rest(&mut test.host, &mut test.staging, &frame, &start, &mut out);
         }
@@ -1634,4 +1634,94 @@ fn a_prefetch_leaves_vram_targets_and_other_modes_to_the_frame() {
     test.wide = false;
     assert_eq!(test.host.decodes, 0);
     assert_eq!(test.prefetch(&in_ram), Prefetched::Decoded);
+}
+
+/// Kenka Bancho's intro movie (2026-12-10): two 512x272 8888 frames back
+/// to back in RAM (0x88010 bytes apart), each drawn as a 512x512 texture
+/// whose sprites read rows 0-271 (v up to 272/512, nearest, V clamped).
+/// While the display decodes frame A, the game writes the next movie frame
+/// into B = rows 272.. of A's texture. The whole texture's sample covers B
+/// too and said "moved on": 5-14 frames of 30 a second were left out. The
+/// top sample (rows 0-271) shows what the frame drew is what we decoded:
+/// shown. Still left out: a draw that reads row 272 or below, a rewrite of
+/// the drawn rows, and a frame without a top sample (as before).
+#[test]
+fn a_movie_frame_whose_drawn_rows_are_unchanged_is_shown() {
+    use crate::frame::{draw_flags, Draw, FrameVertex};
+    let movie = texture(RAM_START, 512, 512, format::ABGR8888);
+    let next_frame = RAM_START + 512 * 272 * 4 + 16;
+    let fill = |test: &mut Test, start: u32, value: u32| {
+        for word in 0..512 * 272 {
+            test.host.write(start + 4 * word, value ^ word);
+        }
+    };
+    // A frame drawing the movie texture with corners down to v (texels).
+    let frame_drawing = |rows: f32| {
+        let mut frame = crate::frame::new_boxed_frame();
+        let index = frame.add_texture(movie).unwrap();
+        let corner = |x: f32, y: f32| FrameVertex { x, y, u: x / 512.0, v: y * rows / 272.0 / 512.0, w: 1.0, color: !0, ..Default::default() };
+        let corners = [corner(0.0, 0.0), corner(480.0, 0.0), corner(0.0, 272.0), corner(480.0, 0.0), corner(480.0, 272.0), corner(0.0, 272.0)];
+        let (first_vertex, first_index) = (frame.vertices().len() as u32, frame.indices().len() as u32);
+        for corner in corners {
+            frame.add_corner(first_vertex, corner).unwrap();
+        }
+        let flags = draw_flags::TEXTURED | draw_flags::CLAMP_U | draw_flags::CLAMP_V | draw_flags::RECTANGLES;
+        frame.finish_draw(Draw { first_vertex, first_index, texture: index, flags, ..Default::default() });
+        frame
+    };
+    // Frame A captured (with or without its top sample), then the game
+    // writes `rewrite` (its start, value) before the display looks it up.
+    let moved_on = |rows: f32, top_sample: bool, rewrite: u32| {
+        let mut test = Test::new();
+        fill(&mut test, RAM_START, 0x1111_1111);
+        fill(&mut test, next_frame, 0x3333_3333);
+        let mut frame = frame_drawing(rows);
+        frame.texture_samples[0] = staging::quick_hash(&test.host, &movie);
+        frame.texture_samples[MAX_TEXTURES] = if top_sample { staging::top_hash(&test.host, &movie) } else { 0 };
+        assert_ne!(frame.texture_samples[MAX_TEXTURES], if top_sample { 0 } else { 1 });
+        fill(&mut test, rewrite, 0x2222_2222);
+        let start = FrameStart { frame_number: 1, render_count: 1, loop_start_us: test.host.now as u32, ..Default::default() };
+        let mut out = [Lookup::Unavailable; MAX_TEXTURES];
+        test.cache.textures_for_frame(&mut test.host, &mut test.staging, &frame, start, &mut out);
+        assert!(matches!(out[0], Lookup::Ready(_)));
+        test.cache.moved_on(&frame)
+    };
+    assert_eq!(moved_on(272.0, true, next_frame), 0, "the rows it draws are the ones the GE drew: shown");
+    assert_eq!(moved_on(272.0, false, next_frame), 1, "without a top sample: left out, as before");
+    assert_eq!(moved_on(272.6, true, next_frame), 1, "a draw that reads row 272: left out");
+    assert_eq!(moved_on(272.0, true, RAM_START), 1, "the drawn rows rewritten: left out");
+}
+
+/// The top sample's words lie in the first 272 rows, for any row pitch.
+#[test]
+fn the_top_sample_covers_the_first_272_rows_only() {
+    let movie = texture(RAM_START, 512, 512, format::ABGR8888);
+    assert_eq!(texture::top_sample_words(&movie), Some(512 * 272));
+    let wide = TextureDescriptor { buffer_width: 1024, ..texture(RAM_START, 512, 512, format::BGR5650) };
+    assert_eq!(texture::top_sample_words(&wide), Some(1024 * 2 * 272 / 4));
+    assert_eq!(texture::top_sample_words(&texture(RAM_START, 512, 272, format::ABGR8888)), None, "not taller: the whole sample is it");
+    assert_eq!(texture::top_sample_words(&texture(RAM_START, 256, 512, format::DXT1)), None);
+    let positions = texture::top_sample_positions(&movie).unwrap();
+    assert!(positions.iter().all(|&position| position < 512 * 272));
+}
+
+/// Screen rectangles are sampled at pixel centres only, at scale 1 and 2:
+/// the bottom edge's v is never reached, on the grid or off it.
+#[test]
+fn a_rectangle_is_sampled_at_its_pixel_centres_only() {
+    use crate::frame::FrameVertex;
+    // One quad, y from `top` to `bottom`, v (texels of 512) along y.
+    let quad = |top: f32, bottom: f32, v_top: f32, v_bottom: f32| {
+        let corner = |y: f32, v: f32| FrameVertex { y, v: v / 512.0, ..Default::default() };
+        let (a, b) = (corner(top, v_top), corner(bottom, v_bottom));
+        [a, a, b, a, b, b]
+    };
+    let largest = |corners: [FrameVertex; 6]| largest_sampled_v_of_quads(corners.iter()).map(|v| v * 512.0);
+    assert_eq!(largest(quad(0.0, 272.0, 0.0, 272.0)), Some(271.75), "the movie: the last centre at 2x");
+    assert_eq!(largest(quad(0.0, 271.9, 0.0, 271.9)), Some(271.75), "an edge off the grid");
+    assert_eq!(largest(quad(0.0, 136.0, 0.0, 272.0)), Some(271.5), "stretched: 2 texels a pixel");
+    assert_eq!(largest(quad(0.0, 272.0, 272.0, 0.0)), Some(271.75), "flipped: the top centre");
+    assert_eq!(largest(quad(10.1, 10.2, 0.0, 300.0)), None, "no centre: nothing known");
+    let skewed = { let mut q = quad(0.0, 272.0, 0.0, 272.0); q[1].v = 0.1; q };
+    assert_eq!(largest(skewed), None, "not one v per edge: unknown");
 }
