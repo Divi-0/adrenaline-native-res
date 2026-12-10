@@ -436,6 +436,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     if std::env::var_os("REPLAY_OPAQUE_SPANS").is_some() {
         print_opaque_spans(&frame);
     }
+    print_palette_gaps(&frame, &dump.memory);
     if std::env::var_os("REPLAY_PALETTE_USE").is_some() {
         print_palette_use(&frame, &dump.memory);
     }
@@ -712,6 +713,23 @@ fn print_opaque_spans(frame: &nativeres_core::frame::Frame) {
 /// frame (level 0), how many palette entries are not opaque, and how many
 /// of those its texels really use. The Vita takes a palette texture as
 /// opaque only when the whole table is (`opaque_source::palette_texture_opaque`).
+/// The frame's palettes whose words the dump lacks (read as zeros here, so
+/// their texels are black and alpha 0): a dump gap, not the game's picture.
+/// Kenka Bancho's dumps from 2026-12-07 to 2026-12-10 lack most of their VRAM
+/// palettes (read as exact spans, not recorded): the train's seats were
+/// alpha-tested away. regression.rs fails a scene with a gap.
+fn print_palette_gaps(frame: &nativeres_core::frame::Frame, memory: &dump_file::DumpMemory) {
+    let palettes = frame.palettes().iter().filter(|palette| palette.address != 0);
+    let missing: Vec<String> = palettes
+        .clone()
+        .filter(|palette| memory.bytes(palette.address, 4 * palette.word_count).is_none())
+        .map(|palette| format!("{:08x}", palette.address))
+        .collect();
+    if !missing.is_empty() {
+        println!("dump gap: {} of {} palettes not in the dump (read as zeros): {}", missing.len(), palettes.count(), missing.join(" "));
+    }
+}
+
 fn print_palette_use(frame: &nativeres_core::frame::Frame, memory: &dump_file::DumpMemory) {
     use nativeres_core::texture::{data_size, format, palette_rgba};
     for (index, texture) in frame.textures().iter().enumerate() {
@@ -738,9 +756,15 @@ fn print_palette_use(frame: &nativeres_core::frame::Frame, memory: &dump_file::D
         let used_not_opaque = (0..entries).filter(|&k| used[k] && table[k] >> 24 != 0xFF).count();
         let lowest_used = (0..entries).filter(|&k| used[k]).map(|k| table[k] >> 24).min().unwrap_or(0xFF);
         let draws = frame.draws().iter().filter(|draw| draw.texture as usize == index && draw.flags & nativeres_core::frame::draw_flags::TEXTURED != 0).count();
+        // Where the texture's palette words were loaded from (CLOAD address).
+        let palette_address = frame.palettes().iter().find(|palette| palette.offset == texture.palette_offset).map_or(0, |palette| palette.address);
+        // The dump lacks the palette's bytes: the replay reads it as zeros.
+        let missing = palette_address != 0 && memory.bytes(palette_address, 4 * texture.palette_word_count).is_none();
         println!(
-            "palette use: texture {index:3} {:08x} {}x{} format {} levels {}: {} entries used, {not_opaque} not opaque, {used_not_opaque} of them used (lowest used alpha {lowest_used}), {draws} draws",
+            "palette use: texture {index:3} {:08x} palette {palette_address:08x}+{}{} {}x{} format {} levels {}: {} entries used, {not_opaque} not opaque, {used_not_opaque} of them used (lowest used alpha {lowest_used}), {draws} draws",
             texture.address,
+            texture.palette_word_count,
+            if missing { " MISSING" } else { "" },
             texture.width,
             texture.height,
             texture.format,

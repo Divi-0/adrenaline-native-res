@@ -55,6 +55,11 @@ use common::{scene_flags, tests_dir, Mode, MODES};
 /// but small rounding changes shouldn't be called improvements).
 const DIFF_TOLERANCE: f64 = 0.05;
 
+/// Scenes whose dumps lack a few palettes (`dump gap:` lines), accepted as
+/// they are. nfs_ULES00025/menu: two VRAM palettes (041fd400, 041fe800) of
+/// one draw each, whose blocks the Vita didn't have yet in the dumped frame.
+const KNOWN_GAPS: &[&str] = &["nfs_ULES00025/menu"];
+
 #[derive(Clone, Debug, PartialEq)]
 struct Result {
     hash: String,
@@ -86,6 +91,13 @@ fn replay(name: &str, dump: &Path, out_dir: &Path, mode: &Mode) -> std::result::
         .ok_or_else(|| format!("no description in the replay output:\n{text}"))?;
     if let Some(broken) = text.lines().find(|line| line.starts_with("BROKEN: ")) {
         return Err(broken.to_string());
+    }
+    // A dump that lacks some of its palettes replays them as zeros: its
+    // baseline would pin a picture the game never showed.
+    if let Some(gap) = text.lines().find(|line| line.starts_with("dump gap: ")) {
+        if !KNOWN_GAPS.contains(&name) {
+            return Err(format!("{gap}: take the dump again with a plugin that records them"));
+        }
     }
     let summary = text.lines().find_map(|line| line.strip_prefix("frame: ")).unwrap_or("").to_string();
 

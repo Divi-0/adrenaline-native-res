@@ -1346,6 +1346,21 @@ impl VitaBlocks<'_> {
         }
         false
     }
+    /// Records the block holding the span at `address` (one block:
+    /// `VramRequests::span_ready`) in the active dump.
+    fn record_span_block(&mut self, address: u32) {
+        let block = address & !(BLOCK_SIZE - 1);
+        let source = platform::psp_memory(block, BLOCK_SIZE);
+        if source.is_null() {
+            return;
+        }
+        let mut words = [0u32; BLOCK_WORDS];
+        // Safe: both hold BLOCK_SIZE bytes.
+        unsafe {
+            platform::psp_copy(words.as_mut_ptr() as *mut u8, source, BLOCK_SIZE);
+            self.dump.record_block(block, words.as_ptr() as *const u8);
+        }
+    }
 }
 
 impl BlockSource for VitaBlocks<'_> {
@@ -1415,15 +1430,23 @@ impl BlockSource for VitaBlocks<'_> {
     /// spans.
     fn defer_exact(&mut self, address: u32, bytes: u32) -> bool {
         let in_vram = address >= VRAM_START && address.checked_add(bytes).is_some_and(|end| end <= VRAM_START + VRAM_SIZE);
-        if in_vram && self.check_vram && !self.dump.is_active() {
-            match self.vram.span_ready(address, bytes) {
-                Some(true) => return true,
-                Some(false) => return self.wait_for_span(address, bytes),
-                None => {}
+        if in_vram && self.check_vram {
+            let ready = match self.vram.span_ready(address, bytes) {
+                Some(true) => true,
+                Some(false) => self.wait_for_span(address, bytes),
+                None => return self.defer(address, bytes),
+            };
+            // A dump records the span's block as the copy holds it: the
+            // block itself is not asked of the plugin, so a read through it
+            // would find it missing and the dump would lack the palette.
+            if ready && self.dump.is_active() {
+                self.record_span_block(address);
             }
+            return ready;
         }
         self.defer(address, bytes)
     }
+
 
     /// The palette store's samples: single loads straight from PSP RAM or
     /// the VRAM copy (as `sample_psp_ram`), where the VRAM blocks are there
