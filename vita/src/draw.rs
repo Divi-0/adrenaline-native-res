@@ -2789,7 +2789,8 @@ impl Draws {
             let buffer = reserve_vertex_uniforms();
             let format = VertexFormat(draw.vertex_format);
             let format_uniform = [format.position_scale(), ((draw.vertex_format >> 2) & 7) as f32, 0.0, 0.0];
-            let raw_uv = nativeres_core::raw_blocks::raw_uv(camera, format);
+            // Texgen draws gone raw: their own (`RawColors::texgen`).
+            let raw_uv = nativeres_core::raw_blocks::raw_uv_of(camera, format, colors);
             set_raw_uniforms(buffer, &uniforms, matrix, (transform, camera), uv_scale, &format_uniform, &raw_uv, colors);
             if let Some(skinning) = skinning {
                 set_uniform(buffer, skinning.scale, 4, floats(&colors.scale));
@@ -2917,7 +2918,7 @@ impl Draws {
             // Safe: the block the GPU reads the draw's vertices from, from its vertex 0 on.
             let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, region_end - base) };
             let alphas = if zero_alpha::raw_zero_stays_zero(colors) { zero_alpha::RawAlphas::new(format, bytes) } else { None };
-            let uvs = if texels.is_some() { frame.raw_transform_of(draw).and_then(|(_, camera)| zero_alpha::RawUv::new(format, camera)) } else { None };
+            let uvs = if texels.is_some() { frame.raw_transform_of(draw).and_then(|(_, camera)| zero_alpha::RawUv::new(format, camera, colors)) } else { None };
             if alphas.is_none() && uvs.is_none() {
                 return None;
             }

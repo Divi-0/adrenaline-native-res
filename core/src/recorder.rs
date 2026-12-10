@@ -246,7 +246,7 @@ fn fallback_reason(
     // raw_off).
     if format.morph_count() != 1 {
         fallback::MORPH
-    } else if prepared.texgen.is_some() {
+    } else if prepared.texgen.is_some_and(|texgen| texgen.raw_form(format).is_none()) {
         fallback::TEXGEN
     } else if !prepared.gpu_transform {
         fallback::UNTEXTURED
@@ -1939,8 +1939,11 @@ fn prepare_now(
         // Separate specular: exact where the GPU lights the draw (its
         // shader adds the specular part after texturing) and for untextured
         // draws (clamped parts added, the same as clamping the sum).
-        // Texgen draws stay on the CPU route (texgen_run.rs).
-        let gpu_lit = draw_states.gpu_transform && textured && !format.is_through() && texgen.is_none();
+        // Texgen: raw only where the raw program's texture coordinates do
+        // it (`Texgen::raw_form`), else the CPU route (texgen_run.rs); its
+        // draws never take the GPU transform runs (`record_3d_run`).
+        let raw_texgen = texgen.is_none_or(|texgen| texgen.raw_form(format).is_some());
+        let gpu_lit = draw_states.gpu_transform && textured && !format.is_through() && raw_texgen;
         match transform.lighting() {
             Some(lights) if lights.approximated() && textured && !(gpu_lit && lights.raw_ready(format)) => {
                 approximations |= approx::SEPARATE_SPECULAR
@@ -1967,7 +1970,10 @@ fn prepare_now(
         source_white: state.source_white,
         function,
         uses_texture_alpha,
-        gpu_transform: draw_states.gpu_transform && textured && !format.is_through() && texgen.is_none(),
+        gpu_transform: draw_states.gpu_transform
+            && textured
+            && !format.is_through()
+            && texgen.is_none_or(|texgen| texgen.raw_form(format).is_some()),
         ambient_lighting,
         texgen,
     })
@@ -3314,6 +3320,12 @@ fn raw_color_fields(
     if !may_go_raw(prepared, lights.map(|lights| lights.raw_ready(format)), format) {
         return None;
     }
+    // Texgen from the texture coordinates: its scale and offset in place of
+    // the camera's (`Texgen::raw_form`).
+    let (texgen, texgen_source) = match prepared.texgen.and_then(|texgen| texgen.raw_form(format)) {
+        Some(uv) => (uv, [1.0, 0.0, 0.0, 0.0]),
+        None => ([0.0; 4], [0.0; 4]),
+    };
     if lights.is_some() {
         let opaque = prepared.gpu_lighting()?;
         // White without a vertex colour (the light set's materials are used
@@ -3324,6 +3336,8 @@ fn raw_color_fields(
             emissive: [0.0; 4],
             rules: [lighting::LIGHTS, if opaque { 1.0 } else { 0.0 }, replace::NONE, 0.0],
             scale: [0.0; 4],
+            texgen,
+            texgen_source,
         });
     }
     let textured = prepared.draw.flags & draw_flags::TEXTURED != 0;
@@ -3347,7 +3361,7 @@ fn raw_color_fields(
         let [r, g, b, _] = channels(scale);
         [r, g, b, 1.0]
     });
-    Some(RawColors { material, ambient, emissive, rules: [lit, opaque, replacing, doubled], scale })
+    Some(RawColors { material, ambient, emissive, rules: [lit, opaque, replacing, doubled], scale, texgen, texgen_source })
 }
 
 /// Whether a draw's runs can go raw (`raw_color_fields` gives colour rules),
@@ -3358,9 +3372,10 @@ fn raw_color_fields(
 /// `lights_gpu_ready`: `None` without lights, else whether the raw
 /// programs can light with them (`LightingRegisters::raw_ready`).
 fn may_go_raw(prepared: &Prepared, lights_gpu_ready: Option<bool>, format: VertexFormat) -> bool {
-    // Texgen draws stay on the CPU route (texgen_run.rs).
+    // Texgen draws only where the raw program's texture coordinates do it
+    // (`Texgen::raw_form`); the others stay on the CPU route (texgen_run.rs).
     // Logic ops' white sources too (their colours are made on the CPU).
-    if format.morph_count() != 1 || prepared.texgen.is_some() || prepared.source_white {
+    if format.morph_count() != 1 || prepared.texgen.is_some_and(|texgen| texgen.raw_form(format).is_none()) || prepared.source_white {
         return false;
     }
     match lights_gpu_ready {

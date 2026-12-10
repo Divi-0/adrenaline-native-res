@@ -833,7 +833,7 @@ fn texel_test<'a>(frame: &Frame, draw: &Draw, texture: Option<&'a Texture>) -> O
     if draw.flags & draw_flags::RAW_VERTICES != 0 {
         let (_, camera) = frame.raw_transform_of(draw)?;
         let colors = frame.raw_colors_of(draw)?;
-        if draw.flags & draw_flags::RAW_SPRITES != 0 || zero_alpha::RawUv::new(nativeres_core::vertex::VertexFormat(draw.vertex_format), camera).is_none() {
+        if draw.flags & draw_flags::RAW_SPRITES != 0 || zero_alpha::RawUv::new(nativeres_core::vertex::VertexFormat(draw.vertex_format), camera, colors).is_none() {
             return None;
         }
     } else if draw.transform != 0 || draw.flags & draw_flags::CACHED_VERTICES != 0 {

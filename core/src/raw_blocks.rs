@@ -152,6 +152,16 @@ pub fn raw_uv(camera: &RawCamera, format: VertexFormat) -> [f32; 4] {
     [scale * scale_u, scale * scale_v, offset_u, offset_v]
 }
 
+/// A raw draw's texture coordinate scale and offset (uRawUv): its texgen's
+/// (`RawColors::texgen`, `Texgen::raw_form`) or the camera's (`raw_uv`).
+pub fn raw_uv_of(camera: &RawCamera, format: VertexFormat, colors: &RawColors) -> [f32; 4] {
+    if colors.texgen_source[0] != 0.0 {
+        colors.texgen
+    } else {
+        raw_uv(camera, format)
+    }
+}
+
 /// A model-space vertex in clip space with its view-space z: world, view,
 /// projection one after the other.
 #[inline]

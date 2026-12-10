@@ -79,6 +79,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-line-range") {
         nativeres_core::line::SCREEN_RANGE.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-raw-texgen`: every texgen draw on the CPU route, as before
+    // 2026-12-10 (core `transform::RAW_TEXGEN`, debug `rawtexgen 0`).
+    if args.iter().any(|arg| arg == "--no-raw-texgen") {
+        nativeres_core::transform::RAW_TEXGEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-curves`: BEZIER / SPLINE commands left out, as before 2026-11-28
     // (core `patch::CURVES`, debug `curves 0`).
     if args.iter().any(|arg| arg == "--no-curves") {

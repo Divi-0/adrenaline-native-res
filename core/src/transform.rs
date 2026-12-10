@@ -1910,6 +1910,14 @@ mod tests {
 /// while the cars moved. Corners with q <= 0 keep their w.
 pub static PROJECTIVE_PER_PIXEL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
+/// Texgen draws whose texture coordinates are a scale and offset of the raw
+/// ones (`Texgen::raw_form`) go raw: the GPU transforms their positions as
+/// it does every other raw draw's (true, the default; debug `rawtexgen`,
+/// replay `--no-raw-texgen`); false: every texgen draw on the CPU route.
+/// NFS UR's race has ~100k such vertices a frame: on the CPU route they
+/// overflow the frame's `MAX_VERTICES` and take ~90 ms of capture.
+pub static RAW_TEXGEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Texgen {
     source: u32,
@@ -1935,6 +1943,25 @@ impl Texgen {
         // For the texture coordinates as source, m[8] multiplies 0.
         let projective = m[2] != 0.0 || m[5] != 0.0 || (m[8] != 0.0 && source != 1) || m[11] != 1.0;
         Some(Texgen { source, matrix: m, position_scale: format.position_scale(), texcoord_scale: format.texcoord_scale(), projective })
+    }
+
+    /// The texgen as raw draws do texture coordinates (`RawColors::texgen`,
+    /// the raw program's uRawUv): raw texture coordinate x scale + offset,
+    /// [scale u, scale v, offset u, offset v]. Only where that is what `uv`
+    /// works out, bit for bit: texture coordinates as the source (1), not
+    /// projective, u from the first coordinate alone and v from the second
+    /// (m[1] and m[3] zero: the other products add exact zeros), the
+    /// format's scale a power of two (folded into the matrix entry
+    /// exactly). NFS UR's race and menu: u = 64 s - 32. `None` otherwise,
+    /// or while `RAW_TEXGEN` is off: the CPU works them out.
+    pub fn raw_form(&self, format: VertexFormat) -> Option<[f32; 4]> {
+        let m = &self.matrix;
+        if !RAW_TEXGEN.load(core::sync::atomic::Ordering::Relaxed) || self.source != 1 || self.projective || m[1] != 0.0 || m[3] != 0.0 {
+            return None;
+        }
+        // No texture coordinates in the format: the source is 0.
+        let scale = if format.0 & 3 == 0 { 0.0 } else { self.texcoord_scale };
+        Some([scale * m[0], scale * m[4], m[9], m[10]])
     }
 
     /// Whether the source is the normal (lit draws decode it; others don't).
@@ -2017,6 +2044,58 @@ mod texgen_tests {
 
     /// 16-bit positions, no texture coordinates (NFS UR's title quads).
     const POSITION_16: VertexFormat = VertexFormat(2 << 7);
+
+    /// `raw_form` gives what `uv` works out, bit for bit: raw texture
+    /// coordinate x scale + offset, as the raw program and raw_vertex.rs do
+    /// it, over every 8- and 16-bit raw value and a sweep of floats, for NFS
+    /// UR's race matrix (u = 64 s - 32) and others with a third column.
+    #[test]
+    fn raw_form_matches_uv() {
+        let matrices: [[f32; 12]; 3] = [
+            [64.0, 0.0, 0.0, 0.0, 64.0, 0.0, 0.0, 0.0, 1.0, -32.0, -32.0, 1.0],
+            [1.0999756, 0.0, 0.0, 0.0, -0.8937378, 0.0, 3.0, 5.0, 0.0, 0.4921875, 0.390625, 1.0],
+            [-3.25, 0.0, 0.0, 0.0, 0.0078125, 0.0, 0.0, 0.0, 7.0, 1.0e-3, -2.5, 1.0],
+        ];
+        for matrix in matrices {
+            for (format, values) in [
+                (VertexFormat(2 << 7 | 1), (0..256).map(|v| v as f32).collect::<Vec<_>>()),
+                (VertexFormat(2 << 7 | 2), (0..65536).map(|v| v as f32).collect()),
+                (VertexFormat(3 << 7 | 3), (-4000..4000).map(|v| v as f32 * 0.013_7).collect()),
+            ] {
+                let texgen = Texgen::of(&ge_with(1 | 1 << 8, matrix), format).unwrap();
+                let [su, sv, ou, ov] = texgen.raw_form(format).expect("a raw form");
+                let differing = values
+                    .iter()
+                    .filter(|&&value| {
+                        let (u, v) = texgen.uv(&raw([0.0; 3], [value, 65535.0 - value]), None);
+                        (value * su + ou).to_bits() != u.to_bits() || ((65535.0 - value) * sv + ov).to_bits() != v.to_bits()
+                    })
+                    .count();
+                assert_eq!(differing, 0, "format {:x} matrix {matrix:?}", format.0);
+            }
+        }
+    }
+
+    /// Texgen the raw form can't do stays on the CPU: other sources, a
+    /// coordinate from the other one, projective matrices.
+    #[test]
+    fn raw_form_only_for_a_scale_and_offset_of_the_texture_coordinates() {
+        let format = VertexFormat(2 << 7 | 2);
+        let plain = [64.0, 0.0, 0.0, 0.0, 64.0, 0.0, 0.0, 0.0, 1.0, -32.0, -32.0, 1.0];
+        assert!(Texgen::of(&ge_with(1 | 1 << 8, plain), format).unwrap().raw_form(format).is_some());
+        for source in [0, 2, 3] {
+            assert!(Texgen::of(&ge_with(1 | source << 8, plain), format).unwrap().raw_form(format).is_none(), "source {source}");
+        }
+        let mut crossed = plain;
+        crossed[3] = 0.5; // u from v too
+        assert!(Texgen::of(&ge_with(1 | 1 << 8, crossed), format).unwrap().raw_form(format).is_none());
+        let mut crossed = plain;
+        crossed[1] = 0.5; // v from u too
+        assert!(Texgen::of(&ge_with(1 | 1 << 8, crossed), format).unwrap().raw_form(format).is_none());
+        let mut projective = plain;
+        projective[11] = 2.0;
+        assert!(Texgen::of(&ge_with(1 | 1 << 8, projective), format).unwrap().raw_form(format).is_none());
+    }
 
     #[test]
     fn only_mode_1_is_texgen() {

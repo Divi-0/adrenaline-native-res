@@ -401,8 +401,9 @@ pub struct RawUv {
 
 impl RawUv {
     /// None where the coordinates aren't the vertex's own in this way: none
-    /// in the format, morphed vertices. (Texgen draws are never raw.)
-    pub fn new(format: VertexFormat, camera: &crate::frame::RawCamera) -> Option<Self> {
+    /// in the format, morphed vertices. Texgen draws that go raw take their
+    /// texgen's scale and offset (`raw_blocks::raw_uv_of`).
+    pub fn new(format: VertexFormat, camera: &crate::frame::RawCamera, colors: &crate::frame::RawColors) -> Option<Self> {
         if format.morph_count() != 1 || format.0 & 3 == 0 {
             return None;
         }
@@ -411,7 +412,7 @@ impl RawUv {
         let stride = layout.size as usize;
         let kind = format.0 & 3;
         let bytes = [0, 2, 4, 8][kind as usize];
-        (stride >= at + bytes).then(|| Self { stride, at, kind, uv: crate::raw_blocks::raw_uv(camera, format) })
+        (stride >= at + bytes).then(|| Self { stride, at, kind, uv: crate::raw_blocks::raw_uv_of(camera, format, colors) })
     }
 
     /// One vertex's size in bytes.
@@ -942,7 +943,7 @@ mod tests {
         for format in [0x1B9u32, 0x1BA, 0x1BB] {
             let format = VertexFormat(format);
             let layout = format.layout();
-            let raw = RawUv::new(format, &camera).unwrap();
+            let raw = RawUv::new(format, &camera, &colors).unwrap();
             let stride = layout.size as usize;
             let mut bytes = vec![0u8; 3 * stride];
             for (k, vertex) in bytes.chunks_exact_mut(stride).enumerate() {
@@ -968,7 +969,14 @@ mod tests {
             assert_eq!(raw.uv(&bytes, 3), None);
         }
         // Formats without coordinates: none.
-        assert!(RawUv::new(VertexFormat(0x1B8), &camera).is_none());
+        assert!(RawUv::new(VertexFormat(0x1B8), &camera, &colors).is_none());
+        // Texgen draws gone raw: the texgen's scale and offset, not the camera's.
+        let texgen = RawColors { texgen: [64.0 / 32768.0, 64.0 / 32768.0, -32.0, -32.0], texgen_source: [1.0, 0.0, 0.0, 0.0], ..colors };
+        let format = VertexFormat(0x1BA);
+        let at = format.layout().texcoord_offset.unwrap() as usize;
+        let mut bytes = vec![0u8; format.layout().size as usize];
+        bytes[at..at + 4].copy_from_slice(&[0x00, 0x40, 0x00, 0x20]); // 16384, 8192
+        assert_eq!(RawUv::new(format, &camera, &texgen).unwrap().uv(&bytes, 0), Some([0.0, -16.0]));
     }
 
     #[test]

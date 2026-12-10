@@ -271,7 +271,7 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
             layout,
             transform,
             camera,
-            uv: raw_blocks::raw_uv(&camera, format),
+            uv: raw_blocks::raw_uv_of(&camera, format, &colors),
             sprites,
             pending: [FrameVertex::default(); 6],
             pending_count: 0,
