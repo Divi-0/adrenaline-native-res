@@ -199,6 +199,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-texel-snap") {
         nativeres_core::texel_grid::TEXEL_SNAP.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-uv-centre`: draws a hair off one texel per pixel keep their own
+    // filter, as before 2026-12-10 (core `texel_grid::UV_CENTRE`, debug
+    // `uvcentre 0`).
+    if args.iter().any(|arg| arg == "--no-uv-centre") {
+        nativeres_core::texel_grid::UV_CENTRE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_LIGHTS=0: lit draws with their vertex colours as they are
     // (`lighting::LIGHTS_ON` off), for comparing costs.
     if std::env::var("NATIVERES_LIGHTS").is_ok_and(|value| value == "0") {

@@ -1140,7 +1140,18 @@ fn draw_triangle(
             let source = match texture {
                 Some(texture) => {
                     // Perspective: weights in proportion to 1 / w.
-                    let over_w = [0, 1, 2].map(|i| linear[i] / corners[i].w);
+                    // A draw sampled at the PSP pixel's centre (core
+                    // texel_grid `CENTRE_OFFSET`): its texture coordinates
+                    // there, as the TEXEL_SNAP programs take them (uv +
+                    // ddx(uv) dx + ddy(uv) dy).
+                    let at_centre = !native && SNAP_OFFSET.with(|cell| cell.get()) == [nativeres_core::texel_grid::CENTRE_OFFSET; 2];
+                    let texture_weights = if at_centre {
+                        let psp_center = ((x & !1) as f32 + 1.0, (y & !1) as f32 + 1.0);
+                        [edge(p1, p2, psp_center) / area, edge(p2, p0, psp_center) / area, edge(p0, p1, psp_center) / area]
+                    } else {
+                        linear
+                    };
+                    let over_w = [0, 1, 2].map(|i| texture_weights[i] / corners[i].w);
                     let total: f32 = over_w.iter().sum();
                     let b = over_w.map(|weight| weight / total);
                     let u = b[0] * corners[0].u + b[1] * corners[1].u + b[2] * corners[2].u;
@@ -1529,6 +1540,12 @@ fn sample(texture: &Texture, draw: &Draw, u: f32, v: f32, filter: Filter) -> Col
         if draw.flags & draw_flags::LINEAR_FILTER == 0 || offset == [0, 0] {
             return texel(x.floor() as i64, y.floor() as i64);
         }
+        if offset == [nativeres_core::texel_grid::CENTRE_OFFSET; 2] {
+            // At the PSP pixel's centre (draw_triangle): the GE's 1/16
+            // texel position (TexelFixed - 8) and filter.
+            let fixed = |value: f32| ge_math_floor(value * 16.0) - 8;
+            return ge_lerp(texture, draw, fixed(x), fixed(y));
+        }
         // On the texel grid where the GE samples off the texel's centre
         // (core texel_grid::GridSampling): the GE's filter at the PSP
         // pixel's position, the texel ours takes + the offset in 1/16
@@ -1588,6 +1605,11 @@ fn ge_lerp(texture: &Texture, draw: &Draw, bx: i64, by: i64) -> Color {
     let top = lerp(raw(x0, y0), raw(x0 + 1, y0), fx);
     let bottom = lerp(raw(x0, y0 + 1), raw(x0 + 1, y0 + 1), fx);
     Color::from_rgba(lerp(top, bottom, fy))
+}
+
+/// floor as a whole number (the shader's FLOOR).
+fn ge_math_floor(value: f32) -> i64 {
+    value.floor() as i64
 }
 
 fn wrap(coordinate: i64, size: usize, clamp: bool) -> usize {

@@ -3259,11 +3259,17 @@ impl Draws {
         if self.grid_memo.hits != memo_hits {
             stats().texel_grid_memo_hits += 1;
         }
-        let draw = if grid.is_some() {
+        // A draw a hair off one texel per pixel (`GridSampling::is_centre`)
+        // keeps its filter: the TEXEL_SNAP twin samples it at the PSP
+        // pixel's centre (below); without a twin it draws as before.
+        let draw = if grid.is_some_and(|grid| !grid.is_centre()) {
             stats().texel_grid_draws += 1;
             on_grid = Draw { flags: draw.flags & !draw_flags::LINEAR_FILTER, ..*draw };
             &on_grid
         } else {
+            if grid.is_some() {
+                stats().uv_centre_draws += 1;
+            }
             draw
         };
         // Triangles the GE samples off the texel's centre (core
@@ -3400,6 +3406,16 @@ impl Draws {
         // which has.
         let stencil_tested = |variant: ReadVariant| matches!(variant, ReadVariant::Fast { stencil_test: true, .. });
         if snap.is_some() && choice.is_some_and(|variant| crate::programs::writes_stencil(variant) || stencil_tested(variant)) {
+            choice = Some(ReadVariant::Generic);
+        }
+        // A draw sampled at the PSP pixel's centre whose fast program has no
+        // twin (the 565 ways: NFS's 2D) takes the generic one, which has:
+        // the PSP's sample at its cost (renderstats `uv_centre_generic`).
+        if snap.is_some_and(|grid| grid.is_centre())
+            && SNAP_PROGRAMS.load(Ordering::Relaxed) != 0
+            && choice.is_some_and(|variant| variant != ReadVariant::Generic && !crate::programs::has_read_snap(tested, variant))
+        {
+            stats().uv_centre_generic += 1;
             choice = Some(ReadVariant::Generic);
         }
         // The draw's stencil test and value, exactly (core
@@ -3959,7 +3975,12 @@ impl Draws {
             // GE_GATHER siblings from the four texels of its footprint, as
             // the normal set's TEXEL_SNAP twins (`snap_gather`).
             let snap_linear = snap.is_some() && snap_gather && SNAP_GATHER.load(Ordering::Relaxed) != 0;
-            let linear = wide_filter || gather_filter || snap_linear || ((draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) && ge_size.is_none());
+            // (A PSP-depth twin reads point samples: a draw at the centre
+            // keeps LINEAR_FILTER, so not from it.)
+            let linear = wide_filter
+                || gather_filter
+                || snap_linear
+                || ((draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) && ge_size.is_none() && !(psp_snap && snap.is_some()));
             if wide_texture && !wide_filter && linear {
                 stats().ge_wide_inexact += 1;
             }

@@ -29,6 +29,25 @@
 //! sample position in 1/16 texels against the texel our nearest sampling
 //! takes. Triangles with an offset are drawn by the GE's filter at that
 //! offset (Vita: the TEXEL_SNAP programs, debug `texelsnap`).
+//!
+//! Draws a hair off one texel per pixel (`near_unit`: Need for Speed
+//! Underground Rivals maps all its 2D, HUD, menus, title and movies, at
+//! 0.998 x 0.996 texels per pixel; Final Fantasy's menu at exactly one with
+//! the pixel centres on texel edges): the PSP's sample drifts across the
+//! texels, from a texel's centre to its edge over a few hundred pixels, so
+//! no offset holds for a whole triangle. Our 2x pixels sample a quarter texel
+//! from where the GE does, and the filter mixes in what the GE leaves out:
+//! where a texture's transparent texels are white (NFS's HUD panel), a dark
+//! one-texel frame line came out ~2.6 times as bright as the PSP's. Such
+//! draws are sampled where the GE samples them, at the PSP pixel's centre,
+//! with the GE's filter (`CENTRE_OFFSET`; debug `uvcentre`): there is no
+//! texture detail between one texel per pixel to gain at 2x. Replay of every
+//! regression scene against its original: NFS title 5.18 -> 0.91, movie 0.90
+//! -> 0.06, menu 4.94 -> 3.25, race 5.21 -> 4.33, Final Fantasy's menu 4.02
+//! -> 3.56, Kenka Bancho's tip 0.88 -> 0.49 and difficulty 0.89 -> 0.75, three
+//! God of War scenes 0.12 .. 0.16 closer, none farther; on the Vita against
+//! Sony's same frozen frame NFS's title 2.69 -> 1.02, the race HUD panel 2.95
+//! -> 2.12 (2026-12-10).
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -43,6 +62,31 @@ pub static TEXEL_GRID: AtomicBool = AtomicBool::new(true);
 /// the GE's filter at its offset (debug `texelsnap`, default on); off: the
 /// nearest texel in every triangle (`grid_sampling` gives no offsets).
 pub static TEXEL_SNAP: AtomicBool = AtomicBool::new(true);
+
+/// Draws a hair off one texel per pixel (`near_unit`) are sampled at the
+/// PSP pixel's centre with the GE's filter (debug `uvcentre`, default on;
+/// `CENTRE_OFFSET`); off: their own filter, as before 2026-12-10. Needs
+/// `TEXEL_SNAP` (the same programs) and `TEXEL_GRID`.
+pub static UV_CENTRE: AtomicBool = AtomicBool::new(true);
+
+/// How far a draw's texels per PSP pixel may be from one (per axis, and
+/// the cross terms from 0) for `UV_CENTRE`. NFS's 2D: 0.0021 and 0.0037;
+/// MTX Mototrax's race start 0.006 and 0.010; the next scales seen in the
+/// regression scenes are 0.06 (God of War) and above.
+pub const NEAR_UNIT_TOLERANCE: f32 = 1.0 / 64.0;
+
+/// `GridSampling::offsets` of every triangle of a draw sampled at the PSP
+/// pixel's centre (`UV_CENTRE`): out of the 1/16 offsets' range (-8 .. 8).
+/// The TEXEL_SNAP programs see it in uTexSize.zw (> 32: the centre's UV,
+/// uv + ddx(uv) dx + ddy(uv) dy toward it, then the GE's 1/16 texel
+/// position and filter, `GeTexel`).
+pub const CENTRE_OFFSET: i8 = 64;
+
+/// The most corners of a draw sampled at the PSP pixel's centre (text and
+/// menus drawn as one draw of many quads: NFS's menu font 142 triangles,
+/// Final Fantasy's menu 80); the test stops at the first triangle that is neither on
+/// the grid nor `near_unit`.
+pub const MAX_CENTRE_CORNERS: usize = 3072;
 
 /// Draws whose result `grid_sampling_memo` remembers (debug `gridmemo`,
 /// default on); off: every draw tested anew, as before 2026-11-30.
@@ -86,17 +130,29 @@ pub fn samples_texel_centres(frame: &Frame, draw: &Draw) -> bool {
 pub struct GridSampling {
     pub triangles: usize,
     pub offsets: [[i8; 2]; MAX_TRIANGLES],
+    /// Every triangle sampled at the PSP pixel's centre (`UV_CENTRE`):
+    /// `offset` gives `CENTRE_OFFSET` for each, `offsets` is unused and
+    /// `triangles` may be beyond `MAX_TRIANGLES`.
+    pub centre: bool,
 }
 
 impl GridSampling {
-    /// Every triangle takes the nearest texel (no offsets).
-    pub fn is_nearest(&self) -> bool {
-        self.offsets[..self.triangles].iter().all(|&offset| offset == [0, 0])
+    /// The draw is sampled at the PSP pixel's centre (`CENTRE_OFFSET`).
+    pub fn is_centre(&self) -> bool {
+        self.centre
     }
 
-    /// Triangle `i`'s offset ([0, 0] past the end).
+    /// Every triangle takes the nearest texel (no offsets).
+    pub fn is_nearest(&self) -> bool {
+        !self.centre && self.offsets[..self.triangles.min(MAX_TRIANGLES)].iter().all(|&offset| offset == [0, 0])
+    }
+
+    /// Triangle `i`'s offset ([0, 0] past the end; `CENTRE_OFFSET` for
+    /// every triangle of a draw sampled at the centre).
     pub fn offset(&self, i: usize) -> [i8; 2] {
-        if i < self.triangles {
+        if self.centre {
+            [CENTRE_OFFSET; 2]
+        } else if i < self.triangles.min(MAX_TRIANGLES) {
             self.offsets[i]
         } else {
             [0, 0]
@@ -107,7 +163,7 @@ impl GridSampling {
 /// `samples_texel_centres` with the GE's offset of each triangle
 /// (`GridSampling`), or None if the draw isn't on the grid.
 pub fn grid_sampling(frame: &Frame, draw: &Draw) -> Option<GridSampling> {
-    let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES] };
+    let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false };
     if !walk(frame, draw, Some(&mut sampling)) {
         return None;
     }
@@ -129,7 +185,8 @@ pub fn grid_sampling_memo(frame: &Frame, draw: &Draw, memo: &mut GridMemo) -> Op
     }
     let setup = setup(frame, draw)?;
     let offsets = TEXEL_SNAP.load(Ordering::Relaxed);
-    let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES] };
+    let centre = offsets && UV_CENTRE.load(Ordering::Relaxed);
+    let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false };
     // The corners first, on the stack.
     let mut corners = [FrameVertex::default(); MEMO_CORNERS];
     let mut count = 0;
@@ -144,15 +201,15 @@ pub fn grid_sampling_memo(frame: &Frame, draw: &Draw, memo: &mut GridMemo) -> Op
         count += 1;
     }
     if let Some(extra) = extra {
-        let found = classify(corners.into_iter().chain(Some(extra)).chain(rest), &setup, offsets, Some(&mut sampling));
+        let found = classify(corners.into_iter().chain(Some(extra)).chain(rest), &setup, offsets, centre, Some(&mut sampling));
         return found.then_some(sampling);
     }
-    let key = MemoKey::new(&corners[..count], &setup, offsets);
+    let key = MemoKey::new(&corners[..count], &setup, offsets, centre);
     if let Some(result) = memo.find(&key) {
         memo.hits += 1;
         return result;
     }
-    let found = classify(corners[..count].iter().copied(), &setup, offsets, Some(&mut sampling));
+    let found = classify(corners[..count].iter().copied(), &setup, offsets, centre, Some(&mut sampling));
     let result = found.then_some(sampling);
     memo.store(key, result);
     result
@@ -171,11 +228,16 @@ const KEY_WORDS: usize = 5 + 5 * MEMO_CORNERS;
 pub struct MemoKey([u32; KEY_WORDS]);
 
 impl MemoKey {
-    fn new(corners: &[FrameVertex], setup: &Setup, offsets: bool) -> Self {
+    fn new(corners: &[FrameVertex], setup: &Setup, offsets: bool, uv_centre: bool) -> Self {
         let mut key = [0u32; KEY_WORDS];
         let centre = setup.centre.unwrap_or((0.0, 0.0));
         // Bit 31: a key (an empty slot has none).
-        key[0] = 1 << 31 | (setup.centre.is_some() as u32) << 10 | (offsets as u32) << 9 | (setup.sprites as u32) << 8 | corners.len() as u32;
+        key[0] = 1 << 31
+            | (uv_centre as u32) << 11
+            | (setup.centre.is_some() as u32) << 10
+            | (offsets as u32) << 9
+            | (setup.sprites as u32) << 8
+            | corners.len() as u32;
         key[1] = setup.size.0.to_bits();
         key[2] = setup.size.1.to_bits();
         key[3] = centre.0.to_bits();
@@ -196,11 +258,12 @@ impl MemoKey {
 struct MemoEntry {
     key: MemoKey,
     grid: bool,
+    centre: bool,
     triangles: u8,
     offsets: [[i8; 2]; MEMO_TRIANGLES],
 }
 
-const EMPTY_ENTRY: MemoEntry = MemoEntry { key: MemoKey([0; KEY_WORDS]), grid: false, triangles: 0, offsets: [[0; 2]; MEMO_TRIANGLES] };
+const EMPTY_ENTRY: MemoEntry = MemoEntry { key: MemoKey([0; KEY_WORDS]), grid: false, centre: false, triangles: 0, offsets: [[0; 2]; MEMO_TRIANGLES] };
 
 /// The display thread's remembered grid results (`grid_sampling_memo`):
 /// sets of two entries by the key's hash, the newer first. ~9.5 KiB.
@@ -220,7 +283,7 @@ impl GridMemo {
     fn find(&mut self, key: &MemoKey) -> Option<Option<GridSampling>> {
         let set = &self.entries[key.hash() as usize % Self::SETS];
         let entry = set.iter().find(|entry| entry.key == *key)?;
-        let mut sampling = GridSampling { triangles: entry.triangles as usize, offsets: [[0; 2]; MAX_TRIANGLES] };
+        let mut sampling = GridSampling { triangles: entry.triangles as usize, offsets: [[0; 2]; MAX_TRIANGLES], centre: entry.centre };
         sampling.offsets[..MEMO_TRIANGLES].copy_from_slice(&entry.offsets);
         Some(entry.grid.then_some(sampling))
     }
@@ -230,6 +293,7 @@ impl GridMemo {
         let mut entry = MemoEntry { key, ..EMPTY_ENTRY };
         if let Some(sampling) = result {
             entry.grid = true;
+            entry.centre = sampling.centre;
             entry.triangles = sampling.triangles.min(MEMO_TRIANGLES) as u8;
             entry.offsets.copy_from_slice(&sampling.offsets[..MEMO_TRIANGLES]);
         }
@@ -250,7 +314,8 @@ fn walk(frame: &Frame, draw: &Draw, sampling: Option<&mut GridSampling>) -> bool
         return false;
     };
     let offsets = sampling.is_some() && TEXEL_SNAP.load(Ordering::Relaxed);
-    classify(frame.screen_corners(draw), &setup, offsets, sampling)
+    let centre = offsets && UV_CENTRE.load(Ordering::Relaxed);
+    classify(frame.screen_corners(draw), &setup, offsets, centre, sampling)
 }
 
 /// What the test takes from a draw besides its corners.
@@ -285,31 +350,45 @@ fn setup(frame: &Frame, draw: &Draw) -> Option<Setup> {
 }
 
 /// The test proper over a draw's screen corners (`Frame::screen_corners`,
-/// in its order), filling `sampling` (offsets, with `offsets`) if given. A
-/// function of the corners' x, y, w, u and v, `setup` and `offsets` alone:
-/// nothing else is read (`GridMemo` relies on it).
-fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offsets: bool, mut sampling: Option<&mut GridSampling>) -> bool {
+/// in its order), filling `sampling` (offsets, with `offsets`) if given.
+/// With `uv_centre` (and `sampling`), a draw with a triangle off the grid
+/// but every one `near_unit` passes too, every triangle at `CENTRE_OFFSET`.
+/// A function of the corners' x, y, w, u and v, `setup`, `offsets` and
+/// `uv_centre` alone: nothing else is read (`GridMemo` relies on it).
+fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offsets: bool, uv_centre: bool, mut sampling: Option<&mut GridSampling>) -> bool {
     let Setup { size, sprites, centre } = *setup;
     let offsets = offsets && sampling.is_some();
+    let uv_centre = uv_centre && offsets;
+    // A triangle off the grid but near one texel per pixel.
+    let mut off_grid = false;
     let mut varies = false;
     let mut seen = 0;
     let mut any = false;
     // Sprites: the first triangle of the pair (corners A, (B x, A y),
     // (A x, B y)) and its offset, which the second takes on.
     let mut sprite_first: Option<(FrameVertex, FrameVertex, FrameVertex, Option<TexelMap>)> = None;
+    // More than `MAX_CORNERS`: only at the centre (no offsets kept).
+    let mut big = false;
     while let (Some(a), Some(b), Some(c)) = (corners.next(), corners.next(), corners.next()) {
         seen += 3;
         if seen > MAX_CORNERS {
-            return false;
+            if !uv_centre || seen > MAX_CENTRE_CORNERS {
+                return false;
+            }
+            big = true;
         }
         let mut offset = [0i8; 2];
         let map = texel_map([&a, &b, &c], size);
         match map {
             Some(Some(_)) => any = true,
+            Some(None) if uv_centre && near_unit([&a, &b, &c], size) => {
+                off_grid = true;
+                any = true;
+            }
             Some(None) => return false,
             None => {} // no area: draws nothing
         }
-        if offsets && !varies {
+        if offsets && !varies && !off_grid && !big {
             if sprites {
                 // One plane for the whole sprite (`sprite_offset`): found at
                 // its second triangle, whose second corner is B.
@@ -338,11 +417,21 @@ fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offse
             }
         }
         if let Some(sampling) = sampling.as_deref_mut() {
-            sampling.offsets[sampling.triangles] = offset;
+            if sampling.triangles < MAX_TRIANGLES {
+                sampling.offsets[sampling.triangles] = offset;
+            }
             sampling.triangles += 1;
         }
     }
-    if varies {
+    if off_grid || big {
+        // Every triangle at the PSP pixel's centre (on-grid ones of the
+        // draw too: their centre is the texel's within 1/16, the GE's own
+        // offset of them left out).
+        if let Some(sampling) = sampling {
+            sampling.offsets = [[0; 2]; MAX_TRIANGLES];
+            sampling.centre = true;
+        }
+    } else if varies {
         // A triangle whose offset changes inside it: the nearest texel in
         // all, as before (neither way is the GE's there).
         if let Some(sampling) = sampling {
@@ -350,6 +439,30 @@ fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offse
         }
     }
     any
+}
+
+/// Whether a triangle maps about one texel per PSP pixel: w the same at
+/// its corners, texels per pixel within `NEAR_UNIT_TOLERANCE` of +-1 per
+/// axis, the cross terms within it of 0 (no rotation). Triangles without
+/// area: false.
+pub fn near_unit(corners: [&FrameVertex; 3], (width, height): (f32, f32)) -> bool {
+    let [a, b, c] = corners;
+    let w = a.w;
+    if (b.w - w).abs() > SCALE_TOLERANCE * w.abs() || (c.w - w).abs() > SCALE_TOLERANCE * w.abs() {
+        return false;
+    }
+    let (e1, e2) = ((b.x - a.x, b.y - a.y), (c.x - a.x, c.y - a.y));
+    let det = e1.0 * e2.1 - e1.1 * e2.0;
+    if det.abs() < 0.25 {
+        return false;
+    }
+    let (t1, t2) = (((b.u - a.u) * width, (b.v - a.v) * height), ((c.u - a.u) * width, (c.v - a.v) * height));
+    let m00 = (t1.0 * e2.1 - t2.0 * e1.1) / det;
+    let m01 = (t2.0 * e1.0 - t1.0 * e2.0) / det;
+    let m10 = (t1.1 * e2.1 - t2.1 * e1.1) / det;
+    let m11 = (t2.1 * e1.0 - t1.1 * e2.0) / det;
+    let unit = |m: f32| (m.abs() - 1.0).abs() <= NEAR_UNIT_TOLERANCE;
+    unit(m00) && unit(m11) && m01.abs() <= NEAR_UNIT_TOLERANCE && m10.abs() <= NEAR_UNIT_TOLERANCE
 }
 
 /// The viewport centre (screen offset taken off) of a draw the GE
@@ -775,11 +888,11 @@ mod tests {
         let br = corner(291.97922, 35.98152, 0.5625, 0.21875);
         let corners = [tl, tr, bl, bl, tr, br];
         let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)) };
-        let mut fresh = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES] };
-        assert!(classify(corners.iter().copied(), &setup, true, Some(&mut fresh)));
+        let mut fresh = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false };
+        assert!(classify(corners.iter().copied(), &setup, true, true, Some(&mut fresh)));
         assert_eq!(&fresh.offsets[..2], &[[0, -1], [0, 0]]);
         let mut memo = GridMemo::new();
-        let key = MemoKey::new(&corners, &setup, true);
+        let key = MemoKey::new(&corners, &setup, true, true);
         assert_eq!(memo.find(&key), None);
         memo.store(key, Some(fresh));
         assert_eq!(memo.find(&key), Some(Some(fresh)));
@@ -787,15 +900,93 @@ mod tests {
         // centre: other keys, not answered.
         let mut moved = corners;
         moved[5].v = f32::from_bits(moved[5].v.to_bits() + 1);
-        assert_eq!(memo.find(&MemoKey::new(&moved, &setup, true)), None);
-        assert_eq!(memo.find(&MemoKey::new(&corners, &setup, false)), None);
-        assert_eq!(memo.find(&MemoKey::new(&corners, &Setup { sprites: true, ..setup }, true)), None);
-        assert_eq!(memo.find(&MemoKey::new(&corners, &Setup { centre: None, ..setup }, true)), None);
+        assert_eq!(memo.find(&MemoKey::new(&moved, &setup, true, true)), None);
+        assert_eq!(memo.find(&MemoKey::new(&corners, &setup, false, true)), None);
+        assert_eq!(memo.find(&MemoKey::new(&corners, &Setup { sprites: true, ..setup }, true, true)), None);
+        assert_eq!(memo.find(&MemoKey::new(&corners, &Setup { centre: None, ..setup }, true, true)), None);
+        assert_eq!(memo.find(&MemoKey::new(&corners, &setup, true, false)), None);
         // A draw not on the grid is remembered as such.
-        let off = MemoKey::new(&corners[..3], &setup, true);
+        let off = MemoKey::new(&corners[..3], &setup, true, true);
         memo.store(off, None);
         assert_eq!(memo.find(&off), Some(None));
         assert_eq!(memo.find(&key), Some(Some(fresh)));
+    }
+
+    /// `classify` of a quad (two triangles, a strip's order) with `UV_CENTRE`.
+    fn classify_quad(tl: FrameVertex, br: FrameVertex, size: (f32, f32), uv_centre: bool) -> Option<GridSampling> {
+        let tr = FrameVertex { x: br.x, u: br.u, ..tl };
+        let bl = FrameVertex { y: br.y, v: br.v, ..tl };
+        let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)) };
+        let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false };
+        classify([tl, tr, bl, bl, tr, br].into_iter(), &setup, true, uv_centre, Some(&mut sampling)).then_some(sampling)
+    }
+
+    #[test]
+    fn a_draw_a_hair_off_one_texel_per_pixel_is_sampled_at_the_psp_pixel_centre() {
+        // Need for Speed Underground Rivals' race HUD panel (draw 528 of
+        // tests/dumps/nfs_ULES00025/race-start.bin): u 0 .. 1 and v 0 ..
+        // 0.7265625 of a 128x128 CLUT8 texture over 128.27 x 93.34 pixels,
+        // 0.998 x 0.996 texels per pixel. Its transparent texels are white:
+        // at a quarter texel from the GE's sample the filter pulled that
+        // white into the dark frame lines (2.6 times the PSP's level).
+        let size = (128.0, 128.0);
+        let tl = corner(345.71527, 175.64421, 0.0, 0.0);
+        let br = corner(473.98065, 268.98657, 1.0, 0.7265625);
+        let centre = classify_quad(tl, br, size, true).expect("near one texel per pixel");
+        assert!(centre.is_centre() && !centre.is_nearest());
+        assert_eq!([centre.offset(0), centre.offset(1)], [[CENTRE_OFFSET; 2]; 2]);
+        // Switched off: not on the grid, its own filter as before.
+        assert_eq!(classify_quad(tl, br, size, false), None);
+        // 1.6 pixels per texel (texture detail at 2x): its own filter.
+        assert_eq!(classify_quad(tl, corner(345.71527 + 80.0, 175.64421 + 58.0, 1.0, 0.7265625), size, true), None);
+        // Exactly on the grid (the CONFIRM stamp): the GE's offsets, as before.
+        let stamp = classify_quad(corner(343.97842, 215.97878, 0.0, 0.0), corner(439.97693, 263.97806, 0.75, 0.75), (128.0, 64.0), true).expect("on the grid");
+        assert_eq!(&stamp.offsets[..2], &[[0, 0], [0, 1]]);
+        assert!(!stamp.is_centre());
+    }
+
+    #[test]
+    fn a_text_draw_of_many_quads_is_sampled_at_the_centre_past_the_offsets_limit() {
+        // 40 glyph quads of 8x8 texels at 0.998 texels per pixel in one draw
+        // (NFS's menu text: 142 triangles): more corners than offsets are
+        // kept for, all at the centre.
+        let size = (256.0, 128.0);
+        let mut corners = [FrameVertex::default(); 240];
+        for (glyph, quad) in corners.chunks_exact_mut(6).enumerate() {
+            let x = 20.0 + glyph as f32 * 8.0168;
+            let u = glyph as f32 * 8.0 / 256.0;
+            let tl = corner(x, 50.0, u, 0.0);
+            let br = corner(x + 8.0168, 58.0294, u + 8.0 / 256.0, 8.0 / 128.0);
+            let tr = FrameVertex { x: br.x, u: br.u, ..tl };
+            let bl = FrameVertex { y: br.y, v: br.v, ..tl };
+            quad.copy_from_slice(&[tl, tr, bl, bl, tr, br]);
+        }
+        let setup = Setup { size, sprites: false, centre: None };
+        let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false };
+        assert!(classify(corners.iter().copied(), &setup, true, true, Some(&mut sampling)));
+        assert!(sampling.is_centre());
+        assert_eq!(sampling.triangles, 80);
+        assert_eq!(sampling.offset(79), [CENTRE_OFFSET; 2]);
+        // Without the centre: over the corner limit, not on the grid.
+        assert!(!classify(corners.iter().copied(), &setup, true, false, None));
+    }
+
+    #[test]
+    fn near_unit_takes_mirrors_and_refuses_rotation_and_perspective() {
+        let size = (64.0, 64.0);
+        let a = corner(10.0, 10.0, 0.0, 0.0);
+        // 32.1 pixels for 32 texels, mirrored in x.
+        assert!(near_unit([&corner(42.1, 10.0, 0.0, 0.0), &corner(10.0, 10.0, 0.5, 0.0), &corner(42.1, 42.0, 0.0, 0.5)], size));
+        // Rotated by 90 degrees.
+        assert!(!near_unit([&a, &corner(42.0, 10.0, 0.0, 0.5), &corner(10.0, 42.0, 0.5, 0.0)], size));
+        // Different w.
+        let mut far = corner(42.0, 10.0, 0.5, 0.0);
+        far.w = 2.0;
+        assert!(!near_unit([&a, &far, &corner(10.0, 42.0, 0.0, 0.5)], size));
+        // 3 % off: beyond the tolerance.
+        assert!(!near_unit([&a, &corner(43.0, 10.0, 0.5, 0.0), &corner(10.0, 42.0, 0.0, 0.5)], size));
+        // No area.
+        assert!(!near_unit([&a, &a, &corner(10.0, 42.0, 0.0, 0.5)], size));
     }
 
     #[test]

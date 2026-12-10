@@ -914,6 +914,11 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
 /// (the generic one, the 8-bit targets' ways and the 5551 normal, off and
 /// precut ways, normal set; in the PSP-depth set the SNAP-marked twins
 /// without the PSP depth, `shaders::snap_twin`), or None.
+/// Whether frame-read `variant` has a TEXEL_SNAP twin (`read_snap_gxp`).
+pub fn has_read_snap(tested: bool, variant: ReadVariant) -> bool {
+    read_snap_gxp(tested, variant).is_some()
+}
+
 fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Program> {
     use ReadWay::{Add, FixB, Normal, Off, Precut};
     use shaders::*;

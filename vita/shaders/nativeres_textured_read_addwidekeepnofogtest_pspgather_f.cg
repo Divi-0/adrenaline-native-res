@@ -327,14 +327,30 @@ float4 GeTexel(sampler2D tex, float2 uv, float4 size)
 // (God of War's PSP-depth set, psp_depth_twins.txt SNAP: the twins
 // nativeres_x_nodepthsnap_f, without the PSP depth) it is the GE filter's
 // uTexSize, in its place, with these values; SnapTexel in place of GeTexel.
+// SnapPosition: the GE's sample in 1/16 texels, half a texel back (the
+// texel of p >> 4 and the next mixed by p & 15). On the grid: the texel
+// the nearest texel takes + the triangle's offset (size.zw, -8 .. 8). A
+// draw a hair off one texel per pixel (size.z > 32: core texel_grid.rs
+// CENTRE_OFFSET; NFS's 2D at 0.998 texels per pixel): the UV at the PSP
+// pixel's centre, uv + ddx(uv) dx + ddy(uv) dy, each of our 2x2 pixels half
+// a pixel from it (as the PSP depth's centre), then floor(uv x size x 16)
+// - 8 as the GE's TexelFixed. `position`: WPOS.
+float2 SnapPosition(float2 uv, float4 size, float2 position)
+{
+	float2 grid = FLOOR(uv * size.xy) * 16.0f + size.zw;
+	float2 toCentre = 1.0f - 2.0f * frac(position * 0.5f);
+	float2 centreUv = uv + ddx(uv) * toCentre.x + ddy(uv) * toCentre.y;
+	float2 centre = FLOOR(centreUv * (size.xy * 16.0f)) - 8.0f;
+	return size.z > 32.0f ? centre : grid;
+}
 #ifndef GE_FILTER
 // The four texels from one gather at the corner they share (as
 // nativeres_textured_test_f.cg's SnapTexel; the texture LINEAR-filtered for
 // it, draw.rs, debug `snapgather`). 1 read instead of 4 (2026-11-30).
-float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
+float4 SnapTexel(sampler2D tex, float2 uv, float4 size, float2 position)
 {
 	float2 texelStep = 1.0f / size.xy;
-	float2 p = FLOOR(uv * size.xy) * 16.0f + size.zw;
+	float2 p = SnapPosition(uv, size, position);
 	float2 m = p * (1.0f / 16.0f);
 	float2 fraction = frac(m); // f / 16, exact
 	float4 t[4];
@@ -346,10 +362,10 @@ float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
 #else
 // The PSP-depth set: four point samples of the point-filtered texture (its
 // textures are mostly wide copies, U16x4, whose gather is not tested).
-float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
+float4 SnapTexel(sampler2D tex, float2 uv, float4 size, float2 position)
 {
 	float2 texelStep = 1.0f / size.xy;
-	float2 p = FLOOR(uv * size.xy) * 16.0f + size.zw;
+	float2 p = SnapPosition(uv, size, position);
 	float2 m = p * (1.0f / 16.0f);
 	float2 fraction = frac(m); // f / 16, exact
 	float2 at = (m - fraction + 0.5f) * texelStep;
@@ -364,7 +380,7 @@ float4 SnapTexel(sampler2D tex, float2 uv, float4 size)
 }
 #endif // GE_FILTER
 #undef SAMPLE
-#define SAMPLE(tex, uv) SnapTexel(tex, uv, uTexSize)
+#define SAMPLE(tex, uv) SnapTexel(tex, uv, uTexSize, vPosition.xy)
 #endif
 
 float DitherValue(float2 position, float4 row0, float4 row1, float4 row2, float4 row3)
@@ -389,7 +405,7 @@ __regformat unsigned char4 main(
 __nativecolor __regformat unsigned char4 main(
 	__regformat unsigned char4 target : FRAGCOLOR,
 #endif
-#if !defined(READ_FAST) || defined(READ_DITHER) || (defined(PSP_DEPTH) && !defined(UNTEXTURED))
+#if !defined(READ_FAST) || defined(READ_DITHER) || (defined(PSP_DEPTH) && !defined(UNTEXTURED)) || defined(TEXEL_SNAP)
 	float4 vPosition : WPOS,
 #endif
 #ifndef READ_FAST
