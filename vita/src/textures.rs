@@ -23,7 +23,7 @@ use nativeres_core::frame::{Frame, TextureDescriptor, TextureLevels, MAX_TEXTURE
 use nativeres_core::texture::{self, DecodeError};
 use nativeres_core::texture_cache::gpu::{GpuFormat, GpuTexture, TextureShape};
 use nativeres_core::texture_cache::refresh::{run_refresh, RefreshJob, RefreshResult};
-use nativeres_core::texture_cache::staging::STAGING_SIZE;
+use nativeres_core::texture_cache::staging::{self, StagedLayout, STAGING_SIZE};
 use nativeres_core::texture_cache::{FrameStart, FrameTimes, Host, Lookup, Prefetched, TextureCache, TextureStats, VramState, MAX_RENDER_TARGETS};
 
 use crate::capture::{self, CAPTURED_FRAME_NUMBER};
@@ -320,6 +320,7 @@ pub struct SharedTextureStats {
     scans: AtomicU32,
     top_rows_kept: AtomicU32,
     top_row_decodes: AtomicU32,
+    staged_into_textures: AtomicU32,
 }
 
 pub static STATS: SharedTextureStats = SharedTextureStats {
@@ -336,6 +337,7 @@ pub static STATS: SharedTextureStats = SharedTextureStats {
     scans: AtomicU32::new(0),
     top_rows_kept: AtomicU32::new(0),
     top_row_decodes: AtomicU32::new(0),
+    staged_into_textures: AtomicU32::new(0),
 };
 
 impl SharedTextureStats {
@@ -352,6 +354,7 @@ impl SharedTextureStats {
         add(&self.scans, stats.scans as u64);
         add(&self.top_rows_kept, stats.top_rows_kept as u64);
         add(&self.top_row_decodes, stats.top_row_decodes as u64);
+        add(&self.staged_into_textures, stats.staged_into_textures as u64);
         self.texture_bytes.store(stats.texture_bytes, Ordering::Relaxed);
         self.arena_bytes.store(stats.arena_bytes, Ordering::Relaxed);
     }
@@ -378,6 +381,8 @@ pub struct Counters {
     pub top_rows_kept: u32,
     /// Decodes of a tall texture's top rows only (core `TOP_ROW_DECODES`).
     pub top_row_decodes: u32,
+    /// Decodes staged straight into the texture (core `STAGE_INTO_TEXTURES`).
+    pub staged_into_textures: u32,
 }
 
 /// The counters since the last call (any thread).
@@ -397,6 +402,7 @@ pub fn take_counters() -> Counters {
         scans: take(&STATS.scans),
         top_rows_kept: take(&STATS.top_rows_kept),
         top_row_decodes: take(&STATS.top_row_decodes),
+        staged_into_textures: take(&STATS.staged_into_textures),
     }
 }
 
@@ -573,6 +579,25 @@ impl Host for VitaHost {
                 Ok(())
             }
         }
+    }
+
+    fn stage_into_texture(&mut self, texture: GpuTexture, wanted: &TextureDescriptor, layout: &StagedLayout) -> u32 {
+        // Safe: a texture made for `wanted` (level 0: its width, rounded up
+        // to 8 texels, = the staged rows' width (`gpu::stages_as_texels`),
+        // x its height >= the rows staged), which nobody else writes now
+        // (fresh or retired long enough). Cached memory like the staging
+        // buffer: `sceDmacMemcpy` cleans and invalidates the target's cache
+        // lines, so neither dirty lines written back later nor stale ones
+        // read after it (texels painted through the cache right before the
+        // DMA: none seen by the CPU or on screen, Kenka Bancho's movie).
+        let texels = unsafe { core::slice::from_raw_parts_mut(gpu_textures::data(as_object(texture)), layout.size as usize) };
+        staging::stage(self, wanted, layout, texels)
+    }
+
+    fn texture_bytes(&self, texture: GpuTexture, size: u32) -> &[u8] {
+        // Safe: `size` bytes staged into the texture just now
+        // (`stage_into_texture`); nobody writes them while we read.
+        unsafe { core::slice::from_raw_parts(gpu_textures::data(as_object(texture)), size as usize) }
     }
 
     fn gpu_unswizzle_ready(&mut self, width: u16, height: u16) -> bool {

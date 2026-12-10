@@ -105,6 +105,33 @@ impl GpuFormat {
     }
 }
 
+/// True if decoding `as_texture` (as staged: `StagedLayout::as_texture`)
+/// into a texture of `gpu_format` writes its staged bytes as they are, so
+/// they can be staged straight into the texture's memory with no decode
+/// pass (`STAGE_INTO_TEXTURES`):
+///
+/// - 8888 texels into RGBA (`decode_texture` copies each word; the PSP's
+///   byte order is GXM's U8U8U8U8_ABGR), 16-bit texels into the Vita
+///   format of the same bit layout (`decode_16_bit` copies each row);
+/// - not swizzled (the decoders reorder 16-byte x 8-row blocks);
+/// - no IGNORE_ALPHA flag (the decoders set the alpha bits);
+/// - not the smooth mode (RGBA for every format, transparent texels bled);
+/// - rows back to back: buffer width = width, and a width of whole 8
+///   texels, so GXM's rows (the width rounded up to 8 texels) are the
+///   PSP's rows.
+pub fn stages_as_texels(as_texture: &TextureDescriptor, gpu_format: GpuFormat, smooth: bool) -> bool {
+    let same_layout = match gpu_format {
+        GpuFormat::Rgba8888 => as_texture.format == format::ABGR8888,
+        format => GpuFormat::raw_16_bit(as_texture) == Some(format),
+    };
+    same_layout
+        && !smooth
+        && as_texture.swizzled == 0
+        && as_texture.flags & texture_flags::IGNORE_ALPHA == 0
+        && as_texture.width % 8 == 0
+        && as_texture.buffer_width == as_texture.width as u32
+}
+
 /// True if `texture` is decoded as `GpuFormat::Wide16` in the cache's wide
 /// mode: the formats whose colours the RGBA decode gives exactly as the
 /// other ways do (palette and 8888 texels: `decode_texture` and the palette

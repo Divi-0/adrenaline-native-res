@@ -53,6 +53,10 @@ struct FakeHost {
     /// Vita the game runs on while the display copies its textures out:
     /// a copy and a later direct read can see different data.
     copies_see: Option<Vec<u32>>,
+    /// The bytes staged straight into each texture (`stage_into_texture`).
+    texels: HashMap<usize, Vec<u8>>,
+    /// How many decodes were stages into the texture.
+    stages_into: u32,
 }
 
 impl FakeHost {
@@ -79,6 +83,8 @@ impl FakeHost {
             result: None,
             log: String::new(),
             copies_see: None,
+            texels: HashMap::new(),
+            stages_into: 0,
         }
     }
 
@@ -186,6 +192,32 @@ impl Host for FakeHost {
         self.decodes += 1;
         self.contents.insert(texture.handle, texture::hash_texture(data));
         Ok(())
+    }
+
+    fn stage_into_texture(&mut self, texture: GpuTexture, wanted: &TextureDescriptor, layout: &StagedLayout) -> u32 {
+        let shape = self.live[&texture.handle];
+        let as_texture = &layout.as_texture;
+        assert!(gpu::stages_as_texels(as_texture, shape.format, false), "only bytes a decode would copy");
+        // Its rows are the texture's rows: level 0's width, at most its height.
+        assert_eq!(as_texture.width, shape.width);
+        assert!(as_texture.height <= shape.height);
+        assert_eq!(layout.size, as_texture.width as u32 * as_texture.height as u32 * shape.format.texel_bytes());
+        let mut texels = vec![0u8; layout.size as usize];
+        let size = stage(self, wanted, layout, &mut texels);
+        texels.truncate(size as usize);
+        self.rows.insert(texture.handle, as_texture.height);
+        self.decoded_levels.push((texture.handle, 0));
+        self.decodes += 1;
+        self.stages_into += 1;
+        if size != 0 {
+            self.contents.insert(texture.handle, texture::hash_texture(&texels));
+        }
+        self.texels.insert(texture.handle, texels);
+        size
+    }
+
+    fn texture_bytes(&self, texture: GpuTexture, size: u32) -> &[u8] {
+        &self.texels[&texture.handle][..size as usize]
     }
 
     fn gpu_unswizzle_ready(&mut self, _width: u16, _height: u16) -> bool {
@@ -1869,4 +1901,102 @@ fn a_rectangle_is_sampled_at_its_pixel_centres_only() {
     assert_eq!(largest(quad(10.1, 10.2, 0.0, 300.0)), None, "no centre: nothing known");
     let skewed = { let mut q = quad(0.0, 272.0, 0.0, 272.0); q[1].v = 0.1; q };
     assert_eq!(largest(skewed), None, "not one v per edge: unknown");
+}
+
+/// `gpu::stages_as_texels` says yes only where the Vita host's decode
+/// writes the staged bytes as they are, row for row into GXM's rows (the
+/// width rounded up to 8 texels): every format, swizzled or not, buffers
+/// wider than the texture, widths off the 8-texel grid, IGNORE_ALPHA, the
+/// smooth mode. Each layout it accepts is staged straight into the
+/// texture (`STAGE_INTO_TEXTURES`), skipping the decode.
+#[test]
+fn a_texture_staged_into_its_memory_holds_what_its_decode_would() {
+    use crate::frame::texture_flags;
+    let mut host = FakeHost::new();
+    for (k, word) in host.ram.iter_mut().enumerate() {
+        *word = (k as u32).wrapping_mul(0x9E37_79B9) ^ (k as u32 >> 5);
+    }
+    let palette: Vec<u32> = (0..256u32).map(|k| k.wrapping_mul(0x0101_0F07) | 0x0300_0000).collect();
+    let formats = [format::ABGR8888, format::BGR5650, format::ABGR5551, format::ABGR4444, format::CLUT8, format::CLUT4];
+    let mut accepted = HashMap::new();
+    for texture_format in formats {
+        for swizzled in [0u8, 1] {
+            for (width, height) in [(512u16, 272u16), (64, 32), (24, 8), (20, 8), (4, 8)] {
+                for wider in [0u32, 16] {
+                    for flags in [0u16, texture_flags::IGNORE_ALPHA] {
+                        for smooth in [false, true] {
+                            let wanted = TextureDescriptor {
+                                buffer_width: width as u32 + wider,
+                                swizzled,
+                                flags,
+                                ..texture(RAM_START, width, height, texture_format)
+                            };
+                            let layout = StagedLayout::of(&wanted);
+                            let gpu_format = GpuFormat::for_texture(&wanted, smooth, false);
+                            if !gpu::stages_as_texels(&layout.as_texture, gpu_format, smooth) {
+                                continue;
+                            }
+                            let what = format!("format {texture_format} swizzled {swizzled} {width}x{height} wider {wider} flags {flags} smooth {smooth}");
+                            *accepted.entry(texture_format).or_insert(0) += 1;
+                            let mut staged = vec![0u8; layout.size as usize];
+                            assert_eq!(stage(&host, &wanted, &layout, &mut staged), layout.size, "{what}");
+                            // The Vita host's decode (vita/src/textures.rs).
+                            let texel_bytes = gpu_format.texel_bytes() as usize;
+                            let stride = (width as usize).div_ceil(8) * 8 * texel_bytes;
+                            let as_texture = &layout.as_texture;
+                            let decoded: Vec<u8> = if gpu_format.is_16_bit() {
+                                let mut out = vec![0u8; stride * height as usize];
+                                texture::decode_16_bit(&staged, as_texture, &mut out, stride / 2).unwrap();
+                                out
+                            } else {
+                                let mut pixels = vec![0u32; stride / 4 * height as usize];
+                                texture::decode_texture(&staged, as_texture, &palette, &mut pixels, stride / 4).unwrap();
+                                if smooth {
+                                    texture::bleed_transparent_texels(&mut pixels, width as usize, height as usize, stride / 4);
+                                }
+                                pixels.iter().flat_map(|texel| texel.to_le_bytes()).collect()
+                            };
+                            assert_eq!(decoded, staged, "{what}: the decode copies the staged bytes");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Linear, unflagged, in whole 8-texel rows, not smooth: 8888 and the
+    // three 16-bit formats, staged whole or compact (2 widths x 2 buffers).
+    for texture_format in [format::ABGR8888, format::BGR5650, format::ABGR5551, format::ABGR4444] {
+        assert_eq!(accepted.get(&texture_format), Some(&6), "format {texture_format}: (512, 64, 24 wide) x (buffer = width, wider)");
+    }
+    assert_eq!(accepted.len(), 4, "palette formats never: {accepted:?}");
+}
+
+/// Kenka Bancho's intro movie (a changing 512x512 8888 texture) is staged
+/// into the texture and shows the bytes of the rows staged, as a decode
+/// from the staging buffer would; swizzled or with IGNORE_ALPHA it is
+/// decoded as before.
+#[test]
+fn a_movie_frame_is_staged_straight_into_its_texture() {
+    use crate::frame::texture_flags;
+    let movie = texture(RAM_START, 512, 512, format::ABGR8888);
+    let mut test = Test::new();
+    for round in 0..3u32 {
+        for word in 0..512 * 512 {
+            test.host.write(RAM_START + 4 * word, word.wrapping_mul(0x0101_0101) ^ round);
+        }
+        let Lookup::Ready(texture) = test.use_texture(&movie) else { panic!("round {round}: not ready") };
+        let rows = test.host.rows[&texture.handle];
+        let staged = TextureDescriptor { height: rows, ..movie };
+        assert_eq!(test.host.contents[&texture.handle], test.host.data_hash(&staged), "round {round}, {rows} rows");
+    }
+    assert_eq!(test.host.stages_into, 3);
+    assert_eq!(test.cache.stats.staged_into_textures, 3);
+    for (what, other) in [
+        ("swizzled", TextureDescriptor { swizzled: 1, address: RAM_START + 0x10_0000, ..movie }),
+        ("IGNORE_ALPHA", TextureDescriptor { flags: texture_flags::IGNORE_ALPHA, address: RAM_START + 0x20_0000, ..movie }),
+    ] {
+        let before = test.host.stages_into;
+        assert!(matches!(test.use_texture(&other), Lookup::Ready(_)), "{what}");
+        assert_eq!(test.host.stages_into, before, "{what}: decoded");
+    }
 }

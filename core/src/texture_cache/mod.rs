@@ -88,6 +88,12 @@ pub static TOP_SAMPLES: AtomicBool = AtomicBool::new(true);
 /// whole, as before). Kenka Bancho's intro movie: 272 of 512 rows of a
 /// 1 MiB texture, every game frame.
 pub static TOP_ROW_DECODES: AtomicBool = AtomicBool::new(true);
+/// Whether textures whose decode would copy their staged bytes as they are
+/// (`gpu::stages_as_texels`: linear 8888 and 16-bit texels in whole rows)
+/// are staged straight into the GPU texture's memory, with no staging
+/// buffer and no decode pass (on by default; off: staged, then decoded, as
+/// before). Kenka Bancho's intro movie: 532 KiB a game frame.
+pub static STAGE_INTO_TEXTURES: AtomicBool = AtomicBool::new(true);
 /// Whether big palette textures are compared by `sample_hash` at every use
 /// like big direct-colour ones (on by default; off: only the capture's
 /// samples and the regular re-checks, as before 2026-11-28).
@@ -176,6 +182,13 @@ pub trait Host {
         smooth: bool,
         level: u8,
     ) -> Result<(), DecodeError>;
+    /// Copies `wanted`'s data as `layout` says (`staging::stage`) straight
+    /// into level 0 of `texture`, whose rows are the staged rows
+    /// (`gpu::stages_as_texels`). Returns the size copied, or 0 as `stage`.
+    fn stage_into_texture(&mut self, texture: GpuTexture, wanted: &TextureDescriptor, layout: &StagedLayout) -> u32;
+    /// The first `size` bytes of `texture`'s memory (level 0), as staged
+    /// there by `stage_into_texture`.
+    fn texture_bytes(&self, texture: GpuTexture, size: u32) -> &[u8];
     /// True if the GPU unswizzle can run for textures of this size now
     /// (its vertices, program and depth surface exist or could be made).
     fn gpu_unswizzle_ready(&mut self, width: u16, height: u16) -> bool;
@@ -342,6 +355,8 @@ pub struct TextureStats {
     pub top_rows_kept: u32,
     /// Decodes of a texture's top rows only (`TOP_ROW_DECODES`).
     pub top_row_decodes: u32,
+    /// Decodes staged straight into the texture (`STAGE_INTO_TEXTURES`).
+    pub staged_into_textures: u32,
 }
 
 /// Where this frame's texture time went, for the slow-frame log line
@@ -610,6 +625,7 @@ impl TextureCache {
                 moved_on: 0,
                 top_rows_kept: 0,
                 top_row_decodes: 0,
+                staged_into_textures: 0,
             },
         }
     }
@@ -1468,23 +1484,44 @@ impl TextureCache {
             } else {
                 layout
             };
-            if staged_size == 0 {
-                // The hash came from an earlier copy this frame (or there was none).
-                staged_size = stage(host, wanted, &decoded, staging);
-                let staged = &staging[..staged_size as usize];
+            // Not hashed (the hash came from an earlier copy this frame, or
+            // there was none): staged now.
+            let staged_now = staged_size == 0;
+            // Bytes the decode would only copy: staged straight into the
+            // texture, no staging copy and no decode pass.
+            let into_texture = staged_now
+                && STAGE_INTO_TEXTURES.load(Ordering::Relaxed)
+                && gpu::stages_as_texels(&decoded.as_texture, format, self.smooth);
+            let palette = texture_palette(wanted, palette_words);
+            if into_texture {
+                staged_size = host.stage_into_texture(texture, wanted, &decoded);
+                // (As the decode of no data.)
+                result = if staged_size == 0 { Err(DecodeError::BadAddress) } else { Ok(()) };
+                self.stats.staged_into_textures += 1;
+            } else {
+                if staged_now {
+                    staged_size = stage(host, wanted, &decoded, staging);
+                }
+                let data = &staging[..staged_size.min(decoded.size) as usize];
+                // Palette textures: their colours come per frame (palette tables).
+                result = host.decode(texture, format, &decoded.as_texture, data, palette, self.smooth, 0);
+            }
+            // The bytes decoded.
+            let data = if into_texture {
+                host.texture_bytes(texture, staged_size)
+            } else {
+                &staging[..staged_size.min(decoded.size) as usize]
+            };
+            if staged_now {
                 // (Top rows only: the whole sample would read the rows
                 // below from PSP memory now, not what we decoded.)
-                quick = if top_only { 0 } else { staged_quick_hash(host, wanted, &decoded, staged) };
-                top_quick = staged_top_hash(host, wanted, &decoded, staged);
+                quick = if top_only { 0 } else { staged_quick_hash(host, wanted, &decoded, data) };
+                top_quick = staged_top_hash(host, wanted, &decoded, data);
             } else {
                 // The bytes hashed are the ones decoded.
                 quick = if top_only { 0 } else { hashed_quick };
                 top_quick = hashed_top;
             }
-            let palette = texture_palette(wanted, palette_words);
-            let data = &staging[..staged_size.min(decoded.size) as usize];
-            // Palette textures: their colours come per frame (palette tables).
-            result = host.decode(texture, format, &decoded.as_texture, data, palette, self.smooth, 0);
             opaque_rows = texture::opaque_rows(data, &decoded.as_texture);
             // Where it shows, for the zero-alpha cull (one level only; only
             // if some cell can be transparent at all; not from some rows).
