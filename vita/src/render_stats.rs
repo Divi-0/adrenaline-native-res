@@ -652,8 +652,9 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     if s.raw_no_program > 0 {
         let _ = write!(text, " raw_no_program={}", s.raw_no_program);
     }
-    // Totals: frames left out as "moved on", textures kept by their top rows.
-    let _ = write!(text, " moved_on_frames={} top_rows_kept={}", s.moved_on_frames, t.top_rows_kept);
+    // Totals: frames left out as "moved on", textures kept by their top rows,
+    // decodes of only those rows.
+    let _ = write!(text, " moved_on_frames={} top_rows_kept={} top_row_decodes={}", s.moved_on_frames, t.top_rows_kept, t.top_row_decodes);
     let _ = write!(
         text,
         " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} masked_alpha_tests={} mask_test_draws={} nospec_draws={}",

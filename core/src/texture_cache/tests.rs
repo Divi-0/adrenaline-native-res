@@ -33,6 +33,8 @@ struct FakeHost {
     arena_bytes: u32,
     /// What each texture shows: the hash of the data decoded into it.
     contents: HashMap<usize, u32>,
+    /// The rows decoded into each texture's level 0 last.
+    rows: HashMap<usize, u16>,
     creates: u32,
     /// (texture, level) of every decode, in order.
     decoded_levels: Vec<(usize, u8)>,
@@ -64,6 +66,7 @@ impl FakeHost {
             in_arena: HashMap::new(),
             arena_bytes: 0,
             contents: HashMap::new(),
+            rows: HashMap::new(),
             creates: 0,
             decoded_levels: Vec::new(),
             decodes: 0,
@@ -168,7 +171,14 @@ impl Host for FakeHost {
         assert_eq!(shape.format, gpu_format);
         assert!(level < shape.levels.max(1), "a level the texture has");
         let level_size = |size: u16| (size >> level).max(1);
-        assert_eq!((level_size(shape.width), level_size(shape.height)), (as_texture.width, as_texture.height));
+        // Level 0 may be its top rows only (`TOP_ROW_DECODES`).
+        let top_rows = level == 0 && as_texture.height as u32 == texture::TOP_SAMPLE_ROWS && shape.height > as_texture.height;
+        let height = if top_rows { as_texture.height } else { level_size(shape.height) };
+        assert_eq!((level_size(shape.width), height), (as_texture.width, as_texture.height));
+        assert!(data.is_empty() || data.len() as u32 == texture::data_size(as_texture).unwrap(), "the rows decoded, no more");
+        if level == 0 {
+            self.rows.insert(texture.handle, as_texture.height);
+        }
         self.decoded_levels.push((texture.handle, level));
         if data.is_empty() {
             return Err(DecodeError::BadAddress);
@@ -1492,7 +1502,7 @@ fn textures_looked_up_early_and_the_rest_later_match_one_pass() {
             test.cache.begin_lookups(&mut test.host, start);
             for &index in early {
                 let textures = frame.textures();
-                out[index] = test.cache.look_up_one(&mut test.host, &mut test.staging, &[], textures, &textures[index], frame.texture_levels(index), (0, 0), index, &start);
+                out[index] = test.cache.look_up_one(&mut test.host, &mut test.staging, &[], textures, &textures[index], frame.texture_levels(index), (0, 0), index, &start, None);
             }
             test.cache.look_up_rest(&mut test.host, &mut test.staging, &frame, &start, &mut out);
         }
@@ -1690,6 +1700,141 @@ fn a_movie_frame_whose_drawn_rows_are_unchanged_is_shown() {
     assert_eq!(moved_on(272.0, false, next_frame), 1, "without a top sample: left out, as before");
     assert_eq!(moved_on(272.6, true, next_frame), 1, "a draw that reads row 272: left out");
     assert_eq!(moved_on(272.0, true, RAM_START), 1, "the drawn rows rewritten: left out");
+}
+
+/// Kenka Bancho's intro movie: its 512x512 8888 texture changes every game
+/// frame, and its draws read rows 0-271 only (the rows below are the next
+/// movie frame's buffer). Decoded again, only those rows are staged and
+/// decoded (half of the 1 MiB); a frame whose draws read below, and the
+/// smooth mode, get it whole. An entry with only its top rows is checked by
+/// their sample: a rewrite of them after the capture is "moved on", one of
+/// the rows below is not.
+#[test]
+fn a_changing_movie_is_decoded_down_to_its_drawn_rows() {
+    use crate::frame::{draw_flags, Draw, FrameVertex};
+    let movie = texture(RAM_START, 512, 512, format::ABGR8888);
+    let top = TextureDescriptor { height: 272, ..movie };
+    let below = RAM_START + 512 * 272 * 4;
+    let fill = |test: &mut Test, start: u32, words: u32, value: u32| {
+        for word in 0..words {
+            test.host.write(start + 4 * word, value ^ word);
+        }
+    };
+    // A frame drawing the movie texture with corners down to v (texels).
+    let frame_drawing = |rows: f32| {
+        let mut frame = crate::frame::new_boxed_frame();
+        let index = frame.add_texture(movie).unwrap();
+        let corner = |x: f32, y: f32| FrameVertex { x, y, u: x / 512.0, v: y * rows / 272.0 / 512.0, w: 1.0, color: !0, ..Default::default() };
+        let corners = [corner(0.0, 0.0), corner(480.0, 0.0), corner(0.0, 272.0), corner(480.0, 0.0), corner(480.0, 272.0), corner(0.0, 272.0)];
+        let (first_vertex, first_index) = (frame.vertices().len() as u32, frame.indices().len() as u32);
+        for corner in corners {
+            frame.add_corner(first_vertex, corner).unwrap();
+        }
+        let flags = draw_flags::TEXTURED | draw_flags::CLAMP_U | draw_flags::CLAMP_V | draw_flags::RECTANGLES;
+        frame.finish_draw(Draw { first_vertex, first_index, texture: index, flags, ..Default::default() });
+        frame
+    };
+    // One frame drawing down to `rows`, captured as the memory is now; the
+    // game then writes `after` (start, words, value) before the display
+    // looks it up. The rows decoded into the texture drawn, its contents and
+    // whether the frame counts as moved on.
+    let draw = |test: &mut Test, rows: f32, after: Option<(u32, u32, u32)>| {
+        let mut frame = frame_drawing(rows);
+        frame.texture_samples[0] = staging::quick_hash(&test.host, &movie);
+        frame.texture_samples[MAX_TEXTURES] = staging::top_hash(&test.host, &movie);
+        if let Some((start, words, value)) = after {
+            fill(test, start, words, value);
+        }
+        test.render_count += 1;
+        test.frame_number += 1;
+        let start = FrameStart {
+            frame_number: test.frame_number,
+            render_count: test.render_count,
+            smooth: test.smooth,
+            loop_start_us: test.host.now as u32,
+            ..Default::default()
+        };
+        let mut out = [Lookup::Unavailable; MAX_TEXTURES];
+        test.cache.textures_for_frame(&mut test.host, &mut test.staging, &frame, start, &mut out);
+        let Lookup::Ready(drawn) = out[0] else { panic!("not ready: {:?}", out[0]) };
+        (test.host.rows[&drawn.handle], test.host.contents[&drawn.handle], test.cache.moved_on(&frame))
+    };
+    let mut test = Test::new();
+    fill(&mut test, RAM_START, 512 * 512, 0x1111_1111);
+    assert_eq!(draw(&mut test, 272.0, None), (512, test.host.data_hash(&movie), 0), "new: whole");
+    fill(&mut test, RAM_START, 512 * 272, 0x2222_2222);
+    assert_eq!(draw(&mut test, 272.0, None), (272, test.host.data_hash(&top), 0), "changed, its draws read rows 0-271: those only");
+    fill(&mut test, RAM_START, 512 * 272, 0x3333_3333);
+    let shown = test.host.data_hash(&top);
+    assert_eq!(draw(&mut test, 272.0, Some((below, 512 * 240, 0x4444_4444))), (272, shown, 0), "the rows below rewritten after the capture: shown");
+    fill(&mut test, RAM_START, 512 * 272, 0x5555_5555);
+    let (rows, _, moved_on) = draw(&mut test, 272.0, Some((RAM_START, 512 * 272, 0x6666_6666)));
+    assert_eq!((rows, moved_on), (272, 1), "its drawn rows rewritten after the capture: moved on");
+    assert_eq!(draw(&mut test, 272.6, None), (512, test.host.data_hash(&movie), 0), "unchanged, but a draw reads row 272: decoded whole now");
+    fill(&mut test, RAM_START, 512 * 272, 0x7777_7777);
+    assert_eq!(draw(&mut test, 272.0, None).0, 272);
+    test.smooth = true;
+    fill(&mut test, RAM_START, 512 * 272, 0x8888_8888);
+    assert_eq!(draw(&mut test, 272.0, None).0, 512, "smooth mode (filters bilinearly): whole");
+    fill(&mut test, RAM_START, 512 * 272, 0x9999_9999);
+    assert_eq!(draw(&mut test, 272.0, None).0, 512, "smooth mode, changed: still whole");
+}
+
+/// A decode of a texture's first 272 rows (`TOP_ROW_DECODES`) gives the
+/// same texels in those rows as the whole decode, for every format the
+/// cache decodes on the CPU, swizzled or not, staged whole or compact (a
+/// buffer wider than the texture): its staged bytes are the whole
+/// staging's first bytes, and every decoder goes row by row.
+#[test]
+fn a_top_rows_decode_gives_the_whole_decodes_first_rows() {
+    let mut host = FakeHost::new();
+    for (k, word) in host.ram.iter_mut().enumerate() {
+        *word = (k as u32).wrapping_mul(0x9E37_79B9) ^ (k as u32 >> 7);
+    }
+    let palette: Vec<u32> = (0..256u32).map(|k| k.wrapping_mul(0x0101_0F07) | 0x0300_0000).collect();
+    let formats = [format::ABGR8888, format::BGR5650, format::ABGR5551, format::ABGR4444, format::CLUT8, format::CLUT4];
+    for texture_format in formats {
+        for swizzled in [0u8, 1] {
+            for buffer_width in [512u32, 1024] {
+                let whole = TextureDescriptor { buffer_width, swizzled, ..texture(RAM_START, 512, 512, texture_format) };
+                let top = TextureDescriptor { height: texture::TOP_SAMPLE_ROWS as u16, ..whole };
+                let what = format!("format {texture_format} swizzled {swizzled} buffer {buffer_width}");
+                let (whole_layout, top_layout) = (StagedLayout::of(&whole), StagedLayout::of(&top));
+                assert_eq!(top_layout.as_texture, TextureDescriptor { height: top.height, ..whole_layout.as_texture }, "{what}");
+                let mut staged = vec![0u8; STAGING_SIZE];
+                let size = stage(&host, &whole, &whole_layout, &mut staged) as usize;
+                let mut staged_top = vec![0u8; STAGING_SIZE];
+                let top_size = stage(&host, &top, &top_layout, &mut staged_top) as usize;
+                assert!(top_size > 0 && top_size < size, "{what}");
+                assert_eq!(staged_top[..top_size], staged[..top_size], "{what}: the whole staging's first bytes");
+                // Each decoder the Vita host uses, rows of 512 texels; the
+                // first 272 rows' bytes.
+                let decode = |data: &[u8], as_texture: &TextureDescriptor| -> Vec<u8> {
+                    let (stride, rows) = (512, as_texture.height as usize);
+                    let top_rows = texture::TOP_SAMPLE_ROWS as usize;
+                    if texture::is_vita_palette_format(texture_format) {
+                        let mut out = vec![0u8; stride * rows];
+                        texture::decode_palette_indices(data, as_texture, &mut out, stride).unwrap();
+                        out.truncate(stride * top_rows);
+                        out
+                    } else if texture::is_vita_16_bit_format(texture_format) {
+                        let mut out = vec![0u8; stride * 2 * rows];
+                        texture::decode_16_bit(data, as_texture, &mut out, stride).unwrap();
+                        out.truncate(stride * 2 * top_rows);
+                        out
+                    } else {
+                        let mut out = vec![0u32; stride * rows];
+                        texture::decode_texture(data, as_texture, &palette, &mut out, stride).unwrap();
+                        out[..stride * top_rows].iter().flat_map(|texel| texel.to_le_bytes()).collect()
+                    }
+                };
+                let from_whole = decode(&staged[..size], &whole_layout.as_texture);
+                assert_eq!(decode(&staged_top[..top_size], &top_layout.as_texture), from_whole, "{what}");
+                // Staged whole for the hash, decoded down to the top rows.
+                assert_eq!(decode(&staged[..top_layout.size as usize], &top_layout.as_texture), from_whole, "{what}");
+            }
+        }
+    }
 }
 
 /// The top sample's words lie in the first 272 rows, for any row pitch.

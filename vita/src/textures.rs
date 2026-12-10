@@ -220,7 +220,8 @@ pub fn texture_early(
     };
     // Safe: the staging buffer holds STAGING_SIZE bytes, used only here.
     let staging = unsafe { core::slice::from_raw_parts_mut(display.staging, STAGING_SIZE) };
-    let lookup = display.cache.look_up_one(&mut VitaHost, staging, palette_words, textures, texture, levels, samples, index, &start);
+    // (The capture still records the frame: its draws aren't all known.)
+    let lookup = display.cache.look_up_one(&mut VitaHost, staging, palette_words, textures, texture, levels, samples, index, &start, None);
     display.lookups[index] = lookup;
     lookup
 }
@@ -318,6 +319,7 @@ pub struct SharedTextureStats {
     finds: AtomicU32,
     scans: AtomicU32,
     top_rows_kept: AtomicU32,
+    top_row_decodes: AtomicU32,
 }
 
 pub static STATS: SharedTextureStats = SharedTextureStats {
@@ -333,6 +335,7 @@ pub static STATS: SharedTextureStats = SharedTextureStats {
     finds: AtomicU32::new(0),
     scans: AtomicU32::new(0),
     top_rows_kept: AtomicU32::new(0),
+    top_row_decodes: AtomicU32::new(0),
 };
 
 impl SharedTextureStats {
@@ -348,6 +351,7 @@ impl SharedTextureStats {
         add(&self.finds, stats.finds as u64);
         add(&self.scans, stats.scans as u64);
         add(&self.top_rows_kept, stats.top_rows_kept as u64);
+        add(&self.top_row_decodes, stats.top_row_decodes as u64);
         self.texture_bytes.store(stats.texture_bytes, Ordering::Relaxed);
         self.arena_bytes.store(stats.arena_bytes, Ordering::Relaxed);
     }
@@ -372,6 +376,8 @@ pub struct Counters {
     /// Textures shown although their whole sample changed: the frame reads
     /// only their top rows, which hadn't (`TextureCache::moved_on`).
     pub top_rows_kept: u32,
+    /// Decodes of a tall texture's top rows only (core `TOP_ROW_DECODES`).
+    pub top_row_decodes: u32,
 }
 
 /// The counters since the last call (any thread).
@@ -390,6 +396,7 @@ pub fn take_counters() -> Counters {
         finds: take(&STATS.finds),
         scans: take(&STATS.scans),
         top_rows_kept: take(&STATS.top_rows_kept),
+        top_row_decodes: take(&STATS.top_row_decodes),
     }
 }
 

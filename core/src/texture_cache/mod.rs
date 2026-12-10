@@ -56,6 +56,10 @@ use memory::Retired;
 use refresh::{PendingRefresh, RefreshJob, RefreshResult};
 use staging::{quick_hash, sample_hash, stage, staged_quick_hash, staged_top_hash, top_hash, FrameHash, StagedLayout};
 
+/// The frame being looked up and the texture's index in it, if all its
+/// draws are known (`TextureCache::look_up_one`'s `complete`).
+type Readers<'a> = Option<(&'a Frame, usize)>;
+
 pub use memory::{ARENA_IDLE_FRAMES, ARENA_SLACK, BUDGET_BYTES, MEMORY_MINIMUM, MEMORY_RESERVE, RETIRE_FRAMES, SPARE_FRAMES};
 
 /// Final Fantasy's world map uses ~160 textures per frame (32x32 windows
@@ -78,6 +82,12 @@ pub static QUICK_CHECKS: AtomicBool = AtomicBool::new(true);
 /// compares where the frame's draws read only those rows (`moved_on`; on
 /// by default; off: the whole texture's sample decides, as before).
 pub static TOP_SAMPLES: AtomicBool = AtomicBool::new(true);
+/// Whether a tall texture that changed is decoded again only down to
+/// `texture::TOP_SAMPLE_ROWS` rows where the complete frame's draws read
+/// none below (`TextureCache::decodes_top_rows`; on by default; off: always
+/// whole, as before). Kenka Bancho's intro movie: 272 of 512 rows of a
+/// 1 MiB texture, every game frame.
+pub static TOP_ROW_DECODES: AtomicBool = AtomicBool::new(true);
 /// Whether big palette textures are compared by `sample_hash` at every use
 /// like big direct-colour ones (on by default; off: only the capture's
 /// samples and the regular re-checks, as before 2026-11-28).
@@ -152,7 +162,10 @@ pub trait Host {
     /// transparent texels bled (see `texture::bleed_transparent_texels`).
     /// `level`: the mip level `as_texture` is (0, or a level of a texture
     /// with levels, `TextureShape::levels`): written at its place in the
-    /// texture (`texture::mip_level_offset`).
+    /// texture (`texture::mip_level_offset`). At level 0 `as_texture` may
+    /// be the texture's first rows only (`TOP_ROW_DECODES`: its height is
+    /// `texture::TOP_SAMPLE_ROWS`): those rows are written, the others left
+    /// as they are.
     fn decode(
         &mut self,
         texture: GpuTexture,
@@ -327,6 +340,8 @@ pub struct TextureStats {
     /// Textures kept although their whole sample changed: the frame reads
     /// only their top rows, which hadn't (`TextureCache::moved_on`).
     pub top_rows_kept: u32,
+    /// Decodes of a texture's top rows only (`TOP_ROW_DECODES`).
+    pub top_row_decodes: u32,
 }
 
 /// Where this frame's texture time went, for the slow-frame log line
@@ -376,9 +391,33 @@ struct Entry {
     /// (`texture::opaque_rows`; with mip levels `ALL_ROWS_OPAQUE` or 0):
     /// `TextureCache::opaque_rows`.
     opaque_rows: u16,
+    /// Rows decoded, from the top: the key's height, or
+    /// `texture::TOP_SAMPLE_ROWS` (`TOP_ROW_DECODES`; the rows below hold
+    /// anything). Such an entry has no `quick` (its `top_quick` is checked
+    /// instead) and serves only frames whose draws read none of the rows
+    /// below (`TextureCache::decodes_top_rows`).
+    rows: u16,
     /// Its `texture::TexelMask` in `TextureCache::masks` (`NO_MASK`: none),
     /// valid while that slot names this entry and its texture (`mask_of`).
     mask: u8,
+}
+
+impl Entry {
+    /// True if only its top rows are decoded (`rows`).
+    fn has_top_rows_only(&self) -> bool {
+        self.rows < self.key.height
+    }
+
+    /// Its sample of the pixels decoded, and the frame's capture-time
+    /// sample to compare it with: the whole texture's, or the top rows'
+    /// for an entry with only those (0: unknown).
+    fn samples(&self, cache: &TextureCache) -> (u32, u32) {
+        if self.has_top_rows_only() {
+            (self.top_quick, cache.lookup_top_sample)
+        } else {
+            (self.quick, cache.lookup_sample)
+        }
+    }
 }
 
 /// `Entry::mask` of an entry without one.
@@ -426,6 +465,7 @@ const FREE_ENTRY: Entry = Entry {
     quick: 0,
     top_quick: 0,
     opaque_rows: 0,
+    rows: 0,
     mask: NO_MASK,
 };
 
@@ -569,6 +609,7 @@ impl TextureCache {
                 scans: 0,
                 moved_on: 0,
                 top_rows_kept: 0,
+                top_row_decodes: 0,
             },
         }
     }
@@ -613,7 +654,7 @@ impl TextureCache {
                 continue;
             }
             let samples = (frame.texture_sample(index), frame.texture_top_sample(index));
-            out[index] = self.look_up_one(host, staging, palette_words, textures, &textures[index], frame.texture_levels(index), samples, index, start);
+            out[index] = self.look_up_one(host, staging, palette_words, textures, &textures[index], frame.texture_levels(index), samples, index, start, Some(frame));
         }
     }
 
@@ -625,7 +666,9 @@ impl TextureCache {
     /// `textures` are the frame's (as far as recorded: those `texture` uses
     /// must be in place). Notes its opaque rows, mask and whether the game
     /// moved on from it, as `textures_for_frame` does; `look_up_rest` skips
-    /// it if it was ready.
+    /// it if it was ready. `complete`: the frame, if all its draws are known
+    /// (None while the capture still records it): only then may a tall
+    /// texture be decoded down to its top rows (`decodes_top_rows`).
     #[allow(clippy::too_many_arguments)]
     pub fn look_up_one<H: Host>(
         &mut self,
@@ -638,6 +681,7 @@ impl TextureCache {
         (sample, top_sample): (u32, u32),
         index: usize,
         start: &FrameStart,
+        complete: Option<&Frame>,
     ) -> Lookup {
         if index >= MAX_TEXTURES {
             return Lookup::Unavailable;
@@ -651,7 +695,7 @@ impl TextureCache {
             self.lookup_levels = *levels;
             self.lookup_sample = sample;
             self.lookup_top_sample = top_sample;
-            let lookup = self.texture_for(host, staging, palette_words, texture);
+            let lookup = self.texture_reading(host, staging, palette_words, texture, complete.map(|frame| (frame, index)));
             if matches!(lookup, Lookup::Ready(_)) && self.shows_other_pixels(texture) {
                 if self.shows_same_top_rows(texture) {
                     // Decided once the frame's draws are all known (`moved_on`).
@@ -736,7 +780,7 @@ impl TextureCache {
         self.lookup_levels = *levels;
         self.lookup_sample = sample;
         let decodes = self.stats.decodes;
-        let lookup = self.look_up(host, staging, palette_words, texture);
+        let lookup = self.look_up(host, staging, palette_words, texture, None);
         self.frame_hash_count = 0;
         self.lookup_sample = 0;
         match lookup {
@@ -805,7 +849,7 @@ impl TextureCache {
             while bits != 0 {
                 let index = word * 32 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if reads_only_top_rows(frame, index) {
+                if reads_only_top_rows(frame, index, self.smooth) {
                     self.stats.top_rows_kept += 1;
                 } else {
                     self.moved_on += 1;
@@ -814,6 +858,21 @@ impl TextureCache {
             }
         }
         self.moved_on
+    }
+
+    /// True if `wanted` may be decoded down to its first
+    /// `texture::TOP_SAMPLE_ROWS` rows for this frame (`TOP_ROW_DECODES`):
+    /// it is taller and not DXT (`texture::top_sample_words`), the capture
+    /// sampled those rows (`lookup_top_sample`: what such an entry is
+    /// checked by, `Entry::samples`), and every draw of the complete frame
+    /// (`readers`) reads none of the rows below (`reads_only_top_rows`, also
+    /// false in the smooth mode). Rows nobody samples: the same picture.
+    fn decodes_top_rows(&self, wanted: &TextureDescriptor, readers: Readers<'_>) -> bool {
+        TOP_ROW_DECODES.load(Ordering::Relaxed)
+            && TOP_SAMPLES.load(Ordering::Relaxed)
+            && self.lookup_top_sample != 0
+            && texture::top_sample_words(wanted).is_some()
+            && readers.is_some_and(|(frame, index)| reads_only_top_rows(frame, index, self.smooth))
     }
 
     /// After `shows_other_pixels` said yes for `wanted`: true if the
@@ -842,8 +901,10 @@ impl TextureCache {
         }
         match self.find(wanted) {
             Some(slot) => {
+                // (An entry with only its top rows: their sample.)
                 let entry = &self.entries[slot];
-                entry.quick != 0 && entry.quick != self.lookup_sample && entry.changes < VOLATILE_CHANGES
+                let (quick, sample) = entry.samples(self);
+                quick != 0 && sample != 0 && quick != sample && entry.changes < VOLATILE_CHANGES
             }
             None => false,
         }
@@ -943,17 +1004,30 @@ impl TextureCache {
         palette_words: &[u32],
         wanted: &TextureDescriptor,
     ) -> Lookup {
+        self.texture_reading(host, staging, palette_words, wanted, None)
+    }
+
+    /// `texture_for`, `readers` the complete frame and `wanted`'s index in
+    /// it, if known (`Readers`).
+    fn texture_reading<H: Host>(
+        &mut self,
+        host: &mut H,
+        staging: &mut [u8],
+        palette_words: &[u32],
+        wanted: &TextureDescriptor,
+        readers: Readers<'_>,
+    ) -> Lookup {
         let traced = match self.trace_address {
             0 => false,
             TRACE_VRAM => false, // traced inside look_up, see trace_vram
             address => wanted.address & 0x0FFF_FFFF == address & 0x0FFF_FFFF,
         };
         if !traced {
-            return self.look_up(host, staging, palette_words, wanted);
+            return self.look_up(host, staging, palette_words, wanted, readers);
         }
         let cached = self.find(wanted).is_some();
         let decodes = self.stats.decodes;
-        let lookup = self.look_up(host, staging, palette_words, wanted);
+        let lookup = self.look_up(host, staging, palette_words, wanted, readers);
         let (data_hash, verified_at) = match self.find(wanted) {
             Some(slot) => (self.entries[slot].data_hash, self.entries[slot].verified_at),
             None => (0, 0),
@@ -1133,6 +1207,7 @@ impl TextureCache {
         staging: &mut [u8],
         palette_words: &[u32],
         wanted: &TextureDescriptor,
+        readers: Readers<'_>,
     ) -> Lookup {
         let render_count = self.render_count;
         let mut found = self.find(wanted);
@@ -1148,7 +1223,8 @@ impl TextureCache {
         // screens' time, when the arena was full), a few per frame, also
         // past the deadline (God of War's loop nearly always is): decoded
         // at once, never waited for.
-        let mut widening = false;
+        // Decoded now, never waited for (past the deadline too).
+        let mut decode_now = false;
         if let Some(slot) = found {
             if self.wide
                 && self.wide_upgrades > 0
@@ -1160,7 +1236,22 @@ impl TextureCache {
                 self.wide_upgrades -= 1;
                 self.evict(slot);
                 found = None;
-                widening = true;
+                decode_now = true;
+            }
+        }
+        // Decoded down to its top rows (`Entry::rows`), but this frame may
+        // read below them, or its draws aren't all known yet: decoded whole
+        // now. Else this frame's answer serves the decode below too.
+        let mut top_rows = None;
+        if let Some(slot) = found {
+            if self.entries[slot].has_top_rows_only() {
+                let reads_top_rows = self.decodes_top_rows(wanted, readers);
+                top_rows = Some(reads_top_rows);
+                if !reads_top_rows {
+                    self.evict(slot);
+                    found = None;
+                    decode_now = true;
+                }
             }
         }
 
@@ -1205,8 +1296,9 @@ impl TextureCache {
                     changing = false;
                 }
             }
-            let quick = self.entries[slot].quick;
-            if !vram_pending && self.lookup_sample != 0 && quick != 0 && self.lookup_sample != quick && QUICK_CHECKS.load(Ordering::Relaxed) {
+            // (An entry with only its top rows: their sample.)
+            let (quick, sample) = self.entries[slot].samples(self);
+            if !vram_pending && sample != 0 && quick != 0 && sample != quick && QUICK_CHECKS.load(Ordering::Relaxed) {
                 // The capture's sample of the data the frame was drawn with
                 // isn't the cached pixels': re-checked now (hashed and
                 // decoded if it changed; big ones decoded without the hash).
@@ -1244,7 +1336,7 @@ impl TextureCache {
                 self.verify_budget = self.verify_budget.saturating_sub(size);
             }
             self.entries[slot].verified_at = render_count;
-        } else if vram_pending || (!widening && self.past_deadline(host) && self.deferred_frames < MAX_DEFERRED_FRAMES) {
+        } else if vram_pending || (!decode_now && self.past_deadline(host) && self.deferred_frames < MAX_DEFERRED_FRAMES) {
             self.trace_vram(host, wanted, if vram_pending { "waiting (new, copy pending)" } else { "waiting (deadline)" });
             return Lookup::Waiting; // drawn from a following frame on
         }
@@ -1296,7 +1388,7 @@ impl TextureCache {
                         // The sample of the data just hashed, not of the
                         // memory now: the game may have written new pixels
                         // since (staged_quick_hash).
-                        entry.quick = hashed_quick;
+                        entry.quick = if entry.has_top_rows_only() { 0 } else { hashed_quick };
                         entry.top_quick = hashed_top;
                         if !decoded_unhashed {
                             return self.ready(slot);
@@ -1358,26 +1450,46 @@ impl TextureCache {
         // Unswizzled on the GPU: not looked at (16-bit with alpha: rarely opaque).
         let mut opaque_rows = 0;
         let mut texel_mask = None;
+        // Rows decoded (`Entry::rows`).
+        let mut rows = wanted.height;
         if !on_gpu || !self.unswizzle_on_gpu(host, wanted, texture, shape) {
+            // A texture seen changing (Kenka Bancho's intro movie: every game
+            // frame), without mip levels, whose draws this frame read only its
+            // top rows: just those rows staged and decoded. Its staged layout
+            // is the whole one's first rows (one piece per row or 8-row
+            // block row), so bytes staged whole for the hash serve too.
+            let top_only = found.is_some()
+                && crate::frame::texture_level_count(wanted) == 1
+                && top_rows.unwrap_or_else(|| self.decodes_top_rows(wanted, readers));
+            let decoded = if top_only {
+                rows = texture::TOP_SAMPLE_ROWS as u16;
+                self.stats.top_row_decodes += 1;
+                StagedLayout::of(&TextureDescriptor { height: rows, ..*wanted })
+            } else {
+                layout
+            };
             if staged_size == 0 {
                 // The hash came from an earlier copy this frame (or there was none).
-                staged_size = stage(host, wanted, &layout, staging);
-                quick = staged_quick_hash(host, wanted, &layout, &staging[..staged_size as usize]);
-                top_quick = staged_top_hash(host, wanted, &layout, &staging[..staged_size as usize]);
+                staged_size = stage(host, wanted, &decoded, staging);
+                let staged = &staging[..staged_size as usize];
+                // (Top rows only: the whole sample would read the rows
+                // below from PSP memory now, not what we decoded.)
+                quick = if top_only { 0 } else { staged_quick_hash(host, wanted, &decoded, staged) };
+                top_quick = staged_top_hash(host, wanted, &decoded, staged);
             } else {
                 // The bytes hashed are the ones decoded.
-                quick = hashed_quick;
+                quick = if top_only { 0 } else { hashed_quick };
                 top_quick = hashed_top;
             }
             let palette = texture_palette(wanted, palette_words);
-            let data = &staging[..staged_size as usize];
+            let data = &staging[..staged_size.min(decoded.size) as usize];
             // Palette textures: their colours come per frame (palette tables).
-            result = host.decode(texture, format, &layout.as_texture, data, palette, self.smooth, 0);
-            opaque_rows = texture::opaque_rows(data, &layout.as_texture);
+            result = host.decode(texture, format, &decoded.as_texture, data, palette, self.smooth, 0);
+            opaque_rows = texture::opaque_rows(data, &decoded.as_texture);
             // Where it shows, for the zero-alpha cull (one level only; only
-            // if some cell can be transparent at all).
-            if crate::frame::texture_level_count(wanted) == 1 && opaque_rows != texture::ALL_ROWS_OPAQUE {
-                texel_mask = texture::texel_mask(data, &layout.as_texture).filter(|mask| {
+            // if some cell can be transparent at all; not from some rows).
+            if crate::frame::texture_level_count(wanted) == 1 && opaque_rows != texture::ALL_ROWS_OPAQUE && !top_only {
+                texel_mask = texture::texel_mask(data, &decoded.as_texture).filter(|mask| {
                     let transparent = if wanted.format == texture::format::CLUT4 {
                         let mut table = [0u32; 256];
                         texture::palette_rgba(wanted, palette, &mut table);
@@ -1425,7 +1537,10 @@ impl TextureCache {
         if !big {
             new_sample_hash = quick;
         }
-        if self.lookup_sample != 0 && quick != self.lookup_sample {
+        // (Top rows only: their samples.)
+        let (decoded_sample, frame_sample) =
+            if rows < wanted.height { (top_quick, self.lookup_top_sample) } else { (quick, self.lookup_sample) };
+        if frame_sample != 0 && decoded_sample != frame_sample {
             // The game wrote other pixels there after the GE drew the frame:
             // what we decoded isn't what the frame showed.
             host.log(format_args!(
@@ -1434,10 +1549,16 @@ impl TextureCache {
                 wanted.width,
                 wanted.height,
                 wanted.format,
-                self.lookup_sample,
-                quick,
+                frame_sample,
+                decoded_sample,
                 if found.is_some() { "changed" } else { "new" },
-                if self.lookup_top_sample != 0 && top_quick == self.lookup_top_sample { ", top rows same" } else { "" }
+                if rows < wanted.height {
+                    ", top rows decoded"
+                } else if self.lookup_top_sample != 0 && top_quick == self.lookup_top_sample {
+                    ", top rows same"
+                } else {
+                    ""
+                }
             ));
         }
         self.stats.decode_us += decode_us;
@@ -1450,7 +1571,14 @@ impl TextureCache {
         }
         log_texture(host, "decoded", wanted, 0);
         self.trace_vram(host, wanted, if found.is_some() { "decoded again" } else { "decoded new" });
-        host.log(format_args!("  in {} us, data hash {:08x}, {:?}, wide room {} KiB\n", decode_us, data_hash, format, self.wide_room / 1024));
+        host.log(format_args!(
+            "  in {} us, data hash {:08x}, {:?}, {} rows, wide room {} KiB\n",
+            decode_us,
+            data_hash,
+            format,
+            rows,
+            self.wide_room / 1024
+        ));
 
         let bucket = self.hint_bucket(wanted);
         let hints = &mut self.hints[bucket];
@@ -1470,6 +1598,7 @@ impl TextureCache {
             quick,
             top_quick,
             opaque_rows,
+            rows,
             mask: NO_MASK,
         };
         if let Some(mask) = texel_mask {
@@ -1519,12 +1648,16 @@ impl TextureCache {
 /// on the CPU (not raw: the GPU decodes those, their texture coordinates
 /// aren't known here), V clamped and no mip levels, and the largest v its
 /// fragments can have (`largest_sampled_v`) gives a last sampled row above
-/// (`opaque_source::last_sampled_row`, nearest or bilinear). Asked only for
-/// textures whose whole sample said "moved on" (`moved_on`): a pass over
-/// the frame's draws then, never otherwise.
-fn reads_only_top_rows(frame: &Frame, index: usize) -> bool {
+/// (`opaque_source::last_sampled_row`, nearest or bilinear). Never in the
+/// smooth mode (`smooth`: the display filters nearest draws bilinearly
+/// too, pulled in by half a texel per sprite, Vita draw.rs
+/// `keep_filter_inside_sprites`; not counted here). Asked only for textures
+/// whose whole sample said "moved on" (`moved_on`) and tall ones decoded
+/// again or decoded down to their top rows (`decodes_top_rows`): a pass
+/// over the frame's draws then, never otherwise.
+fn reads_only_top_rows(frame: &Frame, index: usize, smooth: bool) -> bool {
     use crate::frame::draw_flags;
-    let Some(texture) = frame.textures().get(index) else {
+    let Some(texture) = frame.textures().get(index).filter(|_| !smooth) else {
         return false;
     };
     let wanted = draw_flags::TEXTURED | draw_flags::CLAMP_V;
