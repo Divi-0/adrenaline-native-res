@@ -99,6 +99,13 @@ pub static MID_FLUSH_PARTS: AtomicU32 = AtomicU32::new(4);
 /// 1 = automatic (`split_window`), n >= 2 = at draw n in every such frame (a
 /// lab sweep). Debug `splitscene`, stats `split_scenes` / `split_missed`.
 pub static SCENE_SPLIT: AtomicU32 = AtomicU32::new(1);
+/// A frame whose shown framebuffer is drawn in several scenes (GE order,
+/// `draw_runs`) carries its depth from one scene of the screen to the next
+/// (core `offscreen::depth_carries`, `Targets::begin_carried_scene`) as the
+/// PSP's one depth buffer does (1, default since 2026-12-10: NFS UR's race,
+/// the sky dome drawn over the road); 0: each scene starts at its
+/// background depth, as before. Debug `scenedepth`; acts at draw time.
+pub static SCENE_DEPTH: AtomicU32 = AtomicU32::new(1);
 /// A first scene's draws handed to the GPU in parts of this many draws
 /// (sceGxmMidSceneFlush) until the split, so its vertex phase runs while
 /// the GPU waits for the split (MHF quest: the frame before done ~1.5 ms
@@ -1516,12 +1523,13 @@ impl FrameLoop {
         if !offscreen::draws_tiles(draws, textures) && offscreen::offscreen_first(draws, textures, shown, has_target) {
             let offscreen_runs = || offscreen::runs(draws).filter(|(framebuffer, _)| has_target(*framebuffer));
             for (framebuffer, range) in offscreen_runs() {
-                end_result = self.draw_scene(targets, frame, target, framebuffer, range, false).min(end_result);
+                end_result = self.draw_scene(targets, frame, target, framebuffer, range, false, (false, false)).min(end_result);
             }
-            end_result = self.draw_scene(targets, frame, target, shown, 0..draws.len(), true).min(end_result);
+            end_result = self.draw_scene(targets, frame, target, shown, 0..draws.len(), true, (false, false)).min(end_result);
         } else {
-            // The shown framebuffer in several scenes: depths don't last
-            // from one to the next, so nothing is left out.
+            // The shown framebuffer in several scenes: hidden draws are not
+            // worked out across them (its depth reaches a later scene only
+            // where `depth_carries` carries it), so nothing is left out.
             self.hiding = false;
             // Targets drawn in several scenes: made for that many, else each
             // scene past the first waits for the GPU (Target::ensure_scenes).
@@ -1544,12 +1552,36 @@ impl FrameLoop {
             let copy = &frame.copy_back;
             let apart = if copy.address != 0 && has_target(copy.address) { copy.run_start as usize..copy.run_end as usize } else { 0..0 };
             if !apart.is_empty() {
-                end_result = self.draw_scene(targets, frame, target, copy.address, apart.clone(), false).min(end_result);
+                end_result = self.draw_scene(targets, frame, target, copy.address, apart.clone(), false, (false, false)).min(end_result);
             }
             let drawn = |framebuffer: u32| framebuffer == shown || has_target(framebuffer);
             let last = offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).count();
+            // The screen's depth from each of its scenes to the next (the
+            // PSP keeps one depth buffer for the frame; GXM one per scene).
+            let mut shown_runs: [Range<usize>; 8] = Default::default();
+            let mut shown_count = 0;
+            for (_, range) in offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| *framebuffer == shown) {
+                if shown_count < shown_runs.len() {
+                    shown_runs[shown_count] = range;
+                }
+                shown_count += 1;
+            }
+            let mut carries = offscreen::depth_carries(draws, &shown_runs[..shown_count.min(shown_runs.len())]);
+            let carrying = carries.iter().any(|&(load, store)| load || store);
+            if !carrying || SCENE_DEPTH.load(Ordering::Relaxed) == 0 || shown_count > shown_runs.len() || !Targets::can_split() {
+                carries = [(false, false); 8];
+            } else {
+                stats().depth_carry_frames += 1;
+            }
+            let mut shown_number = 0;
             for (number, (framebuffer, range)) in offscreen::runs_without(draws, apart).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {
-                end_result = self.draw_scene(targets, frame, target, framebuffer, range, number + 1 == last).min(end_result);
+                let carry = if framebuffer == shown {
+                    shown_number += 1;
+                    carries[shown_number - 1]
+                } else {
+                    (false, false)
+                };
+                end_result = self.draw_scene(targets, frame, target, framebuffer, range, number + 1 == last, carry).min(end_result);
             }
         }
         stats().offscreen_frames += 1;
@@ -1558,8 +1590,10 @@ impl FrameLoop {
 
     /// One scene of `draw_runs`: the draws in `range` into `framebuffer`
     /// (the shown one: `target`; else its off-screen target). Returns
-    /// sceGxmEndScene's result.
-    fn draw_scene(&mut self, targets: &mut Targets, frame: &Frame, target: usize, framebuffer: u32, range: Range<usize>, is_last: bool) -> i32 {
+    /// sceGxmEndScene's result. `carry`: the shown framebuffer's depth
+    /// (load, store) from and for its other scenes (`SCENE_DEPTH`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scene(&mut self, targets: &mut Targets, frame: &Frame, target: usize, framebuffer: u32, range: Range<usize>, is_last: bool, carry: (bool, bool)) -> i32 {
         let begin_start = now();
         let (base, origin_x) = offscreen::placement(frame.textures(), framebuffer);
         let offscreen_target = targets.find_offscreen(base).filter(|_| framebuffer != frame.shown_framebuffer);
@@ -1584,7 +1618,11 @@ impl FrameLoop {
             None => {
                 let first = !self.shown_scene_begun;
                 self.shown_scene_begun = true;
-                targets.begin_scene(target, if first { start_depth(frame) } else { None });
+                let start = if first { start_depth(frame) } else { None };
+                match carry {
+                    (false, false) => targets.begin_scene(target, start),
+                    (load, store) => targets.begin_carried_scene(target, start, load, store),
+                }
             }
         }
         self.scene_offscreen = offscreen_target.map(|k| (k, origin_x as i32));

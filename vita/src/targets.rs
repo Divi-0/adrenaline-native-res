@@ -499,7 +499,9 @@ fn with_background(depth: *const gxm::DepthStencilSurface, start: Option<f32>) -
 
 /// The depth of a frame split into two scenes (`Targets::begin_split_scene`):
 /// 32-bit float depth without stencil, stored at the first scene's end
-/// (`surfaces[0]`) and loaded at the second's start (`surfaces[1]`).
+/// (`surfaces[0]`) and loaded at the second's start (`surfaces[1]`);
+/// `surfaces[2]` loads and stores (a frame's middle scene of the screen,
+/// `Targets::begin_carried_scene`).
 ///
 /// Exact: the GPU tests depth as f32 inside a scene whatever the surface's
 /// format, and an f32 store and load gives every value back (an S8D24 store
@@ -518,7 +520,7 @@ fn with_background(depth: *const gxm::DepthStencilSurface, start: Option<f32>) -
 /// Off-screen targets come first: one that can't get CDRAM takes the block
 /// back (`release_split_depth`).
 struct SplitDepth {
-    surfaces: Option<[gxm::DepthStencilSurface; 2]>,
+    surfaces: Option<[gxm::DepthStencilSurface; 3]>,
     cdram: Option<GpuBlock>,
     /// Frames (`can_split` calls) until CDRAM is tried again (0: at the next).
     cdram_wait: u32,
@@ -531,27 +533,29 @@ static SHARED_DEPTH_BASE: SingleThreaded<*mut u8> = SingleThreaded::new(null_mut
 const SPLIT_CDRAM_RETRY: u32 = 300;
 
 /// Float surfaces with force store / load over `base` (960x544 tiles).
-fn split_surfaces(base: *mut u8) -> Option<[gxm::DepthStencilSurface; 2]> {
+fn split_surfaces(base: *mut u8) -> Option<[gxm::DepthStencilSurface; 3]> {
     let mut float = gxm::DepthStencilSurface { words: [0; 5] };
     // Safe: `base` is a GPU-mapped block of TARGET_BYTES or more (4 bytes per texel).
     let made = unsafe { gxm::sceGxmDepthStencilSurfaceInit(&mut float, gxm::DEPTH_STENCIL_FORMAT_DF32, gxm::DEPTH_STENCIL_SURFACE_TILED, TARGET_WIDTH, base as *mut _, null_mut()) >= 0 };
     if !made {
         return None;
     }
-    let (mut store, mut load) = (float, float);
+    let (mut store, mut load, mut both) = (float, float, float);
     // Safe: our copies.
     unsafe {
         gxm::sceGxmDepthStencilSurfaceSetForceStoreMode(&mut store, gxm::DEPTH_STENCIL_FORCE_STORE_ENABLED);
         gxm::sceGxmDepthStencilSurfaceSetForceLoadMode(&mut load, gxm::DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+        gxm::sceGxmDepthStencilSurfaceSetForceStoreMode(&mut both, gxm::DEPTH_STENCIL_FORCE_STORE_ENABLED);
+        gxm::sceGxmDepthStencilSurfaceSetForceLoadMode(&mut both, gxm::DEPTH_STENCIL_FORCE_LOAD_ENABLED);
     }
-    Some([store, load])
+    Some([store, load, both])
 }
 
 /// The split depth's surfaces for the next split frame, CDRAM first (see
 /// `SplitDepth`; CDRAM tried again every `SPLIT_CDRAM_RETRY` calls); None
 /// without any depth memory. Called once per frame before its scenes
 /// (`Targets::can_split`): both scenes then take `current_split_depth`.
-fn split_depth() -> Option<&'static [gxm::DepthStencilSurface; 2]> {
+fn split_depth() -> Option<&'static [gxm::DepthStencilSurface; 3]> {
     shared_depth();
     // Safe: display thread only; the statics never move.
     let (split, shared) = unsafe { (SPLIT_DEPTH.get(), *SHARED_DEPTH_BASE.get()) };
@@ -583,7 +587,7 @@ fn split_depth() -> Option<&'static [gxm::DepthStencilSurface; 2]> {
 }
 
 /// The surfaces `split_depth` last chose.
-fn current_split_depth() -> Option<&'static [gxm::DepthStencilSurface; 2]> {
+fn current_split_depth() -> Option<&'static [gxm::DepthStencilSurface; 3]> {
     // Safe: display thread only; the static never moves.
     unsafe { SPLIT_DEPTH.get().surfaces.as_ref() }
 }
@@ -937,6 +941,35 @@ impl Targets {
             render_log::line(format_args!("sceGxmBeginScene (split {} {:08x}) failed: {:08x}\n", second as u32, target.psp_address, result));
         }
         if !second && target.needs_clear {
+            clear_new_target(start_depth);
+            target.needs_clear = false;
+        }
+        draw::forget_gxm_state();
+    }
+
+    /// A scene of the shown framebuffer in a frame drawn in several scenes
+    /// (GE order: core `offscreen::depth_carries`) on target `index`: as
+    /// `begin_scene`, its depth loaded from the scene of the screen before
+    /// (`load`) and stored at its end for a later one (`store`), through the
+    /// split depth's float surfaces (`SplitDepth`; `can_split` first, once
+    /// for the frame). The PSP's depth buffer lasts the whole frame; GXM's
+    /// lasts one scene.
+    pub fn begin_carried_scene(&mut self, index: usize, start_depth: Option<f32>, load: bool, store: bool) {
+        let depth = match (current_split_depth(), load, store) {
+            (Some(surfaces), true, true) => &surfaces[2] as *const gxm::DepthStencilSurface,
+            (Some(surfaces), true, false) => &surfaces[1] as *const gxm::DepthStencilSurface,
+            (Some(surfaces), false, true) => with_background(&surfaces[0], start_depth),
+            _ => with_background(shared_depth(), start_depth),
+        };
+        let target = &mut self.targets[index];
+        target.generation = next_generation();
+        // Safe: the display thread's context; GXM copies what it needs.
+        let result = unsafe { gxm::sceGxmBeginScene(gxm::context(), 0, target.render_target, null(), null_mut(), null_mut(), &target.surface, depth) };
+        if result < 0 && self.begin_logs > 0 {
+            self.begin_logs -= 1;
+            render_log::line(format_args!("sceGxmBeginScene (carried {}{} {:08x}) failed: {:08x}\n", load as u32, store as u32, target.psp_address, result));
+        }
+        if !load && target.needs_clear {
             clear_new_target(start_depth);
             target.needs_clear = false;
         }

@@ -252,6 +252,37 @@ pub fn offscreen_first(draws: &[Draw], textures: &[TextureDescriptor], shown: u3
     true
 }
 
+/// Whether a run of draws reads the depth it starts with: a draw that tests
+/// depth with a function other than NEVER (0) or ALWAYS (1) (clears write it
+/// with ALWAYS).
+pub fn reads_depth(draws: &[Draw]) -> bool {
+    use crate::frame::test_flags::{DEPTH_FUNCTION_SHIFT, DEPTH_TEST};
+    draws.iter().any(|draw| draw.tests & DEPTH_TEST != 0 && (draw.tests >> DEPTH_FUNCTION_SHIFT) & 0xF > 1)
+}
+
+/// Carrying the depth through a frame whose shown framebuffer is drawn in
+/// several scenes (GE order, `offscreen_first` false). The GE has one depth
+/// buffer for the whole frame, but GXM keeps no depth from one scene to the
+/// next: each starts at its background value. NFS UR's race (2026-12-10):
+/// the road, then one draw into the glow buffer, then the sky dome in the
+/// next scene of the screen, whose depth test ("less or equal") then passed
+/// over the whole road. Per scene of the shown framebuffer (`shown_runs`, in
+/// order): (load, store) the depth. A scene stores when a later one loads;
+/// one loads when it reads depth (`reads_depth`) or passes it on (stores),
+/// and not the first. At most 8 scenes are planned; later ones neither.
+pub fn depth_carries(draws: &[Draw], shown_runs: &[Range<usize>]) -> [(bool, bool); 8] {
+    let mut carries = [(false, false); 8];
+    let count = shown_runs.len().min(carries.len());
+    let mut later_loads = false;
+    for k in (0..count).rev() {
+        let store = later_loads;
+        let load = k > 0 && (store || reads_depth(&draws[shown_runs[k].clone()]));
+        carries[k] = (load, store);
+        later_loads |= load;
+    }
+    carries
+}
+
 /// True if the frame reads the shown framebuffer `shown` as a texture, and
 /// only in draws into other framebuffers. Drawn in GE order (one scene per
 /// run, `offscreen_first` false), the screen's scene has ended before such a
@@ -301,6 +332,33 @@ mod tests {
 
     fn texture(address: u32, format: u8) -> TextureDescriptor {
         TextureDescriptor { address, format, width: 512, height: 512, buffer_width: 512, ..Default::default() }
+    }
+
+    /// NFS UR's race (2026-12-10): the screen's clear and road (depth test
+    /// "less or equal", writes), one draw into the glow buffer, the sky dome
+    /// and the rest (same test), a draw into a 256x256 buffer, more of the
+    /// screen, the glow buffer again, the screen's last run (HUD, no depth
+    /// test). The road's depth must reach the sky's scene: the first stores,
+    /// the second and third load and store, the last needs nothing.
+    #[test]
+    fn the_screens_depth_is_carried_to_its_later_scenes() {
+        use crate::frame::test_flags::{DEPTH_FUNCTION_SHIFT, DEPTH_TEST, DEPTH_WRITE_DISABLED};
+        let tested = |framebuffer: u32| Draw { tests: DEPTH_TEST | 5 << DEPTH_FUNCTION_SHIFT, ..draw(framebuffer) };
+        let clear = Draw { tests: DEPTH_TEST | 1 << DEPTH_FUNCTION_SHIFT, ..draw(SHOWN) };
+        let untested = |framebuffer: u32| Draw { tests: DEPTH_TEST | DEPTH_WRITE_DISABLED | 1 << DEPTH_FUNCTION_SHIFT, ..draw(framebuffer) };
+        let draws = [clear, tested(SHOWN), untested(TRAIL), tested(SHOWN), untested(QUAD), tested(SHOWN), untested(TRAIL), draw(SHOWN)];
+        let shown: Vec<Range<usize>> = runs(&draws).filter(|(framebuffer, _)| *framebuffer == SHOWN).map(|(_, range)| range).collect();
+        assert_eq!(shown, [0..2, 3..4, 5..6, 7..8]);
+        let carries = depth_carries(&draws, &shown);
+        assert_eq!(carries[..4], [(false, true), (true, true), (true, false), (false, false)]);
+        // A scene that doesn't test depth still passes it on to one that does.
+        let draws = [clear, tested(SHOWN), untested(TRAIL), draw(SHOWN), untested(TRAIL), tested(SHOWN)];
+        let shown: Vec<Range<usize>> = runs(&draws).filter(|(framebuffer, _)| *framebuffer == SHOWN).map(|(_, range)| range).collect();
+        assert_eq!(depth_carries(&draws, &shown)[..3], [(false, true), (true, true), (true, false)]);
+        // Nothing later tests depth: nothing carried.
+        let draws = [clear, tested(SHOWN), untested(TRAIL), draw(SHOWN)];
+        let shown: Vec<Range<usize>> = runs(&draws).filter(|(framebuffer, _)| *framebuffer == SHOWN).map(|(_, range)| range).collect();
+        assert_eq!(depth_carries(&draws, &shown)[..2], [(false, false), (false, false)]);
     }
 
     /// God of War in the game: seven 64x64 tiles drawn into a 1024-pixel

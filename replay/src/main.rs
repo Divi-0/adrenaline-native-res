@@ -507,6 +507,26 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     if broken > 0 {
         println!("BROKEN: {broken} draws without fog have vertices with fog (Frame::unfogged_draws_with_fog)");
     }
+    // Debugging: REPLAY_DEPTH_CARRY=1, the screen's scenes as the Vita draws
+    // a frame in GE order (frame_loop `draw_runs`: off-screen runs that can't
+    // go first) and which of them load / store its depth (core
+    // `offscreen::depth_carries`).
+    if std::env::var_os("REPLAY_DEPTH_CARRY").is_some() {
+        use nativeres_core::offscreen;
+        let (draws, textures, shown) = (frame.draws(), frame.textures(), frame.shown_framebuffer);
+        let targets = offscreen::sampled(draws, textures, shown);
+        let has_target = |framebuffer: u32| framebuffer != 0 && framebuffer != shown && targets.contains(&offscreen::placement(textures, framebuffer).0);
+        if !offscreen::draws_tiles(draws, textures) && offscreen::offscreen_first(draws, textures, shown, has_target) {
+            println!("depth carry: one scene of the screen");
+        } else {
+            let copy = &frame.copy_back;
+            let apart = if copy.address != 0 && has_target(copy.address) { copy.run_start as usize..copy.run_end as usize } else { 0..0 };
+            let shown_runs: Vec<_> = offscreen::runs_without(draws, apart).filter(|(framebuffer, _)| *framebuffer == shown).map(|(_, range)| range).collect();
+            let carries = offscreen::depth_carries(draws, &shown_runs);
+            let carried: Vec<String> = shown_runs.iter().zip(carries).map(|(range, (load, store))| format!("{}-{}:{}{}", range.start, range.end, if load { "L" } else { "" }, if store { "S" } else { "" })).collect();
+            println!("depth carry: {} scenes of the screen [{}]", shown_runs.len(), carried.join(" "));
+        }
+    }
     println!(
         "description: {} draws, {} vertices, {} indices, {} textures, overflow {}, hash {:016x}",
         frame.draws().len(),
