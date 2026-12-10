@@ -221,6 +221,10 @@ pub mod op {
     pub const FRAMEBUFFER_POINTER: u8 = 0x9C;
     /// Render target stride (bits 0..11) and address bits 24..32 (bits 16..24).
     pub const FRAMEBUFFER_WIDTH: u8 = 0x9D;
+    /// Depth buffer address, low 24 bits (ZBP).
+    pub const DEPTH_BUFFER_POINTER: u8 = 0x9E;
+    /// Depth buffer stride (bits 0..11) and address bits 24..32 (bits 16..24) (ZBW).
+    pub const DEPTH_BUFFER_WIDTH: u8 = 0x9F;
     /// Texture level 0 address, low 24 bits.
     pub const TEXTURE_ADDRESS_0: u8 = 0xA0;
     /// Texture level 0 stride (bits 0..11) and address bits 24..28 (bits 16..20).

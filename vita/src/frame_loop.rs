@@ -1520,7 +1520,10 @@ impl FrameLoop {
         let has_target = move |framebuffer: u32| framebuffer != 0 && framebuffer != shown && with_target.contains(&base(framebuffer));
         let draws = frame.draws();
         let mut end_result = 0;
-        if !offscreen::draws_tiles(draws, textures) && offscreen::offscreen_first(draws, textures, shown, has_target) {
+        if !offscreen::draws_tiles(draws, textures)
+            && offscreen::offscreen_first(draws, textures, shown, has_target)
+            && !offscreen::shared_depth_read_late(frame, has_target)
+        {
             let offscreen_runs = || offscreen::runs(draws).filter(|(framebuffer, _)| has_target(*framebuffer));
             for (framebuffer, range) in offscreen_runs() {
                 end_result = self.draw_scene(targets, frame, target, framebuffer, range, false, (false, false)).min(end_result);
@@ -1557,27 +1560,40 @@ impl FrameLoop {
             let drawn = |framebuffer: u32| framebuffer == shown || has_target(framebuffer);
             let last = offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).count();
             // The screen's depth from each of its scenes to the next (the
-            // PSP keeps one depth buffer for the frame; GXM one per scene).
-            let mut shown_runs: [Range<usize>; 8] = Default::default();
-            let mut shown_count = 0;
-            for (_, range) in offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| *framebuffer == shown) {
-                if shown_count < shown_runs.len() {
-                    shown_runs[shown_count] = range;
+            // PSP keeps one depth buffer for the frame; GXM one per scene),
+            // and into the off-screen runs that test it (the same depth
+            // buffer: core `offscreen::shares_screen_depth`).
+            let mut sharing = [0u32; targets::OFFSCREEN_COUNT];
+            for (slot, &address) in sharing.iter_mut().zip(&with_target) {
+                if address != 0 && offscreen::shares_screen_depth(frame, address) {
+                    *slot = address;
                 }
-                shown_count += 1;
             }
-            let mut carries = offscreen::depth_carries(draws, &shown_runs[..shown_count.min(shown_runs.len())]);
+            let in_chain = |framebuffer: u32, range: &Range<usize>| {
+                framebuffer == shown || (framebuffer != 0 && sharing.contains(&framebuffer) && offscreen::reads_depth(&draws[range.clone()]))
+            };
+            let mut chain: [(Range<usize>, bool); 8] = Default::default();
+            let mut chain_count = 0;
+            for (framebuffer, range) in offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)) {
+                if in_chain(framebuffer, &range) {
+                    if chain_count < chain.len() {
+                        chain[chain_count] = (range, framebuffer == shown);
+                    }
+                    chain_count += 1;
+                }
+            }
+            let mut carries = offscreen::depth_chain_carries(draws, &chain[..chain_count.min(chain.len())]);
             let carrying = carries.iter().any(|&(load, store)| load || store);
-            if !carrying || SCENE_DEPTH.load(Ordering::Relaxed) == 0 || shown_count > shown_runs.len() || !Targets::can_split() {
+            if !carrying || SCENE_DEPTH.load(Ordering::Relaxed) == 0 || chain_count > chain.len() || !Targets::can_split() {
                 carries = [(false, false); 8];
             } else {
                 stats().depth_carry_frames += 1;
             }
-            let mut shown_number = 0;
+            let mut link_number = 0;
             for (number, (framebuffer, range)) in offscreen::runs_without(draws, apart).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {
-                let carry = if framebuffer == shown {
-                    shown_number += 1;
-                    carries[shown_number - 1]
+                let carry = if in_chain(framebuffer, &range) {
+                    link_number += 1;
+                    carries[link_number - 1]
                 } else {
                     (false, false)
                 };
@@ -1591,7 +1607,9 @@ impl FrameLoop {
     /// One scene of `draw_runs`: the draws in `range` into `framebuffer`
     /// (the shown one: `target`; else its off-screen target). Returns
     /// sceGxmEndScene's result. `carry`: the shown framebuffer's depth
-    /// (load, store) from and for its other scenes (`SCENE_DEPTH`).
+    /// (load, store) from and for its other scenes (`SCENE_DEPTH`); for an
+    /// off-screen run that shares it, load: the screen's depth filled in
+    /// (`Targets::fill_screen_depth`).
     #[allow(clippy::too_many_arguments)]
     fn draw_scene(&mut self, targets: &mut Targets, frame: &Frame, target: usize, framebuffer: u32, range: Range<usize>, is_last: bool, carry: (bool, bool)) -> i32 {
         let begin_start = now();
@@ -1612,6 +1630,9 @@ impl FrameLoop {
                 let copy = &frame.copy_back;
                 let start_depth = (copy.address != 0 && copy.address == base && !copy.start_depth.is_nan()).then_some(copy.start_depth);
                 targets.begin_offscreen_scene(k, self.render_count, origin_x, start_depth);
+                if carry.0 {
+                    targets.fill_screen_depth();
+                }
             }
             // The shown framebuffer's first scene starts with the depth
             // the frame before left (core depth_carry); later ones at 1.

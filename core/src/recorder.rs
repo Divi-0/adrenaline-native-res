@@ -4727,6 +4727,10 @@ fn work_out_draw_state(catalog: &mut Catalog, stats: &mut FrameStats, palette: &
         tests: test_state(ge),
         ..Draw::default()
     };
+    if draw.tests & test_flags::DEPTH_TEST != 0 {
+        let (address, stride) = ge.depth_buffer();
+        catalog.note_depth_buffer(draw.framebuffer, address, stride);
+    }
     (draw.scissor_left, draw.scissor_top, draw.scissor_right, draw.scissor_bottom) = ge.scissor();
     // 16-bit targets: the display cuts colours as the GE does
     // (`draw_flags::TARGET_FORMAT_SHIFT`); dithering not in clear mode
@@ -5194,6 +5198,35 @@ mod tests {
             }
         }
         assert!(textured > 30 && paletted > 5, "textured {textured}, with palette {paletted}");
+    }
+
+    /// NFS UR's race: the screen (0x04000000) and the glow buffer
+    /// (0x040cc000) both test depth in the depth buffer at 0x04088000
+    /// (ZBP 0x088000, ZBW 512): the frame notes it per framebuffer, a draw
+    /// without depth test notes nothing.
+    #[test]
+    fn draws_note_their_framebuffers_depth_buffer() {
+        let mut frame = new_boxed_frame();
+        let mut stats = FrameStats::new();
+        let mut palette = LoadedPalette::new();
+        let frame_pointer: *mut Frame = &mut *frame;
+        {
+            // Safe: one thread; the catalog is only used in this block.
+            let mut catalog = unsafe { Frame::catalog_raw(frame_pointer) };
+            let mut ge = GeState::new();
+            ge.set_register(cmd(op::DEPTH_BUFFER_POINTER, 0x08_8000));
+            ge.set_register(cmd(op::DEPTH_BUFFER_WIDTH, 512));
+            ge.set_register(cmd(op::FRAMEBUFFER_POINTER, 0x0C_C000));
+            work_out_draw_state(&mut catalog, &mut stats, &mut palette, &ge).unwrap();
+            ge.set_register(cmd(op::DEPTH_TEST_ENABLE, 1));
+            ge.set_register(cmd(op::FRAMEBUFFER_POINTER, 0));
+            work_out_draw_state(&mut catalog, &mut stats, &mut palette, &ge).unwrap();
+            ge.set_register(cmd(op::FRAMEBUFFER_POINTER, 0x0C_C000));
+            work_out_draw_state(&mut catalog, &mut stats, &mut palette, &ge).unwrap();
+        }
+        assert_eq!(frame.depth_buffer_of(0x0400_0000), Some((0x0408_8000, 512)));
+        assert_eq!(frame.depth_buffer_of(0x040C_C000), Some((0x0408_8000, 512)));
+        assert_eq!(frame.depth_buffer_count, 2);
     }
 
     fn ge_for_sprites() -> GeState {

@@ -31,6 +31,8 @@ pub const TEXTURE_FORMAT_U1U5U5U5_ABGR: u32 = 0x0400_0000;
 pub const TEXTURE_FORMAT_U4U4U4U4_ABGR: u32 = 0x0200_0000;
 /// 16 bits a channel, unsigned normalized (the wide textures, core `GpuFormat::Wide16`).
 pub const TEXTURE_FORMAT_U16U16U16U16_ABGR: u32 = 0x1C00_0000;
+/// One 32-bit float per texel, read as r (SCE_GXM_TEXTURE_FORMAT_F32_R).
+pub const TEXTURE_FORMAT_F32_R: u32 = 0x1200_0000;
 
 /// SceGxmColorFormat values we use.
 pub const COLOR_FORMAT_A8B8G8R8: u32 = 0x0000_0000;
@@ -117,6 +119,15 @@ extern "C" {
 
     /// `mip_count` 0: no levels.
     pub fn sceGxmTextureInitLinear(
+        texture: *mut Texture,
+        data: *const c_void,
+        format: u32,
+        width: u32,
+        height: u32,
+        mip_count: u32,
+    ) -> i32;
+    /// A tiled texture (32x32 tiles, as tiled colour and depth surfaces).
+    pub fn sceGxmTextureInitTiled(
         texture: *mut Texture,
         data: *const c_void,
         format: u32,

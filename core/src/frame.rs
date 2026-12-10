@@ -1332,7 +1332,29 @@ pub struct Frame {
     /// The depth the PSP's depth buffer holds everywhere as the frame
     /// begins, what the frame before left (`depth_carry`); NaN: unknown.
     pub start_depth: f32,
+    /// The depth buffer each framebuffer's depth-testing draws use
+    /// (`Catalog::note_depth_buffer`), in the order first seen; at most
+    /// `MAX_DEPTH_BUFFERS` framebuffers (later ones: not known). Part of
+    /// the catalog.
+    pub depth_buffer_count: u32,
+    pub depth_buffers: [FramebufferDepth; MAX_DEPTH_BUFFERS],
 }
+
+/// The depth buffer (`GeState::depth_buffer`: address, stride) the draws
+/// into `framebuffer` test and write depth in; `address` `MIXED_DEPTH`: more
+/// than one in the frame.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FramebufferDepth {
+    pub framebuffer: u32,
+    pub address: u32,
+    pub stride: u32,
+}
+
+/// Framebuffers whose depth buffer a frame notes (`Frame::depth_buffers`).
+pub const MAX_DEPTH_BUFFERS: usize = 8;
+/// `FramebufferDepth::address` of a framebuffer drawn with more than one.
+pub const MIXED_DEPTH: u32 = u32::MAX;
 
 /// The bytes of `words` as they lie in memory: on this little-endian
 /// target, each u16 low byte first, as the GPU reads an index.
@@ -1457,6 +1479,7 @@ impl Frame {
         self.frame_number = 0;
         self.copy_back = crate::copy_back::CopyBack::NONE;
         self.start_depth = f32::NAN;
+        self.depth_buffer_count = 0;
         self.shown_framebuffer = 0;
         self.vertex_count = 0;
         self.index_count = 0;
@@ -1510,6 +1533,17 @@ impl Frame {
         unsafe { core::slice::from_raw_parts(self.raw_vertices, self.raw_vertices_len as usize) }
     }
 
+    /// The one depth buffer (address, stride) the draws into `framebuffer`
+    /// test or write depth in; None if they don't, use more than one, or the
+    /// table was full (`Frame::depth_buffers`).
+    pub fn depth_buffer_of(&self, framebuffer: u32) -> Option<(u32, u32)> {
+        let count = (self.depth_buffer_count as usize).min(MAX_DEPTH_BUFFERS);
+        self.depth_buffers[..count]
+            .iter()
+            .find(|known| known.framebuffer == framebuffer && known.address != MIXED_DEPTH)
+            .map(|known| (known.address, known.stride))
+    }
+
     /// The frame's two parts while recording: its geometry (vertices,
     /// indices, draws) and its catalog (textures and palettes). Recording
     /// fills them from two halves that may run on different cores (see
@@ -1556,6 +1590,8 @@ impl Frame {
             light_set_last,
             draw_merge_floor,
             occluders_end,
+            depth_buffer_count,
+            depth_buffers,
             ..
         } = self;
         (
@@ -1604,6 +1640,8 @@ impl Frame {
                 texture_levels,
                 texture_samples: texture_samples.as_mut_ptr(),
                 texture_sampled,
+                depth_buffer_count,
+                depth_buffers,
             },
         )
     }
@@ -1703,6 +1741,8 @@ impl Frame {
             palettes: &mut *addr_of_mut!((*frame).palettes),
             palette_slots: &mut *addr_of_mut!((*frame).palette_slots),
             texture_levels: &mut *addr_of_mut!((*frame).texture_levels),
+            depth_buffer_count: &mut *addr_of_mut!((*frame).depth_buffer_count),
+            depth_buffers: &mut *addr_of_mut!((*frame).depth_buffers),
             texture_samples: addr_of_mut!((*frame).texture_samples) as *mut u32,
             texture_sampled: &mut *addr_of_mut!((*frame).texture_sampled),
         }
@@ -3236,6 +3276,8 @@ pub struct Catalog<'a> {
     /// while the catalog is in use.
     texture_samples: *mut u32,
     texture_sampled: &'a mut [u32; MAX_TEXTURES / 32],
+    depth_buffer_count: &'a mut u32,
+    depth_buffers: &'a mut [FramebufferDepth; MAX_DEPTH_BUFFERS],
 }
 
 /// A palette's place in a frame (`Catalog::add_palette`).
@@ -3249,6 +3291,23 @@ pub struct PalettePlace {
 }
 
 impl Catalog<'_> {
+    /// Notes that draws into `framebuffer` test or write depth in the depth
+    /// buffer at `address` with `stride` (`Frame::depth_buffers`); a second,
+    /// different one marks it `MIXED_DEPTH`.
+    pub fn note_depth_buffer(&mut self, framebuffer: u32, address: u32, stride: u32) {
+        let count = *self.depth_buffer_count as usize;
+        if let Some(known) = self.depth_buffers[..count].iter_mut().find(|known| known.framebuffer == framebuffer) {
+            if (known.address, known.stride) != (address, stride) {
+                known.address = MIXED_DEPTH;
+            }
+            return;
+        }
+        if let Some(slot) = self.depth_buffers.get_mut(count) {
+            *slot = FramebufferDepth { framebuffer, address, stride };
+            *self.depth_buffer_count += 1;
+        }
+    }
+
     /// Notes the GE's dither matrix for the frame (`Frame::dither_matrix`).
     pub fn set_dither_matrix(&mut self, matrix: u64) {
         *self.dither_matrix = matrix;

@@ -592,6 +592,25 @@ fn current_split_depth() -> Option<&'static [gxm::DepthStencilSurface; 3]> {
     unsafe { SPLIT_DEPTH.get().surfaces.as_ref() }
 }
 
+/// The memory `current_split_depth`'s surfaces store to and load from
+/// (960x544 32-bit floats, tiled), or null.
+fn current_split_depth_base() -> *const u8 {
+    // Safe: display thread only; the statics never move.
+    let (split, shared) = unsafe { (SPLIT_DEPTH.get(), *SHARED_DEPTH_BASE.get()) };
+    match (&split.surfaces, &split.cdram) {
+        (None, _) => null(),
+        (Some(_), Some(block)) => block.base as *const u8,
+        (Some(_), None) => shared,
+    }
+}
+
+/// nativeres_depthfill_f with the basic texture vertex program, colour
+/// masked off (`Targets::fill_screen_depth`): (tried, program).
+static DEPTH_FILL: SingleThreaded<(bool, *mut gxm::FragmentProgram)> = SingleThreaded::new((false, null_mut()));
+
+/// No colour written: the depth fill's blend info.
+const NO_COLOUR: gxm::BlendInfo = gxm::BlendInfo::new(0, gxm::BLEND_FUNC_ADD, gxm::BLEND_FACTOR_ONE, gxm::BLEND_FACTOR_ZERO);
+
 /// Gives the split depth's CDRAM block back (an off-screen target needs the
 /// CDRAM); splits use the shared depth's main memory until the next try.
 /// The GPU is drained first (a split frame may still read it).
@@ -886,6 +905,66 @@ impl Targets {
             target.needs_clear = false;
             draw::forget_gxm_state();
         }
+    }
+
+    /// In an off-screen scene just begun (`begin_offscreen_scene`): its
+    /// depth set to the screen's, as the screen's scene before stored it
+    /// (`begin_carried_scene` with `store`; the split depth's float
+    /// surfaces), one PSP pixel per 2x2 of the screen's (its top left), so
+    /// the scene's draws test the depths the screen's draws left, as the
+    /// GE's one depth buffer (core `offscreen::shares_screen_depth`; NFS
+    /// UR's glow buffer). A full-target quad with nativeres_depthfill_f:
+    /// depth replaced, test ALWAYS, colour masked off. False if it couldn't
+    /// be drawn (no split depth, no program): the scene keeps its own depth.
+    pub fn fill_screen_depth(&mut self) -> bool {
+        let base = current_split_depth_base();
+        let (quad, indices) = (full_quad(), linear_indices());
+        // Safe: display thread only.
+        let fill = unsafe { DEPTH_FILL.get() };
+        if !fill.0 {
+            fill.0 = true;
+            let program = basic_programs::gxp(&crate::shaders::nativeres_depthfill_f);
+            fill.1 = match basic_programs::register(program) {
+                Some(id) => basic_programs::fragment_program(id, &NO_COLOUR, basic_programs::gxp(&crate::shaders::nativeres_texture_v)),
+                None => null_mut(),
+            };
+            if fill.1.is_null() {
+                render_log::line(format_args!("depth fill: program not made\n"));
+            }
+        }
+        let Some(basic) = basic_programs::get() else {
+            return false;
+        };
+        if base.is_null() || fill.1.is_null() || quad.is_null() || indices.is_null() {
+            return false;
+        }
+        let mut texture = gxm::Texture { control_words: [0; 4] };
+        // Safe: the split depth's memory, mapped for the GPU, 960x544 x 4
+        // bytes; a scene is open (the caller's); GXM copies the texture.
+        unsafe {
+            if gxm::sceGxmTextureInitTiled(&mut texture, base as *const _, gxm::TEXTURE_FORMAT_F32_R, TARGET_WIDTH, TARGET_HEIGHT, 0) < 0 {
+                return false;
+            }
+            gxm::sceGxmTextureSetMinFilter(&mut texture, gxm::TEXTURE_FILTER_POINT);
+            gxm::sceGxmTextureSetMagFilter(&mut texture, gxm::TEXTURE_FILTER_POINT);
+            let context = gxm::context();
+            gxm::sceGxmSetRegionClip(context, gxm::REGION_CLIP_NONE, 0, 0, 0, 0);
+            gxm::sceGxmSetCullMode(context, gxm::CULL_NONE);
+            gxm::sceGxmSetFrontDepthBias(context, 0, 0);
+            gxm::sceGxmSetFrontDepthFunc(context, gxm::DEPTH_FUNC_ALWAYS);
+            gxm::sceGxmSetFrontDepthWriteEnable(context, gxm::DEPTH_WRITE_ENABLED);
+            gxm::sceGxmSetVertexProgram(context, basic.texture_vertex);
+            gxm::sceGxmSetFragmentProgram(context, fill.1);
+            let mut vertex_uniforms = null_mut();
+            gxm::sceGxmReserveVertexDefaultUniformBuffer(context, &mut vertex_uniforms);
+            gxm::sceGxmSetUniformDataF(vertex_uniforms, basic.texture_wvp, 0, 16, basic_programs::ORTHO.as_ptr());
+            gxm::sceGxmSetFragmentTexture(context, 0, &texture);
+            gxm::sceGxmSetVertexStream(context, 0, quad as *const _);
+            gxm::sceGxmDraw(context, gxm::PRIMITIVE_TRIANGLE_STRIP, gxm::INDEX_FORMAT_U16, indices as *const _, 4);
+        }
+        draw::forget_gxm_state();
+        stats().depth_fills += 1;
+        true
     }
 
     /// Starts a scene drawing into target `index` (cleared first if new).

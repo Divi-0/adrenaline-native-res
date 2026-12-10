@@ -512,3 +512,6 @@ embed_gxp!(nativeres_texture_v);
 embed_gxp!(nativeres_texture_tint_f);
 // Wide copies of off-screen targets (wide_targets.rs).
 embed_gxp!(nativeres_widecopy_f);
+// The screen's depth into an off-screen scene that shares it (targets.rs
+// `fill_screen_depth`).
+embed_gxp!(nativeres_depthfill_f);

@@ -387,10 +387,13 @@ pub fn float24(data: u32) -> f32 {
 /// listed. The loaded palette is checked apart (`DrawStateCache::fits`).
 /// The test `registers_left_out_of_the_draw_state_do_not_change_it` (in
 /// recorder.rs) checks that the list is complete.
-pub const DRAW_STATE_REGISTERS: [u8; 62] = [
+pub const DRAW_STATE_REGISTERS: [u8; 64] = [
     // Render target.
     op::FRAMEBUFFER_POINTER,
     op::FRAMEBUFFER_WIDTH,
+    // The depth buffer, noted per framebuffer (`Catalog::note_depth_buffer`).
+    op::DEPTH_BUFFER_POINTER,
+    op::DEPTH_BUFFER_WIDTH,
     op::COLOR_MASK,
     op::CLEAR_MODE,
     // Whether the target's alpha (the PSP's stencil) is written
@@ -775,6 +778,16 @@ impl GeState {
         let low = self.register(op::FRAMEBUFFER_POINTER) & 0x00FF_FFFF;
         let high = self.register(op::FRAMEBUFFER_WIDTH) & 0x00FF_0000;
         physical(low | (high << 8)) | 0x0400_0000
+    }
+
+    /// Where draws test and write depth: the depth buffer's VRAM address
+    /// (0x04xxxxxx, as `framebuffer_address`) and stride in pixels (ZBP,
+    /// ZBW). The GE has one depth buffer per address: draws into different
+    /// framebuffers with the same one share it.
+    pub fn depth_buffer(&self) -> (u32, u32) {
+        let low = self.register(op::DEPTH_BUFFER_POINTER) & 0x00FF_FFFF;
+        let high = self.register(op::DEPTH_BUFFER_WIDTH) & 0x00FF_0000;
+        (physical(low | (high << 8)) | 0x0400_0000, self.register(op::DEPTH_BUFFER_WIDTH) & 0x7FC)
     }
 
     /// Render target stride in pixels.

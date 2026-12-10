@@ -271,12 +271,91 @@ pub fn reads_depth(draws: &[Draw]) -> bool {
 /// one loads when it reads depth (`reads_depth`) or passes it on (stores),
 /// and not the first. At most 8 scenes are planned; later ones neither.
 pub fn depth_carries(draws: &[Draw], shown_runs: &[Range<usize>]) -> [(bool, bool); 8] {
+    let mut chain: [(Range<usize>, bool); 8] = Default::default();
+    let count = shown_runs.len().min(chain.len());
+    for (link, range) in chain.iter_mut().zip(shown_runs) {
+        *link = (range.clone(), true);
+    }
+    depth_chain_carries(draws, &chain[..count])
+}
+
+/// Whether a run of draws writes depth: a draw that tests depth without
+/// DEPTH_WRITE_DISABLED (clears that write depth test it with ALWAYS).
+pub fn writes_depth(draws: &[Draw]) -> bool {
+    use crate::frame::test_flags::{DEPTH_TEST, DEPTH_WRITE_DISABLED};
+    draws.iter().any(|draw| draw.tests & DEPTH_TEST != 0 && draw.tests & DEPTH_WRITE_DISABLED == 0)
+}
+
+/// Off-screen runs that share the screen's depth buffer test the depth the
+/// screen's draws left (`shares_screen_depth`; true, default since
+/// 2026-12-10); false: each starts at a depth of its own, as before. Debug
+/// `shareddepth`, replay `--no-shared-depth`.
+pub static SHARED_DEPTH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Whether the draws into off-screen `framebuffer` test depth in the
+/// screen's depth buffer and leave it as it is: the GE has one depth buffer
+/// per address (ZBP), so draws into another framebuffer with the same one
+/// test the depths the screen's draws left (NFS UR's race, 2026-12-10: the
+/// tail lights' and street lamps' glow sprites drawn into the glow buffer
+/// 0x040cc000 test "less or equal" against the screen's depth and write
+/// none, so the car body hides them; drawn against a depth of their own,
+/// the tail lights' red halo lay over the car's rear). Only a framebuffer
+/// at its own x (not a tile of a wider one, `placement`) and whose runs
+/// write no depth: the Vita's off-screen targets are 1:1 and can take the
+/// screen's depth in but not give one back.
+pub fn shares_screen_depth(frame: &crate::frame::Frame, framebuffer: u32) -> bool {
+    let (base, x) = placement(frame.textures(), framebuffer);
+    let shown = frame.shown_framebuffer;
+    if !SHARED_DEPTH.load(core::sync::atomic::Ordering::Relaxed) || framebuffer == shown || base != framebuffer || x != 0 {
+        return false;
+    }
+    match (frame.depth_buffer_of(framebuffer), frame.depth_buffer_of(shown)) {
+        (Some(own), Some(screen)) if own == screen => {
+            let draws = frame.draws();
+            runs(draws).all(|(run_framebuffer, range)| run_framebuffer != framebuffer || !writes_depth(&draws[range]))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an off-screen run (`drawn` says which have targets) that shares
+/// the screen's depth buffer (`shares_screen_depth`) and tests it comes
+/// after a draw into the screen that writes depth: then the off-screen runs
+/// can't be drawn before the screen (`offscreen_first`), they read its depth.
+pub fn shared_depth_read_late(frame: &crate::frame::Frame, drawn: impl Fn(u32) -> bool) -> bool {
+    let (draws, shown) = (frame.draws(), frame.shown_framebuffer);
+    let mut screen_wrote = false;
+    for (framebuffer, range) in runs(draws) {
+        if framebuffer == shown {
+            screen_wrote |= writes_depth(&draws[range]);
+        } else if screen_wrote && drawn(framebuffer) && reads_depth(&draws[range]) && shares_screen_depth(frame, framebuffer) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `depth_carries` over a chain of the runs that use the screen's depth
+/// buffer, in the frame's order: (range, true) for the shown framebuffer's
+/// scenes, (range, false) for off-screen runs that share it
+/// (`shares_screen_depth`). An off-screen run loads (reads the depth the
+/// screen's scenes before it left) when it tests depth and isn't first; it
+/// never stores (it writes none), and the screen's scene before it stores
+/// for it. A screen scene's load and store as in `depth_carries`.
+pub fn depth_chain_carries(draws: &[Draw], chain: &[(Range<usize>, bool)]) -> [(bool, bool); 8] {
     let mut carries = [(false, false); 8];
-    let count = shown_runs.len().min(carries.len());
+    let count = chain.len().min(carries.len());
     let mut later_loads = false;
     for k in (0..count).rev() {
+        let (range, screen) = &chain[k];
+        if !*screen {
+            let load = k > 0 && reads_depth(&draws[range.clone()]);
+            carries[k] = (load, false);
+            later_loads |= load;
+            continue;
+        }
         let store = later_loads;
-        let load = k > 0 && (store || reads_depth(&draws[shown_runs[k].clone()]));
+        let load = k > 0 && (store || reads_depth(&draws[range.clone()]));
         carries[k] = (load, store);
         later_loads |= load;
     }
@@ -359,6 +438,75 @@ mod tests {
         let draws = [clear, tested(SHOWN), untested(TRAIL), draw(SHOWN)];
         let shown: Vec<Range<usize>> = runs(&draws).filter(|(framebuffer, _)| *framebuffer == SHOWN).map(|(_, range)| range).collect();
         assert_eq!(depth_carries(&draws, &shown)[..2], [(false, false), (false, false)]);
+    }
+
+    /// NFS UR's race (dump tests/dumps/nfs_ULES00025/race-start.bin): the
+    /// screen's clear and road, the glow buffer's fade (depth test ALWAYS,
+    /// no write), more of the screen, the glow sprites (test "less or
+    /// equal", no write: the car body hides them), the screen's last run.
+    /// The glow sprites read the depth the screen's scenes left: the scene
+    /// before them stores it, and the screen's last scene still loads it
+    /// (the sprites write none).
+    #[test]
+    fn an_offscreen_run_sharing_the_screens_depth_reads_it() {
+        use crate::frame::test_flags::{DEPTH_FUNCTION_SHIFT, DEPTH_TEST, DEPTH_WRITE_DISABLED};
+        let tested = |framebuffer: u32| Draw { tests: DEPTH_TEST | 5 << DEPTH_FUNCTION_SHIFT, ..draw(framebuffer) };
+        let clear = Draw { tests: DEPTH_TEST | 1 << DEPTH_FUNCTION_SHIFT, ..draw(SHOWN) };
+        let fade = Draw { tests: DEPTH_TEST | DEPTH_WRITE_DISABLED | 1 << DEPTH_FUNCTION_SHIFT, ..draw(TRAIL) };
+        let sprites = Draw { tests: DEPTH_TEST | DEPTH_WRITE_DISABLED | 5 << DEPTH_FUNCTION_SHIFT, ..draw(TRAIL) };
+        let draws = [clear, tested(SHOWN), fade, tested(SHOWN), sprites, tested(SHOWN)];
+        let chain: Vec<(Range<usize>, bool)> = runs(&draws).map(|(framebuffer, range)| (range, framebuffer == SHOWN)).collect();
+        assert_eq!(chain.len(), 5);
+        let carries = depth_chain_carries(&draws, &chain);
+        // The fade reads nothing; the sprites load; every screen scene
+        // after the first loads and the ones before a load store.
+        assert_eq!(carries[..5], [(false, true), (false, false), (true, true), (true, false), (true, false)]);
+        // The old way (the screen's scenes only) carries the same for them.
+        let shown: Vec<Range<usize>> = chain.iter().filter(|(_, screen)| *screen).map(|(range, _)| range.clone()).collect();
+        assert_eq!(depth_carries(&draws, &shown)[..3], [(false, true), (true, true), (true, false)]);
+        // Without a later screen scene that tests depth, the scene before
+        // the sprites still stores for them.
+        let draws = [clear, tested(SHOWN), sprites, draw(SHOWN)];
+        let chain: Vec<(Range<usize>, bool)> = runs(&draws).map(|(framebuffer, range)| (range, framebuffer == SHOWN)).collect();
+        assert_eq!(depth_chain_carries(&draws, &chain)[..3], [(false, true), (true, false), (false, false)]);
+        assert!(!writes_depth(&[fade, sprites]) && writes_depth(&[clear]) && writes_depth(&[tested(SHOWN)]));
+    }
+
+    /// `shares_screen_depth`: the same depth buffer (ZBP and stride) as the
+    /// screen's draws, at its own x, and no depth written into it.
+    #[test]
+    fn an_offscreen_framebuffer_shares_the_screens_depth_buffer_by_address() {
+        use crate::frame::test_flags::{DEPTH_FUNCTION_SHIFT, DEPTH_TEST, DEPTH_WRITE_DISABLED};
+        let mut frame = crate::frame::new_boxed_frame();
+        frame.shown_framebuffer = SHOWN;
+        let sprites = Draw { tests: DEPTH_TEST | DEPTH_WRITE_DISABLED | 5 << DEPTH_FUNCTION_SHIFT, ..draw(TRAIL) };
+        let road = Draw { tests: DEPTH_TEST | 5 << DEPTH_FUNCTION_SHIFT, ..draw(SHOWN) };
+        frame.draws[..2].copy_from_slice(&[road, sprites]);
+        frame.draw_count = 2;
+        let depth = 0x0408_8000;
+        {
+            let (_, mut catalog) = frame.split();
+            catalog.note_depth_buffer(SHOWN, depth, 512);
+            catalog.note_depth_buffer(TRAIL, depth, 512);
+        }
+        assert_eq!(frame.depth_buffer_of(TRAIL), Some((depth, 512)));
+        assert!(shares_screen_depth(&frame, TRAIL));
+        assert!(!shares_screen_depth(&frame, SHOWN));
+        // A depth buffer of its own.
+        frame.depth_buffers[1].address = 0x0415_0000;
+        assert!(!shares_screen_depth(&frame, TRAIL));
+        // Two in the frame: not known.
+        frame.depth_buffers[1].address = depth;
+        {
+            let (_, mut catalog) = frame.split();
+            catalog.note_depth_buffer(TRAIL, 0x0415_0000, 512);
+        }
+        assert_eq!(frame.depth_buffer_of(TRAIL), None);
+        assert!(!shares_screen_depth(&frame, TRAIL));
+        // Its draws write depth.
+        frame.depth_buffers[1].address = depth;
+        frame.draws[1].tests &= !DEPTH_WRITE_DISABLED;
+        assert!(!shares_screen_depth(&frame, TRAIL));
     }
 
     /// God of War in the game: seven 64x64 tiles drawn into a 1024-pixel

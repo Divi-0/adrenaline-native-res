@@ -1,0 +1,24 @@
+// shacc: precise
+// NativeRes: fragment program for nativeres_texture_v.cg that writes the
+// screen's depth into an off-screen scene (targets.rs `fill_screen_depth`):
+// the GE has one depth buffer per address, and an off-screen framebuffer
+// drawn with the screen's (NFS UR's glow buffer: its sprites test "less or
+// equal" against the screen's depth, core `offscreen::shares_screen_depth`)
+// tests the depths the screen's draws left. Our off-screen targets are the
+// PSP's pixels 1:1; the screen's depth was stored 2x (960x544, the split
+// depth's float surfaces, read here as a tiled F32 texture). Each PSP pixel
+// takes the depth of its top left 2x sample: the quad's coordinates run
+// 0..1 over the 480x272 target, so a pixel's centre (x + 0.5) / 480 is
+// moved back half a 2x texel onto texel 2x's centre. Point-sampled; the
+// colour is masked off (the program's blend info).
+//
+// Compiled on the Vita with the shader compiler app (README.md "Shaders").
+
+float4 main(
+	float2 vTexcoord : TEXCOORD0,
+	uniform sampler2D depthTexture,
+	out float depth : DEPTH) : COLOR
+{
+	depth = tex2D(depthTexture, vTexcoord - float2(0.5f / 960.0f, 0.5f / 544.0f)).x;
+	return float4(0.0f, 0.0f, 0.0f, 0.0f);
+}

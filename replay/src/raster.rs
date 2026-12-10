@@ -268,6 +268,11 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             (framebuffer, vec![0xFF00_0000u32; WIDTH * HEIGHT], vec![start; WIDTH * HEIGHT])
         })
         .collect();
+    let shared_depth: Vec<u32> = offscreen
+        .iter()
+        .map(|(framebuffer, _, _)| *framebuffer)
+        .filter(|&framebuffer| offscreen::shares_screen_depth(frame, framebuffer))
+        .collect();
     // Normal and additive blends into 8-bit targets blend as the GE does
     // while the game reads its targets' alpha, as the Vita's default
     // (draw.rs `BLEND_8888` 1; its display notes the reads, frame_loop
@@ -542,7 +547,14 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 black_culled += culled;
             }
         } else if let Some((_, picture, picture_depth)) = offscreen.iter_mut().find(|(framebuffer, _, _)| *framebuffer == draw.framebuffer) {
-            draw_one(picture, picture_depth, frame, draw_textures, draw);
+            // An off-screen framebuffer with the screen's depth buffer
+            // tests the depths the screen's draws left (core
+            // `offscreen::shares_screen_depth`; it writes none).
+            if shared_depth.contains(&draw.framebuffer) {
+                draw_one(picture, &mut depth, frame, draw_textures, draw);
+            } else {
+                draw_one(picture, picture_depth, frame, draw_textures, draw);
+            }
             // Its texture, if that reads another off-screen picture (480x272
             // here, each from its own address), as the Vita's frame loop.
             let read = (draw.flags & draw_flags::TEXTURED != 0)

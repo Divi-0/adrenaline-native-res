@@ -153,6 +153,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-vertex-fog") {
         nativeres_core::transform::FOG_8BIT.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-shared-depth`: off-screen runs that share the screen's depth
+    // buffer test a depth of their own, as before 2026-12-10 (core
+    // `offscreen::SHARED_DEPTH`).
+    if args.iter().any(|arg| arg == "--no-shared-depth") {
+        nativeres_core::offscreen::SHARED_DEPTH.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-wide-stencil`: normal and additive blends into 8-bit targets
     // that write a stencil value without a test blended as GXM does, as
     // before 2026-12-05 (core `frame::WIDE_STENCIL_WRITE`, debug
@@ -520,8 +526,13 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         use nativeres_core::offscreen;
         let (draws, textures, shown) = (frame.draws(), frame.textures(), frame.shown_framebuffer);
         let targets = offscreen::sampled(draws, textures, shown);
+        let sharing: Vec<String> = targets.iter().filter(|&&framebuffer| framebuffer != 0 && offscreen::shares_screen_depth(&frame, framebuffer)).map(|framebuffer| format!("{framebuffer:08x}")).collect();
+        println!("shared depth: [{}]", sharing.join(" "));
         let has_target = |framebuffer: u32| framebuffer != 0 && framebuffer != shown && targets.contains(&offscreen::placement(textures, framebuffer).0);
-        if !offscreen::draws_tiles(draws, textures) && offscreen::offscreen_first(draws, textures, shown, has_target) {
+        if !offscreen::draws_tiles(draws, textures)
+            && offscreen::offscreen_first(draws, textures, shown, has_target)
+            && !offscreen::shared_depth_read_late(&frame, has_target)
+        {
             println!("depth carry: one scene of the screen");
         } else {
             let copy = &frame.copy_back;
