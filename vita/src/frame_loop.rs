@@ -1418,7 +1418,7 @@ impl FrameLoop {
             if only_count != 0 && (i < only_first as usize || i - only_first as usize >= only_count as usize) {
                 continue;
             }
-            draw::draw_state(draw); // scissor, depth, cull
+            draw::draw_state(frame.vertices(), draw); // scissor, depth, cull
             if skip & 16 != 0 {
                 continue;
             }

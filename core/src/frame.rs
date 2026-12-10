@@ -1052,8 +1052,27 @@ impl GpuTransform {
 /// to ~3 GXM units, the reflection failed at scattered pixels and the
 /// pattern moved with the car (a stipple flicker). 0 for every other draw
 /// and test (a strict test must still fail on equal depths, as on the PSP).
-pub fn cpu_corner_depth_bias(draw: &Draw, units: i32) -> i32 {
+///
+/// Nor for a flat draw that writes depth (every corner at one depth, read
+/// from `vertices`, the frame's: a HUD panel; `UNBIASED_FLAT_WRITES`):
+/// GXM's bias moves the depth it writes too, the whole plane, so the next
+/// element drawn at its depth fails against it as a whole where the GE
+/// passes. NFS UR's race minimap: its box (CPU corners all at screen depth
+/// 31042.55, "<=", depth written) wrote 8 units nearer and the track line
+/// drawn over it at the same depth (raw, GPU; the GE floors both to 31042,
+/// ppsspp-ref GPU/Software/TransformUnit.cpp `Floor4(scaled[2])`, and
+/// passes the tie) was left out; unbiased, the line passes (Vita,
+/// 2026-12-10). 3D draws that write depth keep the bias: NFS's cars draw a
+/// CPU-route pass over their GPU-drawn one, which without it loses pixels
+/// along the edges (menu and race: farther from Sony).
+pub fn cpu_corner_depth_bias(draw: &Draw, vertices: &[FrameVertex], units: i32) -> i32 {
     if units <= 0 || draw.transform != 0 || draw.flags & draw_flags::RAW_VERTICES != 0 || draw.tests & test_flags::DEPTH_TEST == 0 {
+        return 0;
+    }
+    if draw.tests & test_flags::DEPTH_WRITE_DISABLED == 0
+        && UNBIASED_FLAT_WRITES.load(core::sync::atomic::Ordering::Relaxed)
+        && corners_at_one_depth(draw, vertices)
+    {
         return 0;
     }
     match (draw.tests >> test_flags::DEPTH_FUNCTION_SHIFT) & 7 {
@@ -1061,6 +1080,21 @@ pub fn cpu_corner_depth_bias(draw: &Draw, units: i32) -> i32 {
         7 => units,
         _ => 0,
     }
+}
+
+/// Flat draws that write depth take no CPU-corner depth bias
+/// (`cpu_corner_depth_bias`; true, default since 2026-12-10), or take it as
+/// the others (false, before). Debug `flatwrites`.
+pub static UNBIASED_FLAT_WRITES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The draw's corners (its range of `vertices`, at least one) all have the
+/// same depth. Stops at the first that differs.
+fn corners_at_one_depth(draw: &Draw, vertices: &[FrameVertex]) -> bool {
+    let first = draw.first_vertex as usize;
+    let Some(corners) = first.checked_add(draw.vertex_count as usize).and_then(|end| vertices.get(first..end)) else {
+        return false;
+    };
+    corners.first().is_some_and(|head| corners.iter().all(|corner| corner.z == head.z))
 }
 
 impl Draw {
@@ -3415,25 +3449,54 @@ pub fn targets_outdated(last_drawn: u32, frame_number: u32, idle_us: u64) -> boo
 mod cpu_corner_depth_bias_tests {
     use super::*;
 
+    /// A draw with depth test `function` that doesn't write depth (KB's
+    /// car reflections: tests ff007727).
     fn draw(function: u32, flags: u32, transform: u32) -> Draw {
-        Draw { tests: test_flags::DEPTH_TEST | function << test_flags::DEPTH_FUNCTION_SHIFT, flags, transform, ..Draw::default() }
+        let tests = test_flags::DEPTH_TEST | test_flags::DEPTH_WRITE_DISABLED | function << test_flags::DEPTH_FUNCTION_SHIFT;
+        Draw { tests, flags, transform, ..Draw::default() }
+    }
+
+    /// Corners of a CPU-transformed 3D draw: depths across the triangle.
+    fn sloped() -> [FrameVertex; 3] {
+        [0.473_679f32, 0.51, 0.502_31].map(|z| FrameVertex { z, w: 1.7, ..FrameVertex::default() })
+    }
+
+    /// NFS UR's race minimap box (2026-12-10, tests/dumps/nfs_ULES00025/
+    /// race-start.bin draw 544): CPU corners all at 0.473679 (31042.55),
+    /// "<=" (tests 502), depth written. With 8 units of bias it wrote that
+    /// much nearer and the track line drawn next at the same depth ("<=")
+    /// failed on the Vita; the GE passes it (both floored to 31042). No
+    /// bias for a flat draw that writes depth; a sloped one keeps it (NFS's
+    /// car passes), so does a flat one that doesn't write.
+    #[test]
+    fn flat_draws_that_write_depth_take_no_bias() {
+        let box_corners = [(13.03, 185.68), (88.18, 185.68), (13.03, 260.96), (88.18, 185.68), (88.18, 260.96), (13.03, 260.96)]
+            .map(|(x, y)| FrameVertex { x, y, z: 0.473_679, w: 1.0, color: 0x4000_0000, ..FrameVertex::default() });
+        let minimap_box = Draw { tests: 0x502, flags: 0x0a00_0042, vertex_count: 6, ..Draw::default() };
+        assert_eq!(cpu_corner_depth_bias(&minimap_box, &box_corners, 8), 0);
+        let car_pass = Draw { tests: 0x502, flags: 0x0a00_0007, vertex_count: 3, ..Draw::default() };
+        assert_eq!(cpu_corner_depth_bias(&car_pass, &sloped(), 8), -8);
+        let not_writing = Draw { tests: 0x522, ..minimap_box };
+        assert_eq!(cpu_corner_depth_bias(&not_writing, &box_corners, 8), -8);
+        // Corners not known (outside `vertices`): biased as before.
+        assert_eq!(cpu_corner_depth_bias(&minimap_box, &[], 8), -8);
     }
 
     /// KB's car reflection: CPU corners, ">=": pushed toward passing.
     #[test]
     fn cpu_corner_draws_pass_or_equal_depth_tests_like_the_ge() {
-        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487, 0), 8), 8);
-        assert_eq!(cpu_corner_depth_bias(&draw(5, 0x487, 0), 8), -8);
+        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487, 0), &sloped(), 8), 8);
+        assert_eq!(cpu_corner_depth_bias(&draw(5, 0x487, 0), &sloped(), 8), -8);
         // Strict tests, equality, always / never: no bias.
         for function in [0, 1, 2, 3, 4, 6] {
-            assert_eq!(cpu_corner_depth_bias(&draw(function, 0x487, 0), 8), 0, "function {function}");
+            assert_eq!(cpu_corner_depth_bias(&draw(function, 0x487, 0), &sloped(), 8), 0, "function {function}");
         }
         // GPU-transformed or raw draws (the paint): no bias.
-        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487, 41), 8), 0);
-        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487 | draw_flags::RAW_VERTICES, 0), 8), 0);
+        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487, 41), &sloped(), 8), 0);
+        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487 | draw_flags::RAW_VERTICES, 0), &sloped(), 8), 0);
         // No depth test, or the bias switched off.
-        assert_eq!(cpu_corner_depth_bias(&Draw { tests: 7 << test_flags::DEPTH_FUNCTION_SHIFT, ..draw(7, 0x487, 0) }, 8), 0);
-        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487, 0), 0), 0);
+        assert_eq!(cpu_corner_depth_bias(&Draw { tests: 7 << test_flags::DEPTH_FUNCTION_SHIFT, ..draw(7, 0x487, 0) }, &sloped(), 8), 0);
+        assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487, 0), &sloped(), 0), 0);
     }
 }
 

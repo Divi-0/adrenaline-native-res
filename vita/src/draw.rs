@@ -2122,7 +2122,7 @@ impl Draws {
 
     /// A draw's depth test and depth writes. Like on the PSP, depth is
     /// written only by draws with the depth test on (clears: "always").
-    fn use_depth(&mut self, draw: &Draw) {
+    fn use_depth(&mut self, vertices: &[FrameVertex], draw: &Draw) {
         if draw.tests & test_flags::DEPTH_TEST == 0 || NO_DEPTH.load(Ordering::Relaxed) != 0 {
             self.set_depth(gxm::DEPTH_FUNC_ALWAYS, gxm::DEPTH_WRITE_DISABLED);
             self.set_depth_bias(0);
@@ -2135,7 +2135,7 @@ impl Draws {
         );
         // CPU-made corners drawn "or equal" over the GPU's: a few units toward
         // passing (core `cpu_corner_depth_bias`).
-        self.set_depth_bias(nativeres_core::frame::cpu_corner_depth_bias(draw, CPU_DEPTH_BIAS.load(Ordering::Relaxed)));
+        self.set_depth_bias(nativeres_core::frame::cpu_corner_depth_bias(draw, vertices, CPU_DEPTH_BIAS.load(Ordering::Relaxed)));
     }
 
     fn set_depth_bias(&mut self, units: i32) {
@@ -4958,11 +4958,12 @@ pub fn set_keep_target_alpha(keep: bool) {
     draws().keep_target_alpha = keep;
 }
 
-/// A draw's scissor, depth test and culling.
-pub fn draw_state(draw: &Draw) {
+/// A draw's scissor, depth test and culling; `vertices`: its frame's
+/// (`Frame::vertices`, for the depth bias; empty: corners not known).
+pub fn draw_state(vertices: &[FrameVertex], draw: &Draw) {
     let draws = draws();
     draws.set_scissor(draw);
-    draws.use_depth(draw);
+    draws.use_depth(vertices, draw);
     draws.use_cull(draw);
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
 }
