@@ -125,6 +125,14 @@ impl Color {
     }
 }
 
+thread_local! {
+    /// Debugging: REPLAY_FEEDBACK=<n> (main.rs) renders the frame n times;
+    /// each repeat's off-screen pictures start with what the one before left,
+    /// as a feedback buffer the game fades and adds to every frame builds up
+    /// over the game's frames (NFS UR's glow buffer 040cc000).
+    static FEEDBACK_CARRY: std::cell::RefCell<Vec<(u32, Vec<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Renders `frame` and returns 960x544 RGBA pixels. `previous`: the
 /// picture of the other framebuffer, if the dump has one (its original
 /// picture, see `other_framebuffer`).
@@ -265,7 +273,11 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             // the depth the clear before it left, as the Vita's scene.
             let copy = &frame.copy_back;
             let start = if copy.address != 0 && copy.address == framebuffer && !copy.start_depth.is_nan() { copy.start_depth } else { 1.0 };
-            (framebuffer, vec![0xFF00_0000u32; WIDTH * HEIGHT], vec![start; WIDTH * HEIGHT])
+            // REPLAY_FEEDBACK: the picture the previous repeat left.
+            let picture = FEEDBACK_CARRY
+                .with(|carry| carry.borrow().iter().find(|(address, _)| *address == framebuffer).map(|(_, picture)| picture.clone()))
+                .unwrap_or_else(|| vec![0xFF00_0000u32; WIDTH * HEIGHT]);
+            (framebuffer, picture, vec![start; WIDTH * HEIGHT])
         })
         .collect();
     let shared_depth: Vec<u32> = offscreen
@@ -685,6 +697,7 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             let _ = crate::png::write_rgba(&path, WIDTH, HEIGHT, &opaque);
         }
     }
+    FEEDBACK_CARRY.with(|carry| *carry.borrow_mut() = offscreen.iter().map(|(framebuffer, picture, _)| (*framebuffer, picture.clone())).collect());
     // Shown opaque, as NativeResPresentFrame does: the alpha is the game's
     // stencil, not meant for the screen. Debugging: REPLAY_KEEP_ALPHA=1
     // keeps it (the stencil in the PNG's alpha).

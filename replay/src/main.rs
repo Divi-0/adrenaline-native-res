@@ -596,6 +596,12 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         }
     }
 
+    // Debugging: REPLAY_FEEDBACK=<n>: the frame rendered n times, off-screen
+    // pictures carried from one to the next (raster.rs FEEDBACK_CARRY).
+    let repeats = std::env::var("REPLAY_FEEDBACK").ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(1).max(1);
+    for _ in 1..repeats {
+        raster::render_frame(&frame, &mut dump.memory, dump.original.as_ref());
+    }
     let image = raster::render_frame(&frame, &mut dump.memory, dump.original.as_ref());
     raster::print_blend_stats();
     {

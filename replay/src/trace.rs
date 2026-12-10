@@ -113,8 +113,10 @@ impl DrawTracer {
             );
         }
         let kind = format!(
-            "lit{lights} | lightmode={} materialupdate={:03b} reversenormal={} shade={} | normals={} colors={} weights={}",
+            "lit{lights} | lightmode={} coefficient={} specular={:06x} materialupdate={:03b} reversenormal={} shade={} | normals={} colors={} weights={}",
             register(0x5E) & 1,
+            float24(register(0x5B)),
+            register(0x57) & 0xFF_FFFF,
             register(0x53) & 7,
             register(0x51) & 1,
             register(0x50) & 1,

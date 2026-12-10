@@ -181,14 +181,26 @@ float High(float value, float inverse)
 	return floor(value * inverse + inverse * 0.5f);
 }
 
-// The GE's pow for lighting, as nativeres_3d_v.cg. e is a per-draw value (a
-// jump on it is free); x is the vertex's, so its sign selects (the power is
-// worked out either way; see "No per-vertex jumps" in main).
+// The GE's pow for lighting (ppsspp-ref GPU/Software/GEMath.cpp GELightPow,
+// core lighting.rs psp_pow): 1 for e <= 0, else 0 for x <= 0, else
+// exp2(e * log2(x)) with log2 and exp2 each the straight line between powers
+// of two. Without bit operations: x = m 2^k (m in 1..2) has the bit log
+// k + m - 1, and t = e times it the bit power 2^floor(t) (1 + frac(t)). Where
+// log2 rounds across a power of two, k moves one towards it, where the bit log
+// is continuous: no change (core test the_vertex_programs_pow_is_the_ges). A
+// true pow was up to ~1.5x the GE's at specular coefficients 16..48 (NFS UR's
+// car highlights).
+// e is a per-draw value (a jump on it is free); x is the vertex's, so its
+// sign selects (the power is worked out either way; see "No per-vertex
+// jumps" in main).
 float PspPow(float x, float e)
 {
 	if (e <= 0.0f)
 		return 1.0f;
-	float power = exp2(e * log2(x));
+	float k = floor(log2(x));
+	float t = e * (k + x * exp2(-k) - 1.0f);
+	float whole = floor(t);
+	float power = exp2(whole) * (1.0f + (t - whole));
 	return x > 0.0f ? power : 0.0f;
 }
 

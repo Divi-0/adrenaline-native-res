@@ -162,9 +162,12 @@ pub(crate) fn normalize_or_001(v: [f32; 3]) -> [f32; 3] {
     v.map(|value| value * scale)
 }
 
-/// The GE's pow for lighting (PPSSPP's pspPow): 1 for e <= 0, else 0 for
-/// x <= 0, else exp2(e * log2(x)) with log2 and exp2 each a straight line
-/// between powers of two, which reading a float's bits as an integer gives.
+/// The GE's pow for lighting (ppsspp-ref GPU/Software/GEMath.cpp
+/// GELightPow): 1 for e <= 0, else 0 for x <= 0, else exp2(e * log2(x))
+/// with log2 and exp2 each a straight line between powers of two, which
+/// reading a float's bits as an integer gives; the product exact, kept to
+/// units of 16 of the bits, truncated toward zero (PPSSPP's probes exp102,
+/// exp4). The vertex programs' PspPow gives the same from float operations.
 pub fn psp_pow(x: f32, e: f32) -> f32 {
     if e <= 0.0 {
         return 1.0;
@@ -172,9 +175,9 @@ pub fn psp_pow(x: f32, e: f32) -> f32 {
     if !(x > 0.0) {
         return 0.0;
     }
-    const ONE: f32 = 1_065_353_216.0; // 1.0's bits
-    let t = e * (x.max(1e-30).to_bits() as f32 - ONE) + ONE;
-    f32::from_bits(t.max(0.0) as u32)
+    const ONE: i64 = 0x3F80_0000; // 1.0's bits
+    let t = (e as f64 * (x.to_bits() as i64 - ONE) as f64 / 16.0) as i64 * 16 + ONE;
+    f32::from_bits(t.clamp(0, 0x7F7F_FFFF) as u32)
 }
 
 /// The lighting registers (`ge_state::is_lighting_register`, 76 of them) of
@@ -741,9 +744,10 @@ impl GpuLights {
     /// The colour nativeres_3d_v.cg gives a GPU-lit vertex: `vertex` its
     /// colour as stored, `normal` as the shader reads it, `normal_rows` the
     /// transform's (`GpuTransform::normal_rows`). PPSSPP's hardware vertex
-    /// shader (VertexShaderGenerator.cpp) for directional lights; the pow
-    /// here is the GE's (`psp_pow`), the shader's a true pow (as PPSSPP's
-    /// without bit operations: "close enough").
+    /// shader (VertexShaderGenerator.cpp) for directional lights; the pow is
+    /// the GE's (`psp_pow`; the shader's PspPow gives it from float
+    /// operations). The separate specular colour (LIGHTMODE 1) is added
+    /// here, before texturing; the shader adds it after (`vSpecular`).
     ///
     /// Point lights (`to_light` w 1, the point-light raw programs) need the
     /// vertex's `world_position`: as PPSSPP's shader, towards the light
@@ -1438,6 +1442,52 @@ mod tests {
         assert_eq!(psp_pow(4.0, 0.5), 2.0);
         // Between powers of two it is the line, not the curve: 0.75^1 stays 0.75.
         assert_eq!(psp_pow(0.75, 1.0), 0.75);
+    }
+
+    /// The vertex programs' PspPow (nativeres_raw_v.cg, nativeres_3d_v.cg)
+    /// step by step: the bit log k + m - 1 of x = m 2^k, then 2^floor(t)
+    /// (1 + frac(t)). `k_off` moves k by one, as the GPU's log2 may round
+    /// across a power of two.
+    fn program_pow(x: f32, e: f32, k_off: f32) -> f32 {
+        if e <= 0.0 {
+            return 1.0;
+        }
+        let k = x.log2().floor() + k_off;
+        let t = e * (k + x * (-k).exp2() - 1.0);
+        let whole = t.floor();
+        let power = whole.exp2() * (1.0 + (t - whole));
+        if x > 0.0 {
+            power
+        } else {
+            0.0
+        }
+    }
+
+    // Within 1e-5 of the value (0.003 of a level): the GE keeps units of 16
+    // of the 2^23 of an octave, the program's t is rounded to f32.
+    #[test]
+    fn the_vertex_programs_pow_is_the_ges() {
+        for e in [0.0f32, 0.3, 0.5, 1.0, 1.1, 4.0, 16.0, 32.0, 48.0, 100.0] {
+            for step in -10..=1200 {
+                let x = step as f32 / 1000.0;
+                let (program, ge) = (program_pow(x, e, 0.0), psp_pow(x, e));
+                assert!((program - ge).abs() <= 1e-5 * ge.max(1.0), "x {x} e {e}: {program} vs {ge}");
+            }
+        }
+        // log2 rounding across a power of two moves k one towards it (up just
+        // below it, down at or just above it): the bit log is continuous there,
+        // so that changes nothing.
+        for power in [0.125f32, 0.25, 0.5, 1.0] {
+            let below = f32::from_bits(power.to_bits() - 1);
+            let above = f32::from_bits(power.to_bits() + 1);
+            for (x, k_off) in [(below, 1.0), (power, -1.0), (above, -1.0)] {
+                let (program, ge) = (program_pow(x, 32.0, k_off), psp_pow(x, 32.0));
+                assert!((program - ge).abs() <= 1e-5 * ge.max(1.0), "x {x} k {k_off}: {program} vs {ge}");
+            }
+        }
+        // NFS UR's car (specular coefficient 32): a true pow is ~1.5x the GE's.
+        assert!((psp_pow(0.963, 32.0) - 0.204).abs() < 0.002);
+        assert!((0.963f32.powf(32.0) - 0.299).abs() < 0.002);
     }
 
     #[test]
