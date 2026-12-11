@@ -207,7 +207,11 @@ float4 GeShade(float4 texel, float4 vertexColor, float3 specular, float fog, flo
 #ifdef NO_SPECULAR
 	c.rgb = min(c.rgb, 255.0f);
 #else
-	c.rgb = min(c.rgb + FLOOR(specular * 255.0f + 0.5f) * fogAndScale.aaa, 255.0f);
+	// The specular floored like the vertex colour: the GE walks both
+	// colours' planes the same way and takes the whole part (ppsspp-ref
+	// Rasterizer.cpp PlaneWalk::At, color1Walk); rounding it left NFS UR's
+	// car glass a 565 green step over the PSP's.
+	c.rgb = min(c.rgb + FLOOR(specular * 255.0f + 0.01f) * fogAndScale.aaa, 255.0f);
 #endif
 #ifdef NO_FOG
 	// No fog: f = 255 leaves every colour 0..255 as it is ((255 c + 255) >> 8 = c).

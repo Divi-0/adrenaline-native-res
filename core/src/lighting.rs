@@ -1497,4 +1497,52 @@ mod tests {
             assert!(((inverse_sqrt(x) as f64 - expected) / expected).abs() < 1e-6, "{x}");
         }
     }
+
+    /// The separate specular colour reaches the fragment programs' GeShade
+    /// as s / 255 interpolated in float (vSpecular), and they take its whole
+    /// part, as the vertex colour's: the GE walks the secondary colour's
+    /// plane like the primary's and keeps the whole part (ppsspp-ref
+    /// GPU/Software/Rasterizer.cpp PlaneWalk::At, `(int)color1Walk`), then
+    /// doubles it with colour doubling. Rounding it (as before) gave 1
+    /// level for 0.5..1, 2 with doubling: one 6-bit green step over the
+    /// PSP's on NFS UR's lit car (565 target).
+    #[test]
+    fn the_fragment_programs_take_the_specular_s_whole_part_as_the_ge() {
+        let program = |s: f32| (s * 255.0 + 0.01).floor();
+        let rounded = |s: f32| (s * 255.0 + 0.5).floor();
+        const STEPS: i32 = 97;
+        let mut rounding_missed = 0;
+        for k0 in [0i32, 1, 2, 3, 7, 40, 128, 254, 255] {
+            for k1 in [0i32, 1, 2, 5, 64, 200, 255] {
+                for i in 0..=STEPS {
+                    // The GE's value at the pixel, exactly: (k0 (S - i) + k1 i) / S.
+                    let numerator = k0 * (STEPS - i) + k1 * i;
+                    let ge = numerator.div_euclid(STEPS) as f32;
+                    // The program's: the vertices' s / 255 interpolated in float.
+                    let t = i as f32 / STEPS as f32;
+                    let s = (k0 as f32 / 255.0) * (1.0 - t) + (k1 as f32 / 255.0) * t;
+                    // Within 1/100 below a whole number the program takes it
+                    // (as the vertex colour's floor(255 c + 1.01): float noise
+                    // on a whole value must not lose a level).
+                    if numerator.rem_euclid(STEPS) * 100 < 99 * STEPS {
+                        assert_eq!(program(s), ge, "k {k0}..{k1} at {i}/{STEPS}");
+                    }
+                    rounding_missed += (rounded(s) != ge) as i32;
+                }
+            }
+        }
+        assert!(rounding_missed > 0);
+        // A specular of 0.75 between vertices of 0 and 1: the GE adds 0.
+        assert_eq!(program(0.75 / 255.0), 0.0);
+        assert_eq!(rounded(0.75 / 255.0), 1.0);
+        // Every GeShade source takes the whole part.
+        for source in [
+            include_str!("../../vita/shaders/nativeres_textured_f.cg"),
+            include_str!("../../vita/shaders/nativeres_textured_read_f.cg"),
+            include_str!("../../vita/shaders/nativeres_textured_test_f.cg"),
+        ] {
+            assert!(source.contains("FLOOR(specular * 255.0f + 0.01f)"));
+            assert!(!source.contains("specular * 255.0f + 0.5f"));
+        }
+    }
 }
