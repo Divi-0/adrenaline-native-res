@@ -188,6 +188,13 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-copy-back") {
         nativeres_core::copy_back::COPY_BACK.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-triangle-rows`: a tall texture's frame kept by its top rows only
+    // for CPU draws with V clamped, triangles bounded by their corners, as
+    // before 2026-12-11 (core `texture_cache::TRIANGLE_ROWS`, debug
+    // `trianglerows 0`); the replay's `top rows:` lines.
+    if args.iter().any(|arg| arg == "--no-triangle-rows") {
+        nativeres_core::texture_cache::TRIANGLE_ROWS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-logic-ops`: draws with a logic op drawn as their blend alone, as
     // before 2026-12-05 (core `blend::LOGIC_OPS`, debug `logicops 0`).
     if args.iter().any(|arg| arg == "--no-logic-ops") {
@@ -577,6 +584,25 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         frame.vertices().len()
     );
     println!("vertex hash: {:016x}", frame.vertex_hash());
+    // Textures taller than the screen: whether the frame's draws read only
+    // their first rows, which keeps a frame whose texture changed below
+    // them after the capture (`texture_cache::reads_only_top_rows`; a
+    // repeating V's tap above row 0 counted / not counted).
+    for (index, texture) in frame.textures().iter().enumerate() {
+        if texture.height as u32 > nativeres_core::texture::TOP_SAMPLE_ROWS {
+            use nativeres_core::texture_cache::{reads_only_top_rows, WrapTap};
+            let answer = |wrap_tap| if reads_only_top_rows(&frame, index, false, wrap_tap) { "yes" } else { "no" };
+            println!(
+                "top rows: texture {index} {:08x} {}x{} read only above row {}: {} (wrap tap counted: {})",
+                texture.address,
+                texture.width,
+                texture.height,
+                nativeres_core::texture::TOP_SAMPLE_ROWS,
+                answer(WrapTap::Ignored),
+                answer(WrapTap::Counts)
+            );
+        }
+    }
     if trace {
         // The frame's textures, as the Vita looks them up.
         for (index, texture) in frame.textures().iter().enumerate() {

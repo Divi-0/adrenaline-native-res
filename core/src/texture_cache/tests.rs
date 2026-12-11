@@ -1812,6 +1812,108 @@ fn a_changing_movie_is_decoded_down_to_its_drawn_rows() {
     assert_eq!(draw(&mut test, 272.0, None).0, 512, "smooth mode, changed: still whole");
 }
 
+/// Need for Speed Underground Rivals' intro movie (2026-12-11), as its dump
+/// has it: a 3D strip of four screen-aligned quads (w 1) whose bottom edge,
+/// v = 272/512 (texture scale 0.53125), lies at y = 273.00128, past the
+/// screen; bilinear. The corners' bound reads row 272 (the other movie
+/// buffer); the pixel centres inside the scissor (rows 0-271, centres down
+/// to 271.75 at 2x, 271.5 at 1x) reach texel 270.75: rows 270 and 271.
+#[test]
+fn a_strip_past_the_screen_samples_only_the_rows_on_screen() {
+    use crate::frame::FrameVertex;
+    let corner = |x: f32, y: f32, u: f32, v: f32| FrameVertex { x, y, u, v, w: 1.0, color: !0, ..Default::default() };
+    let columns = [(0.0, 0.0), (120.248795, 0.234375), (240.49759, 0.46875), (360.7464, 0.703125), (480.99518, 0.9375)];
+    let mut corners = Vec::new();
+    for pair in columns.windows(2) {
+        let [(x0, u0), (x1, u1)] = [pair[0], pair[1]];
+        let (top, bottom) = ((0.0, 0.0), (273.00128, 0.53125));
+        let [a, b, c, d] = [corner(x0, top.0, u0, top.1), corner(x0, bottom.0, u0, bottom.1), corner(x1, top.0, u1, top.1), corner(x1, bottom.0, u1, bottom.1)];
+        corners.extend([a, b, c, c, b, d]);
+    }
+    let scissor = [0.0, 0.0, 480.0, 272.0];
+    let v = largest_sampled_v_of_triangles(&mut corners.iter().copied(), scissor).unwrap();
+    let rows = |v: f32| crate::opaque_source::last_sampled_row(v, 512, true);
+    assert_eq!(rows(0.53125), 272, "the corners' bound: row 272");
+    assert!((v * 512.0 - 270.75).abs() < 0.01, "texel {}", v * 512.0);
+    assert_eq!(rows(v), 271);
+
+    // Perspective: v interpolated with 1/w. A triangle whose far corner
+    // (w 4) is at the bottom: the centre half way down samples
+    // (0.5 / 1 x 0 + 0.5 / 4 x 1) / (0.5 / 1 + 0.5 / 4) = 0.2, not 0.5.
+    let near = |x: f32| FrameVertex { x, y: 0.0, v: 0.0, w: 1.0, ..Default::default() };
+    let far = FrameVertex { x: 0.0, y: 200.0, v: 1.0, w: 4.0, ..Default::default() };
+    let v = largest_sampled_v_of_triangles(&mut [near(0.0), near(200.0), far].into_iter(), [0.0, 0.0, 480.0, 100.0]).unwrap();
+    assert!((v - 0.2).abs() < 0.001, "{v}");
+    // Without a pixel centre inside the scissor: nothing sampled.
+    let v = largest_sampled_v_of_triangles(&mut [near(0.0), near(200.0), far].into_iter(), [300.0, 0.0, 480.0, 100.0]).unwrap();
+    assert_eq!(v, f32::MIN);
+    let bad = FrameVertex { w: 0.0, ..far };
+    assert_eq!(largest_sampled_v_of_triangles(&mut [near(0.0), near(200.0), bad].into_iter(), [0.0, 0.0, 480.0, 100.0]), None);
+}
+
+/// A movie frame drawn like Need for Speed's intro movie (bilinear, V
+/// repeating, triangles past the bottom of the screen; 2026-12-11) whose
+/// texture changed below its first 272 rows only is shown: 28-60 frames
+/// of each 3.5 s were left out before. With V repeating, the filter's tap
+/// above row 0 is the texture's last row (on the PSP too, 1/16 of it in
+/// the first pixel row): only that row is read below the top rows, and
+/// it doesn't count. A draw with a corner above v = 0 reads the bottom
+/// rows for real: left out, as is a frame whose drawn rows changed.
+#[test]
+fn a_repeating_movie_frame_whose_drawn_rows_are_unchanged_is_shown() {
+    use crate::frame::{draw_flags, Draw, FrameVertex};
+    let movie = texture(RAM_START, 512, 512, format::ABGR8888);
+    let next_frame = RAM_START + 512 * 272 * 4 + 0xb0;
+    let fill = |test: &mut Test, start: u32, value: u32| {
+        for word in 0..512 * 272 {
+            test.host.write(start + 4 * word, value ^ word);
+        }
+    };
+    // Triangles over the screen down to y = 273.00128 (v = 272/512 there),
+    // their top at v = `top` texels.
+    let frame_drawing = |top: f32, flags: u32| {
+        let mut frame = crate::frame::new_boxed_frame();
+        let index = frame.add_texture(movie).unwrap();
+        let corner = |x: f32, y: f32| FrameVertex { x, y, u: x / 512.0, v: (top + y / 273.00128 * (272.0 - top)) / 512.0, w: 1.0, color: !0, ..Default::default() };
+        let corners = [corner(0.0, 0.0), corner(0.0, 273.00128), corner(481.0, 0.0), corner(481.0, 0.0), corner(0.0, 273.00128), corner(481.0, 273.00128)];
+        let (first_vertex, first_index) = (frame.vertices().len() as u32, frame.indices().len() as u32);
+        for corner in corners {
+            frame.add_corner(first_vertex, corner).unwrap();
+        }
+        let draw = Draw { first_vertex, first_index, texture: index, flags: draw_flags::TEXTURED | flags, scissor_right: 479, scissor_bottom: 271, ..Default::default() };
+        frame.finish_draw(draw);
+        frame
+    };
+    let moved_on = |top: f32, flags: u32, rewrite: u32| {
+        let mut test = Test::new();
+        fill(&mut test, RAM_START, 0x1111_1111);
+        fill(&mut test, next_frame, 0x3333_3333);
+        let mut frame = frame_drawing(top, flags);
+        frame.texture_samples[0] = staging::quick_hash(&test.host, &movie);
+        frame.texture_samples[MAX_TEXTURES] = staging::top_hash(&test.host, &movie);
+        fill(&mut test, rewrite, 0x2222_2222);
+        let start = FrameStart { frame_number: 1, render_count: 1, loop_start_us: test.host.now as u32, ..Default::default() };
+        let mut out = [Lookup::Unavailable; MAX_TEXTURES];
+        test.cache.textures_for_frame(&mut test.host, &mut test.staging, &frame, start, &mut out);
+        assert!(matches!(out[0], Lookup::Ready(_)));
+        test.cache.moved_on(&frame)
+    };
+    let linear = draw_flags::LINEAR_FILTER;
+    assert_eq!(moved_on(0.0, linear, next_frame), 0, "rows 0-271 and the wrap's tap above row 0: shown");
+    assert_eq!(moved_on(0.0, linear | draw_flags::CLAMP_V, next_frame), 0, "V clamped: shown");
+    assert_eq!(moved_on(0.0, 0, next_frame), 0, "nearest: shown");
+    assert_eq!(moved_on(-2.0, linear, next_frame), 1, "a corner above v = 0 reads the bottom rows: left out");
+    assert_eq!(moved_on(0.0, linear | draw_flags::MIPS, next_frame), 1, "mip levels: left out");
+    assert_eq!(moved_on(0.0, linear, RAM_START), 1, "the drawn rows rewritten: left out");
+    // A decode down to the top rows leaves the last row as it was: a draw
+    // that taps it gets the texture whole (`decodes_top_rows`).
+    let frame = frame_drawing(0.0, linear);
+    assert!(reads_only_top_rows(&frame, 0, false, WrapTap::Counts) == false);
+    assert!(reads_only_top_rows(&frame, 0, false, WrapTap::Ignored));
+    let frame = frame_drawing(0.0, linear | draw_flags::CLAMP_V);
+    assert!(reads_only_top_rows(&frame, 0, false, WrapTap::Counts));
+}
+
 /// A decode of a texture's first 272 rows (`TOP_ROW_DECODES`) gives the
 /// same texels in those rows as the whole decode, for every format the
 /// cache decodes on the CPU, swizzled or not, staged whole or compact (a

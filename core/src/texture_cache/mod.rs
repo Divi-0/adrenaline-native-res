@@ -88,6 +88,12 @@ pub static TOP_SAMPLES: AtomicBool = AtomicBool::new(true);
 /// whole, as before). Kenka Bancho's intro movie: 272 of 512 rows of a
 /// 1 MiB texture, every game frame.
 pub static TOP_ROW_DECODES: AtomicBool = AtomicBool::new(true);
+/// Whether `reads_only_top_rows` also proves triangles (raw ones too) by
+/// their pixel centres inside the scissor (`largest_sampled_v_of_triangles`)
+/// and takes draws with V repeating (`WrapTap`); on by default; off: only
+/// draws with their vertices on the CPU and V clamped, triangles bounded by
+/// their corners, as before. Need for Speed Underground Rivals' intro movie.
+pub static TRIANGLE_ROWS: AtomicBool = AtomicBool::new(true);
 /// Whether textures whose decode would copy their staged bytes as they are
 /// (`gpu::stages_as_texels`: linear 8888 and 16-bit texels in whole rows)
 /// are staged straight into the GPU texture's memory, with no staging
@@ -865,7 +871,7 @@ impl TextureCache {
             while bits != 0 {
                 let index = word * 32 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if reads_only_top_rows(frame, index, self.smooth) {
+                if reads_only_top_rows(frame, index, self.smooth, WrapTap::Ignored) {
                     self.stats.top_rows_kept += 1;
                 } else {
                     self.moved_on += 1;
@@ -888,7 +894,7 @@ impl TextureCache {
             && TOP_SAMPLES.load(Ordering::Relaxed)
             && self.lookup_top_sample != 0
             && texture::top_sample_words(wanted).is_some()
-            && readers.is_some_and(|(frame, index)| reads_only_top_rows(frame, index, self.smooth))
+            && readers.is_some_and(|(frame, index)| reads_only_top_rows(frame, index, self.smooth, WrapTap::Counts))
     }
 
     /// After `shows_other_pixels` said yes for `wanted`: true if the
@@ -1679,37 +1685,83 @@ impl TextureCache {
     }
 }
 
-/// True if `texture` lies in PSP VRAM (any mirror's address).
+/// Whether `reads_only_top_rows` counts the bilinear filter's tap above
+/// row 0 of a draw with V repeating, which is the texture's last row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WrapTap {
+    /// It counts as a row read below the top rows: for a decode down to
+    /// the top rows (`decodes_top_rows`), which would leave that row as
+    /// it was.
+    Counts,
+    /// It doesn't: for keeping a frame whose texture changed only below
+    /// its top rows (`moved_on`). The GE taps that row too (Need for
+    /// Speed Underground Rivals' intro movie: 1/16 of it in the first
+    /// pixel row; the row lies in the other movie buffer, which the game
+    /// refills meanwhile, so its contents at the GE's draw aren't fixed
+    /// either). Left out, the frame's whole picture is held back.
+    Ignored,
+}
+
 /// True if no draw of `frame` that uses its texture `index` can sample a
-/// row at or below `texture::TOP_SAMPLE_ROWS`: each one has its vertices
-/// on the CPU (not raw: the GPU decodes those, their texture coordinates
-/// aren't known here), V clamped and no mip levels, and the largest v its
-/// fragments can have (`largest_sampled_v`) gives a last sampled row above
-/// (`opaque_source::last_sampled_row`, nearest or bilinear). Never in the
-/// smooth mode (`smooth`: the display filters nearest draws bilinearly
-/// too, pulled in by half a texel per sprite, Vita draw.rs
-/// `keep_filter_inside_sprites`; not counted here). Asked only for textures
-/// whose whole sample said "moved on" (`moved_on`) and tall ones decoded
-/// again or decoded down to their top rows (`decodes_top_rows`): a pass
-/// over the frame's draws then, never otherwise.
-fn reads_only_top_rows(frame: &Frame, index: usize, smooth: bool) -> bool {
+/// row at or below `texture::TOP_SAMPLE_ROWS`: each one has no mip levels,
+/// its vertices on the CPU or in the raw arena (not raw in PSP RAM: the CPU
+/// never saw those), the largest v its fragments can have
+/// (`largest_sampled_v`) gives a last sampled row above
+/// (`opaque_source::last_sampled_row`, nearest or bilinear), and V clamped
+/// or a first sampled row of at least -1 by its smallest corner v
+/// (`opaque_source::first_sampled_row`; V repeating, row -1 is the last
+/// row: the tap next to row 0, which counts as `wrap_tap` says; rows above
+/// it are the bottom rows). Never in the smooth mode (`smooth`: the display
+/// filters nearest draws bilinearly too, pulled in by half a texel per
+/// sprite, Vita draw.rs `keep_filter_inside_sprites`; not counted here).
+/// Asked only for textures whose whole sample said "moved on" (`moved_on`)
+/// and tall ones decoded again or decoded down to their top rows
+/// (`decodes_top_rows`): a pass over the frame's draws then, never
+/// otherwise.
+pub fn reads_only_top_rows(frame: &Frame, index: usize, smooth: bool, wrap_tap: WrapTap) -> bool {
     use crate::frame::draw_flags;
     let Some(texture) = frame.textures().get(index).filter(|_| !smooth) else {
         return false;
     };
-    let wanted = draw_flags::TEXTURED | draw_flags::CLAMP_V;
     frame.draws().iter().filter(|draw| draw.flags & draw_flags::TEXTURED != 0 && draw.texture as usize == index).all(|draw| {
-        if draw.flags & (wanted | draw_flags::RAW_VERTICES | draw_flags::MIPS) != wanted {
+        if draw.flags & (draw_flags::RAW_PSP_RAM | draw_flags::MIPS) != 0 {
             return false;
         }
-        match largest_sampled_v(frame, draw) {
-            Some(v) => {
-                let linear = draw.flags & draw_flags::LINEAR_FILTER != 0;
-                crate::opaque_source::last_sampled_row(v, texture.height, linear) < texture::TOP_SAMPLE_ROWS
-            }
-            None => false,
+        if !TRIANGLE_ROWS.load(Ordering::Relaxed) && draw.flags & (draw_flags::RAW_VERTICES | draw_flags::CLAMP_V) != draw_flags::CLAMP_V {
+            return false;
         }
+        let linear = draw.flags & draw_flags::LINEAR_FILTER != 0;
+        let Some((smallest, largest)) = corner_v_range(frame, draw) else {
+            return false;
+        };
+        if draw.flags & draw_flags::CLAMP_V == 0 {
+            // Repeating: row -1 is the last row (the tap next to row 0),
+            // rows above it are the bottom rows.
+            match crate::opaque_source::first_sampled_row(smallest, texture.height, linear) {
+                -1 if wrap_tap == WrapTap::Ignored => {}
+                row if row < 0 => return false,
+                _ => {}
+            }
+        }
+        let v = largest_sampled_v(frame, draw, largest);
+        crate::opaque_source::last_sampled_row(v, texture.height, linear) < texture::TOP_SAMPLE_ROWS
     })
+}
+
+/// The smallest and largest corner v of `draw`, as the GPU draws it
+/// (`Frame::screen_corners`); `None` if one isn't finite; (`f32::MAX`,
+/// `f32::MIN`) without corners.
+#[inline(never)]
+fn corner_v_range(frame: &Frame, draw: &crate::frame::Draw) -> Option<(f32, f32)> {
+    let (mut smallest, mut largest) = (f32::MAX, f32::MIN);
+    for corner in frame.screen_corners(draw) {
+        if !corner.v.is_finite() {
+            return None;
+        }
+        smallest = smallest.min(corner.v);
+        largest = largest.max(corner.v);
+    }
+    Some((smallest, largest))
 }
 
 /// The scales a frame is drawn at (Vita pixels per PSP pixel): 2 on the
@@ -1717,35 +1769,135 @@ fn reads_only_top_rows(frame: &Frame, index: usize, smooth: bool) -> bool {
 const RENDER_SCALES: [f32; 2] = [1.0, 2.0];
 
 /// The largest texture coordinate v (0..1) a fragment of `draw` can be
-/// sampled at; `f32::MIN` without corners, `None` if a v isn't finite.
+/// sampled at, given its largest corner v `largest` (`corner_v_range`).
 ///
-/// Any draw: its largest corner v (the fragments' coordinates lie between
-/// their triangle's corners'). Screen-space rectangles (`RECTANGLES`, no
+/// Any draw: at most its largest corner v (the fragments' coordinates lie
+/// between their triangle's corners'). Screen-space rectangles (`RECTANGLES`, no
 /// transform), whose quads have one v along their top edge and one along
 /// their bottom edge: v is affine in y, and it is sampled only at the
 /// quad's pixel centres, (k + 1/2) / scale for each `RENDER_SCALES` value:
 /// from the first at or below its top edge to the last above its bottom
 /// edge (the top-left rule). Kenka Bancho's movie sprites end at v =
 /// 272/512 exactly, on the edge of row 272; their last centres are at
-/// 271.75 texels (271.5 at scale 1).
-fn largest_sampled_v(frame: &Frame, draw: &crate::frame::Draw) -> Option<f32> {
+/// 271.75 texels (271.5 at scale 1). Triangles (raw ones too, as the GPU
+/// draws them: `Frame::screen_corners`): at the pixel centres inside the
+/// scissor (`largest_sampled_v_of_triangles`); Need for Speed Underground
+/// Rivals' intro movie strip ends at v = 272/512 at y = 273.00128, past the
+/// screen, its last centres at 270.75 texels.
+fn largest_sampled_v(frame: &Frame, draw: &crate::frame::Draw, largest: f32) -> f32 {
     use crate::frame::draw_flags;
+    let sampled = if draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_VERTICES) == draw_flags::RECTANGLES && draw.transform == 0 {
+        largest_sampled_v_of_quads(frame.draw_corners(draw))
+    } else if !TRIANGLE_ROWS.load(Ordering::Relaxed) {
+        None
+    } else {
+        let scissor = [
+            draw.scissor_left as f32,
+            draw.scissor_top as f32,
+            draw.scissor_right as f32 + 1.0,
+            draw.scissor_bottom as f32 + 1.0,
+        ];
+        largest_sampled_v_of_triangles(&mut frame.screen_corners(draw), scissor)
+    };
+    // (Never above the corners' bound.)
+    sampled.map_or(largest, |v| v.min(largest))
+}
+
+/// Triangles past this many in one draw are bounded by their corners only
+/// (`largest_sampled_v_of_triangles`): the pass runs on the display thread.
+const MAX_CLIPPED_TRIANGLES: u32 = 512;
+
+/// A point of a triangle clipped in screen space, with v / w and 1 / w,
+/// which are affine in screen space (perspective-correct interpolation).
+#[derive(Clone, Copy)]
+struct ClipPoint {
+    x: f32,
+    y: f32,
+    v_over_w: f32,
+    one_over_w: f32,
+}
+
+/// The part of `points[..count]` (a convex polygon) on the kept side of
+/// x (or y with `vertical`) = `bound`: at or above it with `above`, else at
+/// or below. Returns the new count in `out`.
+fn clip_points(points: &[ClipPoint], vertical: bool, bound: f32, above: bool, out: &mut [ClipPoint; 8]) -> usize {
+    let side = |point: &ClipPoint| {
+        let at = if vertical { point.y } else { point.x };
+        if above { at - bound } else { bound - at }
+    };
+    let mut count = 0;
+    let mut push = |point: ClipPoint| {
+        if count < out.len() {
+            out[count] = point;
+            count += 1;
+        }
+    };
+    for (k, current) in points.iter().enumerate() {
+        let next = &points[(k + 1) % points.len()];
+        let (a, b) = (side(current), side(next));
+        if a >= 0.0 {
+            push(*current);
+        }
+        if (a >= 0.0) != (b >= 0.0) {
+            let t = a / (a - b);
+            let mix = |p: f32, q: f32| p + (q - p) * t;
+            push(ClipPoint {
+                x: mix(current.x, next.x),
+                y: mix(current.y, next.y),
+                v_over_w: mix(current.v_over_w, next.v_over_w),
+                one_over_w: mix(current.one_over_w, next.one_over_w),
+            });
+        }
+    }
+    count
+}
+
+/// The largest v at the pixel centres of `corners`' triangles (three
+/// corners each, screen space, `FrameVertex::w` the clip w) that lie inside
+/// `scissor` (left, top, right, bottom; PSP pixels, right and bottom
+/// excluded), at each `RENDER_SCALES` value: each triangle cut to the
+/// rectangle of those centres, v (interpolated with 1/w, as the GPU does:
+/// a ratio of two affine functions, whose largest value on a convex
+/// polygon is at one of its corners) at the cut polygon's corners.
+/// `f32::MIN` if no triangle has a centre inside; `None` if a corner isn't
+/// finite or has w <= 0. Past `MAX_CLIPPED_TRIANGLES`, triangles count with
+/// their largest corner v.
+pub fn largest_sampled_v_of_triangles(corners: &mut dyn Iterator<Item = crate::frame::FrameVertex>, scissor: [f32; 4]) -> Option<f32> {
     let mut largest = f32::MIN;
-    for corner in frame.draw_corners(draw) {
-        if !corner.v.is_finite() {
+    let mut triangles = 0u32;
+    loop {
+        let (Some(a), Some(b), Some(c)) = (corners.next(), corners.next(), corners.next()) else {
+            return Some(largest);
+        };
+        let triangle = [a, b, c];
+        if triangle.iter().any(|corner| !(corner.x.is_finite() && corner.y.is_finite() && corner.v.is_finite() && corner.w > 0.0 && corner.w.is_finite())) {
             return None;
         }
-        largest = largest.max(corner.v);
+        triangles += 1;
+        if triangles > MAX_CLIPPED_TRIANGLES {
+            largest = triangle.iter().fold(largest, |most, corner| most.max(corner.v));
+            continue;
+        }
+        let start = triangle.map(|corner| ClipPoint { x: corner.x, y: corner.y, v_over_w: corner.v / corner.w, one_over_w: 1.0 / corner.w });
+        for scale in RENDER_SCALES {
+            let half = 0.5 / scale;
+            let (left, top, right, bottom) = (scissor[0] + half, scissor[1] + half, scissor[2] - half, scissor[3] - half);
+            let mut points = [start[0]; 8];
+            points[..3].copy_from_slice(&start);
+            let mut count = 3;
+            for (vertical, bound, above) in [(false, left, true), (false, right, false), (true, top, true), (true, bottom, false)] {
+                let mut out = [start[0]; 8];
+                count = clip_points(&points[..count], vertical, bound, above, &mut out);
+                points = out;
+                if count == 0 {
+                    break;
+                }
+            }
+            for point in &points[..count] {
+                largest = largest.max(point.v_over_w / point.one_over_w);
+            }
+        }
     }
-    if draw.flags & draw_flags::RECTANGLES == 0 || draw.transform != 0 {
-        return Some(largest);
-    }
-    let mut quads = largest_sampled_v_of_quads(frame.draw_corners(draw));
-    if let Some(v) = quads.as_mut() {
-        // (Never above the corners' bound.)
-        *v = v.min(largest);
-    }
-    Some(quads.unwrap_or(largest))
 }
 
 /// `largest_sampled_v` for corners that are axis-aligned quads, six per
@@ -1797,6 +1949,7 @@ fn largest_sampled_v_of_quads<'a>(mut corners: impl Iterator<Item = &'a crate::f
     }
 }
 
+/// True if `texture` lies in PSP VRAM (any mirror's address).
 fn is_in_vram(texture: &TextureDescriptor) -> bool {
     let address = texture.address & 0x0FFF_FFFF;
     (VRAM_START..VRAM_START + VRAM_SIZE).contains(&address)

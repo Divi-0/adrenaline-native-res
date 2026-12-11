@@ -444,6 +444,20 @@ pub fn last_sampled_row(v_max: f32, height: u16, linear: bool) -> u32 {
     (last.max(0) as u32).min((height as u32).saturating_sub(1))
 }
 
+/// The first texel row a draw can sample when its smallest texture
+/// coordinate v is `v_min`, before any wrapping (-1: the row above row 0,
+/// which a repeating V takes from the bottom): nearest filtering takes row
+/// floor(t), bilinear floor(t - 0.5) and the next (t = v x height), each
+/// counted `ROW_SLACK` further up. A bilinear draw from v = 0 starts at -1.
+pub fn first_sampled_row(v_min: f32, height: u16, linear: bool) -> i32 {
+    let t = v_min * height as f32 - ROW_SLACK;
+    let floor = |x: f32| {
+        let i = x as i32;
+        if (i as f32) > x { i - 1 } else { i }
+    };
+    if linear { floor(t - 0.5) } else { floor(t) }
+}
+
 /// True if a draw with these `flags`, texture height and screen-space
 /// `vertices` samples only the texture's first `rows` rows (the ones
 /// `texture::opaque_rows` found opaque; `ALL_ROWS_OPAQUE`: all). Only for
