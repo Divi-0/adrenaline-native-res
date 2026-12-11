@@ -43,12 +43,20 @@ pub static LIGHTS_ON: AtomicBool = AtomicBool::new(true);
 /// specular and spot lights stay on the CPU.
 pub static POINT_LIGHTS_GPU: AtomicBool = AtomicBool::new(true);
 
-/// GPU-lit colours in the GE's integer arithmetic (`GpuLights::ge_color`),
-/// as the vertex programs of God of War's program set (GE_LIGHT, core
-/// game_quirks.rs `PSP_DEPTH_GAMES`; the Vita sets this with the set, the
-/// replay with `--ge-light`). Off: float, rounded once (`float_color`), as
-/// every other game's programs.
+/// GPU-lit colours with point lights in the GE's integer arithmetic too
+/// (`GpuLights::ge_color`), as the vertex programs of God of War's program
+/// set (GE_LIGHT in its point-light programs, core game_quirks.rs
+/// `PSP_DEPTH_GAMES`; the Vita sets this with the set, the replay with
+/// `--ge-light`). Off: point lights in float, rounded once (`float_color`),
+/// PPSSPP's way, as every other game's point-light programs.
 pub static GE_LIGHTING: AtomicBool = AtomicBool::new(false);
+
+/// GPU-lit colours of directional lights in the GE's integer arithmetic in
+/// every program set (true, default since 2026-12-11: the vertex programs'
+/// GE_LIGHT), or in float as before (false; replay `--float-light`, the old
+/// way to judge against). In float, flat panels of NFS UR's cars came out a
+/// level brighter and so a 565 step over the PSP's picture.
+pub static GE_DIRECTIONAL_LIGHTING: AtomicBool = AtomicBool::new(true);
 
 /// One enabled light, its registers decoded.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -754,10 +762,14 @@ impl GpuLights {
     /// times inversesqrt(distance^2), its diffuse and ambient parts times
     /// the attenuation clamp(1 / (a + b d + c d^2), 0, 1).
     ///
-    /// `GE_LIGHTING` (God of War's program set): in the GE's integer
-    /// arithmetic (`ge_color`), else in float (`float_color`).
+    /// In the GE's integer arithmetic (`ge_color`) when the lights are all
+    /// directional (`GE_DIRECTIONAL_LIGHTING`, every program set) or in God
+    /// of War's program set (`GE_LIGHTING`), else in float (`float_color`):
+    /// a set with a point light takes the point-light programs, which light
+    /// in float outside God of War's set.
     pub fn color(&self, vertex: u32, normal: [f32; 3], normal_rows: &[[f32; 4]; 3], world_position: [f32; 3]) -> u32 {
-        if GE_LIGHTING.load(Ordering::Relaxed) {
+        let point = self.to_light.iter().any(|light| light[3] > 0.5);
+        if GE_LIGHTING.load(Ordering::Relaxed) || (!point && GE_DIRECTIONAL_LIGHTING.load(Ordering::Relaxed)) {
             self.ge_color(vertex, normal, normal_rows, world_position)
         } else {
             self.float_color(vertex, normal, normal_rows, world_position)
@@ -1192,6 +1204,29 @@ mod tests {
         assert_eq!(lights.ge_color(0, normal, &rows, [0.0; 3]), 0xFF6D_6D6D);
         assert_eq!(lights.float_color(0, normal, &rows, [0.0; 3]), 0xFF6E_6E6E);
         // Alpha: ((2 x 255 + 1)(2 x 255 + 1)) >> 10 = 255.
+    }
+
+    /// Every program set lights directional lights as the GE (the vertex
+    /// programs' GE_LIGHT; NFS UR's car panels were a level brighter in
+    /// float, a 565 step over Sony's picture); point lights keep the float
+    /// way outside God of War's set (`GE_LIGHTING` off here).
+    #[test]
+    fn directional_lights_light_as_the_ge_in_every_program_set() {
+        let grey = |value: f32| [value / 255.0, value / 255.0, value / 255.0, 1.0];
+        let mut lights = GpuLights::default();
+        lights.to_light[0] = [0.0, 0.0, 1.0, 0.0];
+        lights.diffuse[0] = [1.0, 1.0, 1.0, 0.0];
+        lights.ambient = grey(64.0);
+        lights.material_ambient = grey(200.0);
+        lights.material_diffuse = [200.0 / 255.0, 200.0 / 255.0, 200.0 / 255.0, 0.0];
+        let rows = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let normal = [(1.0f32 - 0.09).sqrt(), 0.0, 0.3];
+        assert!(!GE_LIGHTING.load(Ordering::Relaxed));
+        assert_eq!(lights.color(0, normal, &rows, [0.0; 3]), 0xFF6D_6D6D);
+        // The same light as a point light far along z (attenuation 1).
+        lights.to_light[0] = [0.0, 0.0, 1.0e6, 1.0];
+        lights.half[0] = [1.0, 0.0, 0.0, 0.0];
+        assert_eq!(lights.color(0, normal, &rows, [0.0; 3]), lights.float_color(0, normal, &rows, [0.0; 3]));
     }
 
     #[test]

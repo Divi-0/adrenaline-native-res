@@ -150,6 +150,13 @@
 #define RAW_POINT_LIGHTS 1
 #define RAW_LIGHTS_ONLY 1
 #endif
+// The GE's integer lighting (GE_LIGHT, below) in every program set: in
+// float, flat panels of NFS UR's cars came out a level brighter and so a
+// 565 step over the PSP's. Point-light programs outside God of War's set
+// (which defines GE_LIGHT itself) keep PPSSPP's float way.
+#if !defined(GE_LIGHT) && !defined(RAW_POINT_LIGHTS)
+#define GE_LIGHT 1
+#endif
 // The fixed colour format: RAW_MODE the colour field's value (uFormat.y of
 // the generic program), RAW_COLOR_BYTES / RAW_COLOR_32 the attributes read.
 #ifdef RAW_COLOR_NONE
@@ -209,7 +216,7 @@ float PspPow(float x, float e)
 
 #ifdef GE_LIGHT
 // GE_LIGHT: the lighting in the GE's integer arithmetic, as nativeres_3d_v.cg
-// (core lighting.rs GpuLights::ge_color); point lights' ambient and diffuse
+// (core lighting.rs GpuLights::ge_color); in God of War's set, point lights' ambient and diffuse
 // parts scaled by the attenuation as another factor.
 float3 GeProduct(float3 l, float3 m)
 {

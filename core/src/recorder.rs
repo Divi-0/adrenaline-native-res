@@ -5950,7 +5950,9 @@ mod tests {
                 assert!((a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3, "skinned {skinned}: {a:?} {b:?}");
                 for shift in [0, 8, 16, 24] {
                     let difference = ((a.color >> shift) & 0xFF).abs_diff((b.color >> shift) & 0xFF);
-                    assert!(difference <= 2, "skinned {skinned}: {:08x} {:08x}", a.color, b.color);
+                    // The GPU route lights as the GE (each term truncated, lighting
+                    // GE_DIRECTIONAL_LIGHTING), the CPU route in float: a level per term.
+                    assert!(difference <= 4, "skinned {skinned}: {:08x} {:08x}", a.color, b.color);
                 }
             }
             let draw = gpu.draws()[0];
@@ -6043,7 +6045,9 @@ mod tests {
                 assert!((a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3, "{bones} bones: {a:?} {b:?}");
                 for shift in [0, 8, 16, 24] {
                     let difference = ((a.color >> shift) & 0xFF).abs_diff((b.color >> shift) & 0xFF);
-                    assert!(difference <= 2, "{bones} bones: {:08x} {:08x}", a.color, b.color);
+                    // The GPU route lights as the GE (each term truncated, lighting
+                    // GE_DIRECTIONAL_LIGHTING), the CPU route in float: a level per term.
+                    assert!(difference <= 4, "{bones} bones: {:08x} {:08x}", a.color, b.color);
                 }
             }
             let draw = gpu.draws()[0];

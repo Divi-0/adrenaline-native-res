@@ -65,9 +65,15 @@ float PspPow(float x, float e)
 	return x > 0.0f ? power : 0.0f;
 }
 
+// GE_LIGHT in every program set (God of War's defines it itself): in float,
+// flat panels of NFS UR's cars came out a level brighter and so a 565 step
+// over the PSP's.
+#ifndef GE_LIGHT
+#define GE_LIGHT 1
+#endif
+
 #ifdef GE_LIGHT
-// GE_LIGHT (God of War's program set, psp_depth_twins.txt; core
-// lighting.rs GpuLights::ge_color is its CPU twin): the lighting in the
+// GE_LIGHT (core lighting.rs GpuLights::ge_color is its CPU twin): the lighting in the
 // GE's integer arithmetic (ppsspp-ref GPU/Software/Lighting.cpp, GEMath.h
 // GELightColorProduct / GELightColorScale), colours as 0..255 integers:
 // light x material ((2l + 1)(2m + 1)) >> 10, a factor f (N.L, its power,
