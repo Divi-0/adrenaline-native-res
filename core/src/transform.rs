@@ -886,6 +886,11 @@ impl Default for TransformBuilder {
 }
 
 impl Transform {
+    /// The viewport's centre on the screen (PSP pixels, screen offset taken off).
+    pub fn viewport_origin(&self) -> (f32, f32) {
+        self.viewport_origin
+    }
+
     /// A placeholder (all zero) for arrays of transforms.
     pub const EMPTY: Transform = Transform {
         matrix: [0.0; 16],

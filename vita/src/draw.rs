@@ -3186,6 +3186,31 @@ impl Draws {
         Some(out)
     }
 
+    /// The corners of a draw sampled at the PSP pixel's centre where the GE
+    /// draws them (core `texel_grid::placed_corners`), in the frame pool with
+    /// a list counting them. None (the draw's own vertices): not such a draw,
+    /// a separate specular colour or clip distances (the raw programs' only),
+    /// or the pool is full.
+    #[inline(never)]
+    fn placed_vertices(&self, frame: &Frame, draw: &Draw, grid: &nativeres_core::texel_grid::GridSampling) -> Option<(*const FrameVertex, *const u16, u32)> {
+        if !grid.upright || frame.separate_specular(draw) || self.state.clip_slot.is_some_and(|slot| slot != 0) {
+            return None;
+        }
+        let count = 3 * grid.triangles;
+        let vertices = frame_pool_alloc((count * core::mem::size_of::<FrameVertex>()) as u32, 16) as *mut FrameVertex;
+        let list = frame_pool_alloc(2 * count as u32, 2) as *mut u16;
+        if vertices.is_null() || list.is_null() {
+            return None;
+        }
+        // Safe: the pool gave room for `count` of each.
+        let (corners, numbers) = unsafe { (core::slice::from_raw_parts_mut(vertices, count), core::slice::from_raw_parts_mut(list, count)) };
+        if !nativeres_core::texel_grid::placed_corners(frame, draw, grid, corners) {
+            return None;
+        }
+        numbers.iter_mut().enumerate().for_each(|(i, number)| *number = i as u16);
+        Some((vertices as *const FrameVertex, list as *const u16, count as u32))
+    }
+
     /// Fallback without our programs: the basic texture-tint program, with
     /// the first vertex's colour for the whole draw. Sets the programs and
     /// returns the vertices, or null if the frame pool is full.
@@ -3746,9 +3771,19 @@ impl Draws {
             None => None,
         };
         let read_stencil = if read { stencil_state } else { None };
+        // Sampled at the PSP pixel's centre: the corners on the PSP's whole
+        // pixels and the GE's planes (core `texel_grid::placed_corners`),
+        // drawn as screen-space vertices of ours whatever the draw's own are.
+        let placed = match &snap {
+            Some((grid, ..)) if grid.is_centre() => self.placed_vertices(frame, draw, grid),
+            _ => None,
+        };
+        if let Some((_, list, count)) = placed {
+            (indices, index_count) = (list, count);
+        }
         // Vertices in model space: the 3D program transforms them (raw
         // draws: their own blocks, `raw_transform_of` below).
-        let transform = if draw.transform != 0 && draw.flags & draw_flags::RAW_VERTICES == 0 {
+        let transform = if placed.is_none() && draw.transform != 0 && draw.flags & draw_flags::RAW_VERTICES == 0 {
             if fragment.is_null() || self.programs.textured.vertex_3d.is_null() || draw.transform > frame.transform_count {
                 return; // can't happen: the capture only makes these once the program exists
             }
@@ -3769,7 +3804,7 @@ impl Draws {
         let mut check_tail = 0u32;
         let checks = DRAW_CHECKS.load(Ordering::Relaxed) != 0;
         let mut sprite_stride = 0u32;
-        if !fragment.is_null() && draw.flags & draw_flags::RAW_VERTICES != 0 {
+        if placed.is_none() && !fragment.is_null() && draw.flags & draw_flags::RAW_VERTICES != 0 {
             // Raw PSP vertices in the raw arena or PSP RAM: drawn from there as they are.
             sprites = draw.flags & draw_flags::RAW_SPRITES != 0;
             let colors = match draw.raw_colors {
@@ -3897,7 +3932,14 @@ impl Draws {
                 }
             }
         } else if !fragment.is_null() {
-            if draw.flags & draw_flags::CACHED_VERTICES != 0 {
+            if let Some((vertices, _, count)) = placed {
+                stats().pixel_edge_draws += 1;
+                out = vertices as *const c_void;
+                check_region = out as *const u8;
+                check_region_bytes = count * core::mem::size_of::<FrameVertex>() as u32;
+                check_stride = core::mem::size_of::<FrameVertex>() as u32;
+                check_tail = check_stride;
+            } else if draw.flags & draw_flags::CACHED_VERTICES != 0 {
                 // In the vertex cache (GPU memory): drawn from there, no copy.
                 let vertex_cache = vertex_cache_of(frame);
                 if transform.is_none() || vertex_cache.is_null() {

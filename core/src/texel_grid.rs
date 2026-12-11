@@ -69,6 +69,11 @@ pub static TEXEL_SNAP: AtomicBool = AtomicBool::new(true);
 /// `TEXEL_SNAP` (the same programs) and `TEXEL_GRID`.
 pub static UV_CENTRE: AtomicBool = AtomicBool::new(true);
 
+/// The triangles of a draw sampled at the PSP pixel's centre (`UV_CENTRE`)
+/// cover the PSP's whole pixels (`placed_corners`; debug `pixeledges`,
+/// default on); off: the 2x pixels their own edges cover.
+pub static PIXEL_EDGES: AtomicBool = AtomicBool::new(true);
+
 /// How far a draw's texels per PSP pixel may be from one (per axis, and
 /// the cross terms from 0) for `UV_CENTRE`. NFS's 2D: 0.0021 and 0.0037;
 /// MTX Mototrax's race start 0.006 and 0.010; the next scales seen in the
@@ -134,6 +139,9 @@ pub struct GridSampling {
     /// `offset` gives `CENTRE_OFFSET` for each, `offsets` is unused and
     /// `triangles` may be beyond `MAX_TRIANGLES`.
     pub centre: bool,
+    /// With `centre`: every triangle is half of an upright rectangle
+    /// (`placed_corners`).
+    pub upright: bool,
 }
 
 impl GridSampling {
@@ -163,7 +171,7 @@ impl GridSampling {
 /// `samples_texel_centres` with the GE's offset of each triangle
 /// (`GridSampling`), or None if the draw isn't on the grid.
 pub fn grid_sampling(frame: &Frame, draw: &Draw) -> Option<GridSampling> {
-    let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false };
+    let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
     if !walk(frame, draw, Some(&mut sampling)) {
         return None;
     }
@@ -186,7 +194,7 @@ pub fn grid_sampling_memo(frame: &Frame, draw: &Draw, memo: &mut GridMemo) -> Op
     let setup = setup(frame, draw)?;
     let offsets = TEXEL_SNAP.load(Ordering::Relaxed);
     let centre = offsets && UV_CENTRE.load(Ordering::Relaxed);
-    let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false };
+    let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
     // The corners first, on the stack.
     let mut corners = [FrameVertex::default(); MEMO_CORNERS];
     let mut count = 0;
@@ -259,11 +267,12 @@ struct MemoEntry {
     key: MemoKey,
     grid: bool,
     centre: bool,
+    upright: bool,
     triangles: u8,
     offsets: [[i8; 2]; MEMO_TRIANGLES],
 }
 
-const EMPTY_ENTRY: MemoEntry = MemoEntry { key: MemoKey([0; KEY_WORDS]), grid: false, centre: false, triangles: 0, offsets: [[0; 2]; MEMO_TRIANGLES] };
+const EMPTY_ENTRY: MemoEntry = MemoEntry { key: MemoKey([0; KEY_WORDS]), grid: false, centre: false, upright: false, triangles: 0, offsets: [[0; 2]; MEMO_TRIANGLES] };
 
 /// The display thread's remembered grid results (`grid_sampling_memo`):
 /// sets of two entries by the key's hash, the newer first. ~9.5 KiB.
@@ -283,7 +292,7 @@ impl GridMemo {
     fn find(&mut self, key: &MemoKey) -> Option<Option<GridSampling>> {
         let set = &self.entries[key.hash() as usize % Self::SETS];
         let entry = set.iter().find(|entry| entry.key == *key)?;
-        let mut sampling = GridSampling { triangles: entry.triangles as usize, offsets: [[0; 2]; MAX_TRIANGLES], centre: entry.centre };
+        let mut sampling = GridSampling { triangles: entry.triangles as usize, offsets: [[0; 2]; MAX_TRIANGLES], centre: entry.centre, upright: entry.upright };
         sampling.offsets[..MEMO_TRIANGLES].copy_from_slice(&entry.offsets);
         Some(entry.grid.then_some(sampling))
     }
@@ -294,6 +303,7 @@ impl GridMemo {
         if let Some(sampling) = result {
             entry.grid = true;
             entry.centre = sampling.centre;
+            entry.upright = sampling.upright;
             entry.triangles = sampling.triangles.min(MEMO_TRIANGLES) as u8;
             entry.offsets.copy_from_slice(&sampling.offsets[..MEMO_TRIANGLES]);
         }
@@ -369,6 +379,7 @@ fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offse
     let mut sprite_first: Option<(FrameVertex, FrameVertex, FrameVertex, Option<TexelMap>)> = None;
     // More than `MAX_CORNERS`: only at the centre (no offsets kept).
     let mut big = false;
+    let mut upright = true;
     while let (Some(a), Some(b), Some(c)) = (corners.next(), corners.next(), corners.next()) {
         seen += 3;
         if seen > MAX_CORNERS {
@@ -388,6 +399,7 @@ fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offse
             Some(None) => return false,
             None => {} // no area: draws nothing
         }
+        upright = upright && (!uv_centre || map.is_none() || is_upright(&[a, b, c]));
         if offsets && !varies && !off_grid && !big {
             if sprites {
                 // One plane for the whole sprite (`sprite_offset`): found at
@@ -430,6 +442,7 @@ fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offse
         if let Some(sampling) = sampling {
             sampling.offsets = [[0; 2]; MAX_TRIANGLES];
             sampling.centre = true;
+            sampling.upright = upright;
         }
     } else if varies {
         // A triangle whose offset changes inside it: the nearest texel in
@@ -465,13 +478,104 @@ pub fn near_unit(corners: [&FrameVertex; 3], (width, height): (f32, f32)) -> boo
     unit(m00) && unit(m11) && m01.abs() <= NEAR_UNIT_TOLERANCE && m10.abs() <= NEAR_UNIT_TOLERANCE
 }
 
+/// The corners of a draw sampled at the PSP pixel's centre (`GridSampling::
+/// is_centre`) put where the GE draws them, into `out` (three a triangle, in
+/// `Frame::screen_corners`' order; only written): the upright edges on the
+/// edges of the PSP pixels the triangle covers, the texture coordinates on
+/// the GE's planes. False: `PIXEL_EDGES` off, another draw, one with a triangle
+/// that isn't half of an upright rectangle, or not as many corners as `out`
+/// holds.
+///
+/// The GE lights a pixel whose centre lies in the triangle (left and top
+/// edges included), whole. At 2x an edge between a pixel's quarter and its
+/// centre lights half the pixel, and the sample at the PSP pixel's centre
+/// lies outside the triangle then, on texels the draw doesn't show: dark
+/// lines at the joins of Need for Speed's tiled menu frame, the next glyph's
+/// texels at the edges of its text (2026-12-11).
+///
+/// The GE walks u and v on fixed-point planes from corners on 1/16 pixels
+/// (`UvPlane`): up to a sixteenth of a texel from the exact coordinate, which
+/// its filter shows. The corners take the plane's values, so the sample at
+/// the PSP pixel's centre, cut to 1/16 texel, is the GE's.
+#[inline(never)]
+pub fn placed_corners(frame: &Frame, draw: &Draw, grid: &GridSampling, out: &mut [FrameVertex]) -> bool {
+    if !grid.centre || !grid.upright || !PIXEL_EDGES.load(Ordering::Relaxed) {
+        return false;
+    }
+    let sprites = draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_SPRITES) != 0;
+    let centre = viewport_centre(frame, draw);
+    let mut corners = frame.screen_corners(draw);
+    // A triangle at a time, a sprite's two together. (`out` is GPU memory,
+    // slow to read: worked on here, then written.)
+    for slots in out.chunks_mut(if sprites { 6 } else { 3 }) {
+        let mut part = [FrameVertex::default(); 6];
+        let part = &mut part[..slots.len()];
+        for slot in part.iter_mut() {
+            match corners.next() {
+                Some(corner) => *slot = corner,
+                None => return false,
+            }
+        }
+        place(part, sprites, centre);
+        slots.copy_from_slice(part);
+    }
+    corners.next().is_none()
+}
+
+/// `placed_corners` for one triangle (3 corners) or sprite (6).
+fn place(part: &mut [FrameVertex], sprites: bool, centre: Option<(f32, f32)>) {
+    if part.len() % 3 != 0 || !part.chunks_exact(3).all(is_upright) {
+        return; // no area (`classify` saw to the others)
+    }
+    let x = |c: &FrameVertex| subpixel(c.x, centre.map(|centre| centre.0));
+    let y = |c: &FrameVertex| subpixel(c.y, centre.map(|centre| centre.1));
+    // The corners the GE's planes come from.
+    let mut from = [part[0], part[1], part[2]];
+    if sprites && part.len() == 6 {
+        // (As `sprite_offset`; a rotated sprite keeps its first triangle's.)
+        let (a, b) = (part[0], part[4]);
+        let at = |x: f32, y: f32| part.iter().find(|c| c.x == x && c.y == y).copied();
+        let (left, right, top, bottom) = (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y));
+        if let (Some(top_left), Some(top_right), Some(bottom_left)) = (at(left, top), at(right, top), at(left, bottom)) {
+            from = [top_left, top_right, bottom_left];
+        }
+    }
+    let (px, py) = ([x(&from[0]), x(&from[1]), x(&from[2])], [y(&from[0]), y(&from[1]), y(&from[2])]);
+    let plane = |t: [f32; 3]| UvPlane::new(px, py, t.map(|t| ge_math::truncate24(t) as f64));
+    let (u, v) = (plane(from.map(|c| c.u)), plane(from.map(|c| c.v)));
+    for corner in part {
+        // The first pixel whose centre is at or past the edge.
+        let (edge_x, edge_y) = ((x(corner) + 7) >> 4, (y(corner) + 7) >> 4);
+        *corner = FrameVertex {
+            x: edge_x as f32,
+            y: edge_y as f32,
+            u: u.exact(16 * edge_x, 16 * edge_y),
+            v: v.exact(16 * edge_x, 16 * edge_y),
+            ..*corner
+        };
+    }
+}
+
+/// Whether a triangle is half of an upright rectangle.
+fn is_upright(corners: &[FrameVertex]) -> bool {
+    let [a, b, c] = corners else { return false };
+    half_rectangle([a.x, b.x, c.x]) && half_rectangle([a.y, b.y, c.y])
+}
+
+/// Two of the three values are the same (within a 1/32 pixel, half the GE's
+/// step) and the third isn't: one axis of half an upright rectangle.
+fn half_rectangle([a, b, c]: [f32; 3]) -> bool {
+    let same = |p: f32, q: f32| (p - q).abs() < 1.0 / 32.0;
+    same(a, b) as u8 + same(b, c) as u8 + same(a, c) as u8 == 1
+}
+
 /// The viewport centre (screen offset taken off) of a draw the GE
-/// transforms (raw or GPU-transformed), None in through mode.
+/// transforms (raw, GPU- or CPU-transformed), None in through mode.
 fn viewport_centre(frame: &Frame, draw: &Draw) -> Option<(f32, f32)> {
     if draw.flags & draw_flags::RAW_VERTICES != 0 {
         return frame.raw_transform_of(draw).map(|(_, camera)| (camera.viewport[0], camera.viewport[1]));
     }
-    frame.transform_of(draw).map(|transform| (transform.viewport[0], transform.viewport[1]))
+    frame.transform_of(draw).map(|transform| (transform.viewport[0], transform.viewport[1])).or_else(|| draw.screen_centre())
 }
 
 /// A screen coordinate in subpixels as the GE has it. Transformed vertices
@@ -601,6 +705,13 @@ impl UvPlane {
             }
         }
         UvPlane { base: (z[anchor] << 14) - kx * x[anchor] - ky * y[anchor], kx, ky, scale }
+    }
+
+    /// The plane's value at subpixel (x, y), not floored, for a vertex the
+    /// GPU interpolates from: a 64th of a unit up, so that where the GE's
+    /// value is a whole unit the GPU's float rounding doesn't fall below it.
+    fn exact(&self, x: i64, y: i64) -> f32 {
+        ((self.base + self.kx * x + self.ky * y + (1 << 8)) as f64 / 16384.0 * self.scale) as f32
     }
 
     /// The plane's value at subpixel (x, y), floored, as a float24.
@@ -888,7 +999,7 @@ mod tests {
         let br = corner(291.97922, 35.98152, 0.5625, 0.21875);
         let corners = [tl, tr, bl, bl, tr, br];
         let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)) };
-        let mut fresh = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false };
+        let mut fresh = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
         assert!(classify(corners.iter().copied(), &setup, true, true, Some(&mut fresh)));
         assert_eq!(&fresh.offsets[..2], &[[0, -1], [0, 0]]);
         let mut memo = GridMemo::new();
@@ -917,7 +1028,7 @@ mod tests {
         let tr = FrameVertex { x: br.x, u: br.u, ..tl };
         let bl = FrameVertex { y: br.y, v: br.v, ..tl };
         let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)) };
-        let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false };
+        let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
         classify([tl, tr, bl, bl, tr, br].into_iter(), &setup, true, uv_centre, Some(&mut sampling)).then_some(sampling)
     }
 
@@ -962,13 +1073,73 @@ mod tests {
             quad.copy_from_slice(&[tl, tr, bl, bl, tr, br]);
         }
         let setup = Setup { size, sprites: false, centre: None };
-        let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false };
+        let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
         assert!(classify(corners.iter().copied(), &setup, true, true, Some(&mut sampling)));
         assert!(sampling.is_centre());
         assert_eq!(sampling.triangles, 80);
         assert_eq!(sampling.offset(79), [CENTRE_OFFSET; 2]);
         // Without the centre: over the corner limit, not on the grid.
         assert!(!classify(corners.iter().copied(), &setup, true, false, None));
+    }
+
+    /// The GE's sample at PSP pixel (px, py) in 1/16 texels (TexelFixed) of a
+    /// triangle's coordinate plane, w = 1.
+    fn ge_sample(from: [&FrameVertex; 3], value: fn(&FrameVertex) -> f32, texels: f32, px: i64, py: i64) -> i32 {
+        let centre = Some((240.0, 136.0));
+        let x = from.map(|c| subpixel(c.x, centre.map(|c| c.0)));
+        let y = from.map(|c| subpixel(c.y, centre.map(|c| c.1)));
+        let plane = UvPlane::new(x, y, from.map(|c| ge_math::truncate24(value(c)) as f64));
+        ge_math::floor(plane.at(16 * px + 8, 16 * py + 8) * texels * 16.0) as i32
+    }
+
+    #[test]
+    fn a_tile_at_the_pixel_centre_covers_whole_psp_pixels_at_the_ges_texels() {
+        // Two tiles of Need for Speed's menu frame meeting at x 133.28 (main
+        // menu, draws 320 and 321, the GE's viewport centre (240, 136)): the
+        // 2x pixel at 133.25 is the left tile's, the PSP pixel's centre 133.5
+        // the right one's. The left tile's sample there lay past its edge.
+        let size = (128.0, 32.0);
+        let tile = |x0: f32, x1: f32| {
+            let tl = corner(x0, 246.90622, 0.0, 0.0);
+            let br = corner(x1, 273.0, (x1 - x0) * 0.998 / size.0, 26.0 / size.1);
+            [tl, FrameVertex { x: br.x, u: br.u, ..tl }, FrameVertex { y: br.y, v: br.v, ..tl }, br]
+        };
+        for (tile, left, right) in [(tile(3.0206757, 133.27763), 3.0, 133.0), (tile(133.27763, 260.0), 133.0, 260.0)] {
+            let [tl, tr, bl, br] = tile;
+            for part in [[tl, tr, bl], [bl, tr, br]] {
+                let mut placed = part;
+                place(&mut placed, false, Some((240.0, 136.0)));
+                for corner in placed {
+                    assert!(corner.x == left || corner.x == right, "{}", corner.x);
+                    assert!(corner.y == 247.0 || corner.y == 273.0, "{}", corner.y);
+                }
+                // Every PSP pixel's sample, interpolated from the placed
+                // corners, is the GE's.
+                let [a, b, c] = placed;
+                let det = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+                for (px, py) in [(left as i64, 247), (left as i64 + 40, 255), (right as i64 - 1, 272)] {
+                    let (dx, dy) = (px as f32 + 0.5 - a.x, py as f32 + 0.5 - a.y);
+                    let (i, j) = ((dx * (c.y - a.y) - dy * (c.x - a.x)) / det, (dy * (b.x - a.x) - dx * (b.y - a.y)) / det);
+                    let (u, v) = (a.u + i * (b.u - a.u) + j * (c.u - a.u), a.v + i * (b.v - a.v) + j * (c.v - a.v));
+                    let ours = [ge_math::floor(u * size.0 * 16.0) as i32, ge_math::floor(v * size.1 * 16.0) as i32];
+                    let from = [&part[0], &part[1], &part[2]];
+                    assert_eq!(ours, [ge_sample(from, |c| c.u, size.0, px, py), ge_sample(from, |c| c.v, size.1, px, py)], "pixel {px},{py}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_upright_draws_are_placed() {
+        let size = (128.0, 128.0);
+        let (tl, br) = (corner(345.71527, 175.64421, 0.0, 0.0), corner(473.98065, 268.98657, 1.0, 0.7265625));
+        assert!(classify_quad(tl, br, size, true).expect("at the centre").upright);
+        // A slanted edge at the same texels per pixel: drawn by its own edges.
+        let slanted = [tl, corner(tl.x + 64.13, tl.y, 0.5, 0.0), corner(tl.x + 32.065, tl.y + 64.24, 0.25, 0.5)];
+        let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)) };
+        let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
+        assert!(classify(slanted.into_iter(), &setup, true, true, Some(&mut sampling)));
+        assert!(sampling.is_centre() && !sampling.upright);
     }
 
     #[test]

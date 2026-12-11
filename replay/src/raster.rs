@@ -486,7 +486,7 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 "grid draw {index}: tex {} flags {:x} offsets {:?} box {:.2},{:.2}-{:.2},{:.2} first {:?}",
                 draw.texture,
                 draw.flags,
-                &grid.offsets[..grid.triangles],
+                (0..grid.triangles).map(|i| grid.offset(i)).collect::<Vec<_>>(),
                 lo.0,
                 lo.1,
                 hi.0,
@@ -772,6 +772,20 @@ fn draw_one_black(
     let mut corners = frame.screen_corners_part(draw, part);
     let mut speculars = separate.then(|| frame.screen_corners_part(draw, nativeres_core::lighting::LitPart::Specular));
     let grid = GRID_SAMPLING.with(|cell| cell.get());
+    // Sampled at the PSP pixel's centre: the PSP's pixels covered, on the GE's
+    // planes (core texel_grid `placed_corners`; `--no-pixel-edges`: as before).
+    let mut placed = Vec::new();
+    if let Some(grid) = grid.filter(|grid| grid.is_centre()) {
+        placed = vec![FrameVertex::default(); 3 * grid.triangles];
+        if !nativeres_core::texel_grid::placed_corners(frame, draw, &grid, &mut placed) {
+            placed.clear();
+        }
+    }
+    let mut placed = placed.into_iter();
+    let mut corners = std::iter::from_fn(move || {
+        let corner = corners.next()?;
+        Some(placed.next().map_or(corner, |placed| FrameVertex { color: corner.color, ..placed }))
+    });
     let mut triangle = 0;
     while let (Some(a), Some(b), Some(c)) = (corners.next(), corners.next(), corners.next()) {
         let specular = speculars.as_mut().and_then(|s| Some([s.next()?.color, s.next()?.color, s.next()?.color]));

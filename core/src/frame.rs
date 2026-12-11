@@ -760,7 +760,9 @@ pub struct Draw {
     /// usual, w and fog unused).
     pub transform: u32,
     /// `draw_flags::RAW_VERTICES`: the PSP's VERTEX_TYPE of the vertices
-    /// (their layout and field formats); 0 otherwise.
+    /// (their layout and field formats). Other draws: 0, or for textured,
+    /// linear-filtered ones the CPU transformed (`transform` 0), the
+    /// viewport's centre on the screen (`set_screen_centre`).
     pub vertex_format: u32,
     /// `draw_flags::RAW_VERTICES`: how its vertices get their colour,
     /// `Frame::raw_colors[n - 1]`; 0 otherwise.
@@ -1098,6 +1100,25 @@ fn corners_at_one_depth(draw: &Draw, vertices: &[FrameVertex]) -> bool {
 }
 
 impl Draw {
+    /// Notes the viewport's centre (PSP pixels, screen offset taken off) of
+    /// a draw the CPU transformed, in `vertex_format`: x and y in 1/16
+    /// pixels, 16 bits each (the GE's registers are multiples of it). The GE
+    /// rounds a transformed vertex toward it (texel_grid `subpixel`), a
+    /// through-mode one down. Left 0 (as through mode) if it doesn't fit.
+    pub fn set_screen_centre(&mut self, (x, y): (f32, f32)) {
+        let fits = |value: f32| value.abs() < 2047.0;
+        self.vertex_format = if fits(x) && fits(y) { ((x * 16.0) as i32 as u32) << 16 | ((y * 16.0) as i32 as u32 & 0xFFFF) } else { 0 };
+    }
+
+    /// The centre noted by `set_screen_centre`.
+    pub fn screen_centre(&self) -> Option<(f32, f32)> {
+        if self.vertex_format == 0 || self.transform != 0 || self.flags & draw_flags::RAW_VERTICES != 0 {
+            return None;
+        }
+        let part = |bits: u32| bits as u16 as i16 as f32 / 16.0;
+        Some((part(self.vertex_format >> 16), part(self.vertex_format)))
+    }
+
     /// Everything but the vertex and index ranges is the same: the two can
     /// be one GPU draw. Field by field rather than comparing copies, as it
     /// runs for every PSP draw (MTX: ~10,000 per frame). Keep it complete

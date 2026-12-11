@@ -2078,6 +2078,13 @@ fn record_on_cpu(
     };
     let color_of = |vertex: &Vertex| prepared.base_color(vertex.color, material_color);
 
+    // Where the GE rounds the screen positions toward (2D drawn through the
+    // matrices, texel_grid `viewport_centre`).
+    let linear = draw_flags::TEXTURED | draw_flags::LINEAR_FILTER;
+    if let Some(transform) = transform.filter(|_| draw.flags & linear == linear) {
+        draw.set_screen_centre(transform.viewport_origin());
+    }
+
     // 3D strips, fans and triangle lists of consecutive vertices: read and
     // transform the whole run at once.
     if let Some(transform) = transform {
@@ -2087,6 +2094,9 @@ fn record_on_cpu(
             match record_3d_run(geometry, memory, format, layout, transform, &[call], first_vertex, run_color, gpu) {
                 Run::Recorded { transform, cached } => {
                     draw.transform = transform;
+                    if transform != 0 {
+                        draw.vertex_format = 0; // the transform has the centre
+                    }
                     draw.flags |= draw_flags::INDEX_RUNS;
                     if let Some(window) = cached {
                         geometry.finish_cached_draw(draw, window);
@@ -5267,6 +5277,7 @@ mod tests {
     /// down x = 30 lights column 30 (its left corner), y 20..39.
     #[test]
     fn line_strip_becomes_one_quad_per_run() {
+        let _lines = LINES_SWITCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut memory = TestMemory::default();
         vertex(&mut memory, VERTICES, 10, 20, 0, 0, 0xFF88_8888);
         vertex(&mut memory, VERTICES + 16, 30, 20, 0, 0, 0xFF88_8888);
@@ -5309,9 +5320,14 @@ mod tests {
         assert_eq!((frame.draws().len(), stats.skipped_point_line_draws), (0, 1));
     }
 
+    /// Held by the tests that draw points and lines: one of them switches
+    /// `line::LINES` off for a moment, and the tests run side by side.
+    static LINES_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A point lights the pixel it is in: one pixel-sized quad.
     #[test]
     fn point_becomes_a_pixel_quad() {
+        let _lines = LINES_SWITCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut memory = TestMemory::default();
         vertex(&mut memory, VERTICES, 7, 9, 0, 0, 0xFF00_00FF);
         let ge = ge_for_sprites();
@@ -5646,6 +5662,7 @@ mod tests {
     /// the recorder (234 ms, the capture 700 ms behind).
     #[test]
     fn a_3d_line_with_an_end_off_the_ge_screen_is_left_out() {
+        let _lines = LINES_SWITCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut memory = TestMemory::default();
         let mut ge = ge_for_3d();
         // Screen x = 100 + 10 x: 100, 110, then 1e7 (off the GE's screen).
@@ -5671,6 +5688,47 @@ mod tests {
         record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, (primitive::LINES << 16) | 2);
         let xs: Vec<f32> = frame.vertices().iter().map(|v| v.x).collect();
         assert!(!xs.is_empty() && xs.iter().all(|&x| (80.0..=95.0).contains(&x)), "framebuffer x 80 .. 95: {xs:?}");
+    }
+
+    /// The GE rounds a transformed vertex toward the viewport's centre, a
+    /// through-mode one down (texel_grid `subpixel`): a textured draw the CPU
+    /// transformed keeps its centre. Need for Speed's menu panels (texgen,
+    /// the CPU route) were sampled a sixteenth of a texel off without it.
+    #[test]
+    fn a_linear_textured_draw_the_cpu_transforms_keeps_the_viewport_centre() {
+        let mut memory = TestMemory::default();
+        let mut record = |ge: &mut GeState| {
+            positions_3d(&mut memory, ge, VERTICES, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+            ge.set_register(cmd(op::TEXTURE_MAP_ENABLE, 1));
+            ge.set_register(cmd(op::TEXTURE_ADDRESS_0, 0x0010_0000));
+            ge.set_register(cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x0808_0000 | 16));
+            ge.set_register(cmd(op::TEXTURE_SIZE_0, 4 | 4 << 8));
+            ge.set_register(cmd(op::TEXTURE_FORMAT, 3));
+            let mut frame = new_boxed_frame();
+            let mut stats = FrameStats::new();
+            record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), ge, &mut memory, (primitive::TRIANGLES << 16) | 3);
+            assert_eq!(frame.draws().len(), 1);
+            frame.draws()[0]
+        };
+        let mut ge = ge_for_3d();
+        ge.set_register(cmd(op::TEXTURE_FILTER, 1 | 1 << 8));
+        let draw = record(&mut ge);
+        assert_eq!((draw.flags & draw_flags::RAW_VERTICES, draw.transform), (0, 0), "transformed on the CPU");
+        assert_eq!(draw.screen_centre(), Some((100.0, 100.0)));
+        // Nearest filter: not sampled between texels, nothing kept.
+        ge.set_register(cmd(op::TEXTURE_FILTER, 0));
+        assert_eq!(record(&mut ge).screen_centre(), None);
+        // Through mode: none.
+        let mut ge = ge_for_3d();
+        ge.set_register(cmd(op::TEXTURE_FILTER, 1 | 1 << 8));
+        ge.set_register(cmd(op::VERTEX_TYPE, 3 << 7 | 1 << 23));
+        assert_eq!(record(&mut ge).screen_centre(), None);
+        // To the sixteenth, negative centres too; out of range: none.
+        let mut draw = Draw::default();
+        draw.set_screen_centre((-12.5, 136.0625));
+        assert_eq!(draw.screen_centre(), Some((-12.5, 136.0625)));
+        draw.set_screen_centre((4000.0, 136.0));
+        assert_eq!(draw.screen_centre(), None);
     }
 
     /// Writes float positions to `address` and points the GE at them.

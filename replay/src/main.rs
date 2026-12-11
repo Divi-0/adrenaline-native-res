@@ -212,6 +212,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-uv-centre") {
         nativeres_core::texel_grid::UV_CENTRE.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-pixel-edges`: their triangles cover the 2x pixels of their own
+    // edges, as before 2026-12-11 (core `texel_grid::PIXEL_EDGES`, debug
+    // `pixeledges 0`).
+    if args.iter().any(|arg| arg == "--no-pixel-edges") {
+        nativeres_core::texel_grid::PIXEL_EDGES.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_LIGHTS=0: lit draws with their vertex colours as they are
     // (`lighting::LIGHTS_ON` off), for comparing costs.
     if std::env::var("NATIVERES_LIGHTS").is_ok_and(|value| value == "0") {
