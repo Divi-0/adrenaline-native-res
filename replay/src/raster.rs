@@ -1061,6 +1061,13 @@ fn draw_triangle(
             None => wide_variant(draw.flags, draw.blend, true).is_some(),
             Some(_) => nativeres_core::frame::wide_stencil_write(draw.flags, draw.blend, stencil),
         };
+    // Blends into 16-bit targets: the Vita's frame-read programs blend the
+    // colour with the GE's terms too (`SIXTEEN_BIT_GE_BLEND`); a draw whose
+    // colour mask keeps the target's colour keeps it.
+    let ge_16_bit = target_bits.is_some()
+        && draw.blend & BLEND_ENABLED != 0
+        && channel_mask(draw.blend).rgb
+        && SIXTEEN_BIT_GE_BLEND.load(std::sync::atomic::Ordering::Relaxed);
     let native = NATIVE_DRAW.load(std::sync::atomic::Ordering::Relaxed);
     for y in min_y..max_y {
         for x in min_x..max_x {
@@ -1205,7 +1212,16 @@ fn draw_triangle(
             }
             let pixel = &mut screen[index];
             let destination = Color::from_rgba(*pixel);
-            *pixel = if ge_exact { ge_blend(draw.blend, source, destination) } else { blend(draw.blend, source, destination) }.to_rgba();
+            *pixel = if ge_exact {
+                ge_blend(draw.blend, source, destination)
+            } else if ge_16_bit {
+                // The colour from the GE's terms, the alpha as before.
+                let blended = blend(draw.blend, source, destination);
+                Color { a: blended.a, ..ge_blend(draw.blend, source, destination) }
+            } else {
+                blend(draw.blend, source, destination)
+            }
+            .to_rgba();
             if lab_blend_stats() && target_bits.is_none() && draw.blend & BLEND_ENABLED != 0 && !ge_exact {
                 let key = format!(
                     "src{} dst{} eq{} fixb{} stencil{} writesA{} wide{}",
@@ -1455,6 +1471,12 @@ static POINT_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// doubled with colour doubling) do; off (`--fold-specular`): folded into the
 /// vertex colour before texturing (core `LitPart::Whole`).
 pub static SEPARATE_SPECULAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Blends into 16-bit targets (565, 5551, 4444) take the GE's terms
+/// (`ge_blend`) for the colour, as the Vita's frame-read programs for them
+/// (vita draw.rs `TARGET_CUT` 1, core `read_variant`); off
+/// (`--float-blend16`): blended in floats as GXM would, as before 2026-12-11.
+pub static SIXTEEN_BIT_GE_BLEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 thread_local! {
     /// The separate specular colours of the triangle being drawn's corners
@@ -1808,6 +1830,31 @@ mod tests {
         // Red 100 at alpha 40 over 200: ((201 x 81) >> 10) + ((401 x 431) >> 10) = 15 + 168.
         assert_eq!(screen[20 * WIDTH + 20], 0x3000_00B7);
         assert_eq!(blend(draw.blend, Color::from_rgba(0x2800_0064), Color::from_rgba(0x3000_00C8)).to_rgba() & 0xFF, 184, "GXM's way");
+    }
+
+    /// Blends into 16-bit targets as the GE does, then the cut: the Vita's
+    /// 565 / 5551 frame-read programs (vita draw.rs `TARGET_CUT` 1, core
+    /// `read_variant`: the normal blend's one-floor terms, the generic
+    /// program's) truncate each term; blended in floats the replay came out
+    /// a 5-bit step over them (and Sony) wherever the sum crossed a step
+    /// (Need for Speed Underground Rivals' main menu: +0.25 levels a channel).
+    #[test]
+    fn sixteen_bit_targets_blend_as_the_ge() {
+        let mut screen = vec![0x3000_00C8u32; WIDTH * HEIGHT]; // red 200
+        let mut depth = vec![1.0f32; WIDTH * HEIGHT];
+        let corner = |x: f32, y: f32| FrameVertex { x, y, z: 0.5, w: 1.0, color: 0x2800_0064, ..FrameVertex::default() };
+        let triangle = [corner(0.0, 0.0), corner(100.0, 0.0), corner(0.0, 100.0)];
+        let flags = draw_flags::TARGET_565 << draw_flags::TARGET_FORMAT_SHIFT;
+        let draw = Draw { blend: Blend::ALPHA.pack(), flags, scissor_right: 479, scissor_bottom: 271, ..Draw::default() };
+        draw_triangle(&mut screen, &mut depth, &draw, None, triangle, 0, None);
+        // Red 100 at alpha 40 over 200: 15 + 168 = 183, cut to 5 bits 22,
+        // widened 181 (GXM's 184 would give 23: 189); the alpha kept.
+        assert_eq!(screen[20 * WIDTH + 20], 0x3000_00B5);
+        SIXTEEN_BIT_GE_BLEND.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut screen = vec![0x3000_00C8u32; WIDTH * HEIGHT];
+        draw_triangle(&mut screen, &mut depth.iter().map(|_| 1.0).collect::<Vec<_>>(), &draw, None, triangle, 0, None);
+        SIXTEEN_BIT_GE_BLEND.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(screen[20 * WIDTH + 20], 0x3000_00BD, "the float blend (--float-blend16)");
     }
 
     /// FIX B into an 8-bit target (God of War's bloom downsampling: the

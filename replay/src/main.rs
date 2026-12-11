@@ -327,6 +327,12 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
     if std::env::args().any(|arg| arg == "--fold-specular") || std::env::var_os("REPLAY_FOLD_SPECULAR").is_some() {
         raster::SEPARATE_SPECULAR.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--float-blend16` (or REPLAY_FLOAT_BLEND16=1): blends into 16-bit
+    // targets in floats, as the replay did before 2026-12-11 (the Vita's
+    // frame-read programs blend them with the GE's terms).
+    if std::env::args().any(|arg| arg == "--float-blend16") || std::env::var_os("REPLAY_FLOAT_BLEND16").is_some() {
+        raster::SIXTEEN_BIT_GE_BLEND.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // Like the Vita once its alpha-test program exists: textured draws are
     // alpha-tested in the shader (this rasterizer tests every draw).
     // NATIVERES_BLEND_ALPHA_TEST=1: blending stands in as before (A/B).
