@@ -765,10 +765,17 @@ fn draw_one_black(
     let index = (draw as *const Draw as usize - frame.draws().as_ptr() as usize) / core::mem::size_of::<Draw>();
     let zero_alpha = ZERO_ALPHA.with(|on| *on) && culls_zero_alpha(frame, draw);
     let texels = if ZERO_ALPHA.with(|on| *on) && ZERO_TEXELS.with(|on| *on) { texel_test(frame, draw, texture) } else { None };
-    let mut corners = frame.screen_corners(draw);
+    // A separate specular colour: the corners' primary colour, and the
+    // specular as a second corner stream (the same corners, cut alike).
+    let separate = SEPARATE_SPECULAR.load(std::sync::atomic::Ordering::Relaxed) && frame.separate_specular(draw);
+    let part = if separate { nativeres_core::lighting::LitPart::Primary } else { nativeres_core::lighting::LitPart::Whole };
+    let mut corners = frame.screen_corners_part(draw, part);
+    let mut speculars = separate.then(|| frame.screen_corners_part(draw, nativeres_core::lighting::LitPart::Specular));
     let grid = GRID_SAMPLING.with(|cell| cell.get());
     let mut triangle = 0;
     while let (Some(a), Some(b), Some(c)) = (corners.next(), corners.next(), corners.next()) {
+        let specular = speculars.as_mut().and_then(|s| Some([s.next()?.color, s.next()?.color, s.next()?.color]));
+        TRIANGLE_SPECULAR.with(|cell| cell.set(specular));
         SNAP_OFFSET.with(|cell| cell.set(grid.map_or([0, 0], |grid| grid.offset(triangle))));
         triangle += 1;
         if black.is_some_and(|black| !black.keeps_triangle([&a, &b, &c])) {
@@ -1014,12 +1021,15 @@ fn draw_triangle(
     if draw.flags & draw_flags::CULL != 0 && (area > 0.0) != (draw.flags & draw_flags::CULL_CCW != 0) {
         return;
     }
+    // The corners' separate specular colours (`TRIANGLE_SPECULAR`).
+    let specular = TRIANGLE_SPECULAR.with(|cell| cell.get());
     // Make the triangle counter-clockwise so all edge values are positive inside.
-    let (corners, p1, p2, area) = if area < 0.0 {
-        ([corners[0], corners[2], corners[1]], p2, p1, -area)
+    let (corners, specular, p1, p2, area) = if area < 0.0 {
+        ([corners[0], corners[2], corners[1]], specular.map(|s| [s[0], s[2], s[1]]), p2, p1, -area)
     } else {
-        (corners, p1, p2, area)
+        (corners, specular, p1, p2, area)
     };
+    let speculars = specular.map(|s| s.map(Color::from_rgba));
     if frag_stats::on() {
         frag_stats::corners_fog(corners.map(|corner| corner.fog));
     }
@@ -1160,9 +1170,22 @@ fn draw_triangle(
                     let texel = slope_sample(texture, draw, u, v, total, draw_filter())
                         .unwrap_or_else(|| sample(texture, draw, u, v, draw_filter()));
                     // Colour and fog: linear on the screen, as the PSP shades.
-                    ge_shade(texel, Color::weighted(colors, linear), fog_at(linear, &corners), draw, color_scale)
+                    let specular = speculars.map(|s| Color::weighted(s, linear));
+                    ge_shade(texel, Color::weighted(colors, linear), specular, fog_at(linear, &corners), draw, color_scale)
                 }
-                None => Color::weighted(colors, linear),
+                None => {
+                    let color = Color::weighted(colors, linear);
+                    // Untextured: the specular's whole part added, undoubled
+                    // (ppsspp-ref Rasterizer.cpp DoubleSecondaryColor needs
+                    // textures).
+                    match speculars.map(|s| Color::weighted(s, linear)) {
+                        Some(s) => {
+                            let add = |c: f32, s: f32| (c + (s.clamp(0.0, 1.0) * 255.0 + 0.01).floor() / 255.0).min(1.0);
+                            Color { r: add(color.r, s.r), g: add(color.g, s.g), b: add(color.b, s.b), a: color.a }
+                        }
+                        None => color,
+                    }
+                }
             };
 
             if alpha_test {
@@ -1281,15 +1304,18 @@ fn fog_at(linear: [f32; 3], corners: &[FrameVertex; 3]) -> f32 {
 /// Rounding only the interpolated vertex colour moved every dumped scene
 /// further from Sony's frame (2026-11-23: GoW title 6.07 -> 6.40, MHF village
 /// 4.99 -> 5.07): the GE truncates gradients too.
-fn ge_shade(texel: Color, vertex: Color, fog: f32, draw: &Draw, color_scale: f32) -> Color {
+fn ge_shade(texel: Color, vertex: Color, specular: Option<Color>, fog: f32, draw: &Draw, color_scale: f32) -> Color {
     let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0 + 0.01) as i32;
     let scale = color_scale as i32;
-    let modulate = |p: f32, t: f32, s: i32| (((to8(p) + 1) * to8(t) * s) >> 8).min(255);
+    // The separate specular's whole part after texturing, doubled with the
+    // colour (GeShade: min(c + floor(255 s + 0.01) x scale, 255)).
+    let specular = specular.map_or([0; 3], |s| [to8(s.r), to8(s.g), to8(s.b)]);
+    let modulate = |p: f32, t: f32, s: i32, add: i32| ((((to8(p) + 1) * to8(t) * s) >> 8) + add * s).min(255);
     let mut c = [
-        modulate(vertex.r, texel.r, scale),
-        modulate(vertex.g, texel.g, scale),
-        modulate(vertex.b, texel.b, scale),
-        modulate(vertex.a, texel.a, 1),
+        modulate(vertex.r, texel.r, scale, specular[0]),
+        modulate(vertex.g, texel.g, scale, specular[1]),
+        modulate(vertex.b, texel.b, scale, specular[2]),
+        modulate(vertex.a, texel.a, 1, 0),
     ];
     if draw.flags & draw_flags::FOG != 0 {
         let f8 = ((fog.clamp(0.0, 1.0) * 256.0 + 0.01).floor() as i32).min(255);
@@ -1423,7 +1449,17 @@ static GE_FILTER_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// `texel_grid::samples_texel_centres`).
 static POINT_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A GPU-lit draw's separate specular colour (LIGHTMODE 1) added after
+/// texturing, as the Vita's programs (vSpecular, GeShade) and the GE
+/// (ppsspp-ref Rasterizer.cpp: texel x primary + secondary, the secondary
+/// doubled with colour doubling) do; off (`--fold-specular`): folded into the
+/// vertex colour before texturing (core `LitPart::Whole`).
+pub static SEPARATE_SPECULAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 thread_local! {
+    /// The separate specular colours of the triangle being drawn's corners
+    /// (`SEPARATE_SPECULAR`), in its corner order; None: none.
+    static TRIANGLE_SPECULAR: std::cell::Cell<Option<[u32; 3]>> = const { std::cell::Cell::new(None) };
     /// The draw being drawn's GE offsets per triangle on the texel grid
     /// (core `texel_grid::grid_sampling`), and the offset of the triangle
     /// being drawn (in 1/16 texels; [0, 0]: the nearest texel).
@@ -1645,7 +1681,7 @@ mod tests {
     fn the_vitas_bilinear_filter_rounds_to_8_bits() {
         let (texture, draw) = black_white();
         let white = Color::from_rgba(0xFFFF_FFFF);
-        let shade = |filter| ge_shade(sample(&texture, &draw, 0.5, 0.5, filter), white, 1.0, &draw, 1.0).to_rgba() & 0xFF;
+        let shade = |filter| ge_shade(sample(&texture, &draw, 0.5, 0.5, filter), white, None, 1.0, &draw, 1.0).to_rgba() & 0xFF;
         assert_eq!(shade(Filter::Gpu), 128);
         assert_eq!(shade(Filter::Ge), 127);
     }
@@ -1677,13 +1713,31 @@ mod tests {
     fn the_texture_function_and_fog_truncate_like_the_ge() {
         let byte = |value: u32| Color::from_rgba(value * 0x0101_0101);
         let draw = Draw { flags: draw_flags::TEXTURED, ..Draw::default() };
-        let plain = ge_shade(byte(200), byte(150), 1.0, &draw, 1.0).to_rgba();
+        let plain = ge_shade(byte(200), byte(150), None, 1.0, &draw, 1.0).to_rgba();
         assert_eq!(plain & 0xFF, 117);
         let fogged = Draw { flags: draw_flags::TEXTURED | draw_flags::FOG, fog_color: 0, ..Draw::default() };
-        assert_eq!(ge_shade(byte(200), byte(150), 0.5, &fogged, 1.0).to_rgba() & 0xFF, 59);
-        assert_eq!(ge_shade(byte(200), byte(150), 1.0, &fogged, 1.0).to_rgba() & 0xFF, 117);
-        let doubled = ge_shade(byte(200), byte(100), 1.0, &draw, 2.0).to_rgba();
+        assert_eq!(ge_shade(byte(200), byte(150), None, 0.5, &fogged, 1.0).to_rgba() & 0xFF, 59);
+        assert_eq!(ge_shade(byte(200), byte(150), None, 1.0, &fogged, 1.0).to_rgba() & 0xFF, 117);
+        let doubled = ge_shade(byte(200), byte(100), None, 1.0, &draw, 2.0).to_rgba();
         assert_eq!(doubled & 0xFF, 157); // (101 x 200 x 2) >> 8
+    }
+
+    /// The separate specular colour is added after texturing, doubled with
+    /// the colour (ppsspp-ref Rasterizer.cpp: texel x primary + secondary,
+    /// DoubleSecondaryColor): a texel with a 0 blue channel keeps the
+    /// specular's blue. NFS UR's yellow car (255, 211, 16 on the PSP): a
+    /// specular of 7 folded into the vertex colour came out 0 there.
+    #[test]
+    fn the_separate_specular_is_added_after_texturing() {
+        let draw = Draw { flags: draw_flags::TEXTURED, ..Draw::default() };
+        let yellow = Color::from_rgba(0xFF00_D3FF); // texel 255, 211, 0
+        let vertex = Color::from_rgba(0xFF80_8080); // primary 128
+        let specular = Some(Color::from_rgba(0x0007_0707));
+        let shaded = ge_shade(yellow, vertex, specular, 1.0, &draw, 2.0).to_rgba();
+        // Blue: (129 x 0 x 2) >> 8 + 7 x 2 = 14; red clamped; green (129 x 211 x 2) >> 8 + 14 = 226.
+        assert_eq!([shaded & 0xFF, (shaded >> 8) & 0xFF, (shaded >> 16) & 0xFF], [255, 226, 14]);
+        // Without it the blue stays 0.
+        assert_eq!((ge_shade(yellow, vertex, None, 1.0, &draw, 2.0).to_rgba() >> 16) & 0xFF, 0);
     }
 
     /// Monster Hunter Freedom's village ground (2026-11-18, dump

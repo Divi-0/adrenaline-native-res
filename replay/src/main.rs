@@ -320,6 +320,13 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
     if std::env::args().any(|arg| arg == "--float-light") {
         nativeres_core::lighting::GE_DIRECTIONAL_LIGHTING.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--fold-specular` (or REPLAY_FOLD_SPECULAR=1): a GPU-lit draw's
+    // separate specular colour folded into its vertex colour before
+    // texturing, as the replay did before 2026-12-11 (the Vita's programs
+    // add it after texturing).
+    if std::env::args().any(|arg| arg == "--fold-specular") || std::env::var_os("REPLAY_FOLD_SPECULAR").is_some() {
+        raster::SEPARATE_SPECULAR.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // Like the Vita once its alpha-test program exists: textured draws are
     // alpha-tested in the shader (this rasterizer tests every draw).
     // NATIVERES_BLEND_ALPHA_TEST=1: blending stands in as before (A/B).

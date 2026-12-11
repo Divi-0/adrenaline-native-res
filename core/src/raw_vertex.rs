@@ -117,8 +117,22 @@ impl RawColors {
         normal: [f32; 3],
         world_position: [f32; 3],
     ) -> u32 {
-        let lit = lights.color(self.color(vertex), normal, normal_rows, world_position);
-        if self.rules[1] != 0.0 {
+        self.lit_color_part(lights, normal_rows, vertex, normal, world_position, crate::lighting::LitPart::Whole)
+    }
+
+    /// `lit_color`'s `part` (`GpuLights::color_part`); the specular part
+    /// keeps its alpha 0.
+    pub fn lit_color_part(
+        &self,
+        lights: &GpuLights,
+        normal_rows: &[[f32; 4]; 3],
+        vertex: Option<u32>,
+        normal: [f32; 3],
+        world_position: [f32; 3],
+        part: crate::lighting::LitPart,
+    ) -> u32 {
+        let lit = lights.color_part(self.color(vertex), normal, normal_rows, world_position, part);
+        if self.rules[1] != 0.0 && part != crate::lighting::LitPart::Specular {
             lit | 0xFF00_0000
         } else {
             lit
@@ -235,6 +249,8 @@ pub struct RawCorners<'a, I: Iterator<Item = u16>> {
     bones: &'a [f32],
     /// Raw sprites (`draw_flags::RAW_SPRITES`): index k is pair k, corner k % 4.
     sprites: bool,
+    /// The part of a GPU-lit colour the corners carry (`with_part`).
+    part: crate::lighting::LitPart,
     /// Corners of the last triangle (0, 3 or 6 after cutting), and the next.
     pending: [FrameVertex; 6],
     pending_count: usize,
@@ -273,10 +289,18 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
             camera,
             uv: raw_blocks::raw_uv_of(&camera, format, &colors),
             sprites,
+            part: crate::lighting::LitPart::Whole,
             pending: [FrameVertex::default(); 6],
             pending_count: 0,
             next: 0,
         }
+    }
+
+    /// The corners with `part` of a GPU-lit colour as their colour (the
+    /// same corners, cut the same way: only the colour differs).
+    pub fn with_part(mut self, part: crate::lighting::LitPart) -> Self {
+        self.part = part;
+        self
     }
 
     /// The raw texture coordinates the program reads.
@@ -292,7 +316,7 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
         if let Some((lights, normal_rows)) = &self.lights {
             // World space as the program's: uWorld's rows times (model, 1).
             let world = self.transform.world.map(|row| row[0] * model[0] + row[1] * model[1] + row[2] * model[2] + row[3]);
-            vertex.color = self.colors.lit_color(lights, normal_rows, fields.color, normal, world);
+            vertex.color = self.colors.lit_color_part(lights, normal_rows, fields.color, normal, world, self.part);
         }
         Some(vertex)
     }

@@ -2073,6 +2073,25 @@ impl Frame {
     /// (`GpuTransform::to_screen` for draws with a transform; raw draws
     /// decoded and cut at the near plane, `raw_vertex::RawCorners`).
     pub fn screen_corners<'a>(&'a self, draw: &Draw) -> impl Iterator<Item = FrameVertex> + 'a {
+        self.screen_corners_part(draw, crate::lighting::LitPart::Whole)
+    }
+
+    /// Whether `draw` is lit by the GPU with a separate specular colour
+    /// (LIGHTMODE 1, `GpuLights::separate_specular`): its programs add the
+    /// specular after texturing (`screen_corners_part`).
+    pub fn separate_specular(&self, draw: &Draw) -> bool {
+        let lights = match self.raw_transform_of(draw) {
+            Some((transform, _)) => self.raw_colors_of(draw).filter(|colors| colors.rules[0] == crate::raw_vertex::lighting::LIGHTS).and_then(|_| {
+                self.light_sets[..self.light_set_count as usize].get((transform.light_set as usize).checked_sub(1)?)
+            }),
+            None => self.transform_of(draw).and_then(|transform| self.light_set_of(transform)),
+        };
+        draw.flags & draw_flags::RAW_SPRITES == 0 && lights.is_some_and(GpuLights::separate_specular)
+    }
+
+    /// `screen_corners` with `part` of a GPU-lit colour as the corners'
+    /// colour (`lighting::LitPart`; corners not lit by the GPU keep theirs).
+    pub fn screen_corners_part<'a>(&'a self, draw: &Draw, part: crate::lighting::LitPart) -> impl Iterator<Item = FrameVertex> + 'a {
         let transform = self.transform_of(draw).copied();
         let raw = match self.raw_transform_of(draw) {
             Some((transform, camera)) if draw.flags & draw_flags::RAW_PSP_RAM == 0 => Some(crate::raw_vertex::RawCorners::new(
@@ -2084,7 +2103,8 @@ impl Frame {
                 self.bones_of(draw),
                 self.draw_indices(draw),
                 draw.flags & draw_flags::RAW_SPRITES != 0,
-            )),
+            )
+            .with_part(part)),
             _ => None,
         };
         let lights = transform.and_then(|transform| self.light_set_of(&transform)).copied();
@@ -2095,7 +2115,7 @@ impl Frame {
                 if let Some(lights) = &lights {
                     let normal = crate::lighting::unpack_normal(vertex.w.to_bits());
                     // The 3D program has no point lights (`Lights::gpu_ready`).
-                    screen.color = lights.color(vertex.color, normal, &transform.normal_rows, [0.0; 3]);
+                    screen.color = lights.color_part(vertex.color, normal, &transform.normal_rows, [0.0; 3], part);
                 }
                 screen
             }

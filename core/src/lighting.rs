@@ -755,7 +755,8 @@ impl GpuLights {
     /// shader (VertexShaderGenerator.cpp) for directional lights; the pow is
     /// the GE's (`psp_pow`; the shader's PspPow gives it from float
     /// operations). The separate specular colour (LIGHTMODE 1) is added
-    /// here, before texturing; the shader adds it after (`vSpecular`).
+    /// here, before texturing; the shader adds it after (`vSpecular`), the
+    /// PC replay too (`color_part`).
     ///
     /// Point lights (`to_light` w 1, the point-light raw programs) need the
     /// vertex's `world_position`: as PPSSPP's shader, towards the light
@@ -768,16 +769,42 @@ impl GpuLights {
     /// a set with a point light takes the point-light programs, which light
     /// in float outside God of War's set.
     pub fn color(&self, vertex: u32, normal: [f32; 3], normal_rows: &[[f32; 4]; 3], world_position: [f32; 3]) -> u32 {
+        self.color_part(vertex, normal, normal_rows, world_position, LitPart::Whole)
+    }
+
+    /// One part of `color` (`LitPart`): the vertex programs hand a separate
+    /// specular colour to the fragment programs apart (vSpecular), which add
+    /// it after texturing; the PC replay draws them the same way.
+    pub fn color_part(&self, vertex: u32, normal: [f32; 3], normal_rows: &[[f32; 4]; 3], world_position: [f32; 3], part: LitPart) -> u32 {
         let point = self.to_light.iter().any(|light| light[3] > 0.5);
         if GE_LIGHTING.load(Ordering::Relaxed) || (!point && GE_DIRECTIONAL_LIGHTING.load(Ordering::Relaxed)) {
-            self.ge_color(vertex, normal, normal_rows, world_position)
+            self.ge_color_part(vertex, normal, normal_rows, world_position, part)
         } else {
-            self.float_color(vertex, normal, normal_rows, world_position)
+            self.float_color_part(vertex, normal, normal_rows, world_position, part)
         }
+    }
+
+    /// Whether the specular colour is separate (LIGHTMODE 1): added after
+    /// texturing (`GpuLights::material_specular` w).
+    pub fn separate_specular(&self) -> bool {
+        self.material_specular[3] > 0.5
     }
 
     /// `color` in float, rounded once at the end (the normal programs).
     pub fn float_color(&self, vertex: u32, normal: [f32; 3], normal_rows: &[[f32; 4]; 3], world_position: [f32; 3]) -> u32 {
+        self.float_color_part(vertex, normal, normal_rows, world_position, LitPart::Whole)
+    }
+
+    /// `float_color`'s `part`: as the float programs, the primary colour and
+    /// the separate specular each clamped (saturate) on their own.
+    pub fn float_color_part(
+        &self,
+        vertex: u32,
+        normal: [f32; 3],
+        normal_rows: &[[f32; 4]; 3],
+        world_position: [f32; 3],
+        part: LitPart,
+    ) -> u32 {
         let row = |r: usize| [normal_rows[r][0], normal_rows[r][1], normal_rows[r][2]];
         let world = normalize_or_001([dot(row(0), normal), dot(row(1), normal), dot(row(2), normal)]);
         let vertex = channels(vertex);
@@ -825,20 +852,55 @@ impl GpuLights {
                 }
             }
         }
+        let (primary, separate) = part.split(self.separate_specular());
+        if !primary {
+            if !self.separate_specular() {
+                return 0;
+            }
+            return pack(core::array::from_fn(|channel| if channel < 3 { 255.0 * specular[channel] * specular_color[channel] } else { 0.0 }));
+        }
         let mut value: [f32; 4] = core::array::from_fn(|channel| {
             if channel == 3 {
                 return 255.0 * self.ambient[3] * ambient_color[3];
             }
+            let specular = if separate { 0.0 } else { specular[channel] * specular_color[channel] };
             255.0
                 * (self.emissive[channel]
                     + (self.ambient[channel] + point_ambient[channel]) * ambient_color[channel]
                     + diffuse[channel] * diffuse_color[channel]
-                    + specular[channel] * specular_color[channel])
+                    + specular)
         });
         if self.material_diffuse[3] > 0.5 {
             value[3] = 255.0;
         }
         pack(value)
+    }
+}
+
+/// Which part of a GPU-lit colour (`GpuLights::color_part`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LitPart {
+    /// The primary colour with the specular in it, separate or not (the CPU
+    /// route's one vertex colour: the specular then goes through texturing).
+    Whole,
+    /// The primary colour without a separate specular (as the vertex
+    /// programs' vColor); with the specular if it isn't separate.
+    Primary,
+    /// The separate specular colour (vSpecular; alpha 0), 0 if it isn't
+    /// separate.
+    Specular,
+}
+
+impl LitPart {
+    /// For lights whose specular is `separate` or not: whether the part is
+    /// the primary colour (else the specular), and whether a primary leaves
+    /// the specular out.
+    fn split(self, separate: bool) -> (bool, bool) {
+        match self {
+            LitPart::Whole => (true, false),
+            LitPart::Primary => (true, separate),
+            LitPart::Specular => (false, false),
+        }
     }
 }
 
@@ -857,6 +919,19 @@ impl GpuLights {
     /// each light's own; God of War's lights have none), and N.L is ours in
     /// float, not the GE's float24.
     pub fn ge_color(&self, vertex: u32, normal: [f32; 3], normal_rows: &[[f32; 4]; 3], world_position: [f32; 3]) -> u32 {
+        self.ge_color_part(vertex, normal, normal_rows, world_position, LitPart::Whole)
+    }
+
+    /// `ge_color`'s `part`: as the GE_LIGHT programs, the primary sum and
+    /// the separate specular sum each clamped to 255 on their own.
+    pub fn ge_color_part(
+        &self,
+        vertex: u32,
+        normal: [f32; 3],
+        normal_rows: &[[f32; 4]; 3],
+        world_position: [f32; 3],
+        part: LitPart,
+    ) -> u32 {
         let row = |r: usize| [normal_rows[r][0], normal_rows[r][1], normal_rows[r][2]];
         let world = normalize_or_001([dot(row(0), normal), dot(row(1), normal), dot(row(2), normal)]);
         let to8 = |v: f32| ((v * 255.0 + 0.5) as i32).clamp(0, 255);
@@ -914,13 +989,20 @@ impl GpuLights {
                 }
             }
         }
-        // (The separate specular colour, LIGHTMODE 1, is added here as the
-        // float `color` does: the programs send it apart.)
+        // The separate specular colour (LIGHTMODE 1) goes apart for
+        // `LitPart::Primary` / `Specular`, as the programs send it (vSpecular).
+        let (primary, separate) = part.split(self.separate_specular());
+        if !primary {
+            if !self.separate_specular() {
+                return 0;
+            }
+            return pack(core::array::from_fn(|channel| if channel < 3 { specular[channel] as f32 } else { 0.0 }));
+        }
         let mut value: [f32; 4] = core::array::from_fn(|channel| {
             if channel == 3 {
                 return product(to8(self.ambient[3]), mac[3]) as f32;
             }
-            (sum[channel] + specular[channel]) as f32
+            (sum[channel] + if separate { 0 } else { specular[channel] }) as f32
         });
         if self.material_diffuse[3] > 0.5 {
             value[3] = 255.0;
@@ -1227,6 +1309,53 @@ mod tests {
         lights.to_light[0] = [0.0, 0.0, 1.0e6, 1.0];
         lights.half[0] = [1.0, 0.0, 0.0, 0.0];
         assert_eq!(lights.color(0, normal, &rows, [0.0; 3]), lights.float_color(0, normal, &rows, [0.0; 3]));
+    }
+
+    /// A separate specular colour (LIGHTMODE 1) comes apart from the
+    /// primary colour, as the vertex programs hand it to the fragment
+    /// programs (vSpecular), which add it after texturing (ppsspp-ref
+    /// GPU/Software/Rasterizer.cpp: prim_color = texel x primary, then +
+    /// sec_color). Folded into one colour (`LitPart::Whole`, the CPU route's
+    /// one vertex colour) it is multiplied by the texel: NFS UR's yellow car
+    /// on texels with a 0 blue channel lost its ~7 levels of blue specular
+    /// (doubled: -3.9 on the car's flat pixels in the PC replay).
+    #[test]
+    fn the_separate_specular_comes_apart_from_the_primary_colour() {
+        let grey = |value: f32| [value / 255.0, value / 255.0, value / 255.0, 1.0];
+        let mut lights = GpuLights::default();
+        lights.to_light[0] = [0.0, 0.0, 1.0, 0.0];
+        lights.half[0] = [0.0, 0.0, 1.0, 0.0];
+        lights.diffuse[0] = [1.0, 1.0, 1.0, 0.0];
+        lights.specular[0] = [1.0, 1.0, 1.0, 1.0];
+        lights.ambient = grey(64.0);
+        lights.material_ambient = grey(100.0);
+        lights.material_diffuse = [100.0 / 255.0, 100.0 / 255.0, 100.0 / 255.0, 0.0];
+        // Material specular 40, coefficient 0 (power 1), separate.
+        lights.material_specular = [40.0 / 255.0, 40.0 / 255.0, 40.0 / 255.0, 1.0];
+        let rows = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let normal = [0.0, 0.0, 1.0];
+        for float in [false, true] {
+            let part = |which: LitPart| {
+                if float {
+                    lights.float_color_part(0, normal, &rows, [0.0; 3], which)
+                } else {
+                    lights.ge_color_part(0, normal, &rows, [0.0; 3], which)
+                }
+            };
+            let (whole, primary, specular) = (part(LitPart::Whole), part(LitPart::Primary), part(LitPart::Specular));
+            // The GE: (511 x 81) >> 10 = 40 a channel, alpha 0.
+            assert_eq!(specular & 0xFF_FFFF, 0x28_2828, "float {float}");
+            assert_eq!(specular >> 24, 0);
+            for channel in 0..3 {
+                let byte = |color: u32| (color >> (8 * channel)) & 0xFF;
+                assert_eq!(byte(whole), byte(primary) + 40, "float {float}");
+            }
+            assert_eq!(whole >> 24, primary >> 24);
+        }
+        // Not separate (LIGHTMODE 0): one colour, the specular in it.
+        lights.material_specular[3] = 0.0;
+        assert_eq!(lights.ge_color_part(0, normal, &rows, [0.0; 3], LitPart::Primary), lights.ge_color(0, normal, &rows, [0.0; 3]));
+        assert_eq!(lights.ge_color_part(0, normal, &rows, [0.0; 3], LitPart::Specular), 0);
     }
 
     #[test]
