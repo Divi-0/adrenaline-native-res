@@ -74,6 +74,19 @@ pub static UV_CENTRE: AtomicBool = AtomicBool::new(true);
 /// default on); off: the 2x pixels their own edges cover.
 pub static PIXEL_EDGES: AtomicBool = AtomicBool::new(true);
 
+/// Draws near one texel per pixel along one axis only and stretched along the
+/// other are sampled at the PSP pixel's centre too (`unit_one_way`; debug
+/// `stretchedges`, default on); off: their own filter, as before 2026-12-12.
+/// Needs `UV_CENTRE`.
+pub static STRETCHED: AtomicBool = AtomicBool::new(true);
+
+/// The most texels per PSP pixel along the stretched axis for `STRETCHED`: a
+/// tile between the ends of a frame shows a few texels on many pixels. A
+/// layer near the screen's size (Final Fantasy's vignette, 124 texels on 136
+/// pixels, all of the screen) isn't one: at the PSP pixel's centre it came
+/// 0.17 levels closer and cost 14 ms of GPU time, 60 -> 36 frames a second.
+const STRETCHED_SCALE: f32 = 0.5;
+
 /// How far a draw's texels per PSP pixel may be from one (per axis, and
 /// the cross terms from 0) for `UV_CENTRE`. NFS's 2D: 0.0021 and 0.0037;
 /// MTX Mototrax's race start 0.006 and 0.010; the next scales seen in the
@@ -241,6 +254,7 @@ impl MemoKey {
         let centre = setup.centre.unwrap_or((0.0, 0.0));
         // Bit 31: a key (an empty slot has none).
         key[0] = 1 << 31
+            | (setup.stretched as u32) << 12
             | (uv_centre as u32) << 11
             | (setup.centre.is_some() as u32) << 10
             | (offsets as u32) << 9
@@ -337,6 +351,8 @@ struct Setup {
     sprites: bool,
     /// `viewport_centre`.
     centre: Option<(f32, f32)>,
+    /// `STRETCHED`.
+    stretched: bool,
 }
 
 /// The draw's `Setup`, or None if it can't be on the grid (switch off, not
@@ -356,6 +372,7 @@ fn setup(frame: &Frame, draw: &Draw) -> Option<Setup> {
         size: (texture.width as f32, texture.height as f32),
         sprites: draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_SPRITES) != 0,
         centre: viewport_centre(frame, draw),
+        stretched: STRETCHED.load(Ordering::Relaxed),
     })
 }
 
@@ -366,7 +383,7 @@ fn setup(frame: &Frame, draw: &Draw) -> Option<Setup> {
 /// A function of the corners' x, y, w, u and v, `setup`, `offsets` and
 /// `uv_centre` alone: nothing else is read (`GridMemo` relies on it).
 fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offsets: bool, uv_centre: bool, mut sampling: Option<&mut GridSampling>) -> bool {
-    let Setup { size, sprites, centre } = *setup;
+    let Setup { size, sprites, centre, .. } = *setup;
     let offsets = offsets && sampling.is_some();
     let uv_centre = uv_centre && offsets;
     // A triangle off the grid but near one texel per pixel.
@@ -392,7 +409,7 @@ fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offse
         let map = texel_map([&a, &b, &c], size);
         match map {
             Some(Some(_)) => any = true,
-            Some(None) if uv_centre && near_unit([&a, &b, &c], size) => {
+            Some(None) if uv_centre && (near_unit([&a, &b, &c], size) || setup.stretched && unit_one_way(&[a, b, c], size)) => {
                 off_grid = true;
                 any = true;
             }
@@ -476,6 +493,39 @@ pub fn near_unit(corners: [&FrameVertex; 3], (width, height): (f32, f32)) -> boo
     let m11 = (t2.1 * e1.0 - t1.1 * e2.0) / det;
     let unit = |m: f32| (m.abs() - 1.0).abs() <= NEAR_UNIT_TOLERANCE;
     unit(m00) && unit(m11) && m01.abs() <= NEAR_UNIT_TOLERANCE && m10.abs() <= NEAR_UNIT_TOLERANCE
+}
+
+/// Half of an upright rectangle near one texel per pixel (`near_unit`) along
+/// one axis and stretched along the other, as the middle tile of a frame or
+/// banner is (Need for Speed's music banner: 64 rows of 2 texels): it shows
+/// its neighbours' rows or columns, so it is sampled as they are and ends on
+/// whole PSP pixels like them (`placed_corners`). With the 2x filter its
+/// border lines stepped beside theirs, and the scene showed through a 2x pixel
+/// column at the joints (2026-12-12); window frames of Final Fantasy's menu
+/// and Kenka Bancho's lists too.
+fn unit_one_way(corners: &[FrameVertex; 3], (width, height): (f32, f32)) -> bool {
+    if !is_upright(corners) {
+        return false;
+    }
+    // Upright: u changes along x only and v along y only, or it is rotated.
+    let across = |t: fn(&FrameVertex) -> f32, p: fn(&FrameVertex) -> f32, texels: f32| {
+        let [a, b, c] = corners;
+        let (from, to) = if (p(a) - p(b)).abs() > 1.0 / 32.0 { (a, b) } else { (a, c) };
+        (t(to) - t(from)) * texels / (p(to) - p(from))
+    };
+    let flat = |t: fn(&FrameVertex) -> f32, p: fn(&FrameVertex) -> f32, texels: f32| {
+        let [a, b, c] = corners;
+        [(a, b), (b, c), (c, a)].iter().all(|(from, to)| (p(from) - p(to)).abs() > 1.0 / 32.0 || ((t(from) - t(to)) * texels).abs() <= 1.0 / 16.0)
+    };
+    if corners.iter().any(|corner| (corner.w - corners[0].w).abs() > SCALE_TOLERANCE * corners[0].w.abs())
+        || !flat(|c| c.u, |c| c.x, width)
+        || !flat(|c| c.v, |c| c.y, height)
+    {
+        return false;
+    }
+    let (x, y) = (across(|c| c.u, |c| c.x, width).abs(), across(|c| c.v, |c| c.y, height).abs());
+    let unit = |scale: f32| (scale - 1.0).abs() <= NEAR_UNIT_TOLERANCE;
+    unit(x) && y <= STRETCHED_SCALE || unit(y) && x <= STRETCHED_SCALE
 }
 
 /// The corners of a draw sampled at the PSP pixel's centre (`GridSampling::
@@ -998,7 +1048,7 @@ mod tests {
         let bl = corner(259.9797, 35.98152, 0.3125, 0.21875);
         let br = corner(291.97922, 35.98152, 0.5625, 0.21875);
         let corners = [tl, tr, bl, bl, tr, br];
-        let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)) };
+        let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)), stretched: true };
         let mut fresh = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
         assert!(classify(corners.iter().copied(), &setup, true, true, Some(&mut fresh)));
         assert_eq!(&fresh.offsets[..2], &[[0, -1], [0, 0]]);
@@ -1027,7 +1077,7 @@ mod tests {
     fn classify_quad(tl: FrameVertex, br: FrameVertex, size: (f32, f32), uv_centre: bool) -> Option<GridSampling> {
         let tr = FrameVertex { x: br.x, u: br.u, ..tl };
         let bl = FrameVertex { y: br.y, v: br.v, ..tl };
-        let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)) };
+        let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)), stretched: true };
         let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
         classify([tl, tr, bl, bl, tr, br].into_iter(), &setup, true, uv_centre, Some(&mut sampling)).then_some(sampling)
     }
@@ -1072,7 +1122,7 @@ mod tests {
             let bl = FrameVertex { y: br.y, v: br.v, ..tl };
             quad.copy_from_slice(&[tl, tr, bl, bl, tr, br]);
         }
-        let setup = Setup { size, sprites: false, centre: None };
+        let setup = Setup { size, sprites: false, centre: None, stretched: true };
         let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
         assert!(classify(corners.iter().copied(), &setup, true, true, Some(&mut sampling)));
         assert!(sampling.is_centre());
@@ -1129,6 +1179,48 @@ mod tests {
         }
     }
 
+    /// Need for Speed's music banner, its middle tile (2 x 64 texels, 47 rows
+    /// on 47 pixels, stretched from x 192.40 to 220.63): sampled and placed as
+    /// its neighbours, or its border lines step beside theirs and a 2x pixel
+    /// column stays open at each joint.
+    #[test]
+    fn a_tile_stretched_along_one_axis_is_sampled_like_its_neighbours() {
+        let quad = |width: f32, u: f32, bottom: f32| {
+            let (tl, br) = (corner(192.40, 210.77, -0.25, -0.0078), corner(192.40 + width, bottom, u, 0.7266));
+            let (tr, bl) = (FrameVertex { x: br.x, u: br.u, ..tl }, FrameVertex { y: br.y, v: br.v, ..tl });
+            [tl, bl, tr, tr, bl, br]
+        };
+        let sampled = |corners: [FrameVertex; 6], stretched: bool| {
+            let setup = Setup { size: (2.0, 64.0), sprites: false, centre: Some((240.0, 136.0)), stretched };
+            let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
+            classify(corners.into_iter(), &setup, true, true, Some(&mut sampling)) && sampling.centre && sampling.upright
+        };
+        let bottom = 210.77 + 47.0;
+        assert!(sampled(quad(28.23, 0.75, bottom), true));
+        assert!(!sampled(quad(28.23, 0.75, bottom), false));
+        // Shrunk along x, or stretched along both axes: its own filter.
+        assert!(!sampled(quad(28.23, 40.0, bottom), true));
+        assert!(!sampled(quad(28.23, 0.75, bottom + 30.0), true));
+        // Slanted: too.
+        let mut slanted = quad(28.23, 0.75, bottom);
+        slanted[1].x += 4.0;
+        slanted[4].x += 4.0;
+        assert!(!sampled(slanted, true));
+    }
+
+    /// Final Fantasy's vignette, a quarter of it (240 x 136 pixels of a
+    /// 256 x 128 texture): one texel per pixel across, 0.92 down. A layer over
+    /// the screen, not a frame's tile: its own filter (14 ms of GPU time else).
+    #[test]
+    fn a_layer_barely_stretched_keeps_its_filter() {
+        let tile = |rows: f32| {
+            let (tl, br) = (corner(0.0, 0.0, 2.0 / 256.0, 1.0 / 128.0), corner(240.0, 136.0, 242.0 / 256.0, (1.0 + rows) / 128.0));
+            classify_quad(tl, br, (256.0, 128.0), true).is_some_and(|sampling| sampling.is_centre())
+        };
+        assert!(!tile(125.0));
+        assert!(tile(2.0));
+    }
+
     #[test]
     fn only_upright_draws_are_placed() {
         let size = (128.0, 128.0);
@@ -1136,7 +1228,7 @@ mod tests {
         assert!(classify_quad(tl, br, size, true).expect("at the centre").upright);
         // A slanted edge at the same texels per pixel: drawn by its own edges.
         let slanted = [tl, corner(tl.x + 64.13, tl.y, 0.5, 0.0), corner(tl.x + 32.065, tl.y + 64.24, 0.25, 0.5)];
-        let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)) };
+        let setup = Setup { size, sprites: false, centre: Some((240.0, 136.0)), stretched: true };
         let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
         assert!(classify(slanted.into_iter(), &setup, true, true, Some(&mut sampling)));
         assert!(sampling.is_centre() && !sampling.upright);

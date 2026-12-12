@@ -26,6 +26,12 @@ pub static GE_PAUSE: AtomicBool = AtomicBool::new(true);
 /// Maximum nesting of CALLs and signal calls (same as PPSSPP).
 const STACK_DEPTH: usize = 32;
 
+/// What lists this many CALLs deep jump over is data of the frame
+/// (`raw_arena::ListData`): games build the frame's list at the top or call
+/// it from a fixed one (Need for Speed Underground Rivals), their models'
+/// lists a CALL further down.
+const OWN_DATA_DEPTH: usize = 1;
+
 /// Real hardware only nests plain CALLs two levels deep; a third CALL is
 /// ignored. Some games rely on that (PPSSPP issue #7395).
 const HARDWARE_CALL_DEPTH: usize = 2;
@@ -515,7 +521,12 @@ fn walk_list(
         let mut paused = false;
 
         match command.opcode() {
-            op::JUMP => next_pc = ge.relative_address(command.data() & !3),
+            op::JUMP => {
+                next_pc = ge.relative_address(command.data() & !3);
+                if list.stack_len <= OWN_DATA_DEPTH {
+                    crate::raw_arena::list_data::jumped(pc, next_pc);
+                }
+            }
 
             // Taken only if the preceding BOUNDING_BOX found nothing on
             // screen. We don't evaluate bounding boxes yet, so we assume
@@ -1033,6 +1044,27 @@ mod tests {
         let mut recorder = Recorder::default();
         let result = walk(&mut list, &mut ge, memory, &mut recorder, 1000, &mut 0);
         (result, recorder.opcodes, list)
+    }
+
+    /// Vertices a game writes into its list (sceGuGetMemory: a JUMP over
+    /// them) are known as the list's own, at the top or in a list called
+    /// from there (NFS UR's frame list); what a list called from that one
+    /// jumps over isn't (a model with its vertices).
+    #[test]
+    fn data_a_list_jumps_over_is_its_own() {
+        let mut memory = TestMemory::default();
+        let jump = |to: u32| cmd(op::JUMP, to & 0x00FF_FFFF);
+        let (frame, model) = (LIST + 0x1_0000, LIST + 0x8_0000);
+        let lamps = frame + 8;
+        memory.write(LIST, &[cmd(op::BASE, 0x08_0000), cmd(op::CALL, frame & 0x00FF_FFFF), cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        memory.write(frame, &[cmd(op::CALL, model & 0x00FF_FFFF), jump(lamps + 2016)]);
+        memory.write(lamps + 2016, &[cmd(op::PRIM, 3), cmd(op::CALL, model & 0x00FF_FFFF), cmd(op::RET, 0)]);
+        memory.write(model, &[jump(model + 4096)]);
+        memory.write(model + 4096, &[cmd(op::RET, 0)]);
+        let (result, _, _) = run(&mut memory, 0);
+        assert_eq!(result, WalkResult::Finished);
+        assert!(crate::raw_arena::list_data::holds(lamps, 2016));
+        assert!(!crate::raw_arena::list_data::holds(model + 4, 4000));
     }
 
     #[test]

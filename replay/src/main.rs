@@ -212,6 +212,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-uv-centre") {
         nativeres_core::texel_grid::UV_CENTRE.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-stretched-edges`: tiles stretched along one axis keep their own
+    // filter, as before 2026-12-12 (core `texel_grid::STRETCHED`, debug
+    // `stretchedges 0`).
+    if args.iter().any(|arg| arg == "--no-stretched-edges") {
+        nativeres_core::texel_grid::STRETCHED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-pixel-edges`: their triangles cover the 2x pixels of their own
     // edges, as before 2026-12-11 (core `texel_grid::PIXEL_EDGES`, debug
     // `pixeledges 0`).

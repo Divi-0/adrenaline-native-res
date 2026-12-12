@@ -1360,6 +1360,9 @@ pub struct Frame {
     /// the catalog.
     pub depth_buffer_count: u32,
     pub depth_buffers: [FramebufferDepth; MAX_DEPTH_BUFFERS],
+    /// The frame's glow buffer that carries its picture on, with the
+    /// sprites of the frames before (`feedback`, at the frame's end).
+    pub feedback: crate::feedback::Feedback,
 }
 
 /// The depth buffer (`GeState::depth_buffer`: address, stride) the draws
@@ -1500,6 +1503,7 @@ impl Frame {
     pub fn clear(&mut self) {
         self.frame_number = 0;
         self.copy_back = crate::copy_back::CopyBack::NONE;
+        self.feedback = crate::feedback::Feedback::NONE;
         self.start_depth = f32::NAN;
         self.depth_buffer_count = 0;
         self.shown_framebuffer = 0;
@@ -1852,6 +1856,18 @@ impl Frame {
 
     pub fn draws(&self) -> &[Draw] {
         &self.draws[..self.draw_count as usize]
+    }
+
+    /// The frame's draws, then those of frames before it (`missed_draws`).
+    pub fn with_missed_draws(&self) -> &[Draw] {
+        let end = if self.feedback.framebuffer == 0 { 0 } else { self.feedback.missed[crate::feedback::PASSES] };
+        &self.draws[..end.max(self.draw_count) as usize]
+    }
+
+    /// The sprites the frames before added to the frame's glow buffer
+    /// (`feedback::Feedback::missed`): not draws of this frame.
+    pub fn missed_draws(&self) -> &[Draw] {
+        &self.with_missed_draws()[self.draw_count as usize..]
     }
 
     /// Writes the corners of every draw with index runs or raw vertices into

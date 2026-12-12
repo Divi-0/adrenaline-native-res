@@ -128,6 +128,8 @@ pub struct Capture {
     /// The depth the last frame left everywhere in the depth buffer
     /// (`depth_carry::end_depth`); NaN: unknown.
     depth_carry: f32,
+    /// The last frames' glow sprites, for those the display doesn't draw.
+    feedback: crate::feedback::History,
     /// A new session started and the GE's own state hasn't come yet
     /// (`start_session`, `Event::GeStateTaken`).
     waiting_for_ge_state: bool,
@@ -169,6 +171,7 @@ impl Capture {
             frames_completed: 0,
             last_screen_offset_x: 0,
             depth_carry: f32::NAN,
+            feedback: crate::feedback::History::new(),
             waiting_for_ge_state: false,
             vram_waits: false,
             vram_wait: None,
@@ -254,6 +257,7 @@ impl Capture {
         self.waiting_for_ge_state = false;
         self.vram_wait = None;
         self.depth_carry = f32::NAN;
+        self.feedback.forget();
         self.sample_at_flip = false;
     }
 
@@ -697,9 +701,12 @@ impl Capture {
         self.run_queue(memory, frame, &mut NoTrace);
     }
 
-    fn end_frame(&mut self, displayed: DisplayedFramebuffer, frame: Option<&mut Frame>) -> FrameStats {
+    fn end_frame(&mut self, displayed: DisplayedFramebuffer, mut frame: Option<&mut Frame>) -> FrameStats {
         let mut stats = self.current_frame;
-        self.finish_recording(&mut stats, displayed, frame);
+        self.finish_recording(&mut stats, displayed, frame.as_deref_mut());
+        if let Some(frame) = frame {
+            self.feedback.frame_done(frame);
+        }
         self.current_frame = stats;
         // The real GE has done this frame's transfers by now.
         self.current_frame.transfers_skipped = self.ge_writes.transfers_skipped;

@@ -21,6 +21,7 @@ use nativeres_core::debug_hooks::drain;
 use nativeres_core::blend::{self, BLEND_ENABLED};
 use nativeres_core::display_loop::AfterQuit;
 use nativeres_core::copy_back;
+use nativeres_core::feedback::Plan;
 use nativeres_core::frame::{draw_flags, texture_flags, Frame, TextureDescriptor, MAX_TEXTURES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
@@ -312,6 +313,10 @@ pub struct FrameLoop {
     /// remembered while it stays the newest (paused) so it doesn't flip back.
     cpu_picture_frame: u32,
     last_drawn_frame: u32,
+    /// The glow buffer (core feedback) the last frame drawn had, and that
+    /// frame's number; the passes the frame drawn now makes up for.
+    feedback_frame: (u32, u32),
+    feedback_plan: Plan,
     last_drawn_us: u64,
     /// The last frame's draw loop, drawn in one target (`SCENE_SPLIT`'s
     /// automatic rule).
@@ -433,6 +438,8 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     last_new_frame_us: 0,
     cpu_picture_frame: u32::MAX,
     last_drawn_frame: 0,
+    feedback_frame: (0, 0),
+    feedback_plan: Plan::Draw { missed: 0 },
     last_drawn_us: 0,
     last_loop_us: 0,
     split_backoff: 0,
@@ -724,6 +731,7 @@ impl FrameLoop {
                 targets.offscreen_for(framebuffer, render_count, offscreen::sampled_size(frame.textures(), framebuffer));
             }
         }
+        self.plan_feedback(targets, frame);
         targets.publish_addresses();
         // God of War's bloom chain samples the screen mid-frame, in scenes
         // of its own: from our target of it, not decoded from VRAM (~9 ms).
@@ -885,6 +893,7 @@ impl FrameLoop {
         targets.shown = Some(target);
         targets.targets[target].frame_number = frame.frame_number;
         self.last_drawn_frame = frame.frame_number;
+        self.feedback_frame = (frame.feedback.framebuffer, frame.frame_number);
         self.last_drawn_us = now();
         if MEASURE_GPU.load(Ordering::Relaxed) != 0 {
             let gpu_start = now();
@@ -925,7 +934,9 @@ impl FrameLoop {
     fn prepare_sampled_targets(&mut self, targets: &mut Targets, frame: &Frame) {
         let idle_us = now().wrapping_sub(self.last_drawn_us);
         if nativeres_core::frame::targets_outdated(self.last_drawn_frame, frame.frame_number, idle_us) {
-            for target in targets.targets.iter_mut().chain(targets.offscreen.iter_mut()).filter(|t| t.psp_address != 0) {
+            // Not the glow buffer this very frame was drawn into (paused).
+            let kept = if self.feedback_frame == (frame.feedback.framebuffer, frame.frame_number) { frame.feedback.framebuffer } else { 0 };
+            for target in targets.targets.iter_mut().chain(targets.offscreen.iter_mut()).filter(|t| t.psp_address != 0 && t.psp_address != kept) {
                 target.needs_clear = true;
             }
         }
@@ -944,6 +955,20 @@ impl FrameLoop {
                 targets.seed_from_sony(sampled, frame.frame_number.wrapping_sub(1));
             }
         }
+    }
+
+    /// What to do with `frame`'s glow buffer (core feedback): the frames
+    /// before it that its target still lacks.
+    fn plan_feedback(&mut self, targets: &mut Targets, frame: &Frame) {
+        let feedback = &frame.feedback;
+        self.feedback_plan = Plan::Draw { missed: 0 };
+        let Some(k) = targets.find_offscreen(feedback.framebuffer).filter(|_| feedback.framebuffer != 0) else {
+            return;
+        };
+        let (framebuffer, number) = self.feedback_frame;
+        let held = (framebuffer == feedback.framebuffer && !targets.offscreen[k].needs_clear).then_some(number);
+        self.feedback_plan = feedback.plan(held, frame.frame_number);
+        targets.offscreen[k].needs_clear |= self.feedback_plan == Plan::Anew;
     }
 
     /// Textures at a framebuffer we draw into a target of our own come from
@@ -1355,7 +1380,7 @@ impl FrameLoop {
         let mut part_left = part_draws;
         let mut split = split;
         let mut was_split = false;
-        for (i, draw) in frame.draws().iter().enumerate().take(range.end).skip(range.start) {
+        for (i, draw) in frame.with_missed_draws().iter().enumerate().take(range.end).skip(range.start) {
             if draw.framebuffer == framebuffer {
                 if let Some(window) = split.filter(|window| i >= window.first) {
                     let ready = !window.wait_for_gpu || frame_pool::gpu_idle();
@@ -1649,7 +1674,26 @@ impl FrameLoop {
         self.scene_offscreen = offscreen_target.map(|k| (k, origin_x as i32));
         let loop_start = now();
         stats().begin_us += loop_start - begin_start;
-        self.draw_draws(frame, range, framebuffer, None, None);
+        let feedback = &frame.feedback;
+        let is_feedback = framebuffer == feedback.framebuffer;
+        match feedback.place_in(&range).filter(|_| is_feedback) {
+            _ if is_feedback && self.feedback_plan == Plan::Keep => {}
+            Some(at) => {
+                // The passes of the frames not drawn, before this one's
+                // sprites (core feedback).
+                let (fade, missed) = (feedback.fade as usize, self.feedback_plan.missed());
+                self.draw_draws(frame, range.start..at, framebuffer, None, None);
+                for pass in feedback.passes(missed) {
+                    self.draw_draws(frame, pass, framebuffer, None, None);
+                    self.draw_draws(frame, fade..fade + 1, framebuffer, None, None);
+                }
+                self.draw_draws(frame, at..range.end, framebuffer, None, None);
+                stats().missed_passes += missed as u32;
+            }
+            None => {
+                self.draw_draws(frame, range, framebuffer, None, None);
+            }
+        }
         self.scene_offscreen = None;
         if is_last {
             draw::draw_tests(); // GPU tests, alpha log

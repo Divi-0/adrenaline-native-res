@@ -153,8 +153,105 @@ pub const ZERO_COPY_MIN_BYTES: u32 = 1024;
 /// formats were left out until 2026-11-16: the CPU read their weights to
 /// fold a shared one into the matrix; the program skins them now,
 /// `raw_blocks`.)
+///
+/// Not vertices in the display list's own memory (`ListData`), whatever
+/// their size.
 pub fn zero_copy_wanted(address: u32, bytes: u32, _format: crate::vertex::VertexFormat) -> bool {
-    ZERO_COPY.load(core::sync::atomic::Ordering::Relaxed) && zero_copy_suits(address, bytes)
+    ZERO_COPY.load(Relaxed) && zero_copy_suits(address, bytes) && !(LIST_DATA_COPIED.load(Relaxed) && list_data::holds(address, bytes))
+}
+
+/// Debug `listcopy` (1, the default): vertices in the display list's own
+/// memory are always copied. 0: by their size alone, as before 2026-12-12.
+pub static LIST_DATA_COPIED: AtomicBool = AtomicBool::new(true);
+
+/// The memory of the frame's display list being walked, as far as it
+/// holds data the list jumps over: what sceGuGetMemory gives a game for
+/// vertices it works out anew each frame (a JUMP, the bytes, then the
+/// commands using them). The game writes its next lists there, so vertices in
+/// it are copied, whatever their size: the GPU reads PSP RAM only when the
+/// display draws the frame, up to ~100 ms later. Need for Speed Underground
+/// Rivals' lamps (one draw, 24 bytes a vertex) were read from a later frame
+/// as soon as eleven or more made 1 KiB (`ZERO_COPY_MIN_BYTES`): glows jumped
+/// or went missing while driving (2026-12-12). Lists nested deeper don't
+/// count (`display_list` `OWN_DATA_DEPTH`): games keep models there, their
+/// vertices next to their list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListData {
+    start: u32,
+    end: u32,
+}
+
+/// The most a list jumps over as data of its own, and the most commands
+/// between two such places of one list, in bytes.
+const MOST_LIST_DATA: u32 = 256 * 1024;
+
+impl ListData {
+    pub const NONE: ListData = ListData { start: 0, end: 0 };
+
+    /// The list jumps from `from` to `to`: forward over data of its own, or
+    /// to another piece of it (then nothing is known to lie there yet).
+    pub fn jumped(&mut self, from: u32, to: u32) {
+        let (from, to) = (crate::memory::physical(from), crate::memory::physical(to));
+        if to <= from || to - from > MOST_LIST_DATA {
+            return;
+        }
+        let goes_on = from >= self.end && from - self.end <= MOST_LIST_DATA && self.end != 0;
+        if !goes_on {
+            self.start = from;
+        }
+        self.end = to;
+    }
+
+    /// Whether some of the `bytes` bytes at `address` lie there.
+    pub fn holds(&self, address: u32, bytes: u32) -> bool {
+        let address = crate::memory::physical(address);
+        address < self.end && address.saturating_add(bytes) > self.start
+    }
+}
+
+/// The walk's `ListData` (capture thread; per thread in tests).
+pub mod list_data {
+    use super::ListData;
+    #[cfg(not(test))]
+    use super::{AtomicU32, Relaxed};
+
+    #[cfg(not(test))]
+    static START: AtomicU32 = AtomicU32::new(0);
+    #[cfg(not(test))]
+    static END: AtomicU32 = AtomicU32::new(0);
+
+    #[cfg(not(test))]
+    fn get() -> ListData {
+        ListData { start: START.load(Relaxed), end: END.load(Relaxed) }
+    }
+    #[cfg(not(test))]
+    fn set(data: ListData) {
+        START.store(data.start, Relaxed);
+        END.store(data.end, Relaxed);
+    }
+
+    #[cfg(test)]
+    std::thread_local!(static DATA: core::cell::Cell<ListData> = const { core::cell::Cell::new(ListData::NONE) });
+    #[cfg(test)]
+    fn get() -> ListData {
+        DATA.get()
+    }
+    #[cfg(test)]
+    fn set(data: ListData) {
+        DATA.set(data);
+    }
+
+    /// `ListData::jumped` for the list walked now.
+    pub fn jumped(from: u32, to: u32) {
+        let mut data = get();
+        data.jumped(from, to);
+        set(data);
+    }
+
+    /// `ListData::holds` for it.
+    pub fn holds(address: u32, bytes: u32) -> bool {
+        get().holds(address, bytes)
+    }
 }
 
 /// `zero_copy_wanted` without the switch.
@@ -678,6 +775,29 @@ mod tests {
         assert!(zero_copy_suits(0x4890_0000, 4096), "uncached address");
         assert!(!zero_copy_suits(0x0890_0000, 512), "small: copied");
         assert!(!zero_copy_suits(0x0410_0000, 4096), "VRAM");
+    }
+
+    /// NFS UR's race list (tests/dumps/nfs_ULES00025/race-driving.bin): 28 KiB
+    /// at 0x08D4B400 with the lamps' 84 vertices in it, the road far away.
+    #[test]
+    fn vertices_in_the_lists_own_memory_are_known() {
+        let mut data = ListData::NONE;
+        assert!(!data.holds(0x0000_0000, 4096), "nothing walked yet");
+        data.jumped(0x48B3_1080, 0x48D4_B400); // to the frame's piece: nothing jumped over
+        assert!(!data.holds(0x08BA_0000, 4096));
+        data.jumped(0x48D4_F570, 0x48D4_FD58); // over the lamps
+        assert!(data.holds(0x08D4_F578, 84 * 24));
+        assert!(data.holds(0x48D4_F578, 84 * 24), "uncached address");
+        data.jumped(0x48D4_FD70, 0x48D5_0078);
+        assert!(data.holds(0x08D4_F578, 84 * 24), "still, drawn after the next data");
+        assert!(!data.holds(0x0969_3ED0, 36_000), "the road");
+        // The next frame's list, in another buffer.
+        data.jumped(0x48CE_C1F0, 0x48CE_C500);
+        assert!(data.holds(0x08CE_C1F8, 1024));
+        assert!(!data.holds(0x08D4_F578, 84 * 24));
+        // The same buffer walked again from its start.
+        data.jumped(0x48CE_C100, 0x48CE_C180);
+        assert!(!data.holds(0x08CE_C1F8, 1024));
     }
 
     fn arena(windows: usize) -> RawArena {

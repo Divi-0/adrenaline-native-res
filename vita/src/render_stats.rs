@@ -32,6 +32,8 @@ pub struct RenderStats {
     pub stale_targets: u32,
     /// Of them, refreshed from the newer target.
     pub stale_copies: u32,
+    /// Glow passes of frames not drawn, made up for (core feedback).
+    pub missed_passes: u32,
     /// Targets filled from Sony's picture.
     pub seeded_targets: u32,
     /// Frames drawn in several scenes for off-screen targets (frame_loop.rs
@@ -347,6 +349,7 @@ impl RenderStats {
         target_evictions: 0,
         stale_targets: 0,
         stale_copies: 0,
+        missed_passes: 0,
         seeded_targets: 0,
         offscreen_frames: 0,
         moved_on_frames: 0,
@@ -682,9 +685,10 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        "stale_targets={} stale_copies={} seeded={} offscreen_frames={} lookup={}us tex_begin={}us tex_hash={}us palette={}us tex_finds={} tex_scans={} end={}us",
+        "stale_targets={} stale_copies={} missed_passes={} seeded={} offscreen_frames={} lookup={}us tex_begin={}us tex_hash={}us palette={}us tex_finds={} tex_scans={} end={}us",
         s.stale_targets,
         s.stale_copies,
+        s.missed_passes,
         s.seeded_targets,
         s.offscreen_frames,
         per_frame(s.lookup_us),
