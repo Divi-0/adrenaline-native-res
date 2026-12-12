@@ -5,6 +5,7 @@
 //! its stall address blocks the lists behind it until the game moves the
 //! stall address, so we only ever walk the list at the front of the queue.
 
+use crate::called_lists::CalledList;
 use crate::command::{op, Command};
 use crate::display_list::{walk, CommandVisitor, DisplayList, WalkResult};
 use crate::draw_stream::DrawStream;
@@ -76,10 +77,13 @@ pub enum Event {
     /// asked (`event_ring::EVENT_GE_STATE`): the block's address; `ok`: all
     /// reads succeeded.
     GeStateTaken { address: u32, ok: bool, psp_us: u32 },
+    /// A short list the game calls from its own stack, sent by the plugin
+    /// before the event that lets the GE run the call (`called_lists`).
+    ListCalled(CalledList),
 }
 
 use crate::event_ring::{
-    EVENT_FRAMEBUFFER_FLIP, EVENT_GE_RESTORE_CONTEXT, EVENT_GE_SAVE_CONTEXT, EVENT_GE_STATE, EVENT_LIST_ENQUEUE,
+    EVENT_CALLED_LIST, EVENT_FRAMEBUFFER_FLIP, EVENT_GE_RESTORE_CONTEXT, EVENT_GE_SAVE_CONTEXT, EVENT_GE_STATE, EVENT_LIST_ENQUEUE,
     EVENT_LIST_ENQUEUE_HEAD, EVENT_STALL_UPDATE, GE_STATE_WORDS,
 };
 
@@ -95,6 +99,7 @@ impl Event {
             EVENT_GE_RESTORE_CONTEXT => Event::ContextRestored { address: args[0], ok: args[1] as i32 >= 0 },
             EVENT_STALL_UPDATE => Event::StallUpdated { id: args[0] as i32, stall: args[1] },
             EVENT_GE_STATE => Event::GeStateTaken { address: args[0], ok: args[2] == 0, psp_us: args[3] },
+            EVENT_CALLED_LIST => Event::ListCalled(CalledList { address: physical(args[0]), words: [args[1], args[2], args[3]] }),
             EVENT_FRAMEBUFFER_FLIP => {
                 Event::FramebufferShown { address: args[0], stride: args[1], pixel_format: args[2] }
             }
@@ -461,6 +466,11 @@ impl Capture {
                 } else {
                     self.waiting_for_ge_state = false;
                 }
+            }
+            // Nothing new may run yet: the list's own event follows.
+            Event::ListCalled(list) => {
+                self.ge_writes.keep_called_list(list);
+                return None;
             }
             Event::StallUpdated { id, stall } => {
                 self.current_frame.stall_updates += 1;
@@ -921,6 +931,44 @@ mod tests {
         assert_eq!(stats.lists_finished, 1);
         assert_eq!(stats.lists_pending, 0);
         assert_eq!(stats.stall_updates, 1);
+    }
+
+    /// NFS Underground Rivals (2026-12-12): the frame's list calls a list of
+    /// two words on the game's stack. By the time the capture walked it, the
+    /// stack held floats and heap pointers, and the walk ran through them
+    /// (500,000 commands, no draw, the picture held: ~3 % of a race's
+    /// frames). The stack's words are those of such a frame.
+    #[test]
+    fn a_list_called_from_the_stack_runs_as_the_plugin_sent_it() {
+        const DEPTH_CLAMP: u8 = 0x1C;
+        let mut memory = TestMemory::default();
+        let (list, stack) = (0x08B3_1080, 0x09F7_F294);
+        memory.write(list, &[cmd(op::BASE, 0x09_0000), cmd(op::CALL, 0xF7_F294), cmd(op::PRIM, 3), cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        // What the game's later calls left there: no RET, then a jump into a
+        // linked list of the heap.
+        memory.write(stack, &[0x441C_BE99, 0x441C_BE99, 0x441C_C0F1, 0x4BB4_F09E, 0x088F_A96C]);
+        memory.write(0x098F_A96C, &[0x0000_0102, 0x088F_A96C]);
+        let run = |sent: bool, memory: &mut TestMemory| {
+            let mut capture = Capture::new();
+            capture.handle(Event::ListEnqueued { list, stall: list, id: 1, context: 0 }, memory, None);
+            if sent {
+                let event = Event::from_ring(EVENT_CALLED_LIST, [stack, cmd(DEPTH_CLAMP, 1), cmd(op::RET, 0), 0]).unwrap();
+                capture.handle(event, memory, None);
+            }
+            capture.handle(Event::StallUpdated { id: 1, stall: 0 }, memory, None);
+            let clamp = capture.ge.register(DEPTH_CLAMP) & 1;
+            (capture.handle(shown(), memory, None).expect("a frame"), clamp, capture)
+        };
+        let (stats, _, _) = run(false, &mut memory);
+        assert_eq!((stats.draws, stats.lists_finished, stats.endless_lists), (0, 0, 1), "what an older plugin leaves");
+        let (stats, clamp, mut capture) = run(true, &mut memory);
+        assert_eq!((stats.draws, stats.lists_finished, stats.endless_lists, stats.bad_addresses), (1, 1, 0, 0));
+        assert_eq!(clamp, 1);
+
+        // The words are the frame's own: the next one reads memory again.
+        memory.write(stack, &[cmd(DEPTH_CLAMP, 0), cmd(op::RET, 0)]);
+        capture.handle(Event::ListEnqueued { list, stall: 0, id: 1, context: 0 }, &mut memory, None);
+        assert_eq!(capture.ge.register(DEPTH_CLAMP) & 1, 0);
     }
 
     #[test]

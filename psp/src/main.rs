@@ -31,8 +31,9 @@ use core::ffi::c_void;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::Relaxed};
 
+use nativeres_core::called_lists::ListScan;
 use nativeres_core::event_ring::{
-    Ring, CAPACITY, EVENT_FRAMEBUFFER_FLIP, EVENT_GE_RESTORE_CONTEXT, EVENT_GE_SAVE_CONTEXT, EVENT_GE_STATE, EVENT_GE_SYNC,
+    Ring, CAPACITY, EVENT_CALLED_LIST, EVENT_FRAMEBUFFER_FLIP, EVENT_GE_RESTORE_CONTEXT, EVENT_GE_SAVE_CONTEXT, EVENT_GE_STATE, EVENT_GE_SYNC,
     EVENT_LIST_ENQUEUE, EVENT_LIST_ENQUEUE_HEAD, EVENT_STALL_UPDATE, GE_STATE_BONES, GE_STATE_PROJECTION,
     GE_STATE_REGISTERS, GE_STATE_TEXGEN, GE_STATE_VIEW, GE_STATE_WORDS, GE_STATE_WORLD, MAGIC, RING_ADDRESS,
     SYNC_TIMEOUT_US, SYNC_WANTED, VERSION, COPIES_AT_SYNC,
@@ -237,6 +238,7 @@ pub fn without_interrupts<R>(work: impl FnOnce() -> R) -> R {
 
 /// Appends one event to the ring. Interrupts are off so two game threads
 /// calling GE functions at the same time can't write the same slot.
+#[inline(never)]
 fn push_event(event_type: u32, args: [u32; 4]) {
     without_interrupts(|| {
         let sequence = header_get(header!(write_count));
@@ -278,10 +280,70 @@ fn list_context(args: u32) -> u32 {
     }
 }
 
+/// The thread whose stack was asked for last, and that stack (physical start
+/// and end): the game's render thread, every frame.
+static STACK: Global<(SceUID, (u32, u32))> = Global::new((-1, (0, 0)));
+
+/// The calling game thread's stack.
+fn calling_stack() -> (u32, u32) {
+    // Safe: plain kernel calls; a thread switch in between only costs
+    // another lookup (as `copy::thread_has_vfpu`).
+    unsafe {
+        let thread = sceKernelGetThreadId();
+        let known = STACK.get();
+        if thread != known.0 {
+            let mut info: ThreadInfo = core::mem::zeroed();
+            info.size = core::mem::size_of::<ThreadInfo>() as u32;
+            let mut range = (0, 0);
+            // In the game's system call k1 says "user-mode caller": the
+            // kernel would refuse our (kernel) block.
+            let k1 = set_k1(0);
+            if sceKernelReferThreadStatus(thread, &mut info) >= 0 {
+                let start = info.stack & 0x0FFF_FFFF;
+                range = (start, start.wrapping_add(info.stack_size));
+            }
+            set_k1(k1);
+            *known = (thread, range);
+        }
+        known.1
+    }
+}
+
+/// The newest list, followed as far as the GE may run it (game threads, at
+/// their GE calls).
+static LIST_SCAN: Global<ListScan> = Global::new(ListScan::new());
+
+/// Sends the short lists on the game's stack that list `queue` calls before
+/// `stall` (core `called_lists`): before the event that lets the Vita side
+/// walk there, while the game's function still holds them.
+#[inline(never)]
+fn send_called_lists(queue: i32, stall: u32) {
+    // Safe: as `LIST_SCAN`; the reads are of user memory (`ListScan` checks)
+    // through the uncached mirror, as the GE reads it.
+    unsafe {
+        LIST_SCAN.get().run(
+            queue,
+            stall,
+            calling_stack(),
+            |address| read_volatile((address | 0x4000_0000) as *const u32),
+            |list| push_event(EVENT_CALLED_LIST, [list.address, list.words[0], list.words[1], list.words[2]]),
+        );
+    }
+}
+
+/// `send_called_lists` for a list just enqueued.
+#[inline(never)]
+fn send_called_lists_of_new(queue: i32, list: u32, stall: u32) {
+    // Safe: as `LIST_SCAN`.
+    unsafe { LIST_SCAN.get().start(queue, list) };
+    send_called_lists(queue, stall);
+}
+
 unsafe extern "C" fn ge_list_enqueue_hook(list: u32, stall: u32, callback: i32, args: u32) -> i32 {
     let original: EnqueueFn = core::mem::transmute(original(&ORIGINAL_ENQUEUE));
     let result = original(list, stall, callback, args);
     copy::refresh_before_walk();
+    send_called_lists_of_new(result, list, stall);
     push_event(EVENT_LIST_ENQUEUE, [list, stall, result as u32, list_context(args)]);
     result
 }
@@ -290,6 +352,7 @@ unsafe extern "C" fn ge_list_enqueue_head_hook(list: u32, stall: u32, callback: 
     let original: EnqueueFn = core::mem::transmute(original(&ORIGINAL_ENQUEUE_HEAD));
     let result = original(list, stall, callback, args);
     copy::refresh_before_walk();
+    send_called_lists_of_new(result, list, stall);
     push_event(EVENT_LIST_ENQUEUE_HEAD, [list, stall, result as u32, list_context(args)]);
     result
 }
@@ -311,6 +374,7 @@ unsafe extern "C" fn ge_restore_context_hook(context: u32) -> i32 {
 unsafe extern "C" fn ge_list_update_stall_addr_hook(queue: i32, stall: u32) -> i32 {
     let original: StallFn = core::mem::transmute(original(&ORIGINAL_UPDATE_STALL));
     let result = original(queue, stall);
+    send_called_lists(queue, stall);
     push_event(EVENT_STALL_UPDATE, [queue as u32, stall, result as u32, 0]);
     result
 }

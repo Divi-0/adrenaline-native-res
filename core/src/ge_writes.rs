@@ -16,7 +16,11 @@
 //! real GE has done the transfers too.
 
 use crate::block_cache::{BLOCK_SIZE, BLOCK_WORDS};
+use crate::called_lists::{CalledList, CALLED_WORDS};
 use crate::memory::{physical, PspMemory, RAM_END, RAM_START};
+
+/// How many called lists (`called_lists`) a frame keeps; NFS: one.
+const MAX_CALLED_LISTS: usize = 4;
 
 /// How many 1 KiB blocks the GE may write per frame before we stop
 /// following its writes. MTX's start gate: 4 transfers of ~1 KiB each.
@@ -84,6 +88,9 @@ pub struct GeWrites {
     /// Upload sources of earlier frames (kept over `clear`), placed by
     /// address (`sample_slot`).
     sources: [SourceSample; SOURCE_SAMPLES],
+    /// The frame's called lists the plugin sent (`called_lists`).
+    called: [CalledList; MAX_CALLED_LISTS],
+    called_count: usize,
 }
 
 impl GeWrites {
@@ -101,6 +108,22 @@ impl GeWrites {
             redirect_low: u32::MAX,
             redirect_high: 0,
             sources: [SourceSample { source: 0, bytes: 0, sample: 0 }; SOURCE_SAMPLES],
+            called: [CalledList { address: 0, words: [0; CALLED_WORDS] }; MAX_CALLED_LISTS],
+            called_count: 0,
+        }
+    }
+
+    /// Keeps a called list's words until the frame's end; a newer one at
+    /// the same address replaces the older.
+    #[inline(never)]
+    pub fn keep_called_list(&mut self, list: CalledList) {
+        if !crate::called_lists::enabled() {
+            return;
+        }
+        let at = self.called[..self.called_count].iter().position(|kept| kept.address == list.address).unwrap_or(self.called_count);
+        if let Some(slot) = self.called.get_mut(at) {
+            *slot = list;
+            self.called_count = self.called_count.max(at + 1);
         }
     }
 
@@ -128,6 +151,7 @@ impl GeWrites {
         self.redirect_count = 0;
         self.redirect_low = u32::MAX;
         self.redirect_high = 0;
+        self.called_count = 0;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -269,6 +293,11 @@ impl<M: PspMemory> Overlaid<'_, M> {
 
 impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
     const KEEPS_BLOCKS: bool = M::KEEPS_BLOCKS;
+
+    #[inline(always)]
+    fn called_lists(&self) -> &[CalledList] {
+        self.writes.called.get(..self.writes.called_count).unwrap_or(&[])
+    }
 
     fn read_u32(&mut self, address: u32) -> Option<u32> {
         if !self.writes.is_empty() {

@@ -53,6 +53,11 @@ pub const EVENT_GE_RESTORE_CONTEXT: u32 = 7;
 /// (MHF: a viewport reset missed, the field upside down for good).
 /// Version 7 added it.
 pub const EVENT_GE_STATE: u32 = 8;
+/// A short list the game calls from its own stack (`called_lists`): its
+/// address and its words up to the RET, read while the stack still held it.
+/// Comes before the event that lets the GE run the call. Plugins before
+/// 2026-12-12 (older savestates) never send it.
+pub const EVENT_CALLED_LIST: u32 = 9;
 
 /// The GE state block of [`EVENT_GE_STATE`], in words: every register as
 /// sceGeGetCmd gives it (opcode 0..=255; the low 24 bits are the argument),

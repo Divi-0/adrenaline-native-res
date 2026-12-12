@@ -9,6 +9,7 @@
 //! Control-flow semantics follow PPSSPP's `GPUCommon::Execute_*` functions.
 
 use crate::block_cache::{BLOCK_SIZE, BLOCK_WORDS, LINE_SIZE};
+use crate::called_lists::{CalledList, CALLED_WORDS};
 use crate::command::{op, Command, SignalBehaviour, TargetKind};
 use crate::ge_state::GeState;
 use crate::memory::{is_valid_address, physical, PspMemory};
@@ -140,6 +141,11 @@ impl ListWindow {
         if pc % 4 != 0 {
             return None;
         }
+        // A called list ends with a RET: no window ever reads on into it.
+        let lists = memory.called_lists();
+        if !lists.is_empty() && self.take_called_list(lists, pc) {
+            return Some(());
+        }
         let mut len = to_line_end;
         if sequential && !crate::bench::experiment(crate::bench::NO_READ_AHEAD) {
             let to_block_end = ((BLOCK_SIZE - pc % BLOCK_SIZE) / 4) as usize;
@@ -178,6 +184,19 @@ impl ListWindow {
     #[inline]
     fn word(&mut self, memory: &mut impl PspMemory, pc: u32) -> Option<u32> {
         self.words_from(memory, pc, 1)?.first().copied()
+    }
+
+    /// The list called at `pc` if it is one of `lists`, the words the plugin
+    /// sent (`called_lists`), instead of what memory holds there now.
+    #[inline(never)]
+    fn take_called_list(&mut self, lists: &[CalledList], pc: u32) -> bool {
+        let Some(list) = lists.iter().find(|list| list.address == pc) else {
+            return false;
+        };
+        self.words[..CALLED_WORDS].copy_from_slice(&list.words);
+        self.start = pc;
+        self.len = CALLED_WORDS;
+        true
     }
 
     /// Memory may have changed (a block transfer): read it again.

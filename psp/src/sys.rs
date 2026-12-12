@@ -262,13 +262,17 @@ extern "C" {
     pub fn nps_vfpu_copy64(from: *const u32, to: *mut u32, steps: u32);
 }
 
-/// SceKernelThreadInfo (104 bytes: size, name[32], attr, ...).
+/// SceKernelThreadInfo (104 bytes: size, name[32], attr, status, entry, stack, stackSize, ...).
 #[repr(C)]
 pub struct ThreadInfo {
     pub size: u32,
     pub name: [u8; 32],
     pub attr: u32,
-    pub rest: [u32; 16],
+    pub status: i32,
+    pub entry: u32,
+    pub stack: u32,
+    pub stack_size: u32,
+    pub rest: [u32; 12],
 }
 
 const _: () = assert!(core::mem::size_of::<ThreadInfo>() == 104);

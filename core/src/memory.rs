@@ -80,6 +80,13 @@ pub trait PspMemory {
         None
     }
 
+    /// The frame's called lists the plugin sent (`called_lists`: the memory
+    /// itself may hold something else by now).
+    #[inline(always)]
+    fn called_lists(&self) -> &[crate::called_lists::CalledList] {
+        &[]
+    }
+
     /// Whether the `bytes` bytes at `address` may be read later by another
     /// thread straight from PSP memory instead of now through this memory
     /// (`draw_stream`: the recorder thread copies a draw's vertices itself).
