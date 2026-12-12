@@ -62,6 +62,16 @@ type Readers<'a> = Option<(&'a Frame, usize)>;
 
 pub use memory::{ARENA_IDLE_FRAMES, ARENA_SLACK, BUDGET_BYTES, MEMORY_MINIMUM, MEMORY_RESERVE, RETIRE_FRAMES, SPARE_FRAMES};
 
+/// Debug switch `latework` (1, the default): texture work that begins past
+/// `TEXTURE_DEADLINE_US` gets that time from its own start; 0: new textures
+/// then wait for the next frame, as before 2026-12-12.
+pub static LATE_WORK: AtomicBool = AtomicBool::new(true);
+
+/// Debug switch `owncopy` (1, the default): a VRAM texture waits for the
+/// plugin's copy of its own blocks; 0: for the newest request of all, as
+/// before 2026-12-12.
+pub static OWN_VRAM_COPY: AtomicBool = AtomicBool::new(true);
+
 /// Final Fantasy's world map uses ~160 textures per frame (32x32 windows
 /// into its tile set); with 128 entries every frame decoded them all again.
 pub const CACHE_SIZE: usize = 512;
@@ -138,6 +148,12 @@ pub const BACKGROUND_MIN_BYTES: u32 = 64 * 1024;
 /// so 12 ms still makes the refresh at 16.7 ms. With 8 ms the battle's
 /// appearance fell back to the original picture for one frame (3 textures
 /// left).
+///
+/// Where the texture work itself begins past the deadline (a loop that
+/// waited for the GPU), the refresh is missed already: the time then counts
+/// from where the work began (`LATE_WORK`). New textures left for later there
+/// only brought Sony's picture in for a frame or two, at nearly every new
+/// texture of NFS's race (GPU-bound: ~90 ms a frame).
 pub const TEXTURE_DEADLINE_US: u32 = 12_000;
 /// At most this many frames in a row wait for textures past the deadline,
 /// so a game that always needs more never falls back for good.
@@ -217,6 +233,9 @@ pub trait Host {
     fn copy(&self, target: &mut [u8], source: &[u8]);
     /// The shared VRAM copy request table.
     fn vram(&self) -> VramState;
+    /// Whether the plugin's copy holds all of a VRAM texture already, even
+    /// with a newer request on its way (`opaque_memo::AddedBlocks::is_copied`).
+    fn vram_texture_copied(&self, texture: &TextureDescriptor) -> bool;
     /// The frame number of the last frame the capture completed.
     fn captured_frame_number(&self) -> u32;
 
@@ -528,6 +547,8 @@ pub struct TextureCache {
     wide_room: u32,
     trace_address: u32,
     loop_start_us: u32,
+    /// Where the deadline for new textures counts from (`LATE_WORK`).
+    work_start_us: u32,
     /// Re-check bytes left this frame.
     verify_budget: u32,
     frame_hashes: [FrameHash; FRAME_HASHES],
@@ -596,6 +617,7 @@ impl TextureCache {
             wide_room: 0,
             trace_address: 0,
             loop_start_us: 0,
+            work_start_us: 0,
             verify_budget: VERIFY_BYTES_PER_FRAME,
             frame_hashes: [FrameHash { address: 0, size: 0, data_size: 0, hash: 0, quick: 0, top: 0 }; FRAME_HASHES],
             frame_hash_count: 0,
@@ -799,6 +821,7 @@ impl TextureCache {
         // Not past any deadline (`past_deadline`); the frame's lookups set
         // their own start again.
         self.loop_start_us = host.now_us() as u32;
+        self.work_start_us = self.loop_start_us;
         self.lookup_levels = *levels;
         self.lookup_sample = sample;
         let decodes = self.stats.decodes;
@@ -969,6 +992,8 @@ impl TextureCache {
         self.wide_upgrades = WIDE_UPGRADES_PER_FRAME;
         self.trace_address = start.trace_address;
         self.loop_start_us = start.loop_start_us;
+        let late = (begin_us as u32).wrapping_sub(start.loop_start_us) > TEXTURE_DEADLINE_US;
+        self.work_start_us = if late && LATE_WORK.load(Ordering::Relaxed) { begin_us as u32 } else { start.loop_start_us };
         self.times = FrameTimes::default();
         if !self.arena_asked {
             self.arena_asked = true;
@@ -1176,6 +1201,12 @@ impl TextureCache {
         ));
     }
 
+    /// A new texture is left for the next frame: the frame's texture work has
+    /// taken its time (`TEXTURE_DEADLINE_US`).
+    fn defers_new_textures<H: Host>(&self, host: &H) -> bool {
+        self.deferred_frames < MAX_DEFERRED_FRAMES && (host.now_us() as u32).wrapping_sub(self.work_start_us) > TEXTURE_DEADLINE_US
+    }
+
     fn past_deadline<H: Host>(&self, host: &H) -> bool {
         (host.now_us() as u32).wrapping_sub(self.loop_start_us) > TEXTURE_DEADLINE_US
     }
@@ -1277,7 +1308,11 @@ impl TextureCache {
             }
         }
 
-        let vram_pending = is_in_vram(wanted) && host.vram().copy_pending();
+        // Its own blocks only: where the game asks for new ones all the time
+        // (NFS's race) some request is nearly always on its way.
+        let vram_pending = is_in_vram(wanted)
+            && host.vram().copy_pending()
+            && !(OWN_VRAM_COPY.load(Ordering::Relaxed) && host.vram_texture_copied(wanted));
         // Compared by `sample_hash` at every use (palette textures too).
         let big = is_sampled_at_every_use(wanted);
         // Decoded on the worker, and new ones not hashed first.
@@ -1358,7 +1393,7 @@ impl TextureCache {
                 self.verify_budget = self.verify_budget.saturating_sub(size);
             }
             self.entries[slot].verified_at = render_count;
-        } else if vram_pending || (!decode_now && self.past_deadline(host) && self.deferred_frames < MAX_DEFERRED_FRAMES) {
+        } else if vram_pending || (!decode_now && self.defers_new_textures(host)) {
             self.trace_vram(host, wanted, if vram_pending { "waiting (new, copy pending)" } else { "waiting (deadline)" });
             return Lookup::Waiting; // drawn from a following frame on
         }

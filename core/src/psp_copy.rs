@@ -255,6 +255,32 @@ impl SyncStall {
     }
 }
 
+/// Whether the copy thread starves: it runs below every thread of the game
+/// and gets its time when the game idles, once a frame in most games. Need
+/// for Speed Underground Rivals never idles in a race: requests stayed
+/// uncopied for over 130 frames on end (2026-12-12), and every texture new to
+/// the picture waited for them, Sony's picture shown meanwhile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopierWatch {
+    /// The copy thread's runs as of the last flip, which woke it.
+    runs: u32,
+}
+
+impl CopierWatch {
+    pub const fn new() -> Self {
+        CopierWatch { runs: 0 }
+    }
+
+    /// At a flip: true if a request waits (`pending`) and the copy thread,
+    /// woken at the last flip, has finished no run since (`runs`, its count
+    /// so far): it is then raised for that copy. A game that idles once a
+    /// frame never gets there, also when the request came after the idling.
+    pub fn starved_at_flip(&mut self, runs: u32, pending: bool) -> bool {
+        let ran = runs != core::mem::replace(&mut self.runs, runs);
+        pending && !ran
+    }
+}
+
 /// The copy hold's longest wait (`psp_link::VramRequestTable::hold_active`):
 /// the GPU finishes a frame ~55-90 ms after the game's flip (MHF's quest),
 /// and the display reports it at its next pass.
@@ -555,6 +581,21 @@ pub fn plugins_txt_with(existing: &[u8], out: &mut [u8], entry: &PluginsTxtEntry
 mod tests {
     use super::*;
     use crate::psp_link::copy_method;
+
+    #[test]
+    fn a_copier_that_got_no_time_since_the_last_flip_starves() {
+        let mut watch = CopierWatch::new();
+        // A game that idles: a run per flip, requests now and then.
+        assert!(!watch.starved_at_flip(1, true));
+        assert!(!watch.starved_at_flip(2, true), "ran since the last flip: the request came after its run");
+        assert!(!watch.starved_at_flip(2, false), "nothing to copy");
+        // NFS's race: no run for frames on end.
+        assert!(watch.starved_at_flip(2, true));
+        assert!(watch.starved_at_flip(2, true));
+        // Raised, it ran; the next request waits its frame again.
+        assert!(!watch.starved_at_flip(3, true));
+        assert!(watch.starved_at_flip(3, true));
+    }
 
     #[test]
     fn blocks_of_spans() {

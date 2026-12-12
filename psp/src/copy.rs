@@ -59,7 +59,7 @@ use core::ptr::{addr_of, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use nativeres_core::psp_copy::{
-    best_method, cache_line_span, copy_pieces, copy_span, ge_probe_list, hold_needed, reached, BlockStability, CopyHold, KnownRanges, Refresh,
+    best_method, cache_line_span, copy_pieces, copy_span, ge_probe_list, hold_needed, reached, BlockStability, CopierWatch, CopyHold, KnownRanges, Refresh,
     CACHE_LINE_BYTES, CHECK_BLOCK_BYTES, GE_PROBE_LIST_WORDS, HOLD_TIMEOUT_US, REFRESH_BYTES_PER_FRAME,
 };
 use nativeres_core::psp_link::{copy_method, SpanTable, VRAM_CACHED, VRAM_COPY_ADDRESS, VRAM_COPY_CACHED_ADDRESS, VRAM_UNCACHED};
@@ -842,6 +842,8 @@ pub fn copy_requested_vram() {
             unsafe { *REFRESH.get() = Refresh::new() };
         });
         set!(copied_generation, generation);
+        // The checks below needn't keep the game waiting.
+        end_raise();
     }
     if CHECK_AT_FLIP.load(Relaxed) {
         check_for_changes(true);
@@ -1068,6 +1070,32 @@ const BOOST_LIMIT_US: u32 = 40_000;
 /// next request (each look costs the game's thread a few us).
 const BOOST_POLL_US: u32 = 100;
 
+/// The copy thread's progress from flip to flip (flip hook only).
+static WATCH: Global<CopierWatch> = Global::new(CopierWatch::new());
+/// Debug `copyverify` bit 8: a starving copy thread isn't raised (A/B).
+const VERIFY_LET_STARVE: u32 = 256;
+
+/// At the game's flip, before the Vita side hears of it (its next request
+/// comes then): the copy thread got no time for the last one
+/// (core `psp_copy::CopierWatch`).
+pub fn copier_starves() -> bool {
+    let pending = get!(generation) != get!(copied_generation);
+    // Safe: the flip hook only.
+    let starved = unsafe { WATCH.get() }.starved_at_flip(get!(copy_thread_runs), pending);
+    starved && get!(verify_copies) & VERIFY_LET_STARVE == 0
+}
+
+/// Back below the game's threads, unless a walk waits for more copies.
+fn end_raise() {
+    if BOOSTED.load(Relaxed) && get!(walk_waits) == 0 {
+        BOOSTED.store(false, Relaxed);
+        if let Some((change_priority, _)) = priority_functions() {
+            // Safe: a plain kernel call on the calling (copy) thread.
+            unsafe { change_priority(0, COPY_THREAD_PRIORITY) };
+        }
+    }
+}
+
 /// After the game's flip call (its frame is handed over, so a copy now
 /// can't make it miss its vblank): if the Vita side's walk waits for VRAM
 /// copies in this frame (`walk_waits`), the copy thread, already woken by
@@ -1082,12 +1110,15 @@ const BOOST_POLL_US: u32 = 100;
 /// next sync for our walk. The copy is the one the thread makes anyway
 /// (same ranges, same time window: after the flip, before the game's next
 /// GE sync); it only costs the game's next frame those few ms earlier.
-pub fn hurry_for_waiting_walk() {
+///
+/// `starved`: the same for a request the thread got no time for since the
+/// last flip (`copier_starves`), raised until that one is copied.
+pub fn hurry_for_waiting_walk(starved: bool) {
     let thread = COPY_THREAD.load(Relaxed);
     let Some((change_priority, current_priority)) = priority_functions() else {
         return;
     };
-    if thread < 0 || get!(walk_waits) == 0 || BOOSTED.load(Relaxed) {
+    if thread < 0 || (get!(walk_waits) == 0 && !starved) || BOOSTED.load(Relaxed) {
         return;
     }
     // In the game's system call k1 still says "user-mode caller": the
@@ -1137,10 +1168,7 @@ unsafe extern "C" fn copy_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     // it again at its next wait.
                     set!(walk_waits, 0);
                 }
-                BOOSTED.store(false, Relaxed);
-                if let Some((change_priority, _)) = priority_functions() {
-                    change_priority(0, COPY_THREAD_PRIORITY);
-                }
+                end_raise();
             }
             let result = sceKernelWaitSema(COPY_WAKEUP.load(Relaxed), 1, core::ptr::null_mut());
             if result < 0 {

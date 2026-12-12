@@ -24,6 +24,8 @@ struct FakeHost {
     ram: Vec<u32>,
     vram_words: Vec<u32>,
     vram: VramState,
+    /// VRAM addresses whose blocks are copied while a request is pending.
+    vram_copied: Vec<u32>,
     next_texture: usize,
     /// Textures made and not freed, with their shape.
     live: HashMap<usize, TextureShape>,
@@ -43,6 +45,8 @@ struct FakeHost {
     /// Free memory before our textures.
     memory: u32,
     now: u64,
+    /// What each decode adds to the clock.
+    decode_us: u64,
     captured_frame_number: u32,
     worker: bool,
     job: Option<RefreshJob>,
@@ -65,6 +69,7 @@ impl FakeHost {
             ram: vec![0; (RAM_SIZE / 4) as usize],
             vram_words: vec![0; (VRAM_SIZE / 4) as usize],
             vram: VramState::default(),
+            vram_copied: Vec::new(),
             next_texture: 1,
             live: HashMap::new(),
             in_arena: HashMap::new(),
@@ -77,6 +82,7 @@ impl FakeHost {
             gpu_unswizzles: 0,
             memory: FREE_MEMORY,
             now: 1_000_000,
+            decode_us: 0,
             captured_frame_number: 0,
             worker: false,
             job: None,
@@ -190,6 +196,7 @@ impl Host for FakeHost {
             return Err(DecodeError::BadAddress);
         }
         self.decodes += 1;
+        self.now += self.decode_us;
         self.contents.insert(texture.handle, texture::hash_texture(data));
         Ok(())
     }
@@ -208,6 +215,7 @@ impl Host for FakeHost {
         self.rows.insert(texture.handle, as_texture.height);
         self.decoded_levels.push((texture.handle, 0));
         self.decodes += 1;
+        self.now += self.decode_us;
         self.stages_into += 1;
         if size != 0 {
             self.contents.insert(texture.handle, texture::hash_texture(&texels));
@@ -273,6 +281,10 @@ impl Host for FakeHost {
 
     fn vram(&self) -> VramState {
         self.vram
+    }
+
+    fn vram_texture_copied(&self, texture: &TextureDescriptor) -> bool {
+        self.vram_copied.contains(&texture.address)
     }
 
     fn captured_frame_number(&self) -> u32 {
@@ -902,6 +914,30 @@ fn a_vram_texture_used_recently_stays_while_a_copy_is_pending() {
     assert_eq!(test.use_texture(&texture(VRAM_START + 0x8000, 64, 64, format::CLUT8)), Lookup::Waiting);
 }
 
+/// NFS's race (2026-12-12): other textures' requests were on their way in
+/// nearly every frame, and textures whose copy had been there all along
+/// waited for them: Sony's picture flickered in.
+#[test]
+fn a_vram_texture_waits_for_its_own_copy_only() {
+    let mut test = Test::new();
+    let sign = texture(VRAM_START + 0x10_0000, 64, 64, format::CLUT8);
+    let first = test.use_texture(&sign);
+    test.idle_frames(VERIFY_INTERVAL + 1);
+    test.host.vram.generation += 1; // another texture's request
+    assert_eq!(test.use_texture(&sign), Lookup::Waiting, "nothing known about its blocks");
+    test.host.vram_copied.push(sign.address);
+    assert_eq!(test.use_texture(&sign), first);
+    // New pixels are found meanwhile, and a texture first seen now is decoded.
+    test.host.write(sign.address, 0xABCD);
+    test.idle_frames(VERIFY_INTERVAL + 1);
+    let again = test.use_texture(&sign);
+    assert_eq!(test.host.shows(again), test.host.data_hash(&sign));
+    let new = texture(VRAM_START + 0x8000, 64, 64, format::CLUT8);
+    assert_eq!(test.use_texture(&new), Lookup::Waiting);
+    test.host.vram_copied.push(new.address);
+    assert_ne!(test.use_texture(&new), Lookup::Waiting);
+}
+
 /// Menu close (2026-10-30): FF1 loads the field's tiles into VRAM where the
 /// menu's graphics were; the plugin reports changed blocks and our VRAM
 /// textures are re-checked at once instead of up to 8 frames later.
@@ -966,12 +1002,30 @@ fn rechecks_share_a_budget_per_frame() {
 #[test]
 fn past_the_deadline_new_textures_wait_a_few_frames_at_most() {
     let mut test = Test::new();
-    let wanted = small_texture(RAM_START);
-    test.late_us = TEXTURE_DEADLINE_US as u64 + 1;
-    for _ in 0..MAX_DEFERRED_FRAMES {
-        assert_eq!(test.use_texture(&wanted), Lookup::Waiting);
+    let textures: Vec<_> = (0..MAX_DEFERRED_FRAMES + 3).map(|i| small_texture(RAM_START + 0x1000 * i)).collect();
+    test.host.decode_us = TEXTURE_DEADLINE_US as u64 + 1; // one decode uses the time up
+    for frame in 0..MAX_DEFERRED_FRAMES {
+        let waiting = test.frame(&textures).iter().filter(|&&lookup| lookup == Lookup::Waiting).count();
+        assert_eq!(waiting, textures.len() - 1 - frame as usize, "one more each frame");
     }
-    assert!(matches!(test.use_texture(&wanted), Lookup::Ready(_)));
+    assert!(!test.frame(&textures).contains(&Lookup::Waiting), "then all of them");
+}
+
+/// NFS's race (2026-12-12): the loop waits for the GPU and gets to the
+/// textures 40-90 ms after its start, the refresh long missed. A new
+/// texture (~50 us of work) waited for the next frame all the same, and
+/// Sony's picture was shown meanwhile.
+#[test]
+fn texture_work_that_begins_late_has_its_own_time() {
+    let mut test = Test::new();
+    let textures: Vec<_> = (0..25).map(|i| small_texture(RAM_START + 0x1000 * i)).collect();
+    test.late_us = 60_000;
+    test.host.decode_us = 1_000;
+    assert_ne!(test.use_texture(&textures[0]), Lookup::Waiting);
+    // Not without end: FF1's 25 at once still spread over two frames.
+    let waiting = test.frame(&textures).iter().filter(|&&lookup| lookup == Lookup::Waiting).count();
+    assert_eq!(waiting, 25 - 1 - 13);
+    assert!(!test.frame(&textures).contains(&Lookup::Waiting));
 }
 
 /// A texture that failed for lack of memory is not tried again every frame,

@@ -37,7 +37,10 @@
 //! - A savestate load rewinds the plugin's clock and stamps with its memory:
 //!   the caller flushes the memo while one runs and when the clock goes back.
 
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicU16, AtomicU32,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use crate::psp_copy::{blocks_of, BlockStability, STABILITY_BLOCKS, STABILITY_WORDS};
 use crate::vertex::VertexFormat;
@@ -163,7 +166,15 @@ pub struct AddedBlocks {
     stamps: [AtomicU16; STABILITY_BLOCKS],
     /// The generation whose copy is awaited, + 1 (0: none).
     pending: AtomicU32,
+    /// The blocks the last published ranges cover (a bit each), and per
+    /// [`GROUP_BLOCKS`] blocks the generation that last added one of them
+    /// (`is_copied`: the display's VRAM textures wait for their own blocks).
+    covered: [AtomicU32; STABILITY_WORDS],
+    generations: [AtomicU32; STABILITY_BLOCKS / GROUP_BLOCKS],
 }
+
+/// Blocks that share a generation in [`AddedBlocks`].
+const GROUP_BLOCKS: usize = 4;
 
 impl Default for AddedBlocks {
     fn default() -> Self {
@@ -173,7 +184,29 @@ impl Default for AddedBlocks {
 
 impl AddedBlocks {
     pub const fn new() -> Self {
-        AddedBlocks { clock: AtomicU16::new(0), stamps: [const { AtomicU16::new(0) }; STABILITY_BLOCKS], pending: AtomicU32::new(0) }
+        AddedBlocks {
+            clock: AtomicU16::new(0),
+            stamps: [const { AtomicU16::new(0) }; STABILITY_BLOCKS],
+            pending: AtomicU32::new(0),
+            covered: [const { AtomicU32::new(0) }; STABILITY_WORDS],
+            generations: [const { AtomicU32::new(0) }; STABILITY_BLOCKS / GROUP_BLOCKS],
+        }
+    }
+
+    /// Whether the plugin's copy holds `size` bytes at VRAM `offset`: every
+    /// block is in the published ranges and the generation that brought it
+    /// is copied (`copied_generation`); the plugin keeps such blocks up to
+    /// date while later requests are still on their way. False also for
+    /// bytes no range covers (nothing is known about them).
+    #[inline(never)]
+    pub fn is_copied(&self, offset: u32, size: u32, copied_generation: u32) -> bool {
+        let blocks = span_blocks(offset, size);
+        !blocks.is_empty()
+            && blocks.into_iter().all(|block| {
+                let covered = self.covered[(block / 32) & (STABILITY_WORDS - 1)].load(Acquire) >> (block % 32) & 1 != 0;
+                let added = self.generations[(block & (STABILITY_BLOCKS - 1)) / GROUP_BLOCKS].load(Relaxed);
+                covered && copied_generation.wrapping_sub(added) as i32 >= 0
+            })
     }
 
     /// Capture: publishing `ranges` as `generation`: stamps the blocks they
@@ -183,7 +216,12 @@ impl AddedBlocks {
         coverage.publish(ranges, |block| {
             let clock = *ticked.get_or_insert_with(|| self.clock.fetch_add(1, Relaxed).wrapping_add(1));
             self.stamps[block & (STABILITY_BLOCKS - 1)].store(clock, Relaxed);
+            self.generations[(block & (STABILITY_BLOCKS - 1)) / GROUP_BLOCKS].store(generation, Relaxed);
         });
+        // After the generations: a block seen covered has its own.
+        for (shared, &bits) in self.covered.iter().zip(&coverage.bits) {
+            shared.store(bits, Release);
+        }
         if ticked.is_some() {
             self.pending.store(generation.wrapping_add(1).max(1), Relaxed);
         }
@@ -472,6 +510,37 @@ mod tests {
         assert_eq!(added_by(&mut coverage, &[(0, 4096), (8191, 2)]), [7, 8]);
         assert!(added_by(&mut coverage, &[]).is_empty());
         assert_eq!(added_by(&mut coverage, &[(0, 1)]), [0]);
+    }
+
+    #[test]
+    fn a_span_is_copied_once_the_request_that_brought_it_is() {
+        let added = AddedBlocks::new();
+        let mut coverage = RangeCoverage::new();
+        assert!(!added.is_copied(0, 4096, 9), "never requested");
+        added.note(&mut coverage, [(0, 64 * 1024)], 10);
+        assert!(!added.is_copied(0, 4096, 9));
+        assert!(added.is_copied(0, 4096, 10));
+        // Later requests for other memory leave it alone, however many are
+        // still on their way (NFS's race: a new one in 4 of 10 frames).
+        added.note(&mut coverage, [(0, 64 * 1024), (0x10_0000, 4096)], 11);
+        added.note(&mut coverage, [(0, 64 * 1024), (0x10_0000, 4096), (0x18_0000, 4096)], 12);
+        assert!(added.is_copied(0x8000, 4096, 10));
+        assert!(!added.is_copied(0x10_0000, 4096, 10));
+        assert!(added.is_copied(0x10_0000, 4096, 11));
+        assert!(!added.is_copied(0x18_0000, 4096, 11));
+        assert!(!added.is_copied(0xF000, 8192, 12), "its second half was never requested");
+        // Dropped and asked for again: the copy is from before.
+        added.note(&mut coverage, [(0x10_0000, 4096)], 13);
+        added.note(&mut coverage, [(0, 64 * 1024)], 14);
+        assert!(!added.is_copied(0, 4096, 13));
+        assert!(added.is_copied(0, 4096, 14));
+        // A loaded savestate brings back an older copy and generation: the
+        // capture starts with an empty coverage (it starts over).
+        coverage = RangeCoverage::new();
+        assert!(!added.is_copied(0, 4096, 3));
+        added.note(&mut coverage, [(0, 64 * 1024)], 5);
+        assert!(!added.is_copied(0, 4096, 4));
+        assert!(added.is_copied(0, 4096, 5));
     }
 
     #[test]

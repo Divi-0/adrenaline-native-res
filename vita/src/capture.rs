@@ -2547,6 +2547,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             // (Capture::start_session); the GE's own come when the plugin
             // answers.
             state.capture.start_session();
+            // Every block is new to the plugin's ranges again (its copy and
+            // generation may be a savestate's).
+            // Safe: capture thread only.
+            unsafe { *RANGE_COVERAGE.get() = nativeres_core::opaque_memo::RangeCoverage::new() };
             ring.request_ge_state();
             ge_state_frames = 0;
             ge_state_limit = MAX_GE_STATE_FRAMES;
