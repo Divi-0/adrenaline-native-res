@@ -188,6 +188,20 @@ pub struct RenderStats {
     /// Of them drawn on the PSP's pixels and the GE's planes (core
     /// `texel_grid::placed_corners`).
     pub pixel_edge_draws: u32,
+    /// Raw draws with triangles the near plane cuts or the GE's screen range
+    /// throws away (draw.rs `near_pieces`, core `near_cut`), those triangles,
+    /// the draws looked through for them, those thrown away whole unread,
+    /// those left to the GPU (a separate specular, clip distances, too many),
+    /// those whose position format doesn't say whether they reach, and the
+    /// time (`draw::DRAW_TIMING` only).
+    pub near_draws: u32,
+    pub near_cut: u32,
+    pub near_gone: u32,
+    pub near_asked: u32,
+    pub near_whole: u32,
+    pub near_missed: u32,
+    pub near_unknown: u32,
+    pub near_us: u64,
     /// Textured linear draws whose grid test the memo answered (core
     /// `texel_grid::grid_sampling_memo`: their corners as before).
     pub texel_grid_memo_hits: u32,
@@ -401,6 +415,14 @@ impl RenderStats {
         uv_centre_draws: 0,
         uv_centre_generic: 0,
         pixel_edge_draws: 0,
+        near_draws: 0,
+        near_cut: 0,
+        near_gone: 0,
+        near_asked: 0,
+        near_whole: 0,
+        near_missed: 0,
+        near_unknown: 0,
+        near_us: 0,
         texel_grid_memo_hits: 0,
         scissor_clips: 0,
         scissor_clip_missed: 0,
@@ -703,6 +725,18 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.fragment_kept / frames,
         s.vertex_reserves_saved / frames,
         s.reserve_failures
+    );
+    let _ = write!(
+        text,
+        " near_draws={} near_cut={} near_gone={} near_asked={} near_whole={} near_missed={} near_unknown={} near={}us",
+        s.near_draws / frames,
+        s.near_cut / frames,
+        s.near_gone / frames,
+        s.near_asked / frames,
+        s.near_whole / frames,
+        s.near_missed / frames,
+        s.near_unknown / frames,
+        per_frame(s.near_us)
     );
     let _ = write!(text, " ");
     crate::heap::report(&mut text);

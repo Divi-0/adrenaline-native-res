@@ -440,6 +440,45 @@ impl<'a> VertexWindow<'a> {
     }
 }
 
+/// A raw draw with its triangles next to the camera taken out (`Draws::near_pieces`).
+struct NearPieces {
+    /// Its other triangles, a list in the frame pool.
+    list: *const u16,
+    count: u32,
+    /// The cut ones' pieces: screen-space corners in the frame pool and a
+    /// list counting them.
+    corners: *const FrameVertex,
+    numbers: *const u16,
+    corner_count: u32,
+}
+
+/// The widest vertex span `Draws::near_pieces` looks through (its marks are
+/// on the stack: three bits a vertex).
+const NEAR_MOST_VERTICES: usize = 16_384;
+/// Cut triangles whose vertices are copied and cut at once, and the room for them.
+const NEAR_BATCH: usize = 16;
+const NEAR_BATCH_BYTES: usize = 3 * NEAR_BATCH * 32;
+/// Indices of the kept triangles put together before they go to the pool.
+const NEAR_STAGE: usize = 1536;
+/// A batch's corners in order.
+static NEAR_BATCH_INDICES: [u16; 3 * NEAR_BATCH] = {
+    let mut indices = [0; 3 * NEAR_BATCH];
+    let mut k = 0;
+    while k < indices.len() {
+        indices[k] = k as u16;
+        k += 1;
+    }
+    indices
+};
+
+impl nativeres_core::near_cut::VertexSource for VertexWindow<'_> {
+    fn vertices_at(&mut self, vertex: u32) -> Option<(&[u8], u32)> {
+        self.at(vertex as u16)?;
+        let left = self.first + self.count - vertex;
+        self.at(vertex as u16).map(|bytes| (bytes, left))
+    }
+}
+
 /// Triangles that sample only texels of alpha 0 join the zero-alpha cull
 /// (core `zero_alpha::TexelTest`, the textures' `texture::TexelMask`s): God
 /// of War's light streaks. 1 = on (default), 0 = only the vertices' alphas.
@@ -3186,6 +3225,180 @@ impl Draws {
         Some(out)
     }
 
+    /// A raw draw's triangles next to the camera as the GE draws them (core
+    /// `near_cut`): those with a corner off its screen range left out, those
+    /// the near plane cuts taken out of the draw's index list and their pieces
+    /// made here. Only in games whose picture needs it (`game_quirks::near_cut`).
+    /// None where the draw has no such triangle (known from its
+    /// position format for nearly all: no vertex is read), or it is left to
+    /// the GPU as before: positions whose format doesn't say (float, skinned),
+    /// a separate specular colour or clip distances (the raw programs' only),
+    /// a span or stride too large, or the frame pool is full.
+    /// Not inlined: its marks (6 KiB) and vertex copies are on the stack only
+    /// while it runs.
+    #[inline(never)]
+    fn near_pieces(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, uv_scale: [f32; 2]) -> Option<NearPieces> {
+        use nativeres_core::near_cut;
+        if !near_cut::raw_draws_on() || draw.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES) != draw_flags::RAW_VERTICES {
+            return None;
+        }
+        let (transform, camera) = frame.raw_transform_of(draw)?;
+        let format = VertexFormat(draw.vertex_format);
+        let planes = near_cut::planes(transform, camera);
+        let reached = match near_cut::reach(format, &planes) {
+            near_cut::Reach::Some(reached) => reached,
+            near_cut::Reach::Nowhere => return None,
+            near_cut::Reach::Whole => {
+                stats().near_whole += 1;
+                return Some(NearPieces { list: null(), count: 0, corners: null(), numbers: null(), corner_count: 0 });
+            }
+            near_cut::Reach::Unknown => {
+                stats().near_unknown += 1;
+                return None;
+            }
+        };
+        let start = draw_clock();
+        let made = self.near_pieces_of(frame, draw, source, uv_scale, (transform, camera, &reached));
+        stats().near_asked += 1;
+        stats().near_us += draw_clock().wrapping_sub(start);
+        made
+    }
+
+    /// `near_pieces` for a draw that may have such triangles.
+    #[inline(never)]
+    fn near_pieces_of(
+        &mut self,
+        frame: &Frame,
+        draw: &Draw,
+        source: DrawIndices,
+        uv_scale: [f32; 2],
+        (transform, camera, reached): (&RawTransform, &RawCamera, &nativeres_core::near_cut::Reached),
+    ) -> Option<NearPieces> {
+        use nativeres_core::near_cut::{find, split, Marks, Part};
+        let format = VertexFormat(draw.vertex_format);
+        let stored = source.stored?;
+        let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
+        let (first, end) = nativeres_core::opaque_source::stored_span(stored, runs)?;
+        let (base, region_end) = raw_window(frame, draw)?;
+        let stride = format.layout().size as usize;
+        if (end - first) as usize > NEAR_MOST_VERTICES || 3 * stride > NEAR_BATCH_BYTES || base + end as usize * stride > region_end {
+            stats().near_missed += 1;
+            return None;
+        }
+        // Safe: the block the GPU reads the draw's vertices from, from its vertex 0 on.
+        let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, region_end - base) };
+        let mut window = VertexWindow::new(stride, bytes, if runs { stored } else { &[] });
+        let (mut seen, mut behind, mut off) = ([0u32; NEAR_MOST_VERTICES / 32], [0u32; NEAR_MOST_VERTICES / 32], [0u32; NEAR_MOST_VERTICES / 32]);
+        let mut marks = Marks { seen: &mut seen, behind: &mut behind, off: &mut off };
+        if !find(stored, runs, (first, end), &mut marks, reached, format, &mut window)? {
+            return None;
+        }
+        if frame.separate_specular(draw) || self.state.clip_slot.is_some_and(|slot| slot != 0) || self.programs.textured.vertex.is_null() {
+            stats().near_missed += 1;
+            return None;
+        }
+        let (mut kept, mut cut, mut gone) = (0usize, 0usize, 0usize);
+        split(draw, stored, first, &marks, &mut |part| match part {
+            Part::Run(run) => kept += run_triangles(run[0], run[1]) as usize,
+            Part::Whole(_) => kept += 1,
+            Part::Cut(_) => cut += 1,
+            Part::Gone(triangles) => gone += triangles as usize,
+        });
+        if cut + gone == 0 {
+            return None; // vertices past an edge, in no triangle of the draw's
+        }
+        let colors = frame.raw_colors_of(draw)?;
+        // At most two pieces a cut triangle.
+        let room = 6 * cut;
+        let list = frame_pool_alloc((6 * kept).max(2) as u32, 2) as *mut u16;
+        let corners = frame_pool_alloc((room * core::mem::size_of::<FrameVertex>()).max(16) as u32, 16) as *mut FrameVertex;
+        let numbers = frame_pool_alloc((2 * room).max(2) as u32, 2) as *mut u16;
+        if list.is_null() || corners.is_null() || numbers.is_null() || room > u16::MAX as usize {
+            stats().near_missed += 1;
+            return None;
+        }
+        // The cut triangles' vertices, copied side by side: the corners are
+        // worked out from cached memory.
+        let mut batch = [0u8; NEAR_BATCH_BYTES];
+        let most = (NEAR_BATCH_BYTES / (3 * stride)).min(NEAR_BATCH);
+        let (mut batched, mut written, mut made) = (0usize, 0usize, 0usize);
+        let mut flush = |batch: &[u8], triangles: usize| {
+            // (The iterator `Frame::screen_corners` has: no second copy of its code.)
+            let indices = Frame::corners_of_stored(&Draw::default(), &NEAR_BATCH_INDICES[..3 * triangles]);
+            let pieces = nativeres_core::raw_vertex::RawCorners::new(frame, 0, draw.vertex_format, (*transform, *camera), *colors, &[], indices, false).over(batch);
+            for corner in pieces.take(room - made) {
+                // Safe: below `room`, what the pool gave.
+                unsafe {
+                    corners.add(made).write(FrameVertex { u: corner.u * uv_scale[0], v: corner.v * uv_scale[1], ..corner });
+                    numbers.add(made).write(made as u16);
+                }
+                made += 1;
+            }
+        };
+        let mut readable = true;
+        // Safe: the pool gave room for the `kept` triangles' corners.
+        let whole = unsafe { core::slice::from_raw_parts_mut(list, 3 * kept) };
+        // Put together on the stack, copied in bulk: the pool is slow to
+        // write index by index (`zero_alpha_list`).
+        let mut stage = [0u16; NEAR_STAGE];
+        let mut staged = 0;
+        split(draw, stored, first, &marks, &mut |part| match part {
+            Part::Run(run) => {
+                let corners = 3 * run_triangles(run[0], run[1]) as usize;
+                if staged + corners > NEAR_STAGE {
+                    whole[written..written + staged].copy_from_slice(&stage[..staged]);
+                    written += staged;
+                    staged = 0;
+                }
+                if corners > NEAR_STAGE {
+                    write_runs(run, &mut whole[written..written + corners]);
+                    written += corners;
+                } else {
+                    write_runs(run, &mut stage[staged..staged + corners]);
+                    staged += corners;
+                }
+            }
+            Part::Whole(triangle) => {
+                if staged + 3 > NEAR_STAGE {
+                    whole[written..written + staged].copy_from_slice(&stage[..staged]);
+                    written += staged;
+                    staged = 0;
+                }
+                stage[staged..staged + 3].copy_from_slice(&triangle);
+                staged += 3;
+            }
+            Part::Cut(triangle) => {
+                for (k, &vertex) in triangle.iter().enumerate() {
+                    let to = (3 * batched + k) * stride;
+                    match window.at(vertex).and_then(|bytes| bytes.get(..stride)) {
+                        Some(bytes) => batch[to..to + stride].copy_from_slice(bytes),
+                        None => readable = false,
+                    }
+                }
+                batched += 1;
+                if batched == most {
+                    flush(&batch, batched);
+                    batched = 0;
+                }
+            }
+            Part::Gone(_) => {}
+        });
+        whole[written..written + staged].copy_from_slice(&stage[..staged]);
+        written += staged;
+        if batched != 0 {
+            flush(&batch, batched);
+        }
+        if !readable {
+            stats().near_missed += 1;
+            return None;
+        }
+        let stats = stats();
+        stats.near_draws += 1;
+        stats.near_cut += cut as u32;
+        stats.near_gone += gone as u32;
+        Some(NearPieces { list, count: written as u32, corners, numbers, corner_count: made as u32 })
+    }
+
     /// The corners of a draw sampled at the PSP pixel's centre where the GE
     /// draws them (core `texel_grid::placed_corners`), in the frame pool with
     /// a list counting them. None (the draw's own vertices): not such a draw,
@@ -3312,10 +3525,20 @@ impl Draws {
         if skip(8) {
             return;
         }
+        // Triangles next to the camera, as the GE cuts them or throws them
+        // away (core near_cut): the draw without them, then their pieces.
+        let near = if snap.is_none() { self.near_pieces(frame, draw, source, uv_scale) } else { None };
+        if let Some(near) = &near {
+            if near.count == 0 && near.corner_count == 0 {
+                return; // nothing of the draw is left
+            }
+            (indices, index_count) = (near.list, near.count);
+            self.index_primitive = gxm::PRIMITIVE_TRIANGLES;
+        }
         // Triangles whose corners all have alpha 0 in a blend that then
         // keeps the target: left out (core zero_alpha). (Not next to the
         // black-texel cull below, which reads the draw's own index list.)
-        if black.is_none() && snap.is_none() {
+        if black.is_none() && snap.is_none() && near.is_none() {
             if let Some((list, count)) = self.cull_zero_alpha(frame, draw, source, indices, index_count) {
                 if count == 0 {
                     return; // nothing of the draw is left
@@ -3770,6 +3993,8 @@ impl Draws {
             }
             None => None,
         };
+        // (Setting the uniforms takes it: kept for the near plane's pieces.)
+        let slope_uniform = self.slope_uniform;
         let read_stencil = if read { stencil_state } else { None };
         // Sampled at the PSP pixel's centre: the corners on the PSP's whole
         // pixels and the GE's planes (core `texel_grid::placed_corners`),
@@ -4134,8 +4359,27 @@ impl Draws {
                 nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
                 return;
             }
-            note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
+            if index_count != 0 {
+                note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
+            }
             nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
+            if let Some(near) = near.filter(|near| near.corner_count != 0) {
+                // The pieces: screen-space corners of ours, the same fragment program.
+                self.use_default_viewport();
+                let (vertex, wvp) = (self.programs.textured.vertex, self.programs.textured.wvp);
+                let matrix = self.native_matrix();
+                self.use_programs(vertex, wvp, matrix, fragment);
+                self.set_textured_depth_far(draw);
+                self.slope_uniform = slope_uniform;
+                if read {
+                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
+                } else {
+                    self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
+                }
+                gxm::sceGxmSetVertexStream(context(), 0, near.corners as *const c_void);
+                note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLES, gxm::INDEX_FORMAT_U16, near.numbers as *const c_void, near.corner_count));
+                return;
+            }
             for _ in 0..DRAW_REPEAT.load(Ordering::Relaxed).clamp(0, 8) {
                 gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count);
             }

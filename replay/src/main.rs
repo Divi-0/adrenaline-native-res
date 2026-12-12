@@ -218,6 +218,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-pixel-edges") {
         nativeres_core::texel_grid::PIXEL_EDGES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-near-cut`: triangles the near plane cuts split from their first
+    // corner, no piece thrown away, as before 2026-12-12 (core
+    // `near_cut::NEAR_CUT`, debug `nearcut 0`).
+    if args.iter().any(|arg| arg == "--no-near-cut") {
+        nativeres_core::near_cut::NEAR_CUT.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_LIGHTS=0: lit draws with their vertex colours as they are
     // (`lighting::LIGHTS_ON` off), for comparing costs.
     if std::env::var("NATIVERES_LIGHTS").is_ok_and(|value| value == "0") {

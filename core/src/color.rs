@@ -88,6 +88,16 @@ pub fn lerp_rgba(a: u32, b: u32, t: f32) -> u32 {
     })
 }
 
+/// The colour `steps` / 256 of the way from `a` to `b`, cut to whole values
+/// per channel as the GE's clipper mixes them (`near_cut`).
+pub fn lerp_rgba_256(a: u32, b: u32, steps: u32) -> u32 {
+    (0..4).fold(0, |out, channel| {
+        let shift = channel * 8;
+        let (from, to) = ((a >> shift) & 0xFF, (b >> shift) & 0xFF);
+        out | ((from * (256 - steps) + to * steps) >> 8) << shift
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

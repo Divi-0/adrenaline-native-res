@@ -151,7 +151,7 @@ impl TexgenKernel {
 /// Four f32 lanes: NEON on the Vita.
 #[cfg(target_arch = "arm")]
 #[derive(Clone, Copy)]
-struct F4(core::arch::arm::float32x4_t);
+pub(crate) struct F4(core::arch::arm::float32x4_t);
 
 // Safe throughout: the Vita's Cortex-A9 has NEON (the target enables it);
 // loads and stores touch exactly the lanes' memory.
@@ -159,7 +159,7 @@ struct F4(core::arch::arm::float32x4_t);
 impl F4 {
     /// Register to register (VMOV into the lanes).
     #[inline(always)]
-    fn from_lanes(lanes: [f32; 4]) -> F4 {
+    pub(crate) fn from_lanes(lanes: [f32; 4]) -> F4 {
         use core::arch::arm::{vdupq_n_f32, vsetq_lane_f32};
         unsafe {
             let v = vsetq_lane_f32::<0>(lanes[0], vdupq_n_f32(0.0));
@@ -190,7 +190,7 @@ impl F4 {
 
     /// The i16s at `at` (2-byte aligned), each `as f32`.
     #[inline(always)]
-    unsafe fn gather_i16(at: [*const i16; 4]) -> F4 {
+    pub(crate) unsafe fn gather_i16(at: [*const i16; 4]) -> F4 {
         use core::arch::arm::{vcvtq_f32_s32, vdup_n_s16, vld1_lane_s16, vmovl_s16};
         let v = vld1_lane_s16::<0>(at[0], vdup_n_s16(0));
         let v = vld1_lane_s16::<1>(at[1], v);
@@ -211,12 +211,12 @@ impl F4 {
     }
 
     #[inline(always)]
-    fn splat(value: f32) -> F4 {
+    pub(crate) fn splat(value: f32) -> F4 {
         unsafe { F4(core::arch::arm::vdupq_n_f32(value)) }
     }
 
     #[inline(always)]
-    fn add(self, other: F4) -> F4 {
+    pub(crate) fn add(self, other: F4) -> F4 {
         unsafe { F4(core::arch::arm::vaddq_f32(self.0, other.0)) }
     }
 
@@ -227,13 +227,13 @@ impl F4 {
 
     /// self x n.
     #[inline(always)]
-    fn mul_n(self, n: f32) -> F4 {
+    pub(crate) fn mul_n(self, n: f32) -> F4 {
         unsafe { F4(core::arch::arm::vmulq_n_f32(self.0, n)) }
     }
 
     /// self + a x n, the product rounded before the add (VMLA).
     #[inline(always)]
-    fn mla_n(self, a: F4, n: f32) -> F4 {
+    pub(crate) fn mla_n(self, a: F4, n: f32) -> F4 {
         unsafe { F4(core::arch::arm::vmlaq_n_f32(self.0, a.0, n)) }
     }
 
@@ -246,6 +246,17 @@ impl F4 {
             let (zero, one) = (vdupq_n_f32(0.0), vdupq_n_f32(1.0));
             let low = vbslq_f32(vcltq_f32(self.0, zero), zero, self.0);
             F4(vbslq_f32(vcgtq_f32(low, one), one, low))
+        }
+    }
+
+    /// One bit per lane below 0 (a NaN is not).
+    #[inline(always)]
+    pub(crate) fn below_zero(self) -> u32 {
+        use core::arch::arm::{vandq_u32, vcltq_f32, vdupq_n_f32, vget_high_u32, vget_lane_u32, vget_low_u32, vld1q_u32, vorr_u32, vpadd_u32};
+        unsafe {
+            let bits = vandq_u32(vcltq_f32(self.0, vdupq_n_f32(0.0)), vld1q_u32([1, 2, 4, 8].as_ptr()));
+            let half = vorr_u32(vget_low_u32(bits), vget_high_u32(bits));
+            vget_lane_u32::<0>(vpadd_u32(half, half))
         }
     }
 
@@ -295,12 +306,12 @@ impl F4 {
 /// single-precision results, but for denormals: NEON flushes them).
 #[cfg(not(target_arch = "arm"))]
 #[derive(Clone, Copy)]
-struct F4([f32; 4]);
+pub(crate) struct F4([f32; 4]);
 
 #[cfg(not(target_arch = "arm"))]
 impl F4 {
     #[inline(always)]
-    fn from_lanes(lanes: [f32; 4]) -> F4 {
+    pub(crate) fn from_lanes(lanes: [f32; 4]) -> F4 {
         F4(lanes)
     }
 
@@ -315,7 +326,7 @@ impl F4 {
     }
 
     #[inline(always)]
-    unsafe fn gather_i16(at: [*const i16; 4]) -> F4 {
+    pub(crate) unsafe fn gather_i16(at: [*const i16; 4]) -> F4 {
         F4(at.map(|at| at.read_unaligned() as f32))
     }
 
@@ -325,7 +336,7 @@ impl F4 {
     }
 
     #[inline(always)]
-    fn splat(value: f32) -> F4 {
+    pub(crate) fn splat(value: f32) -> F4 {
         F4([value; 4])
     }
 
@@ -335,7 +346,7 @@ impl F4 {
     }
 
     #[inline(always)]
-    fn add(self, other: F4) -> F4 {
+    pub(crate) fn add(self, other: F4) -> F4 {
         self.zip(other, |a, b| a + b)
     }
 
@@ -345,18 +356,23 @@ impl F4 {
     }
 
     #[inline(always)]
-    fn mul_n(self, n: f32) -> F4 {
+    pub(crate) fn mul_n(self, n: f32) -> F4 {
         F4(self.0.map(|a| a * n))
     }
 
     #[inline(always)]
-    fn mla_n(self, a: F4, n: f32) -> F4 {
+    pub(crate) fn mla_n(self, a: F4, n: f32) -> F4 {
         self.zip(a, |acc, a| acc + a * n)
     }
 
     #[inline(always)]
     fn clamp01(self) -> F4 {
         F4(self.0.map(|value| value.clamp(0.0, 1.0)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn below_zero(self) -> u32 {
+        self.0.iter().enumerate().fold(0, |bits, (lane, &value)| bits | ((value < 0.0) as u32) << lane)
     }
 
     #[inline(always)]

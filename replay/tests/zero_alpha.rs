@@ -23,7 +23,9 @@ fn replay(dump: &Path, picture: &Path, on: &str, texels: &str) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_replay"))
         .arg(dump)
         .arg(picture)
-        .args(["--raw", "--twice", "--ge-filter", "--ge-light", "--ge-depth"])
+        // (--no-near-cut: the GE's screen range, core near_cut, throws some of
+        // these triangles away before the cull counts them.)
+        .args(["--raw", "--twice", "--ge-filter", "--ge-light", "--ge-depth", "--no-near-cut"])
         .env("REPLAY_ZERO_ALPHA", on)
         .env("REPLAY_ZERO_TEXELS", texels)
         .output()

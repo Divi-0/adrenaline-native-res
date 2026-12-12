@@ -15,13 +15,13 @@
 //! - fog: `fog_row` . (raw x, y, z, 1).
 //!
 //! Triangles are cut at the PSP's near plane (clip z = -w) like the CPU path
-//! cuts them (`transform::clip_triangle`); the GPU clips at the same plane
+//! cuts them (`near_cut`); the GPU clips at the same plane
 //! (its clip volume is -w <= z <= w, measured on the Vita;
 //! the shader puts its far plane out of reach).
 
 use crate::frame::{Frame, FrameVertex, GpuLights, GpuTransform, RawCamera, RawColors, RawTransform};
 use crate::raw_blocks;
-use crate::transform::{clip_triangle, ClipVertex};
+use crate::transform::ClipVertex;
 use crate::vertex::{VertexBytes, VertexFormat, VertexLayout};
 
 /// `RawColors::rules[0]`: how a raw vertex is lit.
@@ -258,6 +258,8 @@ pub struct RawCorners<'a, I: Iterator<Item = u16>> {
 }
 
 impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
+    // One copy for the replay's, the checks' and the near plane's corners.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         frame: &'a Frame,
@@ -294,6 +296,13 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
             pending_count: 0,
             next: 0,
         }
+    }
+
+    /// The vertices read from `bytes` (vertex 0 at the start) instead of
+    /// the frame's raw arena: copies of those the GPU reads from PSP RAM.
+    pub fn over(mut self, bytes: &'a [u8]) -> Self {
+        (self.bytes, self.window) = (bytes, 0);
+        self
     }
 
     /// The corners with `part` of a GPU-lit colour as their colour (the
@@ -373,26 +382,21 @@ impl<I: Iterator<Item = u16>> Iterator for RawCorners<'_, I> {
             let (Some(a), Some(b), Some(c)) = (self.clip_vertex(a), self.clip_vertex(b), self.clip_vertex(c)) else {
                 continue; // unreadable: left out
             };
-            let mut cut = [a; 4];
-            let count = clip_triangle(&[a, b, c], &mut cut);
-            // 3 corners: one triangle; 4: a quad, two triangles (0 1 2, 0 2 3).
-            let order: &[usize] = match count {
-                3 => &[0, 1, 2],
-                4 => &[0, 1, 2, 0, 2, 3],
-                _ => &[],
-            };
-            for (slot, &corner) in order.iter().enumerate() {
-                self.pending[slot] = raw_blocks::clip_to_screen(&self.camera, &cut[corner]);
+            let uncut = a.visible() && b.visible() && c.visible();
+            let mut cut = [a; 6];
+            let count = crate::near_cut::cut(&[a, b, c], &crate::near_cut::Viewport::of_raw(&self.camera), &mut cut);
+            for (slot, corner) in self.pending.iter_mut().zip(&cut[..count]) {
+                *slot = raw_blocks::clip_to_screen(&self.camera, corner);
             }
             // Debugging (the replay): the GE's own depth for unclipped triangles.
-            if count == 3 && crate::ge_math::GE_EXACT_DEPTH.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+            if uncut && crate::ge_math::GE_EXACT_DEPTH.load(core::sync::atomic::Ordering::Relaxed) != 0 {
                 for (slot, index) in [a_index, b_index, c_index].into_iter().enumerate() {
                     if let Some(z) = self.exact_z(index) {
                         self.pending[slot].z = z / 65535.0;
                     }
                 }
             }
-            self.pending_count = order.len();
+            self.pending_count = count;
         }
         let corner = self.pending[self.next];
         self.next += 1;

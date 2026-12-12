@@ -67,9 +67,39 @@ pub fn vram_direct(title_id: &[u8]) -> bool {
     !VRAM_DIRECT_EXCLUDED.contains(&&title_id[..length])
 }
 
+/// Games whose draws the GPU transforms (`draw_flags::RAW_VERTICES`) are
+/// looked through for triangles next to the camera, which the GE cuts or
+/// throws away its own way (`near_cut`). The search reads every vertex a
+/// draw that may reach the camera uses, from uncached PSP memory: Monster
+/// Hunter Freedom's village fly-over lost 6 of its 30 frames a second to it
+/// and not one pixel changed (2026-12-12). So only games whose picture needs
+/// it; triangles cut on the CPU are cut the GE's way in every game.
+///
+/// - Need for Speed Underground Rivals: walls and signs next to the car in
+///   other colours, guard rails the PSP doesn't show, a lit window missing.
+///   Every disc (Europe, US, Korea, Japan); only ULES00025 tested.
+const NEAR_CUT_GAMES: &[&[u8]] = &[b"ULES00025", b"ULUS10007", b"ULKS46004", b"ULJM05008", b"ULJM08003"];
+
+/// Whether the game `title_id` (NUL-terminated or not) has its raw draws
+/// looked through for triangles next to the camera (`NEAR_CUT_GAMES`).
+pub fn near_cut(title_id: &[u8]) -> bool {
+    let length = title_id.iter().position(|&byte| byte == 0).unwrap_or(title_id.len());
+    NEAR_CUT_GAMES.contains(&&title_id[..length])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_listed_games_are_looked_through_for_near_triangles() {
+        for nfs in [&b"ULES00025\0"[..], b"ULES00025", b"ULUS10007"] {
+            assert!(near_cut(nfs), "{:?}", nfs);
+        }
+        for other in [&b"ULES00318\0"[..], b"ULES00581", b"UCES00842", b"ULUS10442", b"\0", b""] {
+            assert!(!near_cut(other), "{:?}", other);
+        }
+    }
 
     #[test]
     fn every_game_draws_vram_from_the_copy() {

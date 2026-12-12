@@ -95,7 +95,7 @@ pub fn ge_fog_factor(f: f32) -> f32 {
 
 /// A vertex after the matrices, before the viewport: clip coordinates, and
 /// texture coordinates as fractions of the texture.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ClipVertex {
     pub x: f32,
     pub y: f32,
@@ -115,7 +115,7 @@ impl ClipVertex {
     }
 
     /// The point `t` of the way from `self` to `other`.
-    fn lerp(&self, other: &ClipVertex, t: f32) -> ClipVertex {
+    pub(crate) fn lerp(&self, other: &ClipVertex, t: f32) -> ClipVertex {
         let mix = |a: f32, b: f32| a + (b - a) * t;
         ClipVertex {
             x: mix(self.x, other.x),
@@ -640,7 +640,12 @@ impl TransformInputs {
                 float(op::VIEWPORT_X_SCALE),
                 float(op::VIEWPORT_Y_SCALE),
             ],
-            depth: [float(op::VIEWPORT_Z_CENTER) / 65535.0, float(op::VIEWPORT_Z_SCALE) / 65535.0, 0.0, 0.0],
+            depth: [
+                float(op::VIEWPORT_Z_CENTER) / 65535.0,
+                float(op::VIEWPORT_Z_SCALE) / 65535.0,
+                offset(op::SCREEN_OFFSET_X),
+                offset(op::SCREEN_OFFSET_Y),
+            ],
             fog,
             texture: [float(op::TEXTURE_SCALE_U), float(op::TEXTURE_SCALE_V), float(op::TEXTURE_OFFSET_U), float(op::TEXTURE_OFFSET_V)],
         }
@@ -1358,6 +1363,26 @@ impl Transform {
         }
     }
 
+    /// Gives `corner` the corners of the triangles the GE draws of one with
+    /// these vertices and colours (`near_cut::cut`), on the screen and in
+    /// clip space, until it returns false: false then.
+    // One copy: the CPU route is compiled once per kind of memory.
+    #[inline(never)]
+    pub fn cut_triangle(&self, vertices: &[Vertex; 3], colors: &[u32; 3], corner: &mut dyn FnMut(&Vertex, &ClipVertex) -> bool) -> bool {
+        let clipped = [0, 1, 2].map(|k| self.to_clip(&vertices[k], colors[k]));
+        let mut pieces = [clipped[0]; 6];
+        let count = crate::near_cut::cut(&clipped, &self.ge_viewport(), &mut pieces);
+        pieces[..count].iter().all(|clip| corner(&self.to_screen(clip), clip))
+    }
+
+    /// Where corners lie on the GE's screen before the screen offset (`near_cut`).
+    fn ge_viewport(&self) -> crate::near_cut::Viewport {
+        crate::near_cut::Viewport {
+            centre: [self.viewport_origin.0 + self.screen_offset.0, self.viewport_origin.1 + self.screen_offset.1],
+            scale: [self.viewport_scale.0, self.viewport_scale.1],
+        }
+    }
+
     /// Whether a vertex on the screen (`to_screen`) lies in the GE's screen
     /// range: x and y before the screen offset in 0 .. 4095 + 15.5/16 (the
     /// 12.4 fixed-point positions' range, rounding included; ppsspp-ref
@@ -1365,9 +1390,7 @@ impl Transform {
     /// tests). The GE throws a line or point with a vertex outside it away
     /// whole (Clipper.cpp `ProcessLine`). A NaN position is outside.
     pub fn in_screen_range(&self, screen: &Vertex) -> bool {
-        const BOUND: f32 = 4095.0 + 15.5 / 16.0;
-        let (x, y) = (screen.x + self.screen_offset.0, screen.y + self.screen_offset.1);
-        x >= 0.0 && x < BOUND && y >= 0.0 && y < BOUND
+        crate::near_cut::in_ge_range(screen.x + self.screen_offset.0, screen.y + self.screen_offset.1)
     }
 
     /// True if this draw has fog.

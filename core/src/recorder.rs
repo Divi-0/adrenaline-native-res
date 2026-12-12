@@ -30,7 +30,7 @@ use crate::patch::CurveScratch;
 use crate::snapshot::{Reader, Writer};
 use crate::stats::FrameStats;
 use crate::texture::{describe_current_texture, is_palette_format};
-use crate::transform::{clip_triangle, RowTransform, Texgen, Transform, TransformCache};
+use crate::transform::{RowTransform, Texgen, Transform, TransformCache};
 use crate::vertex::{CommonLayout, IndexFormat, Raw3d, Vertex, VertexBytes, VertexFormat, VertexLayout, MAX_WEIGHTS};
 
 /// Palettes are up to 1 KiB; allow 2 KiB like PPSSPP for odd games.
@@ -2464,7 +2464,7 @@ fn finish_on_cpu(geometry: &mut Geometry, stats: &mut FrameStats, call: PrimCall
 }
 
 /// `record_on_cpu`'s triangles with a corner behind the near plane: the
-/// part in front of it, as a fan of new vertices (each used once). Rare:
+/// GE's pieces of it (`near_cut::cut`), new vertices each used once. Rare:
 /// the vertices are read and transformed again. Lit draws take their
 /// colours from `lit`, others from `color_of`.
 #[allow(clippy::too_many_arguments)]
@@ -2487,16 +2487,11 @@ fn cut_triangle<M: PspMemory>(
             *color = corners.lit_color(index, lighting).ok_or(Failure::Unreadable)?;
         }
     }
-    let clipped = [(a, colors[0]), (b, colors[1]), (c, colors[2])].map(|(vertex, color)| transform.to_clip(&vertex, color));
-    let mut polygon = [clipped[0]; 4];
-    let corner_count = clip_triangle(&clipped, &mut polygon);
-    for last in 2..corner_count {
-        for corner in [polygon[0], polygon[last - 1], polygon[last]] {
-            let vertex = to_frame(&transform.to_screen(&corner), corner.color, corner.fog, corner.w);
-            geometry.add_corner(first_vertex, vertex).ok_or(Failure::FrameFull)?;
-        }
-    }
-    Ok(())
+    let fits = transform.cut_triangle(&[a, b, c], &colors, &mut |corner, clip| {
+        let vertex = to_frame(corner, clip.color, clip.fog, clip.w);
+        geometry.add_corner(first_vertex, vertex).is_some()
+    });
+    if fits { Ok(()) } else { Err(Failure::FrameFull) }
 }
 
 /// Texgen draws four vertices at a time (`record_texgen_run`): 1

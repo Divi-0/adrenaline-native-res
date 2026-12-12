@@ -1,0 +1,750 @@
+//! Triangles next to the camera, as the GE draws them: thrown away with a
+//! corner off its screen range, cut at the near plane into its own pieces.
+//!
+//! The GE's screen positions are 12.4 fixed-point numbers. A triangle with a
+//! corner outside their range, 0 .. 4096 pixels with the visible screen in
+//! the middle, is thrown away whole; only corners past the near plane are
+//! not asked, those it cuts (ppsspp-ref GPU/Software/Clipper.cpp
+//! `ProcessTriangle`, from hardware tests).
+//!
+//! A triangle with a corner past the near plane (clip z < -w) it cuts
+//! itself: the new corners, on the edges from the inside corner to the
+//! outside one, get their texture coordinates, colour and fog by the cut's
+//! place t, and each piece is then a triangle of its own whose colours run
+//! linearly over the screen between its own corners. With one corner
+//! outside, the quad that is left is split from the corner before the
+//! outside one. A piece with a corner off the range is thrown away.
+//!
+//! The Vita's GPU knows no such range, and cuts raw draws
+//! (`draw_flags::RAW_VERTICES`) at the same plane, but our vertex programs
+//! send colour and fog times w, so that they run linearly over the screen:
+//! over a cut triangle that is the plane through its three uncut corners, the
+//! one behind the camera included, where the projection turns over. Need
+//! for Speed Underground Rivals' walls and signs next to the car came out in
+//! other colours while a triangle crossed the camera's plane, and its car
+//! park got guard rails that the PSP doesn't show: the GE throws their
+//! triangles away.
+//!
+//! So such triangles are taken out of a raw draw (`find`, `split`) and the
+//! cut ones' pieces drawn from corners made here (`cut`,
+//! `raw_vertex::RawCorners`). Draws that can't reach the near plane or the
+//! range's edges are known from their position format alone (`reach`).
+
+use crate::color;
+use crate::command::primitive::TRIANGLE_STRIP;
+use crate::frame::{degenerate, draw_flags, run_indices, run_triangles, strip_triangle, Draw, Frame, RawCamera, RawTransform};
+use crate::texgen_run::F4;
+use crate::transform::{clip_triangle, ClipVertex};
+use crate::vertex::VertexFormat;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Triangles next to the camera as the GE draws them (default); off: cut
+/// ones split from their first corner, nothing thrown away, and on the Vita
+/// left to the GPU, as before 2026-12-12. Debug `nearcut`, replay
+/// `--no-near-cut`.
+pub static NEAR_CUT: AtomicBool = AtomicBool::new(true);
+
+/// The same for the draws the Vita's GPU transforms: only in games whose
+/// picture needs it (`game_quirks::near_cut`; the replay always). Debug
+/// `nearcut 2`: until the next game.
+pub static RAW_DRAWS: AtomicBool = AtomicBool::new(false);
+
+pub fn on() -> bool {
+    NEAR_CUT.load(Ordering::Relaxed)
+}
+
+/// Whether raw draws are looked through (the Vita's draw loop).
+pub fn raw_draws_on() -> bool {
+    on() && RAW_DRAWS.load(Ordering::Relaxed)
+}
+
+/// Whether a screen position (the screen offset not taken off) lies in the
+/// GE's range: 0 .. 4095 + 15.5/16, the 12.4 fixed-point positions' range,
+/// rounding included (ppsspp-ref GPU/Software/TransformUnit.cpp
+/// `ClipToScreenInternal`, from hardware tests). A NaN is outside.
+pub fn in_ge_range(x: f32, y: f32) -> bool {
+    x >= 0.0 && x < RANGE_END && y >= 0.0 && y < RANGE_END
+}
+
+const RANGE_END: f32 = 4095.0 + 15.5 / 16.0;
+
+/// How clip-space corners come to the GE's screen (the screen offset not
+/// taken off): the viewport's centre and scale.
+#[derive(Clone, Copy)]
+pub struct Viewport {
+    pub centre: [f32; 2],
+    pub scale: [f32; 2],
+}
+
+impl Viewport {
+    pub fn of_raw(camera: &RawCamera) -> Self {
+        let [x, y, scale_x, scale_y] = camera.viewport;
+        Viewport { centre: [x + camera.depth[2], y + camera.depth[3]], scale: [scale_x, scale_y] }
+    }
+
+    /// `in_ge_range` for a clip-space corner.
+    pub fn in_range(&self, corner: &ClipVertex) -> bool {
+        let over_w = 1.0 / corner.w;
+        in_ge_range(self.centre[0] + self.scale[0] * corner.x * over_w, self.centre[1] + self.scale[1] * corner.y * over_w)
+    }
+}
+
+/// The new corner on the edge from `inside` to `outside`, where z = -w.
+/// Colour and fog take t rounded to 1/256 and are cut to whole values
+/// (ppsspp-ref GPU/Software/TransformUnit.h `ClipVertexData::Lerp`).
+fn near_corner(inside: &ClipVertex, outside: &ClipVertex) -> ClipVertex {
+    let (d_in, d_out) = (inside.z + inside.w, outside.z + outside.w);
+    let t = d_in / (d_in - d_out);
+    let steps = (t * 256.0 + 0.5) as u32;
+    let mut corner = inside.lerp(outside, t);
+    corner.color = color::lerp_rgba_256(inside.color, outside.color, steps);
+    let fog = |fog: f32| (fog * 256.0) as u32;
+    // (Without fog both are 1 and stay 1.)
+    corner.fog = ((fog(inside.fog) * (256 - steps) + fog(outside.fog) * steps) >> 8) as f32 * (1.0 / 256.0);
+    corner
+}
+
+/// The triangles the GE draws of `triangle`: none if a corner in front of
+/// the near plane is off the screen range, its corners as they are if none
+/// is past the plane, else the pieces; how many corners (0, 3 or 6). With
+/// `NEAR_CUT` off the part in front of the plane, split from its first corner.
+// One copy: its callers are compiled once per kind of memory.
+#[inline(never)]
+pub fn cut(triangle: &[ClipVertex; 3], viewport: &Viewport, out: &mut [ClipVertex; 6]) -> usize {
+    if !on() {
+        let mut quad = [triangle[0]; 4];
+        let count = clip_triangle(triangle, &mut quad);
+        let order: &[usize] = if count == 4 { &[0, 1, 2, 0, 2, 3] } else { &[0, 1, 2][..count] };
+        order.iter().zip(out.iter_mut()).for_each(|(&corner, slot)| *slot = quad[corner]);
+        return order.len();
+    }
+    let in_range = |corner: &ClipVertex| viewport.in_range(corner);
+    let inside = triangle.each_ref().map(ClipVertex::visible);
+    let count = inside.iter().filter(|&&inside| inside).count();
+    if count == 0 || triangle.iter().zip(inside).any(|(corner, inside)| inside && !in_range(corner)) {
+        return 0;
+    }
+    if count == 3 {
+        out[..3].copy_from_slice(triangle);
+        return 3;
+    }
+    let mut corners = 0;
+    let mut piece = |a: &ClipVertex, b: &ClipVertex, c: &ClipVertex| {
+        if [a, b, c].into_iter().all(&in_range) {
+            for corner in [a, b, c] {
+                out[corners] = *corner;
+                corners += 1;
+            }
+        }
+    };
+    if count == 2 {
+        // One corner outside: the quad split from the corner before it.
+        let outside = inside.iter().position(|&inside| !inside).unwrap_or(0);
+        let (before, after) = (&triangle[(outside + 2) % 3], &triangle[(outside + 1) % 3]);
+        let a = near_corner(before, &triangle[outside]);
+        let b = near_corner(after, &triangle[outside]);
+        piece(before, &a, &b);
+        piece(before, &b, after);
+    } else {
+        let only = inside.iter().position(|&inside| inside).unwrap_or(0);
+        let a = near_corner(&triangle[only], &triangle[(only + 1) % 3]);
+        let b = near_corner(&triangle[only], &triangle[(only + 2) % 3]);
+        piece(&triangle[only], &a, &b);
+    }
+    corners
+}
+
+/// Planes over a raw draw's model-space position (x, y, z, 1): the near
+/// plane (clip z + w), then the screen range's left, top, right and bottom
+/// edges (times w). Below 0: past it.
+pub type Planes = [[f32; 4]; 5];
+
+pub fn planes(transform: &RawTransform, camera: &RawCamera) -> Planes {
+    // A row over clip space taken back through a matrix with the last row 0 0 0 1.
+    let through = |row: [f32; 4], matrix: &[[f32; 4]; 3]| {
+        let mut out = [0.0f32; 4];
+        for (column, value) in out.iter_mut().enumerate() {
+            *value = row[0] * matrix[0][column] + row[1] * matrix[1][column] + row[2] * matrix[2][column];
+        }
+        out[3] += row[3];
+        out
+    };
+    let mix = |[a, b, c, d]: [f32; 4]| {
+        let p = &camera.projection;
+        let mut row = [0.0f32; 4];
+        for (k, value) in row.iter_mut().enumerate() {
+            *value = a * p[0][k] + b * p[1][k] + c * p[2][k] + d * p[3][k];
+        }
+        through(through(row, &camera.view), &transform.world)
+    };
+    // Screen position = centre + scale x clip / w, w > 0 in front.
+    let Viewport { centre: [x, y], scale: [scale_x, scale_y] } = Viewport::of_raw(camera);
+    [
+        mix([0.0, 0.0, 1.0, 1.0]),
+        mix([scale_x, 0.0, 0.0, x]),
+        mix([0.0, scale_y, 0.0, y]),
+        mix([-scale_x, 0.0, 0.0, RANGE_END - x]),
+        mix([0.0, -scale_y, 0.0, RANGE_END - y]),
+    ]
+}
+
+/// The planes the vertices of a raw draw can lie past, over its raw (not
+/// scaled) positions (`reach`).
+#[derive(Clone, Copy)]
+pub struct Reached {
+    near: Option<[f32; 4]>,
+    edges: [[f32; 4]; 4],
+    edge_count: usize,
+}
+
+/// What a draw's position format says of its place (`reach`).
+pub enum Reach {
+    /// No vertex past a plane: the GE draws it as it is.
+    Nowhere,
+    /// Every vertex past the same one: the GE draws none of its triangles.
+    Whole,
+    /// Some may be past these.
+    Some(Reached),
+    /// The format doesn't say (float positions, skinned, morphed, through
+    /// mode).
+    Unknown,
+}
+
+/// Where the vertices of an unskinned draw can lie about `planes`, from its
+/// position format alone: 8- and 16-bit positions lie in [-1, 1] after the
+/// format's scale.
+pub fn reach(format: VertexFormat, planes: &Planes) -> Reach {
+    let position = (format.0 >> 7) & 3;
+    if !(position == 1 || position == 2) || format.is_through() || format.morph_count() != 1 || format.has_weights() {
+        return Reach::Unknown;
+    }
+    let mut reached = Reached { near: None, edges: [[0.0; 4]; 4], edge_count: 0 };
+    let scale = format.position_scale(); // a power of two: exact
+    for (k, row) in planes.iter().enumerate() {
+        let spread = row[0].abs() + row[1].abs() + row[2].abs();
+        if row[3] + spread < 0.0 {
+            return Reach::Whole;
+        }
+        if row[3] - spread > 0.0 {
+            continue;
+        }
+        let raw = [row[0] * scale, row[1] * scale, row[2] * scale, row[3]];
+        if k == 0 {
+            reached.near = Some(raw);
+        } else {
+            reached.edges[reached.edge_count] = raw;
+            reached.edge_count += 1;
+        }
+    }
+    if reached.near.is_none() && reached.edge_count == 0 {
+        Reach::Nowhere
+    } else {
+        Reach::Some(reached)
+    }
+}
+
+/// What `find` marks, one bit per vertex of a draw's span: used by the
+/// draw, past the near plane, in front of it but off the screen range.
+pub struct Marks<'a> {
+    pub seen: &'a mut [u32],
+    pub behind: &'a mut [u32],
+    pub off: &'a mut [u32],
+}
+
+/// The bits of word `word` that lie in `from..to`.
+fn word_mask(word: u32, from: u32, to: u32) -> u32 {
+    let (start, end) = (from.max(32 * word), to.min(32 * word + 32));
+    if start >= end {
+        return 0;
+    }
+    (u32::MAX >> (32 - (end - start))) << (start % 32)
+}
+
+impl Marks<'_> {
+    /// Whether vertices `from..to` (counted from the span's first) are all
+    /// in front and on the range, and whether all are past the near plane.
+    fn of_range(&self, from: u32, to: u32) -> (bool, bool) {
+        let (mut none, mut all) = (true, true);
+        for word in from / 32..to.div_ceil(32) {
+            let mask = word_mask(word, from, to);
+            let (behind, off) = (self.behind[word as usize] & mask, self.off[word as usize] & mask);
+            none &= behind | off == 0;
+            all &= behind == mask;
+        }
+        (none, all)
+    }
+
+    fn marked(marks: &[u32], vertex: u32) -> bool {
+        marks.get((vertex / 32) as usize).is_some_and(|word| word >> (vertex % 32) & 1 != 0)
+    }
+
+    /// The marks of 32 vertices from `vertex` on (0 past the end).
+    fn from(marks: &[u32], vertex: u32) -> u32 {
+        let word = |k: u32| marks.get(k as usize).copied().unwrap_or(0) as u64;
+        ((word(vertex / 32) | word(vertex / 32 + 1) << 32) >> (vertex % 32)) as u32
+    }
+}
+
+/// Where `find` reads a draw's vertices.
+pub trait VertexSource {
+    /// The bytes of whole vertices from `vertex` on and how many (at least
+    /// one; asked for in rising order: uncached memory is read in bursts).
+    fn vertices_at(&mut self, vertex: u32) -> Option<(&[u8], u32)>;
+}
+
+/// Marks the vertices of `first..end` a raw draw of `format` uses in `marks`
+/// (all zero before). `stored`: the draw's index runs (`runs`) or indices.
+/// Whether any is past a plane; None if a vertex lies outside `first..end`
+/// or can't be read.
+pub fn find(
+    stored: &[u16],
+    runs: bool,
+    (first, end): (u32, u32),
+    marks: &mut Marks,
+    reached: &Reached,
+    format: VertexFormat,
+    source: &mut impl VertexSource,
+) -> Option<bool> {
+    let vertices = end.checked_sub(first)?;
+    let words = vertices.div_ceil(32) as usize;
+    if marks.seen.len().min(marks.behind.len()).min(marks.off.len()) < words {
+        return None;
+    }
+    if runs {
+        for run in stored.chunks_exact(3) {
+            let from = (run[2] as u32).checked_sub(first)?;
+            let to = from + run[1] as u32;
+            if to > vertices {
+                return None;
+            }
+            for word in from / 32..to.div_ceil(32) {
+                marks.seen[word as usize] |= word_mask(word, from, to);
+            }
+        }
+    } else {
+        for &index in stored {
+            let slot = (index as u32).checked_sub(first).filter(|&slot| slot < vertices)?;
+            marks.seen[(slot / 32) as usize] |= 1 << (slot % 32);
+        }
+    }
+    let layout = format.layout();
+    let (stride, at) = (layout.size as usize, layout.position_offset as usize);
+    let wide = (format.0 >> 7) & 3 == 2; // 16-bit positions, else 8-bit (`reach`)
+    let mut any = false;
+    let mut slot = 0;
+    while slot < vertices {
+        // The next stretch of used vertices.
+        let word = marks.seen[(slot / 32) as usize] >> (slot % 32);
+        if word == 0 {
+            slot = (slot / 32 + 1) * 32;
+            continue;
+        }
+        slot += word.trailing_zeros();
+        let used = (marks.seen[(slot / 32) as usize] >> (slot % 32)).trailing_ones();
+        let stop = slot + used;
+        while slot < stop {
+            let (bytes, count) = source.vertices_at(first + slot)?;
+            let count = count.min(stop - slot);
+            if count == 0 || bytes.len() < count as usize * stride {
+                return None;
+            }
+            let (behind, off) = past_planes(bytes, (stride, at, wide), count, reached);
+            // (Inside one word: `stop` is.)
+            marks.behind[(slot / 32) as usize] |= behind << (slot % 32);
+            marks.off[(slot / 32) as usize] |= off << (slot % 32);
+            any |= behind | off != 0;
+            slot += count;
+        }
+    }
+    Some(any)
+}
+
+/// One bit per vertex of the `count` (1..=32) at `bytes`: past the near
+/// plane; in front of it and past an edge.
+#[inline(never)]
+fn past_planes(bytes: &[u8], (stride, at, wide): (usize, usize, bool), count: u32, reached: &Reached) -> (u32, u32) {
+    let (mut behind, mut off) = (0, 0);
+    let mut done = 0;
+    while done < count {
+        // Four vertices; the last one again for lanes past the end.
+        let places = [0, 1, 2, 3].map(|lane| (done + lane).min(count - 1) as usize * stride + at);
+        let part = |k: usize| {
+            if wide {
+                // Safe: `count` whole vertices lie in `bytes` (`find`), their
+                // 16-bit positions at even offsets (PSP vertex layouts) of
+                // vertices at even addresses.
+                unsafe { F4::gather_i16(places.map(|place| bytes.as_ptr().add(place + 2 * k) as *const i16)) }
+            } else {
+                F4::from_lanes(places.map(|place| bytes[place + k] as i8 as f32))
+            }
+        };
+        let (x, y, z) = (part(0), part(1), part(2));
+        let past = |row: &[f32; 4]| x.mul_n(row[0]).mla_n(y, row[1]).mla_n(z, row[2]).add(F4::splat(row[3])).below_zero();
+        behind |= reached.near.as_ref().map_or(0, past) << done;
+        off |= reached.edges[..reached.edge_count].iter().fold(0, |bits, row| bits | past(row)) << done;
+        done += 4;
+    }
+    let mask = u32::MAX >> (32 - count);
+    (behind & mask, off & !behind & mask)
+}
+
+/// What becomes of a raw draw's triangles (`split`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part<'a> {
+    /// An index run (`[primitive type, count, first vertex]`), one of the
+    /// draw's or a stretch of it, the GE draws as it is.
+    Run(&'a [u16]),
+    /// A triangle it draws as it is.
+    Whole([u16; 3]),
+    /// One it cuts at the near plane (`cut`).
+    Cut([u16; 3]),
+    /// This many it doesn't draw: a corner off the screen range, or all past
+    /// the plane.
+    Gone(u32),
+}
+
+/// Gives `part` all of a draw's triangles in order, by `marks` (`find`, from
+/// vertex `first` on). `stored`: its words.
+// One copy for the count and the lists made after it.
+#[inline(never)]
+pub fn split(draw: &Draw, stored: &[u16], first: u32, marks: &Marks, part: &mut dyn FnMut(Part)) {
+    let of_triangle = |triangle: [u16; 3]| {
+        let count = |marks: &[u32]| triangle.iter().filter(|&&vertex| Marks::marked(marks, (vertex as u32).wrapping_sub(first))).count();
+        match count(marks.behind) {
+            _ if count(marks.off) != 0 => Part::Gone(1),
+            0 => Part::Whole(triangle),
+            3 => Part::Gone(1),
+            _ => Part::Cut(triangle),
+        }
+    };
+    if draw.flags & draw_flags::INDEX_RUNS == 0 {
+        let strip = Frame::stored_strip(draw);
+        let count = if strip { stored.len().saturating_sub(2) } else { stored.len() / 3 };
+        for t in 0..count {
+            let triangle = if strip { strip_triangle(t as u32).map(|k| stored[k as usize]) } else { [0, 1, 2].map(|k| stored[3 * t + k]) };
+            // (The joins of a strip: they draw nothing.)
+            if !strip || !degenerate(triangle) {
+                part(of_triangle(triangle));
+            }
+        }
+        return;
+    }
+    for run in stored.chunks_exact(3) {
+        let from = (run[2] as u32).wrapping_sub(first);
+        let (none, all) = marks.of_range(from, from + run[1] as u32);
+        if none {
+            part(Part::Run(run));
+        } else if all {
+            part(Part::Gone(run_triangles(run[0], run[1])));
+        } else if run[0] as u32 == TRIANGLE_STRIP {
+            split_strip(run, from, marks, part);
+        } else {
+            let mut corners = run_indices(run);
+            while let (Some(a), Some(b), Some(c)) = (corners.next(), corners.next(), corners.next()) {
+                part(of_triangle([a, b, c]));
+            }
+        }
+    }
+}
+
+/// `split` for one strip run, its first vertex `from` in `marks`: its
+/// vertices lie side by side, so 30 triangles are judged at once and those
+/// alike go out together (Need for Speed: ~40,000 triangles a frame).
+fn split_strip(run: &[u16], from: u32, marks: &Marks, part: &mut dyn FnMut(Part)) {
+    let triangles = run_triangles(run[0], run[1]);
+    let mut t = 0;
+    while t < triangles {
+        // Bit k: triangle t + k, corners k, k + 1, k + 2 (30 of them whole).
+        let (behind, off) = (Marks::from(marks.behind, from + t), Marks::from(marks.off, from + t));
+        let gone = off | off >> 1 | off >> 2 | behind & behind >> 1 & behind >> 2;
+        let cut = (behind | behind >> 1 | behind >> 2) & !gone;
+        let most = (triangles - t).min(30);
+        let corners = || strip_triangle(t).map(|k| run[2].wrapping_add(k as u16));
+        let alike = if gone & 1 != 0 {
+            let alike = gone.trailing_ones().min(most);
+            part(Part::Gone(alike));
+            alike
+        } else if cut & 1 != 0 {
+            part(Part::Cut(corners()));
+            1
+        } else if t % 2 != 0 {
+            // (A strip begins with an even triangle: the winding.)
+            part(Part::Whole(corners()));
+            1
+        } else {
+            let alike = (gone | cut).trailing_zeros().min(most);
+            part(Part::Run(&[run[0], alike as u16 + 2, run[2].wrapping_add(t as u16)]));
+            alike
+        };
+        t += alike;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A corner whose screen position is (x, y) in a 480 x 272 view.
+    fn at(x: f32, y: f32, z: f32, w: f32, color: u32) -> ClipVertex {
+        ClipVertex { x: x * w, y: y * w, z, w, u: 0.0, v: 0.0, color, fog: 1.0 }
+    }
+
+    const GREY: u32 = 0xFF40_4040;
+
+    /// Clip x, y as they are, in the middle of the range.
+    const MIDDLE: Viewport = Viewport { centre: [2048.0; 2], scale: [1.0; 2] };
+
+    /// The quad left by one corner outside is split from the corner before
+    /// it, and the new corners take the colour at the cut's place, in whole
+    /// steps of 1/256, whatever the outside corner's w is.
+    #[test]
+    fn the_near_plane_cut_gives_the_ges_pieces_and_colours() {
+        for outside in 0..3 {
+            let mut triangle = [at(0.0, 0.0, 0.0, 4.0, GREY); 3];
+            triangle[(outside + 1) % 3] = at(1.0, 0.0, 2.0, 4.0, GREY);
+            // z + w: 4 for the corner before, 6 after, -12 outside.
+            triangle[outside] = ClipVertex { x: 1.0, y: 1.0, z: -2.0, w: -10.0, u: 1.0, v: 0.0, color: 0xFFFF_FFFF, fog: 1.0 };
+            let mut out = [ClipVertex::default(); 6];
+            assert_eq!(cut(&triangle, &MIDDLE, &mut out), 6);
+            let (before, after) = (triangle[(outside + 2) % 3], triangle[(outside + 1) % 3]);
+            assert_eq!((out[0], out[3], out[5]), (before, before, after));
+            assert_eq!(out[2], out[4], "the second new corner is shared");
+            // t = 4 / 16 and 6 / 18 = 85 / 256: (64 (256 - s) + 255 s) >> 8.
+            assert_eq!((out[1].color & 0xFF, out[2].color & 0xFF), (111, 127));
+            assert_eq!((out[1].u, out[1].fog), (0.25, 1.0));
+            for new in [out[1], out[2]] {
+                assert!((new.z + new.w).abs() < 1.0e-5, "on the near plane");
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_with_a_corner_off_the_ges_screen_range_are_thrown_away() {
+        // The new corners: at t 6 / 9 from the second to the outside one,
+        // x / w = 5 (the first piece's alone), and at t 4 / 7 from the first,
+        // x / w = 3.5 (both pieces').
+        let inside = [at(0.0, 0.0, 0.0, 4.0, GREY), at(-1.0, 0.0, 2.0, 4.0, GREY)];
+        let outside = ClipVertex { x: 7.0, y: 0.0, z: -2.0, w: -1.0, ..inside[0] };
+        let triangle = [inside[0], inside[1], outside];
+        let mut out = [ClipVertex::default(); 6];
+        // The range's left or right edge at the given clip x / w.
+        let left = |x: f32| Viewport { centre: [-x, 2048.0], scale: [1.0; 2] };
+        let right = |x: f32| Viewport { centre: [RANGE_END - x, 2048.0], scale: [1.0; 2] };
+        assert_eq!(cut(&triangle, &left(-100.0), &mut out), 6);
+        assert_eq!(cut(&triangle, &right(4.0), &mut out), 3, "the second piece is left");
+        assert_eq!((out[0], out[2]), (inside[1], inside[0]));
+        assert_eq!(cut(&triangle, &right(3.0), &mut out), 0, "the corner both pieces share");
+        // A corner in front of the camera off the range: the whole triangle.
+        assert_eq!(cut(&triangle, &left(-0.5), &mut out), 0);
+        // Not cut: as it is, or thrown away too.
+        let whole = [inside[0], inside[1], inside[0]];
+        assert_eq!(cut(&whole, &left(-2.0), &mut out), 3);
+        assert_eq!(cut(&whole, &left(-0.5), &mut out), 0);
+        assert!(in_ge_range(0.0, 4095.9) && !in_ge_range(-0.1, 0.0) && !in_ge_range(4096.0, 0.0) && !in_ge_range(f32::NAN, 0.0));
+    }
+
+    fn camera() -> RawCamera {
+        RawCamera {
+            view: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            // w = -z, clip z = -z - 2: the near plane one unit in front.
+            projection: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, -2.0], [0.0, 0.0, -1.0, 0.0]],
+            // The screen in the middle of the range: 2048 at the centre.
+            viewport: [240.0, 136.0, 240.0, -136.0],
+            depth: [0.5, 0.5, 1808.0, 1912.0],
+            ..Default::default()
+        }
+    }
+
+    fn object(z: f32) -> RawTransform {
+        RawTransform { world: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, z]], ..Default::default() }
+    }
+
+    #[test]
+    fn a_16_bit_draw_s_place_is_known_from_its_cube() {
+        let format = VertexFormat(0x112); // Need for Speed's track: 16-bit positions
+        let of = |format: VertexFormat, transform: &RawTransform| match reach(format, &planes(transform, &camera())) {
+            Reach::Nowhere => "nowhere",
+            Reach::Whole => "whole",
+            Reach::Some(_) => "some",
+            Reach::Unknown => "unknown",
+        };
+        assert_eq!(of(format, &object(-2.5)), "nowhere");
+        assert_eq!(of(format, &object(-1.5)), "some");
+        assert_eq!(of(format, &object(0.5)), "whole", "all past the near plane");
+        assert_eq!(of(VertexFormat(0x19F), &object(-2.5)), "unknown", "float positions");
+        assert!(matches!(reach(format, &[[f32::NAN, 0.0, 0.0, 0.0]; 5]), Reach::Some(_)));
+        // In front, but far to the side: over the range's edge, or past it.
+        let mut aside = object(-2.5);
+        aside.world[0][3] = 20.0;
+        assert_eq!(of(format, &aside), "some");
+        aside.world[0][3] = 60.0;
+        assert_eq!(of(format, &aside), "whole");
+    }
+
+    /// The planes say of a vertex what the cut's own tests say of its corner.
+    #[test]
+    fn the_planes_are_the_corners_tests() {
+        let (transform, camera) = (object(-3.0), camera());
+        let planes = planes(&transform, &camera);
+        for k in 0..4000u32 {
+            let part = |shift: u32| ((k.wrapping_mul(2_654_435_761) >> shift & 0xFF) as f32 - 127.5) / 8.0;
+            let position = [part(0), part(8), part(16)];
+            let ([x, y, z, w], _) = crate::raw_blocks::clip_position(&transform, &camera, position);
+            let corner = ClipVertex { x, y, z, w, ..Default::default() };
+            let past = |row: &[f32; 4]| row[0] * position[0] + row[1] * position[1] + row[2] * position[2] + row[3] < 0.0;
+            assert_eq!(past(&planes[0]), !corner.visible(), "{position:?}");
+            if corner.visible() {
+                assert_eq!(planes[1..].iter().any(past), !Viewport::of_raw(&camera).in_range(&corner), "{position:?}");
+            }
+        }
+    }
+
+    /// 16-bit positions in a row, a few vertices at a time.
+    struct Rows {
+        bytes: [u8; 6 * 64],
+        most: u32,
+        read: u32,
+    }
+
+    impl Rows {
+        fn new(positions: &[[i16; 3]], most: u32) -> Self {
+            let mut bytes = [0; 6 * 64];
+            for (out, value) in bytes.chunks_exact_mut(2).zip(positions.iter().flatten()) {
+                out.copy_from_slice(&value.to_le_bytes());
+            }
+            Rows { bytes, most, read: 0 }
+        }
+    }
+
+    impl VertexSource for Rows {
+        fn vertices_at(&mut self, vertex: u32) -> Option<(&[u8], u32)> {
+            let count = self.most.min(64u32.checked_sub(vertex)?);
+            self.read += 1;
+            Some((&self.bytes[6 * vertex as usize..], count))
+        }
+    }
+
+    const POSITIONS: VertexFormat = VertexFormat(0x100); // 16-bit positions only
+
+    /// Four at a time, over words and bursts of any length, as one by one.
+    #[test]
+    fn every_vertex_is_marked_as_the_planes_say() {
+        let mut positions = [[0i16; 3]; 64];
+        for (k, position) in positions.iter_mut().enumerate() {
+            let k = k as u32;
+            *position = [0, 11, 16].map(|shift| ((k + 1).wrapping_mul(2_654_435_761) >> shift) as i16);
+        }
+        let mut transform = object(-1.2);
+        transform.world[0][0] = 30.0;
+        let planes = planes(&transform, &camera());
+        let Reach::Some(reached) = reach(POSITIONS, &planes) else { panic!("reaches") };
+        for most in [1, 3, 5, 21, 64] {
+            let (mut seen, mut behind, mut off) = ([0u32; 2], [0u32; 2], [0u32; 2]);
+            let mut marks = Marks { seen: &mut seen, behind: &mut behind, off: &mut off };
+            let runs = [crate::command::primitive::TRIANGLE_STRIP as u16, 9, 3, 4, 40, 20];
+            assert_eq!(find(&runs, true, (3, 60), &mut marks, &reached, POSITIONS, &mut Rows::new(&positions, most)), Some(true));
+            let (mut past, mut aside) = (0, 0);
+            for vertex in 3..60u32 {
+                let used = vertex < 12 || vertex >= 20;
+                let [x, y, z] = positions[vertex as usize].map(|value| value as f32 / 32768.0);
+                let below = |row: &[f32; 4]| row[0] * x + row[1] * y + row[2] * z + row[3] < 0.0;
+                let is_behind = used && below(&planes[0]);
+                let is_off = used && !is_behind && planes[1..].iter().any(below);
+                assert_eq!(Marks::marked(marks.behind, vertex - 3), is_behind, "{vertex} in bursts of {most}");
+                assert_eq!(Marks::marked(marks.off, vertex - 3), is_off, "{vertex} in bursts of {most}");
+                past += is_behind as u32;
+                aside += is_off as u32;
+            }
+            assert!(past > 5 && aside > 5, "both kinds: {past}, {aside}");
+        }
+    }
+
+    /// A strip's triangles judged 30 at a time are those of its vertices
+    /// judged one triangle at a time, in order, for any marks and place.
+    #[test]
+    fn a_strip_s_stretches_are_its_triangles() {
+        let mut seed = 1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        for round in 0..4000 {
+            let (mut behind, mut off) = ([0u32; 6], [0u32; 6]);
+            // Marks in stretches, as geometry has them, or all over the place.
+            let (mut b, mut o) = (false, false);
+            for vertex in 0..192 {
+                let rare = [2, 5, 20, 60][round % 4];
+                b ^= next() % rare == 0;
+                o ^= next() % rare == 0;
+                behind[vertex / 32] |= (b as u32) << (vertex % 32);
+                off[vertex / 32] |= ((o && !b) as u32) << (vertex % 32);
+            }
+            let (first, at, count) = (next() % 50, next() % 60, next() % 130);
+            let run = [TRIANGLE_STRIP as u16, count as u16, (first + at) as u16];
+            let marks = Marks { seen: &mut [], behind: &mut behind, off: &mut off };
+            let (mut kept, mut cut, mut gone) = (Vec::new(), Vec::new(), 0);
+            split(&Draw { flags: draw_flags::INDEX_RUNS, ..Default::default() }, &run, first, &marks, &mut |part| match part {
+                Part::Run(run) => kept.extend(run_indices(run)),
+                Part::Whole(triangle) => kept.extend(triangle),
+                Part::Cut(triangle) => cut.extend(triangle),
+                Part::Gone(triangles) => gone += triangles,
+            });
+            let (mut kept_once, mut cut_once, mut gone_once) = (Vec::new(), Vec::new(), 0);
+            for triangle in run_indices(&run).collect::<Vec<_>>().chunks_exact(3) {
+                let count = |marks: &[u32]| triangle.iter().filter(|&&vertex| Marks::marked(marks, vertex as u32 - first)).count();
+                match (count(marks.off), count(marks.behind)) {
+                    (0, 0) => kept_once.extend(triangle),
+                    (0, 1 | 2) => cut_once.extend(triangle),
+                    _ => gone_once += 1,
+                }
+            }
+            assert_eq!((kept, cut, gone), (kept_once, cut_once, gone_once), "round {round}");
+        }
+    }
+
+    #[test]
+    fn cut_triangles_are_taken_out_of_a_draw() {
+        // From vertex 40 on: off the range to the left, in front, then past
+        // the camera; a strip wholly in front; one wholly past it.
+        let unit = |x: f32, z: f32| [(x * 32767.0) as i16, 0, (z * 32767.0) as i16];
+        let mut positions = [unit(0.0, -1.0); 64];
+        positions[40] = unit(-1.0, -1.0);
+        positions[44..46].fill(unit(0.0, 1.0));
+        positions[50..54].fill(unit(0.0, 1.0));
+        let mut transform = object(-1.5);
+        transform.world[0][0] = 60.0;
+        let Reach::Some(reached) = reach(POSITIONS, &planes(&transform, &camera())) else { panic!("reaches") };
+        let runs = [TRIANGLE_STRIP as u16, 6, 40, TRIANGLE_STRIP as u16, 4, 46, TRIANGLE_STRIP as u16, 4, 50];
+        let (mut seen, mut behind, mut off) = ([0u32; 1], [0u32; 1], [0u32; 1]);
+        let mut marks = Marks { seen: &mut seen, behind: &mut behind, off: &mut off };
+        let mut rows = Rows::new(&positions, 21);
+        assert_eq!(find(&runs, true, (40, 54), &mut marks, &reached, POSITIONS, &mut rows), Some(true));
+        assert_eq!((marks.behind[0], marks.off[0], rows.read), (0b11_1100_0011_0000, 0b1, 1));
+        let expected = [Part::Gone(1), Part::Whole([42, 41, 43]), Part::Cut([42, 43, 44]), Part::Cut([44, 43, 45]), Part::Run(&runs[3..6]), Part::Gone(2)];
+        let draw = Draw { flags: draw_flags::INDEX_RUNS, ..Default::default() };
+        let mut k = 0;
+        split(&draw, &runs, 40, &marks, &mut |part| {
+            assert_eq!(part, expected[k]);
+            k += 1;
+        });
+        assert_eq!(k, expected.len());
+        // The same from a plain list.
+        let list = [40, 41, 42, 42, 43, 44, 46, 47, 48];
+        let expected = [Part::Gone(1), Part::Cut([42, 43, 44]), Part::Whole([46, 47, 48])];
+        let mut k = 0;
+        split(&Draw::default(), &list, 40, &marks, &mut |part| {
+            assert_eq!(part, expected[k]);
+            k += 1;
+        });
+        assert_eq!(k, expected.len());
+        // A vertex outside the span, or unreadable: nothing is known.
+        let mut none = |stored: &[u16], end: u32| {
+            let mut marks = Marks { seen: &mut [0; 2], behind: &mut [0; 2], off: &mut [0; 2] };
+            find(stored, false, (40, end), &mut marks, &reached, POSITIONS, &mut Rows::new(&positions, 21))
+        };
+        assert_eq!(none(&[39], 54), None);
+        assert_eq!(none(&[54], 54), None);
+        assert_eq!(none(&[70], 80), None);
+        assert_eq!(none(&[41], 54), Some(false));
+    }
+}

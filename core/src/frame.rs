@@ -853,7 +853,8 @@ pub struct RawCamera {
     pub projection: [[f32; 4]; 4],
     /// Viewport origin x, y (the screen offset taken off) and scale x, y.
     pub viewport: [f32; 4],
-    /// Depth centre and scale (already divided by 65535), then two zeros.
+    /// Depth centre and scale (already divided by 65535), then the screen
+    /// offset x, y (the raw programs read only the first two; `near_cut`).
     pub depth: [f32; 4],
     /// With fog: 1, FOG_END, FOG_SCALE, 0, so fog = (view z + end) x scale;
     /// without: 0, 1, 1, 0 (fog 1 = none).
@@ -2024,7 +2025,11 @@ impl Frame {
     /// its index runs written out; a strip's (`MEMO_STRIP`) the triangles it
     /// draws (`strip_list`: without the joins' and other degenerate ones).
     pub fn draw_indices<'a>(&'a self, draw: &Draw) -> impl Iterator<Item = u16> + 'a {
-        let stored = self.stored_indices(draw).unwrap_or(&[]);
+        Self::corners_of_stored(draw, self.stored_indices(draw).unwrap_or(&[]))
+    }
+
+    /// `draw_indices` for a draw whose stored words are `stored`.
+    pub fn corners_of_stored<'a>(draw: &Draw, stored: &'a [u16]) -> impl Iterator<Item = u16> + 'a {
         let (plain, runs, strip) = if draw.flags & draw_flags::INDEX_RUNS != 0 {
             (&[][..], stored, &[][..])
         } else if Self::stored_strip(draw) {
@@ -3264,7 +3269,7 @@ pub fn list_as_strip(list: &[u16], out: &mut [u16]) -> Option<usize> {
 
 /// Whether a triangle has a repeated corner (no area: nothing drawn).
 #[inline]
-fn degenerate([a, b, c]: [u16; 3]) -> bool {
+pub(crate) fn degenerate([a, b, c]: [u16; 3]) -> bool {
     a == b || b == c || a == c
 }
 

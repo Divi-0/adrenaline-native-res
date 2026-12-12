@@ -66,6 +66,7 @@ pub mod line;
 pub mod log_ring;
 pub mod memory;
 pub mod menu_layout;
+pub mod near_cut;
 pub mod offscreen;
 pub mod opaque_memo;
 pub mod opaque_source;

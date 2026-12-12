@@ -510,9 +510,13 @@ pub fn const_tint(color: u32, scale: f32) -> [f32; 4] {
 /// `first..end` counted from its window (`Draw::first_vertex`): from its
 /// index runs or its triangle list. None without any.
 pub fn raw_vertex_span(frame: &Frame, draw: &Draw) -> Option<(u32, u32)> {
-    let stored = frame.stored_indices(draw)?;
+    stored_span(frame.stored_indices(draw)?, draw.flags & draw_flags::INDEX_RUNS != 0)
+}
+
+/// `raw_vertex_span` of a draw's stored words (`runs`: index runs).
+pub fn stored_span(stored: &[u16], runs: bool) -> Option<(u32, u32)> {
     let (mut first, mut end) = (u32::MAX, 0u32);
-    if draw.flags & draw_flags::INDEX_RUNS != 0 {
+    if runs {
         for run in stored.chunks_exact(3) {
             // [primitive type, count, first vertex]; sprites: two per count.
             let vertices = if run[0] as u32 == crate::command::primitive::RECTANGLES { 2 * run[1] as u32 } else { run[1] as u32 };
