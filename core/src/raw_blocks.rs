@@ -469,4 +469,35 @@ mod tests {
         assert_eq!(full.1.len(), 6, "a set per material, view and key change");
         assert_eq!(run(true), full);
     }
+
+    /// Objects whose parts alternate between a few materials (NFS UR's
+    /// cars: ~134 lit draws at the start line, a set for nearly each) share
+    /// the sets they come back to: with a set per change the 96 places ran
+    /// out, the last cars were lit on the CPU, and their separate specular,
+    /// added before texturing there, was lost on yellow paint (its blue 0).
+    #[test]
+    fn parts_that_alternate_materials_share_their_light_sets() {
+        let format = VertexFormat(2 | 2 << 7);
+        let mut frame: Box<Frame> = crate::frame::new_boxed_frame();
+        let mut ge = scene();
+        set(&mut ge, op::LIGHTING_ENABLE, 1);
+        set(&mut ge, op::LIGHT_ENABLE_0, 1);
+        set_float(&mut ge, op::LIGHT_X_0 + 2, 1.0);
+        set(&mut ge, op::LIGHT_AMBIENT_0 + 1, 0xFF_FFFF);
+        let mut cache = TransformCache::new();
+        let mut lights = crate::lighting::GpuLightsCache::new();
+        let mut geometry = frame.split().0;
+        let tables = geometry.raw_tables().unwrap();
+        let mut sets = Vec::new();
+        for part in 0..400u32 {
+            set(&mut ge, op::WORLD_MATRIX_NUMBER, 9);
+            set_float(&mut ge, op::WORLD_MATRIX_DATA, part as f32);
+            set(&mut ge, op::MATERIAL_DIFFUSE, 0x10_2030 * (1 + part % 5));
+            let inputs = *cache.get(&ge, format);
+            let transform = raw_transform_with(tables, &inputs, Some((false, true)), Some(&mut lights));
+            assert!(transform.is_some(), "part {part}: no place left");
+            sets.push(tables.last_raw_transform().unwrap().1.light_set);
+        }
+        assert!(sets.iter().enumerate().all(|(part, &set)| set as usize == 1 + part % 5), "{sets:?}");
+    }
 }

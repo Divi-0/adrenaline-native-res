@@ -2518,6 +2518,9 @@ pub struct RawTables<'a> {
 const RAW_COLORS_RECENT: usize = 8;
 /// The same for `RawTables::add_raw_camera`.
 const RAW_CAMERAS_RECENT: usize = 8;
+/// The same for `RawTables::add_light_set`: the parts of an object alternate
+/// between its materials (NFS UR's cars: 134 lit draws at the start line).
+const LIGHT_SETS_RECENT: usize = 8;
 
 impl<'a> Geometry<'a> {
     /// A geometry over lists of its own (`frame_builder`): draws and indices
@@ -2672,15 +2675,16 @@ impl RawTables<'_> {
         Some(count as u32 + 1)
     }
 
-    /// The `GpuTransform::light_set` number for `lights`: the last one
-    /// added if it is the same, else a new entry. `None` if the table is
-    /// full (the caller lights on the CPU instead).
+    /// The `GpuTransform::light_set` number for `lights`: one of the newest
+    /// entries if it is the same (by bits), else a new one. `None` if the
+    /// table is full (the caller lights on the CPU instead).
     pub fn add_light_set(&mut self, lights: &GpuLights) -> Option<u32> {
         // The table may change: `add_light_set_of`'s note no longer holds.
         self.light_set_last[0] = 0;
         let count = *self.light_set_count as usize;
-        if count > 0 && self.light_sets[count - 1].words() == lights.words() {
-            return Some(count as u32);
+        let recent = count.saturating_sub(LIGHT_SETS_RECENT);
+        if let Some(found) = (recent..count).rev().find(|&index| self.light_sets[index].words() == lights.words()) {
+            return Some(found as u32 + 1);
         }
         if count == MAX_LIGHT_SETS {
             return None;
