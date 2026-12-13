@@ -174,11 +174,11 @@ impl VertexFormat {
         ((self.0 >> 2) & 7) as usize
     }
 
-    fn normal_format(self) -> usize {
+    pub(crate) fn normal_format(self) -> usize {
         ((self.0 >> 5) & 3) as usize
     }
 
-    fn position_format(self) -> usize {
+    pub(crate) fn position_format(self) -> usize {
         ((self.0 >> 7) & 3) as usize
     }
 

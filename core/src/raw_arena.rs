@@ -155,9 +155,34 @@ pub const ZERO_COPY_MIN_BYTES: u32 = 1024;
 /// `raw_blocks`.)
 ///
 /// Not vertices in the display list's own memory (`ListData`), whatever
-/// their size.
-pub fn zero_copy_wanted(address: u32, bytes: u32, _format: crate::vertex::VertexFormat) -> bool {
-    ZERO_COPY.load(Relaxed) && zero_copy_suits(address, bytes) && !(LIST_DATA_COPIED.load(Relaxed) && list_data::holds(address, bytes))
+/// their size, nor those the game works out itself (`worked_out_by_the_game`).
+pub fn zero_copy_wanted(address: u32, bytes: u32, format: crate::vertex::VertexFormat) -> bool {
+    ZERO_COPY.load(Relaxed)
+        && zero_copy_suits(address, bytes)
+        && !(LIST_DATA_COPIED.load(Relaxed) && list_data::holds(address, bytes))
+        && !(WORKED_OUT_COPIED.load(Relaxed) && worked_out_by_the_game(format, bytes))
+}
+
+/// Debug `floatcopy` (1, the default): vertices the game works out itself
+/// are always copied. 0: by their size alone, as before 2026-12-13.
+pub static WORKED_OUT_COPIED: AtomicBool = AtomicBool::new(true);
+
+/// The largest run `worked_out_by_the_game` takes for one, in bytes: 2,730
+/// vertices of 24 bytes. A bigger one is a model kept in floats.
+const MOST_WORKED_OUT: u32 = 64 * 1024;
+
+/// Whether a run looks like vertices the game's CPU writes anew each frame
+/// (shadows, trails, glows): float positions with neither normals nor
+/// weights. Such a buffer is rewritten for the next frame before the GPU
+/// reads it, as the display list's own data is, only its address doesn't tell.
+/// Models are kept in 16 bits, or with normals to be lit: in the dumped
+/// scenes of six games the runs of 1 KiB and more in this format are Need
+/// for Speed Underground Rivals' shadows and neon lights under the cars (one
+/// buffer, over 1 KiB as soon as a second car is near: they trailed behind
+/// the cars, 2026-12-13) and four draws (6 KiB in all) of MTX Mototrax, so
+/// copying them costs a few KiB a frame.
+fn worked_out_by_the_game(format: crate::vertex::VertexFormat, bytes: u32) -> bool {
+    format.position_format() == 3 && format.normal_format() == 0 && format.weight_format() == 0 && bytes <= MOST_WORKED_OUT
 }
 
 /// Debug `listcopy` (1, the default): vertices in the display list's own
@@ -730,6 +755,7 @@ impl RawArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vertex::VertexFormat;
 
     /// `VRAM_DIRECT`: a VRAM span maps to the same offset in the plugin's
     /// copy (any segment, the 0x04200000.. mirrors folded), only whole spans
@@ -775,6 +801,20 @@ mod tests {
         assert!(zero_copy_suits(0x4890_0000, 4096), "uncached address");
         assert!(!zero_copy_suits(0x0890_0000, 512), "small: copied");
         assert!(!zero_copy_suits(0x0410_0000, 4096), "VRAM");
+    }
+
+    /// NFS UR's shadows and neon lights under the cars (tests/dumps/nfs_ULES00025/
+    /// race-traffic.bin): one buffer at 0x08BA6700, 30 vertices a car, written
+    /// anew each frame. One car alone is under 1 KiB, four are not.
+    #[test]
+    fn vertices_a_game_works_out_itself_are_not_left_in_psp_ram() {
+        let shadows = VertexFormat(0x19F); // float u, v, 8888 color, float x, y, z
+        assert!(worked_out_by_the_game(shadows, 120 * 24));
+        assert!(worked_out_by_the_game(VertexFormat(0x19F | 2 << 11), 120 * 24), "indexed");
+        for (model, what) in [(0x112, "16-bit road"), (0x142, "16-bit car with normals"), (0x1FF, "float model with normals"), (0x39F, "skinned")] {
+            assert!(!worked_out_by_the_game(VertexFormat(model), 120 * 24), "{what}");
+        }
+        assert!(!worked_out_by_the_game(shadows, MOST_WORKED_OUT + 1), "a world in floats");
     }
 
     /// NFS UR's race list (tests/dumps/nfs_ULES00025/race-driving.bin): 28 KiB
