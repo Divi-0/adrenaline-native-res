@@ -800,6 +800,50 @@ fn wide_palette_textures_are_opaque_as_their_palette() {
     assert_eq!(test.cache.last_opaque_rows, 0);
 }
 
+/// A palette with transparent entries: opaque as long as no texel uses one
+/// (Need for Speed Underground Rivals' sky), with that palette only, and
+/// looked at again when the pixels change.
+#[test]
+fn a_palette_texture_is_opaque_when_no_texel_uses_a_transparent_entry() {
+    let mut test = Test::new();
+    let mut sky = texture(RAM_START, 32, 32, format::CLUT8);
+    sky.clut_format = 3 | 0xFF << 8; // 8888 entries
+    sky.palette_word_count = 256;
+    sky.palette_hash = 1;
+    for word in 0..32 * 32 / 4 {
+        test.host.write(RAM_START + 4 * word, 0x0102_0304);
+    }
+    let palette = |transparent: usize| (0..256).map(|i| if i == transparent { 0x0000_00FF } else { 0xFF00_0000 | i as u32 }).collect::<Vec<u32>>();
+    let mut opaque_rows = |test: &mut Test, sky: &TextureDescriptor, palette: &[u32]| {
+        test.frame(&[]);
+        let start = FrameStart {
+            frame_number: 0,
+            render_count: test.cache.render_count,
+            smooth: false,
+            wide: false,
+            trace_address: 0,
+            loop_start_us: 0,
+            render_targets: [0; MAX_RENDER_TARGETS],
+        };
+        let levels = crate::frame::TextureLevels::default();
+        let lookup = test.cache.look_up_one(&mut test.host, &mut test.staging, palette, &[*sky], sky, &levels, (0, 0), 0, &start, None);
+        assert!(matches!(lookup, Lookup::Ready(_)));
+        test.cache.opaque_rows(0)
+    };
+    assert_eq!(opaque_rows(&mut test, &sky, &palette(200)), texture::ALL_ROWS_OPAQUE);
+    assert_eq!(opaque_rows(&mut test, &sky, &palette(200)), texture::ALL_ROWS_OPAQUE, "from the cache");
+    // The same pixels with another palette: not known, whatever it holds.
+    sky.palette_hash = 2;
+    assert_eq!(opaque_rows(&mut test, &sky, &palette(3)), 0);
+    sky.palette_hash = 1;
+    assert_eq!(opaque_rows(&mut test, &sky, &palette(200)), texture::ALL_ROWS_OPAQUE);
+    // A texel that uses the transparent entry.
+    let mut other = TextureDescriptor { address: RAM_START + 0x10000, ..sky };
+    other.palette_hash = 3;
+    test.host.write(RAM_START + 0x10000 + 1020, 0x00C8_0000); // index 200 in the last row
+    assert_eq!(opaque_rows(&mut test, &other, &palette(200)), 0);
+}
+
 #[test]
 fn switching_the_wide_mode_decodes_again() {
     let mut test = Test::new();

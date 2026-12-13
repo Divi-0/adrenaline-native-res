@@ -47,6 +47,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::frame::{Frame, TextureDescriptor, MAX_TEXTURES};
+use crate::opaque_source::{opaque_table_entries, palette_texture_opaque, texels_use_only_opaque_entries, USED_ENTRIES};
 use crate::texture::{self, format, DecodeError};
 use crate::vram_requests::{VRAM_SIZE, VRAM_START};
 
@@ -431,6 +432,10 @@ struct Entry {
     /// (`texture::opaque_rows`; with mip levels `ALL_ROWS_OPAQUE` or 0):
     /// `TextureCache::opaque_rows`.
     opaque_rows: u16,
+    /// A palette texture whose palette has transparent entries none of its
+    /// texels use (core opaque_source `texels_use_only_opaque_entries`): the
+    /// palette that was found with (`palette_mark`); 0: none.
+    opaque_with: u32,
     /// Rows decoded, from the top: the key's height, or
     /// `texture::TOP_SAMPLE_ROWS` (`TOP_ROW_DECODES`; the rows below hold
     /// anything). Such an entry has no `quick` (its `top_quick` is checked
@@ -458,6 +463,12 @@ impl Entry {
             (self.quick, cache.lookup_sample)
         }
     }
+}
+
+/// The palette of palette texture `texture`, for `Entry::opaque_with`: never 0.
+fn palette_mark(texture: &TextureDescriptor) -> u32 {
+    let hash = crate::texture::hash_words(&[texture.palette_hash, texture.clut_format, texture.palette_word_count]);
+    hash.max(1)
 }
 
 /// `Entry::mask` of an entry without one.
@@ -505,6 +516,7 @@ const FREE_ENTRY: Entry = Entry {
     quick: 0,
     top_quick: 0,
     opaque_rows: 0,
+    opaque_with: 0,
     rows: 0,
     mask: NO_MASK,
 };
@@ -583,6 +595,8 @@ pub struct TextureCache {
     /// The `opaque_rows` of the entry the last `look_up` returned
     /// `Lookup::Ready` from (`ready`).
     last_opaque_rows: u16,
+    /// Its `opaque_with`.
+    last_opaque_with: u32,
     /// Texel masks of entries (`Entry::mask`).
     masks: [MaskSlot; MASK_SLOTS],
     /// Per texture of the last `textures_for_frame`: its mask's slot (`NO_MASK`: none).
@@ -633,6 +647,7 @@ impl TextureCache {
             looked_up: [0; MAX_TEXTURES / 32],
             frame_opaque_rows: [0; MAX_TEXTURES],
             last_opaque_rows: 0,
+            last_opaque_with: 0,
             masks: [MaskSlot { owner: 0, texture: None, mask: texture::TexelMask::EMPTY }; MASK_SLOTS],
             frame_masks: [NO_MASK; MAX_TEXTURES],
             last_mask: NO_MASK,
@@ -731,6 +746,7 @@ impl TextureCache {
             return Lookup::Unavailable;
         }
         self.last_opaque_rows = 0;
+        self.last_opaque_with = 0;
         self.last_mask = NO_MASK;
         let lookup = if is_render_target(start, textures, texture) {
             Lookup::RenderTarget
@@ -753,6 +769,10 @@ impl TextureCache {
             lookup
         };
         let ready = matches!(lookup, Lookup::Ready(_));
+        // (Drawn with another palette than the one looked at: not known.)
+        if self.last_opaque_with != 0 && self.last_opaque_with == palette_mark(texture) && USED_ENTRIES.load(Ordering::Relaxed) {
+            self.last_opaque_rows = texture::ALL_ROWS_OPAQUE;
+        }
         self.frame_opaque_rows[index] = if ready { self.last_opaque_rows } else { 0 };
         self.frame_masks[index] = if ready { self.last_mask } else { NO_MASK };
         // Done for the frame; one that isn't ready is asked again by
@@ -879,6 +899,7 @@ impl TextureCache {
         self.last_mask = self.mask_of(slot);
         let entry = &self.entries[slot];
         self.last_opaque_rows = entry.opaque_rows;
+        self.last_opaque_with = entry.opaque_with;
         Lookup::Ready(entry.texture.unwrap())
     }
 
@@ -1506,6 +1527,7 @@ impl TextureCache {
         let mut result = Ok(());
         // Unswizzled on the GPU: not looked at (16-bit with alpha: rarely opaque).
         let mut opaque_rows = 0;
+        let mut opaque_with = 0;
         let mut texel_mask = None;
         // Rows decoded (`Entry::rows`).
         let mut rows = wanted.height;
@@ -1564,6 +1586,20 @@ impl TextureCache {
                 top_quick = hashed_top;
             }
             opaque_rows = texture::opaque_rows(data, &decoded.as_texture);
+            // Palette textures drawn with a palette table: opaque if no texel
+            // uses a transparent entry of this palette.
+            if format == GpuFormat::Palette8
+                && crate::frame::texture_level_count(wanted) == 1
+                && opaque_rows != texture::ALL_ROWS_OPAQUE
+                && !top_only
+                && result.is_ok()
+            {
+                let mut table = [0u32; 256];
+                texture::palette_rgba(wanted, palette, &mut table);
+                if !palette_texture_opaque(wanted.format, opaque_table_entries(&table)) && texels_use_only_opaque_entries(wanted.format, data, &table) {
+                    opaque_with = palette_mark(wanted);
+                }
+            }
             // Where it shows, for the zero-alpha cull (one level only; only
             // if some cell can be transparent at all; not from some rows).
             if crate::frame::texture_level_count(wanted) == 1 && opaque_rows != texture::ALL_ROWS_OPAQUE && !top_only {
@@ -1676,6 +1712,7 @@ impl TextureCache {
             quick,
             top_quick,
             opaque_rows,
+            opaque_with,
             rows,
             mask: NO_MASK,
         };

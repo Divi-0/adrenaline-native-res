@@ -354,6 +354,14 @@ embed_gxp!(nativeres_textured_read_offsnap_f);
 embed_gxp!(nativeres_textured_read_offtestsnap_f);
 embed_gxp!(nativeres_textured_read_offdithersnap_f);
 embed_gxp!(nativeres_textured_read_offtestdithersnap_f);
+// ... and of the fogless 565 normal and off ways, for draws sampled at the
+// PSP pixel's centre only (SNAP_CENTRE).
+embed_gxp!(nativeres_textured_read_normal565nofogcentre_f);
+embed_gxp!(nativeres_textured_read_normal565nofogdithercentre_f);
+embed_gxp!(nativeres_textured_read_normal565nofogtestdithercentre_f);
+embed_gxp!(nativeres_textured_read_off565nofogcentre_f);
+embed_gxp!(nativeres_textured_read_off565nofogdithercentre_f);
+embed_gxp!(nativeres_textured_read_off565nofogtestdithercentre_f);
 embed_gxp!(nativeres_textured_flat_slope_f);
 // Draws into the PSP's 16-bit framebuffers: frame-read programs that blend
 // themselves and cut the colour as the GE does (textured and untextured).
@@ -383,6 +391,11 @@ embed_gxp!(nativeres_color_read_off565_f);
 embed_gxp!(nativeres_color_read_off565dither_f);
 embed_gxp!(nativeres_color_read_invisible565_f);
 embed_gxp!(nativeres_color_read_invisible565dither_f);
+// One, one, add, textured 565 dithered without fog (ReadWay::One).
+embed_gxp!(nativeres_textured_read_one565nofogdither_f);
+// The normal way with the separate specular colour (ReadWay::NormalSpecular).
+embed_gxp!(nativeres_textured_read_normalspec565nofogdither_f);
+embed_gxp!(nativeres_textured_read_normalspec565nofogtestdither_f);
 // One, one, reverse subtract, untextured 565 undithered (ReadWay::Subtract).
 embed_gxp!(nativeres_color_read_subtract565_f);
 embed_twin!(nativeres_textured_read_normal565_f, nativeres_textured_read_normal565_pspdepth_f);

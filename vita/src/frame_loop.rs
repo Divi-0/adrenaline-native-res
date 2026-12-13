@@ -1267,8 +1267,10 @@ impl FrameLoop {
             let own = unsafe { &mut *(gxm::sceGxmTextureGetPalette(&texture.gxm) as *mut [u32; 256]) };
             (opaque_entries, lowest) = palettes::fill_table(words, descriptor, own);
         }
-        self.opaque_rows[i] = if palette_texture_opaque(descriptor.format, opaque_entries) { ALL_ROWS_OPAQUE } else { 0 };
-        self.lowest_alpha[i] = palette_texture_lowest_alpha(descriptor.format, lowest);
+        // (Or only entries no texel uses are transparent: the cache knows.)
+        let opaque = palette_texture_opaque(descriptor.format, opaque_entries) || textures::opaque_rows(i) == ALL_ROWS_OPAQUE;
+        self.opaque_rows[i] = if opaque { ALL_ROWS_OPAQUE } else { 0 };
+        self.lowest_alpha[i] = if opaque { 0xFF } else { palette_texture_lowest_alpha(descriptor.format, lowest) };
     }
 
     /// Draws whose texture we don't have. A new VRAM texture arrives one

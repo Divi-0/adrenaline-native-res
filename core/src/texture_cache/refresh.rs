@@ -191,6 +191,7 @@ impl TextureCache {
             entry.texture = Some(job.texture);
             entry.shape = job.shape();
             entry.opaque_rows = result.opaque_rows;
+            entry.opaque_with = 0; // the worker doesn't look at the palette
             entry.mask = NO_MASK; // made from the old pixels
             entry.quick = 0; // copied at some point: its sample isn't known
             entry.top_quick = 0;

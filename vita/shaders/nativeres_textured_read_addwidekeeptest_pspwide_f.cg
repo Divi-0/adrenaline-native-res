@@ -46,7 +46,8 @@
 // there), READ_INVISIBLE (untextured only: normal blending of a source
 // whose alpha is 0, the target dithered and cut again), READ_SUBTRACT
 // (untextured 565 only, undithered: one, one, reverse subtract, the target
-// minus the colour clamped at 0); READ_KEEP_ALPHA: the target's alpha (the PSP's stencil, while a
+// minus the colour clamped at 0), READ_ONE (textured 565 only, dithered: one,
+// one, add); READ_KEEP_ALPHA: the target's alpha (the PSP's stencil, while a
 // game reads it) stays, else the alpha is written as blended (nobody
 // reads it then); READ_TEST (textured only): with the alpha test, whose
 // `discard` costs the GPU even where it passes (the 8-bit path's
@@ -154,12 +155,13 @@
 // Needs the compiler's Vita extensions (shadercompiler: on by a hook).
 // Compiled on the Vita with the shader compiler app (README.md "Shaders").
 
-#if defined(READ_NORMAL) || defined(READ_ADD) || defined(READ_OFF) || defined(READ_INVISIBLE) || defined(READ_SUBTRACT) || defined(READ_FIXB) || defined(READ_WHITE)
+#if defined(READ_NORMAL) || defined(READ_ADD) || defined(READ_ONE) || defined(READ_OFF) || defined(READ_INVISIBLE) || defined(READ_SUBTRACT) || defined(READ_FIXB) || defined(READ_WHITE)
 #define READ_FAST 1
 #endif
 // The fast ones take no draws with a separate specular colour (draw.rs
-// `read_choice`: those go to the generic one).
-#ifdef READ_FAST
+// `read_choice`: those go to the generic one), but for READ_SPECULAR (with
+// READ_NORMAL: core frame.rs `ReadWay::NormalSpecular`).
+#if defined(READ_FAST) && !defined(READ_SPECULAR)
 #define NO_SPECULAR 1
 #endif
 // The "off" ones floor the colour with their cut.
@@ -338,13 +340,21 @@ float4 GeTexel(sampler2D tex, float2 uv, float4 size)
 // pixel's centre, uv + ddx(uv) dx + ddy(uv) dy, each of our 2x2 pixels half
 // a pixel from it (as the PSP depth's centre), then floor(uv x size x 16)
 // - 8 as the GE's TexelFixed. `position`: WPOS.
+// SNAP_CENTRE (the 565 ways' ..centre_f twins, programs.rs `read_centre_gxp`):
+// only for draws of the second kind, the first left out (7-9 instructions).
 float2 SnapPosition(float2 uv, float4 size, float2 position)
 {
+#ifndef SNAP_CENTRE
 	float2 grid = FLOOR(uv * size.xy) * 16.0f + size.zw;
+#endif
 	float2 toCentre = 1.0f - 2.0f * frac(position * 0.5f);
 	float2 centreUv = uv + ddx(uv) * toCentre.x + ddy(uv) * toCentre.y;
 	float2 centre = FLOOR(centreUv * (size.xy * 16.0f)) - 8.0f;
+#ifdef SNAP_CENTRE
+	return centre;
+#else
 	return size.z > 32.0f ? centre : grid;
+#endif
 }
 #ifndef GE_FILTER
 // The four texels from one gather at the corner they share (as
@@ -606,6 +616,10 @@ __nativecolor __regformat unsigned char4 main(
 	// trail buffer fade. The target's read a hair below its whole value
 	// stays so; the 565 cut below rounds it.
 	float4 value = max((float4)target - c, 0.0f);
+#elif defined(READ_ONE)
+	// One, one, add (core frame.rs `ReadWay::One`): terms with factor 255 are
+	// the values themselves; the dither after it and the 565 cut round.
+	float4 value = min((float4)target + c, 255.0f);
 #elif defined(READ_ADD) && !defined(READ_565) && !defined(READ_DITHER)
 	// The source's term half a level down, k = (K, K / 2 - 1 / 2) with K as
 	// above: the conversion to bytes rounds it to its floor (never below

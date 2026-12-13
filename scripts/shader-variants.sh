@@ -43,6 +43,13 @@
 #                                   a white source with vertex alphas <= 15)
 #   nativeres_textured_read_{normal[keep],off}[test][dither]snap_f.cg
 #                                   the 5551 normal and off ways + TEXEL_SNAP (sprites and triangles on the texel grid)
+#   nativeres_textured_read_one565nofogdither_f.cg
+#                                   READ_ONE READ_565 NO_FOG READ_DITHER (one, one, add)
+#   nativeres_textured_read_normalspec565nofog[test]dither_f.cg
+#                                   the 565 normal way + READ_SPECULAR (LIGHTMODE 1's separate specular)
+#   nativeres_textured_read_{normal,off}565nofog[[test]dither]centre_f.cg
+#                                   the fogless 565 normal and off ways + TEXEL_SNAP SNAP_CENTRE (2D a hair off
+#                                   one texel per pixel: Need for Speed Underground Rivals)
 #   nativeres_textured_read_<way>widekeep[nofog][test][snap]_f.cg, nativeres_color_read_<way>widekeep_f.cg
 #                                   8-bit targets (READ_WIDE READ_KEEP_ALPHA: the normal / add blend as
 #                                   the GE does, no cut; frame read)
@@ -124,6 +131,13 @@ for dither in "" dither; do
   # One, one, reverse subtract: untextured 565, undithered only (ReadWay::Subtract).
   if [ -z "$dither" ]; then
     variant nativeres_textured_read_f "UNTEXTURED READ_SUBTRACT READ_565" nativeres_color_read_subtract565_f
+  fi
+  # One, one, add: textured 565, dithered, without fog only (ReadWay::One).
+  if [ -n "$dither" ]; then
+    variant nativeres_textured_read_f "READ_ONE READ_565 NO_FOG READ_DITHER" nativeres_textured_read_one565nofogdither_f
+    # The normal way with the separate specular colour (ReadWay::NormalSpecular).
+    variant nativeres_textured_read_f "READ_NORMAL READ_SPECULAR READ_565 NO_FOG READ_DITHER" nativeres_textured_read_normalspec565nofogdither_f
+    variant nativeres_textured_read_f "READ_NORMAL READ_SPECULAR READ_565 NO_FOG READ_TEST READ_DITHER" nativeres_textured_read_normalspec565nofogtestdither_f
   fi
   # Untextured only: normal blending of alpha 0 (ReadWay::Invisible).
   variant nativeres_textured_read_f "UNTEXTURED READ_INVISIBLE $DITHER" nativeres_color_read_invisible${dither}_f
@@ -235,5 +249,13 @@ for dither in "" dither; do
   # The off way (opaque textures: blend and test dropped; also the precut way).
   variant nativeres_textured_read_f "READ_OFF $DITHER TEXEL_SNAP" nativeres_textured_read_off${dither}snap_f
   variant nativeres_textured_read_f "READ_OFF READ_TEST $DITHER TEXEL_SNAP" nativeres_textured_read_offtest${dither}snap_f
+done
+# Draws sampled at the PSP pixel's centre into 565 targets (Need for Speed Underground
+# Rivals: all its 2D, the movies): the fogless normal and off ways it takes.
+for way in normal off; do
+  WAY=READ_$(echo $way | tr a-z A-Z)
+  variant nativeres_textured_read_f "$WAY READ_565 NO_FOG TEXEL_SNAP SNAP_CENTRE" nativeres_textured_read_${way}565nofogcentre_f
+  variant nativeres_textured_read_f "$WAY READ_565 NO_FOG READ_DITHER TEXEL_SNAP SNAP_CENTRE" nativeres_textured_read_${way}565nofogdithercentre_f
+  variant nativeres_textured_read_f "$WAY READ_565 NO_FOG READ_TEST READ_DITHER TEXEL_SNAP SNAP_CENTRE" nativeres_textured_read_${way}565nofogtestdithercentre_f
 done
 twins

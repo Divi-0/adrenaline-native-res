@@ -18,6 +18,8 @@
 //! alphas between vertices of alpha 255 are 255, and so are filtered texels
 //! between opaque ones.
 
+use core::sync::atomic::AtomicBool;
+
 use crate::frame::{draw_flags, Draw, Frame, RawColors, ReadVariant, ReadWay};
 use crate::raw_vertex::lighting;
 use crate::vertex::VertexFormat;
@@ -51,6 +53,44 @@ pub fn palette_texture_opaque(format: u8, entries: u8) -> bool {
     } else {
         entries & ALL_256_OPAQUE != 0
     }
+}
+
+/// Palette textures whose palette has transparent entries no texel uses
+/// count as opaque (`texels_use_only_opaque_entries`, found when they are
+/// decoded: `TextureCache::opaque_rows`): on by default; off: only those
+/// whose whole palette is opaque, as before. Debug `usedentries`.
+pub static USED_ENTRIES: AtomicBool = AtomicBool::new(true);
+
+/// Largest texture `texels_use_only_opaque_entries` looks at, in bytes of
+/// indices: ~3 cycles a byte, once per decode.
+pub const USED_ENTRIES_MOST_BYTES: usize = 32 * 1024;
+
+/// True if every index in `data` (the bytes a palette texture of PSP format
+/// `format`, 4 or 5, is decoded from; padding beside the texels counts too)
+/// names an opaque entry of `table` (`texture::palette_rgba`): whatever the
+/// texture unit samples, nearest or filtered, is opaque then. Need for Speed
+/// Underground Rivals' sky: 253 of 256 entries used, the 3 transparent ones
+/// not. False for other formats, no data or more than
+/// `USED_ENTRIES_MOST_BYTES`.
+pub fn texels_use_only_opaque_entries(format: u8, data: &[u8], table: &[u32; 256]) -> bool {
+    if !matches!(format, 4 | 5) || data.is_empty() || data.len() > USED_ENTRIES_MOST_BYTES {
+        return false;
+    }
+    let transparent = |index: usize| table[index] >> 24 != 0xFF;
+    // Per byte of `data`: 1 if it names a transparent entry.
+    let mut bad = [0u8; 256];
+    for (byte, bad) in bad.iter_mut().enumerate() {
+        *bad = if format == 4 { transparent(byte & 0xF) || transparent(byte >> 4) } else { transparent(byte) } as u8;
+    }
+    // In pieces on the stack: `data` may be a texture's own memory, slow to
+    // read byte by byte. Most textures with transparent texels end at the
+    // first piece.
+    let mut piece = [0u8; 256];
+    data.chunks(piece.len()).all(|bytes| {
+        let piece = &mut piece[..bytes.len()];
+        piece.copy_from_slice(bytes);
+        piece.iter().fold(0, |any, &byte| any | bad[byte as usize]) == 0
+    })
 }
 
 /// The lowest alpha (widened to 8 bits, as `VertexFormat` decodes colours)
@@ -744,6 +784,29 @@ mod tests {
         table[3] = 0xFE00_0000;
         assert_eq!(opaque_table_entries(&table), 0);
         assert!(!palette_texture_opaque(4, 0));
+    }
+
+    #[test]
+    fn only_the_entries_texels_use_count() {
+        let mut table = [0xFF00_0000u32; 256];
+        table[200] = 0x7F12_3456;
+        table[9] = 0;
+        let clear = vec![7u8; 1000];
+        assert!(texels_use_only_opaque_entries(5, &clear, &table));
+        for at in [0, 255, 256, 999] {
+            let mut data = clear.clone();
+            data[at] = 200;
+            assert!(!texels_use_only_opaque_entries(5, &data, &table), "byte {at}");
+            // 4-bit: entries 8 and 12; then 9 in either half of the byte.
+            assert!(texels_use_only_opaque_entries(4, &data, &table));
+            data[at] = 0x97;
+            assert!(!texels_use_only_opaque_entries(4, &data, &table), "high half of byte {at}");
+            data[at] = 0x79;
+            assert!(!texels_use_only_opaque_entries(4, &data, &table), "low half of byte {at}");
+        }
+        assert!(!texels_use_only_opaque_entries(5, &[], &table));
+        assert!(!texels_use_only_opaque_entries(3, &clear, &table), "direct colour");
+        assert!(!texels_use_only_opaque_entries(5, &vec![7; USED_ENTRIES_MOST_BYTES + 1], &table));
     }
 
     /// VERTEX_TYPE: 16-bit texture coordinates and positions with colour

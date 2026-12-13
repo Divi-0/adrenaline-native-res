@@ -822,8 +822,8 @@ impl GenericUniforms {
     }
 }
 
-/// Fast frame-read ways of the 16-bit targets (`ReadWay` up to `Subtract`).
-const READ_WAYS: usize = 6;
+/// Fast frame-read ways of the 16-bit targets (`ReadWay` up to `NormalSpecular`).
+const READ_WAYS: usize = 8;
 
 /// The 8-bit targets' ways (`wide_way`): normal, add, FIX B (any other:
 /// no program).
@@ -914,9 +914,35 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
 /// (the generic one, the 8-bit targets' ways and the 5551 normal, off and
 /// precut ways, normal set; in the PSP-depth set the SNAP-marked twins
 /// without the PSP depth, `shaders::snap_twin`), or None.
-/// Whether frame-read `variant` has a TEXEL_SNAP twin (`read_snap_gxp`).
-pub fn has_read_snap(tested: bool, variant: ReadVariant) -> bool {
-    read_snap_gxp(tested, variant).is_some()
+/// Whether frame-read `variant` has a TEXEL_SNAP twin (`read_snap_gxp`), for
+/// a draw sampled at the PSP pixel's centre (`centre`) also one of
+/// `read_centre_gxp`.
+pub fn has_read_snap(tested: bool, variant: ReadVariant, centre: bool) -> bool {
+    read_snap_gxp(tested, variant).is_some() || (centre && read_centre_gxp(tested, variant).is_some())
+}
+
+/// The twin of a fogless 565 normal or off way that samples at the PSP
+/// pixel's centre and nowhere else (TEXEL_SNAP with SNAP_CENTRE; normal set
+/// only): for `GridSampling::is_centre` draws, never for one on the texel
+/// grid. Need for Speed Underground Rivals draws all its 2D this way; the
+/// ways it doesn't take have none.
+fn read_centre_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Program> {
+    use shaders::*;
+    if shaders::psp_depth() {
+        return None;
+    }
+    let ReadVariant::Fast { way, dither, green6: true, fogless: true, wide: false, stencil_test: false, .. } = variant else {
+        return None;
+    };
+    Some(match (way, dither, tested) {
+        (ReadWay::Normal, false, false) => gxp(&nativeres_textured_read_normal565nofogcentre_f),
+        (ReadWay::Normal, true, false) => gxp(&nativeres_textured_read_normal565nofogdithercentre_f),
+        (ReadWay::Normal, true, true) => gxp(&nativeres_textured_read_normal565nofogtestdithercentre_f),
+        (ReadWay::Off | ReadWay::Precut, false, false) => gxp(&nativeres_textured_read_off565nofogcentre_f),
+        (ReadWay::Off | ReadWay::Precut, true, false) => gxp(&nativeres_textured_read_off565nofogdithercentre_f),
+        (ReadWay::Off | ReadWay::Precut, true, true) => gxp(&nativeres_textured_read_off565nofogtestdithercentre_f),
+        _ => return None,
+    })
 }
 
 fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Program> {
@@ -980,7 +1006,7 @@ fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Progr
 }
 
 fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::Program {
-    use ReadWay::{Add, FixB, Invisible, Normal, NormalWhite, Off, Precut, Subtract};
+    use ReadWay::{Add, FixB, Invisible, Normal, NormalSpecular, NormalWhite, Off, One, Precut, Subtract};
     use shaders::*;
     let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test } = variant else {
         return if textured { gxp(&nativeres_textured_read_f) } else { gxp(&nativeres_color_read_f) };
@@ -1053,6 +1079,20 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
     if way == Subtract {
         return if green6 && !textured && !dither { gxp(&nativeres_color_read_subtract565_f) } else { null() };
     }
+    // `ReadWay::NormalSpecular`: textured 565 without fog, dithered
+    // (`ReadVariant::with_specular` makes no other).
+    if way == NormalSpecular {
+        return match (green6 && fogless && textured && dither, tested) {
+            (true, false) => gxp(&nativeres_textured_read_normalspec565nofogdither_f),
+            (true, true) => gxp(&nativeres_textured_read_normalspec565nofogtestdither_f),
+            _ => null(),
+        };
+    }
+    // `ReadWay::One` has one program too: textured 565 without fog,
+    // dithered, untested (draw.rs sends its tested draws to the generic one).
+    if way == One {
+        return if green6 && fogless && textured && dither && !tested { gxp(&nativeres_textured_read_one565nofogdither_f) } else { null() };
+    }
     if green6 && fogless && textured {
         // Textured 565 draws without fog.
         return match (way, tested, dither) {
@@ -1068,7 +1108,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Off | Precut, true, false) => gxp(&nativeres_textured_read_off565nofogtest_f),
             (Off | Precut, false, true) => gxp(&nativeres_textured_read_off565nofogdither_f),
             (Off | Precut, true, true) => gxp(&nativeres_textured_read_off565nofogtestdither_f),
-            (Subtract | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | One | NormalSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if green6 {
@@ -1094,7 +1134,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (true, Off | Precut, true, false) => gxp(&nativeres_textured_read_off565test_f),
             (true, Off | Precut, false, true) => gxp(&nativeres_textured_read_off565dither_f),
             (true, Off | Precut, true, true) => gxp(&nativeres_textured_read_off565testdither_f),
-            (_, Subtract | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (_, Subtract | One | NormalSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if !textured {
@@ -1113,7 +1153,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Invisible, true, false) => gxp(&nativeres_color_read_invisiblekeep_f),
             (Invisible, false, true) => gxp(&nativeres_color_read_invisibledither_f),
             (Invisible, true, true) => gxp(&nativeres_color_read_invisiblekeepdither_f),
-            (Subtract | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | One | NormalSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     // `ReadWay::Invisible` is untextured only (a textured draw never gets
@@ -1139,7 +1179,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
         (Add, true, true, true) => gxp(&nativeres_textured_read_addkeeptestdither_f),
         (Off | Precut, _, false, true) => gxp(&nativeres_textured_read_offdither_f),
         (Off | Precut, _, true, true) => gxp(&nativeres_textured_read_offtestdither_f),
-        (Subtract | FixB | NormalWhite, _, _, _) => null(), // above; FixB: 8-bit targets only
+        (Subtract | One | NormalSpecular | FixB | NormalWhite, _, _, _) => null(), // above; FixB: 8-bit targets only
     }
 }
 
@@ -1937,16 +1977,18 @@ impl Programs {
     /// with `read_program` before) and its uTexSize, made on first use; None
     /// if it has none (`read_snap_gxp`) or it couldn't be made: the draw then
     /// takes the nearest texel.
-    pub fn read_snap_program(&mut self, tested: bool, variant: ReadVariant) -> Option<(*mut gxm::FragmentProgram, *const ProgramParameter)> {
+    pub fn read_snap_program(&mut self, tested: bool, variant: ReadVariant, centre: bool) -> Option<(*mut gxm::FragmentProgram, *const ProgramParameter)> {
         let index = read_index(true, tested, variant);
         let program = &mut self.read[index];
-        if program.program.is_null() {
+        // (A way has either kind of twin, never both: one place for it.)
+        let only_centre = read_snap_gxp(tested, variant).is_none();
+        if program.program.is_null() || (only_centre && !centre) {
             return None;
         }
         if !program.snap_tried {
             program.snap_tried = true;
             let base = read_gxp(true, tested, variant);
-            let twin = read_snap_gxp(tested, variant);
+            let twin = if only_centre { read_centre_gxp(tested, variant) } else { read_snap_gxp(tested, variant) };
             // The PSP-depth set's twins keep the program's uniforms (its GE
             // filter's uTexSize takes the offset); the others add uTexSize last.
             let fits = twin.is_some_and(|twin| {

@@ -483,7 +483,12 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 (lo, hi) = ((lo.0.min(v.x), lo.1.min(v.y)), (hi.0.max(v.x), hi.1.max(v.y)));
             }
             println!(
-                "grid draw {index}: tex {} flags {:x} offsets {:?} box {:.2},{:.2}-{:.2},{:.2} first {:?}",
+                "grid draw {index}: {} {:?} from_target {} blend {:08x} tests {:08x} tex {} flags {:x} offsets {:?} box {:.2},{:.2}-{:.2},{:.2} first {:?}",
+                if grid.is_centre() { "centre" } else { "grid" },
+                nativeres_core::frame::read_variant(draw.flags, draw.blend, reads_target_alpha, true),
+                from_target.is_some(),
+                draw.blend,
+                draw.tests,
                 draw.texture,
                 draw.flags,
                 (0..grid.triangles).map(|i| grid.offset(i)).collect::<Vec<_>>(),

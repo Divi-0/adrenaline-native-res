@@ -296,6 +296,29 @@ pub static GE_FILTER: AtomicI32 = AtomicI32::new(1);
 /// offsets off).
 pub static SNAP_PROGRAMS: AtomicI32 = AtomicI32::new(1);
 
+/// How draws sampled at the PSP pixel's centre (core texel_grid.rs
+/// `GridSampling::is_centre`) find their program, added up; debug
+/// `centreprograms`, the same pixels whatever it is:
+/// 1 = one whose texture no TEXEL_SNAP program can read (a view of one of
+/// our targets: Need for Speed Underground Rivals adds its glow buffer over
+/// the whole screen) keeps its fast program instead of paying for the
+/// generic one, which then samples it just the same;
+/// 2 = the 565 ways' own twins (programs.rs `read_centre_gxp`: 49-74
+/// instructions a pixel, the generic one's 218).
+pub static CENTRE_PROGRAMS: AtomicU32 = AtomicU32::new(3);
+
+/// Draws into 16-bit targets with a separate specular colour (LIGHTMODE 1)
+/// by the fast program that adds it (core `ReadVariant::with_specular`), or
+/// by the plain fast ones where no light gives a specular part
+/// (`specular_part`) (1, default), or all by the generic one (0); the same
+/// pixels. Debug `specprogram`.
+pub static SPECULAR_PROGRAM: AtomicU32 = AtomicU32::new(1);
+
+/// Textured draws added one to one onto a 565 target (core `ReadWay::One`)
+/// by their own program (1, default) or the generic one (0); the same
+/// pixels. Debug `oneprogram`.
+pub static ONE_PROGRAM: AtomicU32 = AtomicU32::new(1);
+
 /// Whether textured `draw` may take the flat program: no fog, no specular
 /// part (the two parts it leaves out).
 fn flat_shading(frame: &Frame, draw: &Draw) -> bool {
@@ -1372,11 +1395,19 @@ fn read_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool) -> Option<Re
     if draw.flags & draw_flags::TARGET_FORMAT_MASK == 0 || mode == 0 {
         return None;
     }
-    // The fast programs leave the separate specular colour out.
-    if mode == 2 || mode == 3 || separate_specular(frame, draw) {
+    if mode == 2 || mode == 3 {
         return Some(ReadVariant::Generic);
     }
-    let variant = read_variant(draw.flags, draw.blend, keep_target_alpha, mode != 4);
+    let mut variant = read_variant(draw.flags, draw.blend, keep_target_alpha, mode != 4);
+    // The other fast programs leave the separate specular colour out.
+    if separate_specular(frame, draw) {
+        if SPECULAR_PROGRAM.load(Ordering::Relaxed) == 0 || crate::shaders::psp_depth() {
+            return Some(ReadVariant::Generic);
+        }
+        if specular_part(frame, draw) {
+            variant = variant.with_specular();
+        }
+    }
     let off = matches!(variant, ReadVariant::Fast { way: ReadWay::Off, .. });
     match mode {
         5 if !off => None,
@@ -3567,6 +3598,12 @@ impl Draws {
         if tested && matches!(choice, Some(ReadVariant::Fast { way: ReadWay::FixB, .. })) {
             choice = Some(ReadVariant::Generic);
         }
+        // Nor has the one, one, add program (and the PSP-depth set has none).
+        if matches!(choice, Some(ReadVariant::Fast { way: ReadWay::One, .. }))
+            && (tested || crate::shaders::psp_depth() || ONE_PROGRAM.load(Ordering::Relaxed) == 0)
+        {
+            choice = Some(ReadVariant::Generic);
+        }
         // An opaque texture and vertices of alpha 255: every fragment has
         // alpha 255 (core `opaque_source`; MHF's ground). A normal blend of
         // it is the source itself: drawn unblended, no frame read. An alpha
@@ -3653,16 +3690,26 @@ impl Draws {
         // The stencil-writing and stencil-tested fast programs have no
         // TEXEL_SNAP twins: a draw on the texel grid takes the generic one,
         // which has.
-        let stencil_tested = |variant: ReadVariant| matches!(variant, ReadVariant::Fast { stencil_test: true, .. });
+        // (Nor has the one with the separate specular colour.)
+        let stencil_tested = |variant: ReadVariant| {
+            matches!(variant, ReadVariant::Fast { stencil_test: true, .. } | ReadVariant::Fast { way: ReadWay::NormalSpecular, .. })
+        };
         if snap.is_some() && choice.is_some_and(|variant| crate::programs::writes_stencil(variant) || stencil_tested(variant)) {
             choice = Some(ReadVariant::Generic);
         }
         // A draw sampled at the PSP pixel's centre whose fast program has no
-        // twin (the 565 ways: NFS's 2D) takes the generic one, which has:
-        // the PSP's sample at its cost (renderstats `uv_centre_generic`).
-        if snap.is_some_and(|grid| grid.is_centre())
+        // twin takes the generic one, which has: the PSP's sample at its cost
+        // (renderstats `uv_centre_generic`). Not where no twin can read the
+        // texture (`CENTRE_PROGRAMS`): it draws as before then, and the
+        // generic program would only cost more.
+        let centre = snap.is_some_and(|grid| grid.is_centre());
+        let centre_programs = CENTRE_PROGRAMS.load(Ordering::Relaxed);
+        let centre_twins = centre && centre_programs & 2 != 0;
+        let snaps = centre_programs & 1 == 0 || (!from_target && uv_scale == [1.0, 1.0] && !mask_program);
+        if centre
+            && snaps
             && SNAP_PROGRAMS.load(Ordering::Relaxed) != 0
-            && choice.is_some_and(|variant| variant != ReadVariant::Generic && !crate::programs::has_read_snap(tested, variant))
+            && choice.is_some_and(|variant| variant != ReadVariant::Generic && !crate::programs::has_read_snap(tested, variant, centre_twins))
         {
             stats().uv_centre_generic += 1;
             choice = Some(ReadVariant::Generic);
@@ -3965,7 +4012,7 @@ impl Draws {
             // (Wide textures only in the PSP-depth set, point-sampled there:
             // their k x 257 / 65535 = k / 255 as an 8-bit texel's.)
             Some(grid) if !fragment.is_null() && (snap_gather || psp_snap) => match if read {
-                self.programs.read_snap_program(tested, read_variant)
+                self.programs.read_snap_program(tested, read_variant, centre_twins)
             } else {
                 self.programs.snap_program(fragment)
             } {

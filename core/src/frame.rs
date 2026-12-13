@@ -297,6 +297,18 @@ pub enum ReadWay {
     /// 255 is the colour itself (`ge_blend_term`), so the GE's blend is
     /// max(d - s, 0), as the generic program works it out.
     Subtract,
+    /// One, one, add: textured, without fog, dithered, into 565 (Need for
+    /// Speed Underground Rivals' lamps mirrored on the road). A term with
+    /// factor 255 is the colour itself (`ge_blend_term`), so the GE's blend
+    /// is min(c + d, 255). No alpha test: a tested draw takes the generic
+    /// program (vita draw.rs).
+    One,
+    /// `Normal` for draws lit with a separate specular colour (LIGHTMODE 1),
+    /// which the other fast programs leave out: added after texturing, as
+    /// the generic program does. Textured, without fog, dithered, into 565
+    /// (`ReadVariant::with_specular`): the cars of Need for Speed
+    /// Underground Rivals.
+    NormalSpecular,
     /// Normal alpha blending of an untextured white source whose vertex
     /// alphas are all at most `WHITE_SOURCE_MAX_ALPHA`, dithered, into
     /// 5551 (`ReadVariant::for_white_source`, `white_source`): the source's
@@ -366,6 +378,19 @@ impl ReadVariant {
                 ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, dither: true, green6: false, fogless, wide: false, stencil_test: false }
             }
             other => other,
+        }
+    }
+
+    /// The variant for a textured draw whose fragments get a separate
+    /// specular colour: the fast program that adds it (`NormalSpecular`)
+    /// where there is one, else the generic program; every other fast one
+    /// leaves it out.
+    pub fn with_specular(self) -> ReadVariant {
+        match self {
+            ReadVariant::Fast { way: ReadWay::Normal, keep_alpha: false, dither: true, green6: true, fogless: true, wide: false, stencil_test: false } => {
+                ReadVariant::Fast { way: ReadWay::NormalSpecular, keep_alpha: false, dither: true, green6: true, fogless: true, wide: false, stencil_test: false }
+            }
+            _ => ReadVariant::Generic,
         }
     }
 
@@ -460,6 +485,9 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
             // One, one, reverse subtract (565, untextured, undithered: the
             // one program made of it).
             (1, 1, 2) if green6 && flags & draw_flags::TEXTURED == 0 && !dither => ReadWay::Subtract,
+            // One, one, add (565, textured, dithered, no fog: the one
+            // program made of it).
+            (1, 1, 0) if green6 && dither && flags & (draw_flags::TEXTURED | draw_flags::FOG) == draw_flags::TEXTURED => ReadWay::One,
             _ => return ReadVariant::Generic,
         }
     };
@@ -3996,6 +4024,21 @@ mod tests {
         let fade = BLEND_ENABLED | crate::blend::BLEND_WRITES_ALPHA | 1 | 1 << 4 | 2 << 8;
         assert_eq!(fade, 0xA000_0211);
         assert_eq!(read_variant(f565 | draw_flags::BLEND, fade, false, true), fast(ReadWay::Subtract, false));
+        // One, one, add: textured, dithered, without fog only.
+        let one = BLEND_ENABLED | 1 | 1 << 4;
+        let sky = f565 | draw_flags::TEXTURED | draw_flags::DITHER;
+        assert_eq!(read_variant(sky, one, false, true), fogless(ReadWay::One, true));
+        assert_eq!(read_variant(sky | draw_flags::FOG, one, false, true), ReadVariant::Generic);
+        assert_eq!(read_variant(sky & !draw_flags::DITHER, one, false, true), ReadVariant::Generic);
+        assert_eq!(read_variant(sky & !draw_flags::TEXTURED, one, false, true), ReadVariant::Generic);
+        for c in 0..256 {
+            assert_eq!(ge_blend_term(c, 255), c);
+        }
+        // A separate specular colour: the one fast program that adds it.
+        assert_eq!(fogless(ReadWay::Normal, true).with_specular(), fogless(ReadWay::NormalSpecular, true));
+        for without in [fogless(ReadWay::Normal, false), fogless(ReadWay::Add, true), fogless(ReadWay::Off, true), fast(ReadWay::Normal, true)] {
+            assert_eq!(without.with_specular(), ReadVariant::Generic);
+        }
         assert_eq!(read_variant(dithered, fade, false, true), ReadVariant::Generic);
         assert_eq!(read_variant(f565 | draw_flags::TEXTURED, fade, false, true), ReadVariant::Generic);
         assert_eq!(read_variant(draw_flags::TARGET_5551 << draw_flags::TARGET_FORMAT_SHIFT, fade, false, true), ReadVariant::Generic);
