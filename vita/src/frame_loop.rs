@@ -1580,9 +1580,17 @@ impl FrameLoop {
             // it join (the screen's clear and the scene after the trail stay
             // in one scene, with their depths).
             let copy = &frame.copy_back;
-            let apart = if copy.address != 0 && has_target(copy.address) { copy.run_start as usize..copy.run_end as usize } else { 0..0 };
-            if !apart.is_empty() {
-                end_result = self.draw_scene(targets, frame, target, copy.address, apart.clone(), false, (false, false)).min(end_result);
+            // Without one: a run that needs nothing before it (core
+            // `offscreen::run_ahead`), for the same reason.
+            let apart = if copy.address != 0 && has_target(copy.address) {
+                copy.run_start as usize..copy.run_end as usize
+            } else {
+                let ahead = offscreen::run_ahead(draws, textures, shown, has_target);
+                stats().runs_ahead += !ahead.is_empty() as u32;
+                ahead
+            };
+            if let Some(first) = draws.get(apart.start).filter(|_| !apart.is_empty()) {
+                end_result = self.draw_scene(targets, frame, target, first.framebuffer, apart.clone(), false, (false, false)).min(end_result);
             }
             let drawn = |framebuffer: u32| framebuffer == shown || has_target(framebuffer);
             let last = offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).count();

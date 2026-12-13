@@ -169,6 +169,20 @@
 #define FOG_UNFLOORED 1
 #endif
 
+// 565 targets, 2026-12-13: the same results in fewer instructions (opaque,
+// without fog, dithered 33 -> 24, the normal blend 41 -> 35, with the separate
+// specular 49 -> 39, add 42 -> 34, one, one, add 38 -> 32; Need for Speed
+// Underground Rivals draws its whole race with them).
+// TEXEL_WHOLE: every texel arrives as k / 255 within a few ulp (the texture
+// unit widens 5 and 6 bits as the GE does and filters to 8 bits), and
+// (p + 1) k / 256 is a multiple of 1/256: + 1/512 and one floor give its
+// whole part without rounding the texel first. (Not where GeTexel and
+// SnapTexel give whole values anyway.)
+// The dither goes into the cut's floor (READ_DITHER at the end).
+#if defined(READ_565) && !defined(GE_FILTER) && !defined(TEXEL_SNAP)
+#define TEXEL_WHOLE 1
+#endif
+
 // The GE's texture function (modulate) and fog in its integer arithmetic
 // (ppsspp-ref GPU/Software/Sampler.cpp GetTextureFunctionOutput and
 // DrawPixel.cpp's fog): texel and vertex colour truncated to 8 bits,
@@ -202,6 +216,11 @@
 #define FLOOR(x) ((x) - frac(x))
 float4 GeShade(float4 texel, float4 vertexColor, float3 specular, float fog, float4 fogAndScale)
 {
+#ifdef TEXEL_WHOLE
+	// The texel not rounded first (TEXEL_WHOLE above).
+	float4 p1 = FLOOR(vertexColor * 255.0f + 1.01f); // p + 1
+	float4 c = FLOOR(p1 * texel * (float4(fogAndScale.aaa, 1.0f) * (255.0f / 256.0f)) + (1.0f / 512.0f));
+#else
 #if defined(GE_FILTER) || defined(TEXEL_SNAP)
 	float4 t = texel; // GeTexel's whole values
 #else
@@ -209,6 +228,7 @@ float4 GeShade(float4 texel, float4 vertexColor, float3 specular, float fog, flo
 #endif
 	float4 p1 = FLOOR(vertexColor * 255.0f + 1.01f); // p + 1
 	float4 c = FLOOR(p1 * t * (float4(fogAndScale.aaa, 1.0f) * (1.0f / 256.0f)));
+#endif
 #ifdef NO_SPECULAR
 	c.rgb = min(c.rgb, 255.0f);
 #else
@@ -660,12 +680,31 @@ __nativecolor __regformat unsigned char4 main(
 	// hung the Vita's GPU within seconds (2026-11-30; the conversion itself
 	// rounds negative values right in a lab, so the cause is not proven).
 	value = max(value, 0.0f);
-#elif defined(READ_DITHER)
+#elif defined(READ_DITHER) && !defined(READ_565)
 	// The dither after the blend, clamped (alpha not dithered).
 	float dither = FLOOR(tex2D(uDitherTexture, vPosition.xy * (1.0f / 16.0f)).x * 255.0f + 0.5f) - 8.0f;
 	value.rgb = clamp(value.rgb + dither, 0.0f, 255.0f);
 #endif
-#ifdef READ_WIDE
+#if defined(READ_565) && defined(READ_DITHER)
+	// Dithered 565: floor(clamp(value + dither) x step) in one floor, the
+	// dither scaled by the step as it is sampled (texture value + 8: - 8 and
+	// the half the blends leave to this floor, see below). Not rounded first:
+	// k / 255 x 255 lies within 1e-4 of k, the value at least 1/1024 from an
+	// edge. No clamp to 255: a step past the last one widens past 255, where
+	// the conversion to bytes saturates; below 0 a max (READ_WHITE: why). The
+	// "off" ones have whole values, or with fog unfloored multiples of 1/256:
+	// 1/512 in place of the half. Checked for all values and dithers on the PC.
+#ifdef READ_OFF
+#define CUT_HALF (1.0f / 512.0f)
+#else
+#define CUT_HALF 0.5f
+#endif
+	float2 dither = tex2D(uDitherTexture, vPosition.xy * (1.0f / 16.0f)).x * float2(255.0f / 8.0f, 255.0f / 4.0f)
+		+ float2((CUT_HALF - 8.0f) / 8.0f, (CUT_HALF - 8.0f) / 4.0f);
+	float3 steps = max(value.rgb * float3(0.125f, 0.25f, 0.125f) + dither.xyx, 0.0f);
+	steps = FLOOR(steps);
+	unsigned char4 cut = (unsigned char4)float4(steps * float3(8.25f, 4.0625f, 8.25f) - float3(0.375f, 0.46875f, 0.375f), value.a);
+#elif defined(READ_WIDE)
 	// An 8-bit target: no cut; the cast rounds to the nearest (the blends
 	// above leave it their last floor).
 #ifdef READ_ADD_SAT
