@@ -253,6 +253,13 @@ pub fn gpu_idle() -> bool {
     state.memory.is_null() || state.fence.all_finished(state.done())
 }
 
+/// The number of the segment `alloc` takes from now (a block stays until the
+/// GPU has finished the scene that closes it).
+pub fn open_segment() -> u32 {
+    // Safe: display thread only.
+    unsafe { STATE.get() }.pool.open_segment()
+}
+
 /// At the end of display frame `frame`'s last scene: closes the segment of
 /// everything allocated since the last call and returns the notification
 /// for sceGxmEndScene's fragment notification (null without a frame pool).

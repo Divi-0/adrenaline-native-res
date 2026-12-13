@@ -397,7 +397,7 @@ pub fn flush(targets: &Targets, render_count: u32) {
                 let target = &targets.offscreen[t];
                 let mut source = target.texture.gxm;
                 if key.opaque {
-                    gxm::sceGxmTextureSetFormat(&mut source, gxm::TEXTURE_FORMAT_X8U8U8U8_1BGR);
+                    gxm::sceGxmTextureSetFormat(&mut source, target.texture_format(true));
                 }
                 gxm::sceGxmTextureSetMinFilter(&mut source, gxm::TEXTURE_FILTER_POINT);
                 gxm::sceGxmTextureSetMagFilter(&mut source, gxm::TEXTURE_FILTER_POINT);

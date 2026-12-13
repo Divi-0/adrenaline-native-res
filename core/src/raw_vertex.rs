@@ -255,6 +255,13 @@ pub struct RawCorners<'a, I: Iterator<Item = u16>> {
     pending: [FrameVertex; 6],
     pending_count: usize,
     next: usize,
+    /// The last triangle's vertices with their indices: a strip's next one has
+    /// two of them.
+    last: [(u32, ClipVertex); 3],
+    /// A triangle so far, or a piece of one, was left out though a corner of
+    /// it lies in front of the camera (`near_cut`; unreadable ones too): the
+    /// GPU may draw it all the same.
+    pub left_out: bool,
 }
 
 impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
@@ -295,6 +302,8 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
             pending: [FrameVertex::default(); 6],
             pending_count: 0,
             next: 0,
+            last: [(u32::MAX, ClipVertex::default()); 3],
+            left_out: false,
         }
     }
 
@@ -379,12 +388,20 @@ impl<I: Iterator<Item = u16>> Iterator for RawCorners<'_, I> {
                 }
                 continue;
             }
-            let (Some(a), Some(b), Some(c)) = (self.clip_vertex(a), self.clip_vertex(b), self.clip_vertex(c)) else {
+            let vertex = |index: u16| match self.last.iter().find(|(known, _)| *known == index as u32) {
+                Some((_, vertex)) => Some(*vertex),
+                None => self.clip_vertex(index),
+            };
+            let (Some(a), Some(b), Some(c)) = (vertex(a), vertex(b), vertex(c)) else {
+                self.left_out = true;
                 continue; // unreadable: left out
             };
-            let uncut = a.visible() && b.visible() && c.visible();
+            self.last = [(a_index as u32, a), (b_index as u32, b), (c_index as u32, c)];
+            let in_front = a.visible() as usize + b.visible() as usize + c.visible() as usize;
+            let uncut = in_front == 3;
             let mut cut = [a; 6];
             let count = crate::near_cut::cut(&[a, b, c], &crate::near_cut::Viewport::of_raw(&self.camera), &mut cut);
+            self.left_out |= count < [0, 3, 6, 3][in_front];
             for (slot, corner) in self.pending.iter_mut().zip(&cut[..count]) {
                 *slot = raw_blocks::clip_to_screen(&self.camera, corner);
             }

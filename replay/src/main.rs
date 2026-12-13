@@ -568,6 +568,22 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     if broken > 0 {
         println!("BROKEN: {broken} draws without fog have vertices with fog (Frame::unfogged_draws_with_fog)");
     }
+    // Debugging: REPLAY_FEEDBACK=1, the frame's glow buffer (core `feedback`)
+    // and the corners of the draws that read it.
+    if std::env::var_os("REPLAY_FEEDBACK").is_some() {
+        let feedback = &frame.feedback;
+        println!("feedback: {feedback:08x?}");
+        println!("feedback: own sprites in {} tiles: {:?}", feedback.own_lit().count(), feedback.own_lit().rects().collect::<Vec<_>>());
+        for (i, draw) in frame.draws().iter().enumerate().filter(|(_, draw)| draw.flags & nativeres_core::frame::draw_flags::TEXTURED != 0) {
+            let Some(texture) = frame.textures().get(draw.texture as usize).filter(|texture| feedback.framebuffer != 0 && texture.address == feedback.framebuffer) else {
+                continue;
+            };
+            println!("feedback: read by draw {i} ({}x{}, flags {:08x} tests {:08x} blend {:08x})", texture.width, texture.height, draw.flags, draw.tests, draw.blend);
+            for corner in frame.screen_corners(draw).take(6) {
+                println!("  {:?}: texel {}, {}", corner, corner.u * texture.width as f32, corner.v * texture.height as f32);
+            }
+        }
+    }
     // Debugging: REPLAY_DEPTH_CARRY=1, the screen's scenes as the Vita draws
     // a frame in GE order (frame_loop `draw_runs`: off-screen runs that can't
     // go first) and which of them load / store its depth (core

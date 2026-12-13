@@ -24,6 +24,8 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use nativeres_core::black_texels::BlackOutside;
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
+use nativeres_core::lit_tiles::{Tiles, COLUMNS, ROWS};
+use nativeres_core::texel_grid::GridSampling;
 use nativeres_core::frame::{
     draw_flags, read_variant, test_flags, Draw, Frame, DIRECTIONAL_LIGHT_FLOATS, FrameVertex, GpuLights, GpuTransform, RawCamera, RawColors, RawTransform, ReadVariant,
     ReadWay, NO_RING_INDICES, RING_MEMO, RING_STRIP, STRIP_RUNS, stitched_strip, stitched_strip_count, LIST_STRIPS, strip_list_triangles,
@@ -46,6 +48,8 @@ use crate::gpu_textures::TextureObject;
 use crate::gxm::{self, ProgramParameter};
 use crate::programs::{AlphaOut, Kind, Programs, RawColor, RawUniforms, RawVariant, SPRITE_CORNERS};
 use crate::render_stats::stats;
+use crate::draw_ahead::{self, Ahead};
+use crate::near_pieces::{self, NearPieces};
 use crate::{basic_programs, render_log, sys, SingleThreaded};
 
 /// PSP screen pixels to Vita screen pixels.
@@ -351,7 +355,7 @@ const ZERO_ALPHA_MOST_INDICES: usize = 4096;
 /// will ask for next (`wanted`): most of its strips are ~6 vertices, and
 /// the bytes behind one cost the same whether or not the next strip is
 /// there. (Alphas and texture coordinates come from the same copy.)
-struct VertexWindow<'a> {
+pub(crate) struct VertexWindow<'a> {
     /// The vertices in PSP RAM, vertex 0 at the start.
     source: &'a [u8],
     stride: usize,
@@ -371,20 +375,23 @@ struct VertexWindow<'a> {
     skip: usize,
     first: u32,
     count: u32,
+    /// Copies made so far, and their bytes.
+    fills: u32,
+    fill_bytes: u32,
 }
 
 const VERTEX_WINDOW_BYTES: usize = 256;
 
 impl<'a> VertexWindow<'a> {
-    fn new(stride: usize, source: &'a [u8], runs: &'a [u16]) -> Self {
+    pub(crate) fn new(stride: usize, source: &'a [u8], runs: &'a [u16]) -> Self {
         let fit = if stride == 0 { [0, 0] } else { [(VERTEX_WINDOW_BYTES / stride) as u32, ((VERTEX_WINDOW_BYTES - 3) / stride) as u32] };
-        Self { source, stride, fit, runs, run: 0, room: core::mem::MaybeUninit::uninit(), skip: 0, first: 0, count: 0 }
+        Self { source, stride, fit, runs, run: 0, room: core::mem::MaybeUninit::uninit(), skip: 0, first: 0, count: 0, fills: 0, fill_bytes: 0 }
     }
 
     /// The copied bytes from vertex number `vertex` on (as vertex 0); None
     /// for a vertex outside the block. Vertices asked for in rising order
     /// (a strip's) are copied once.
-    fn at(&mut self, vertex: u16) -> Option<&[u8]> {
+    pub(crate) fn at(&mut self, vertex: u16) -> Option<&[u8]> {
         let vertex = vertex as u32;
         if vertex.wrapping_sub(self.first) >= self.count && !self.fill(vertex) {
             return None;
@@ -455,51 +462,36 @@ impl<'a> VertexWindow<'a> {
         unsafe {
             crate::platform::psp_copy(self.room.as_mut_ptr() as *mut u8, self.source.as_ptr().add(start).sub(skip), bytes as u32);
         }
-        let stats = stats();
-        stats.alpha0_fills += 1;
-        stats.alpha0_fill_bytes += bytes as u32;
+        self.fills += 1;
+        self.fill_bytes += bytes as u32;
         (self.skip, self.first, self.count) = (skip, vertex, count as u32);
         true
     }
 }
 
-/// A raw draw with its triangles next to the camera taken out (`Draws::near_pieces`).
-struct NearPieces {
-    /// Its other triangles, a list in the frame pool.
-    list: *const u16,
-    count: u32,
-    /// The cut ones' pieces: screen-space corners in the frame pool and a
-    /// list counting them.
-    corners: *const FrameVertex,
-    numbers: *const u16,
-    corner_count: u32,
-}
+/// A draw's corners placed on the PSP's pixels (`placed_vertices`): the
+/// corners, a list counting them, how many.
+pub(crate) type Placed = (*const FrameVertex, *const u16, u32);
 
-/// The widest vertex span `Draws::near_pieces` looks through (its marks are
-/// on the stack: three bits a vertex).
-const NEAR_MOST_VERTICES: usize = 16_384;
-/// Cut triangles whose vertices are copied and cut at once, and the room for them.
-const NEAR_BATCH: usize = 16;
-const NEAR_BATCH_BYTES: usize = 3 * NEAR_BATCH * 32;
-/// Indices of the kept triangles put together before they go to the pool.
-const NEAR_STAGE: usize = 1536;
-/// A batch's corners in order.
-static NEAR_BATCH_INDICES: [u16; 3 * NEAR_BATCH] = {
-    let mut indices = [0; 3 * NEAR_BATCH];
-    let mut k = 0;
-    while k < indices.len() {
-        indices[k] = k as u16;
-        k += 1;
+/// `Draws::placed_vertices`, in memory from `alloc` (size, alignment).
+#[inline(never)]
+pub(crate) fn placed_vertices(frame: &Frame, draw: &Draw, grid: &GridSampling, alloc: &mut dyn FnMut(u32, u32) -> *mut c_void) -> Option<Placed> {
+    if !grid.upright || frame.separate_specular(draw) {
+        return None;
     }
-    indices
-};
-
-impl nativeres_core::near_cut::VertexSource for VertexWindow<'_> {
-    fn vertices_at(&mut self, vertex: u32) -> Option<(&[u8], u32)> {
-        self.at(vertex as u16)?;
-        let left = self.first + self.count - vertex;
-        self.at(vertex as u16).map(|bytes| (bytes, left))
+    let count = 3 * grid.triangles;
+    let vertices = alloc((count * core::mem::size_of::<FrameVertex>()) as u32, 16) as *mut FrameVertex;
+    let list = alloc(2 * count as u32, 2) as *mut u16;
+    if vertices.is_null() || list.is_null() {
+        return None;
     }
+    // Safe: room for `count` of each.
+    let (corners, numbers) = unsafe { (core::slice::from_raw_parts_mut(vertices, count), core::slice::from_raw_parts_mut(list, count)) };
+    if !nativeres_core::texel_grid::placed_corners(frame, draw, grid, corners) {
+        return None;
+    }
+    numbers.iter_mut().enumerate().for_each(|(i, number)| *number = i as u16);
+    Some((vertices as *const FrameVertex, list as *const u16, count as u32))
 }
 
 /// Triangles that sample only texels of alpha 0 join the zero-alpha cull
@@ -675,7 +667,7 @@ fn samples_opaque_rows(frame: &Frame, draw: &Draw, rows: u16) -> bool {
 /// the address of its window's vertex 0 and the end of the block the GPU
 /// reads it from (PSP RAM as mapped for the GPU, or the raw arena). None
 /// if that isn't there.
-fn raw_window(frame: &Frame, draw: &Draw) -> Option<(usize, usize)> {
+pub(crate) fn raw_window(frame: &Frame, draw: &Draw) -> Option<(usize, usize)> {
     if draw.flags & draw_flags::RAW_PSP_RAM != 0 {
         // Main RAM, or the plugin's VRAM copy (`raw_arena::VRAM_DIRECT`).
         let (place, region, region_bytes) = arenas::psp_ram_for_gpu(draw.first_vertex)?;
@@ -1811,6 +1803,9 @@ pub struct Draws {
     /// The texel grid results of small draws (HUD quads), by their corners
     /// (core `texel_grid::GridMemo`, debug `gridmemo`).
     grid_memo: nativeres_core::texel_grid::GridMemo,
+    /// The tiles where the next textured draw, the add of a glow buffer, may
+    /// find light (`glow_tiles`, taken by it).
+    lit_tiles: Option<Tiles>,
 }
 
 static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
@@ -1834,6 +1829,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     index_primitive: gxm::PRIMITIVE_TRIANGLES,
     zero_alpha_memo: zero_alpha::Memo::new(),
     grid_memo: nativeres_core::texel_grid::GridMemo::new(),
+    lit_tiles: None,
 });
 
 /// The 960x544 targets' size (targets.rs `TARGET_WIDTH` / `TARGET_HEIGHT`).
@@ -1948,7 +1944,7 @@ fn fog_and_scale(draw: &Draw) -> [f32; 4] {
 }
 
 /// Whole triangles of an index run of `count` vertices (frame.rs run_triangles).
-fn run_triangles(primitive: u16, count: u16) -> u32 {
+pub(crate) fn run_triangles(primitive: u16, count: u16) -> u32 {
     match primitive {
         PRIM_TRIANGLES => count as u32 / 3,
         PRIM_SPRITES => 2 * count as u32,
@@ -3090,6 +3086,10 @@ impl Draws {
             // The frame's own triangle list.
             zero_alpha::cull_list_by(stored, &mut corner, &mut gone, local)
         };
+        if let Some(window) = &window {
+            stats().alpha0_fills += window.fills;
+            stats().alpha0_fill_bytes += window.fill_bytes;
+        }
         if texels.is_some() {
             stats().texel0_draws += 1;
             stats().texel0_culled += by_texels.get();
@@ -3268,166 +3268,22 @@ impl Draws {
     /// Not inlined: its marks (6 KiB) and vertex copies are on the stack only
     /// while it runs.
     #[inline(never)]
-    fn near_pieces(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, uv_scale: [f32; 2]) -> Option<NearPieces> {
-        use nativeres_core::near_cut;
-        if !near_cut::raw_draws_on() || draw.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES) != draw_flags::RAW_VERTICES {
+    fn near_pieces(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, uv_scale: [f32; 2], ahead: Option<&draw_ahead::Entry>) -> Option<NearPieces> {
+        // (The textured vertex program draws the pieces, without clip distances.)
+        if self.state.clip_slot.is_some_and(|slot| slot != 0) || self.programs.textured.vertex.is_null() {
             return None;
         }
-        let (transform, camera) = frame.raw_transform_of(draw)?;
-        let format = VertexFormat(draw.vertex_format);
-        let planes = near_cut::planes(transform, camera);
-        let reached = match near_cut::reach(format, &planes) {
-            near_cut::Reach::Some(reached) => reached,
-            near_cut::Reach::Nowhere => return None,
-            near_cut::Reach::Whole => {
-                stats().near_whole += 1;
-                return Some(NearPieces { list: null(), count: 0, corners: null(), numbers: null(), corner_count: 0 });
-            }
-            near_cut::Reach::Unknown => {
-                stats().near_unknown += 1;
-                return None;
-            }
-        };
+        // Worked out ahead (its corners' coordinates times 1).
+        if let Some((pieces, counts)) = ahead.and_then(|entry| entry.near.as_ref()).filter(|_| uv_scale == [1.0, 1.0]) {
+            stats().near.add(counts);
+            return *pieces;
+        }
+        let mut counts = near_pieces::Counts::default();
         let start = draw_clock();
-        let made = self.near_pieces_of(frame, draw, source, uv_scale, (transform, camera, &reached));
-        stats().near_asked += 1;
+        let pieces = near_pieces::find(frame, draw, source.stored, uv_scale, &mut frame_pool_alloc, &mut counts);
+        stats().near.add(&counts);
         stats().near_us += draw_clock().wrapping_sub(start);
-        made
-    }
-
-    /// `near_pieces` for a draw that may have such triangles.
-    #[inline(never)]
-    fn near_pieces_of(
-        &mut self,
-        frame: &Frame,
-        draw: &Draw,
-        source: DrawIndices,
-        uv_scale: [f32; 2],
-        (transform, camera, reached): (&RawTransform, &RawCamera, &nativeres_core::near_cut::Reached),
-    ) -> Option<NearPieces> {
-        use nativeres_core::near_cut::{find, split, Marks, Part};
-        let format = VertexFormat(draw.vertex_format);
-        let stored = source.stored?;
-        let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
-        let (first, end) = nativeres_core::opaque_source::stored_span(stored, runs)?;
-        let (base, region_end) = raw_window(frame, draw)?;
-        let stride = format.layout().size as usize;
-        if (end - first) as usize > NEAR_MOST_VERTICES || 3 * stride > NEAR_BATCH_BYTES || base + end as usize * stride > region_end {
-            stats().near_missed += 1;
-            return None;
-        }
-        // Safe: the block the GPU reads the draw's vertices from, from its vertex 0 on.
-        let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, region_end - base) };
-        let mut window = VertexWindow::new(stride, bytes, if runs { stored } else { &[] });
-        let (mut seen, mut behind, mut off) = ([0u32; NEAR_MOST_VERTICES / 32], [0u32; NEAR_MOST_VERTICES / 32], [0u32; NEAR_MOST_VERTICES / 32]);
-        let mut marks = Marks { seen: &mut seen, behind: &mut behind, off: &mut off };
-        if !find(stored, runs, (first, end), &mut marks, reached, format, &mut window)? {
-            return None;
-        }
-        if frame.separate_specular(draw) || self.state.clip_slot.is_some_and(|slot| slot != 0) || self.programs.textured.vertex.is_null() {
-            stats().near_missed += 1;
-            return None;
-        }
-        let (mut kept, mut cut, mut gone) = (0usize, 0usize, 0usize);
-        split(draw, stored, first, &marks, &mut |part| match part {
-            Part::Run(run) => kept += run_triangles(run[0], run[1]) as usize,
-            Part::Whole(_) => kept += 1,
-            Part::Cut(_) => cut += 1,
-            Part::Gone(triangles) => gone += triangles as usize,
-        });
-        if cut + gone == 0 {
-            return None; // vertices past an edge, in no triangle of the draw's
-        }
-        let colors = frame.raw_colors_of(draw)?;
-        // At most two pieces a cut triangle.
-        let room = 6 * cut;
-        let list = frame_pool_alloc((6 * kept).max(2) as u32, 2) as *mut u16;
-        let corners = frame_pool_alloc((room * core::mem::size_of::<FrameVertex>()).max(16) as u32, 16) as *mut FrameVertex;
-        let numbers = frame_pool_alloc((2 * room).max(2) as u32, 2) as *mut u16;
-        if list.is_null() || corners.is_null() || numbers.is_null() || room > u16::MAX as usize {
-            stats().near_missed += 1;
-            return None;
-        }
-        // The cut triangles' vertices, copied side by side: the corners are
-        // worked out from cached memory.
-        let mut batch = [0u8; NEAR_BATCH_BYTES];
-        let most = (NEAR_BATCH_BYTES / (3 * stride)).min(NEAR_BATCH);
-        let (mut batched, mut written, mut made) = (0usize, 0usize, 0usize);
-        let mut flush = |batch: &[u8], triangles: usize| {
-            // (The iterator `Frame::screen_corners` has: no second copy of its code.)
-            let indices = Frame::corners_of_stored(&Draw::default(), &NEAR_BATCH_INDICES[..3 * triangles]);
-            let pieces = nativeres_core::raw_vertex::RawCorners::new(frame, 0, draw.vertex_format, (*transform, *camera), *colors, &[], indices, false).over(batch);
-            for corner in pieces.take(room - made) {
-                // Safe: below `room`, what the pool gave.
-                unsafe {
-                    corners.add(made).write(FrameVertex { u: corner.u * uv_scale[0], v: corner.v * uv_scale[1], ..corner });
-                    numbers.add(made).write(made as u16);
-                }
-                made += 1;
-            }
-        };
-        let mut readable = true;
-        // Safe: the pool gave room for the `kept` triangles' corners.
-        let whole = unsafe { core::slice::from_raw_parts_mut(list, 3 * kept) };
-        // Put together on the stack, copied in bulk: the pool is slow to
-        // write index by index (`zero_alpha_list`).
-        let mut stage = [0u16; NEAR_STAGE];
-        let mut staged = 0;
-        split(draw, stored, first, &marks, &mut |part| match part {
-            Part::Run(run) => {
-                let corners = 3 * run_triangles(run[0], run[1]) as usize;
-                if staged + corners > NEAR_STAGE {
-                    whole[written..written + staged].copy_from_slice(&stage[..staged]);
-                    written += staged;
-                    staged = 0;
-                }
-                if corners > NEAR_STAGE {
-                    write_runs(run, &mut whole[written..written + corners]);
-                    written += corners;
-                } else {
-                    write_runs(run, &mut stage[staged..staged + corners]);
-                    staged += corners;
-                }
-            }
-            Part::Whole(triangle) => {
-                if staged + 3 > NEAR_STAGE {
-                    whole[written..written + staged].copy_from_slice(&stage[..staged]);
-                    written += staged;
-                    staged = 0;
-                }
-                stage[staged..staged + 3].copy_from_slice(&triangle);
-                staged += 3;
-            }
-            Part::Cut(triangle) => {
-                for (k, &vertex) in triangle.iter().enumerate() {
-                    let to = (3 * batched + k) * stride;
-                    match window.at(vertex).and_then(|bytes| bytes.get(..stride)) {
-                        Some(bytes) => batch[to..to + stride].copy_from_slice(bytes),
-                        None => readable = false,
-                    }
-                }
-                batched += 1;
-                if batched == most {
-                    flush(&batch, batched);
-                    batched = 0;
-                }
-            }
-            Part::Gone(_) => {}
-        });
-        whole[written..written + staged].copy_from_slice(&stage[..staged]);
-        written += staged;
-        if batched != 0 {
-            flush(&batch, batched);
-        }
-        if !readable {
-            stats().near_missed += 1;
-            return None;
-        }
-        let stats = stats();
-        stats.near_draws += 1;
-        stats.near_cut += cut as u32;
-        stats.near_gone += gone as u32;
-        Some(NearPieces { list, count: written as u32, corners, numbers, corner_count: made as u32 })
+        pieces
     }
 
     /// The corners of a draw sampled at the PSP pixel's centre where the GE
@@ -3436,23 +3292,14 @@ impl Draws {
     /// a separate specular colour or clip distances (the raw programs' only),
     /// or the pool is full.
     #[inline(never)]
-    fn placed_vertices(&self, frame: &Frame, draw: &Draw, grid: &nativeres_core::texel_grid::GridSampling) -> Option<(*const FrameVertex, *const u16, u32)> {
-        if !grid.upright || frame.separate_specular(draw) || self.state.clip_slot.is_some_and(|slot| slot != 0) {
+    fn placed_vertices(&self, frame: &Frame, draw: &Draw, grid: &GridSampling, ahead: Option<&draw_ahead::Entry>) -> Option<Placed> {
+        if self.state.clip_slot.is_some_and(|slot| slot != 0) {
             return None;
         }
-        let count = 3 * grid.triangles;
-        let vertices = frame_pool_alloc((count * core::mem::size_of::<FrameVertex>()) as u32, 16) as *mut FrameVertex;
-        let list = frame_pool_alloc(2 * count as u32, 2) as *mut u16;
-        if vertices.is_null() || list.is_null() {
-            return None;
+        match ahead {
+            Some(entry) => entry.placed,
+            None => placed_vertices(frame, draw, grid, &mut frame_pool_alloc),
         }
-        // Safe: the pool gave room for `count` of each.
-        let (corners, numbers) = unsafe { (core::slice::from_raw_parts_mut(vertices, count), core::slice::from_raw_parts_mut(list, count)) };
-        if !nativeres_core::texel_grid::placed_corners(frame, draw, grid, corners) {
-            return None;
-        }
-        numbers.iter_mut().enumerate().for_each(|(i, number)| *number = i as u16);
-        Some((vertices as *const FrameVertex, list as *const u16, count as u32))
     }
 
     /// Fallback without our programs: the basic texture-tint program, with
@@ -3519,13 +3366,19 @@ impl Draws {
         black: Option<BlackOutside>,
     ) {
         let convert_start = draw_clock();
+        let lit_tiles = self.lit_tiles.take();
         // One texel per PSP pixel at the texel centres: the nearest texel,
         // the PSP's own picture at 2x (core texel_grid).
         let on_grid;
         // (Small draws answered from the memo when their corners repeat:
         // the same result, the GE's plane maths not done again.)
         let memo_hits = self.grid_memo.hits;
-        let grid = nativeres_core::texel_grid::grid_sampling_memo(frame, draw, &mut self.grid_memo);
+        let ahead = draw_ahead::of_draw(draw);
+        let grid = match ahead {
+            Ahead::Entry(entry) => entry.grid,
+            Ahead::Nothing => None,
+            Ahead::Unknown => nativeres_core::texel_grid::grid_sampling_memo(frame, draw, &mut self.grid_memo),
+        };
         if self.grid_memo.hits != memo_hits {
             stats().texel_grid_memo_hits += 1;
         }
@@ -3558,13 +3411,13 @@ impl Draws {
         }
         // Triangles next to the camera, as the GE cuts them or throws them
         // away (core near_cut): the draw without them, then their pieces.
-        let near = if snap.is_none() { self.near_pieces(frame, draw, source, uv_scale) } else { None };
+        let near = if snap.is_none() && !matches!(ahead, Ahead::Nothing) { self.near_pieces(frame, draw, source, uv_scale, ahead.entry()) } else { None };
         if let Some(near) = &near {
             if near.count == 0 && near.corner_count == 0 {
                 return; // nothing of the draw is left
             }
             (indices, index_count) = (near.list, near.count);
-            self.index_primitive = gxm::PRIMITIVE_TRIANGLES;
+            self.index_primitive = if near.strip { gxm::PRIMITIVE_TRIANGLE_STRIP } else { gxm::PRIMITIVE_TRIANGLES };
         }
         // Triangles whose corners all have alpha 0 in a blend that then
         // keeps the target: left out (core zero_alpha). (Not next to the
@@ -4047,7 +3900,7 @@ impl Draws {
         // pixels and the GE's planes (core `texel_grid::placed_corners`),
         // drawn as screen-space vertices of ours whatever the draw's own are.
         let placed = match &snap {
-            Some((grid, ..)) if grid.is_centre() => self.placed_vertices(frame, draw, grid),
+            Some((grid, ..)) if grid.is_centre() => self.placed_vertices(frame, draw, grid, ahead.entry()),
             _ => None,
         };
         if let Some((_, list, count)) = placed {
@@ -4406,7 +4259,11 @@ impl Draws {
                 nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
                 return;
             }
-            if index_count != 0 {
+            let in_tiles = match lit_tiles {
+                Some(lit) if read && !tested && near.is_none() => self.draw_by_tile(&lit, read_variant, primitive, indices, index_count),
+                _ => false,
+            };
+            if index_count != 0 && !in_tiles {
                 note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
             }
             nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
@@ -4431,6 +4288,43 @@ impl Draws {
                 gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count);
             }
         }
+    }
+
+    /// The add of a glow buffer (its state set) over the screen: where the
+    /// buffer may hold light (`lit`) as it is, elsewhere with the program
+    /// that dithers and cuts the target again, which is what adding black
+    /// comes to (core `lit_tiles`). False, nothing drawn: not a dithered add
+    /// into a 565 target over the whole screen, or hardly anything black.
+    ///
+    /// # Safety
+    /// As the sceGxmDraw it stands for: inside the scene, the draw's vertex
+    /// streams set, `count` indices at `indices`.
+    #[inline(never)]
+    unsafe fn draw_by_tile(&mut self, lit: &Tiles, variant: ReadVariant, primitive: u32, indices: *const u16, count: u32) -> bool {
+        const TILE: u32 = nativeres_core::scissor::TILE;
+        let adds = matches!(variant, ReadVariant::Fast { way: ReadWay::Add, dither: true, green6: true, wide: false, .. });
+        let whole = self.state.clip_slot == Some(0) && self.state.scissor == Some([0, 0, TARGET_WIDTH - 1, TARGET_HEIGHT - 1]);
+        let dark = lit.others();
+        if !adds || !whole || dark.count() < (COLUMNS * ROWS / 4) as u32 {
+            return false;
+        }
+        let dither = ReadVariant::Fast { way: ReadWay::Invisible, keep_alpha: false, dither: true, green6: true, fogless: false, wide: false, stencil_test: false };
+        let Some(program) = self.programs.read_program(false, false, dither).map(|program| program.program) else {
+            return false;
+        };
+        for (tiles, program) in [(*lit, self.state.fragment_program), (dark, program as *const c_void)] {
+            self.use_programs(self.state.vertex_program, null(), null(), program);
+            for rect in tiles.rects() {
+                let (left, top) = (rect.x as u32 * TILE, rect.y as u32 * TILE);
+                let (right, bottom) = (left + rect.width as u32 * TILE - 1, top + rect.height as u32 * TILE - 1);
+                gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_OUTSIDE, left, top, right, bottom);
+                note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, count));
+            }
+        }
+        self.state.scissor = None; // the next draw sets its own
+        stats().glow_tile_draws += 1;
+        stats().glow_tiles += lit.count();
+        true
     }
 
     /// An untextured draw: the basic colour program, per-vertex colour.
@@ -5219,7 +5113,7 @@ fn cull_black_triangles(
 
 /// Writes index runs (type, count, first vertex) out as triangle lists, in
 /// the order frame.rs run_indices gives (strips only: core `stitched_strip`).
-fn write_runs(runs: &[u16], out: &mut [u16]) {
+pub(crate) fn write_runs(runs: &[u16], out: &mut [u16]) {
     let mut at = 0;
     for run in runs.chunks_exact(3) {
         let (primitive, count, base) = (run[0], run[1], run[2]);
@@ -5339,6 +5233,12 @@ pub fn draw_textured(
     black: Option<BlackOutside>,
 ) {
     draws().draw_textured(frame, draw, indices, texture, palette, uv_scale, opaque_rows, lowest_alpha, from_target, black);
+}
+
+/// The next `draw_textured` adds a glow buffer onto the screen that may hold
+/// light in the tiles `lit` only.
+pub fn glow_tiles(lit: Tiles) {
+    draws().lit_tiles = Some(lit);
 }
 
 /// Untextured draw `draw` of `frame` (its indices: `indices`). Inside a target scene.

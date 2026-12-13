@@ -30,7 +30,7 @@
 //! the same framebuffer (frame_loop.rs).
 
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use crate::gpu_memory::{self, GpuBlock};
 use crate::gpu_textures::TextureObject;
@@ -39,6 +39,14 @@ use crate::basic_programs::{self, TextureVertex};
 use crate::{draw, frame_pool, gxm, render_log, sys, SingleThreaded};
 use nativeres_core::debug_hooks::drain;
 use nativeres_core::frame_pool::RetiredObjects;
+
+/// Our screen-sized targets hold 16 bits a pixel (565) while the game draws
+/// into framebuffers of that format: the programs' results are cut to it
+/// anyway (the same pixels), and the GPU's tiles move half the bytes (Need
+/// for Speed's race, three scenes of the screen a frame: 28.3 -> 27.0 ms of
+/// GPU in the last one, 25.2 -> 26.7 fps). Only in the games listed
+/// (`game_quirks::narrow_targets`). Debug `target565`.
+pub static NARROW_TARGETS: AtomicBool = AtomicBool::new(false);
 
 /// Double buffering. Was 3 ("plus one for games that use more"); 2 since
 /// 2026-11-05 to save 2 MiB of main memory. A game that draws into more
@@ -164,8 +172,10 @@ pub struct Target {
     pixel_scale: u32,
     /// Its memory block (-1 until made).
     block: sys::SceUID,
-    /// Its RGBA pixels (uncached); null until made.
+    /// Its pixels (uncached), RGBA or 565 (`narrow`); null until made.
     pixels: *mut u32,
+    /// 16 bits a pixel (565) in the first half of its memory, else 32.
+    narrow: bool,
     surface: gxm::ColorSurface,
     render_target: *mut gxm::RenderTarget,
     /// Scenes per frame its render target was made for (`ensure_scenes`).
@@ -192,6 +202,7 @@ const UNUSED_TARGET: Target = Target {
     pixel_scale: 1,
     block: -1,
     pixels: null_mut(),
+    narrow: false,
     surface: gxm::ColorSurface { words: [0; 12] },
     render_target: null_mut(),
     scenes: 0,
@@ -220,28 +231,16 @@ impl Target {
         let Some(GpuBlock { uid, base }) = block else {
             return false;
         };
+        (self.pixels, self.width, self.height, self.narrow) = (base as *mut u32, width, height, false);
         let mut result = 0;
-        // Safe: our fresh block, valid parameters and out pointers.
-        let made = unsafe {
-            gxm::sceGxmColorSurfaceInit(
-                &mut self.surface,
-                gxm::COLOR_FORMAT_A8B8G8R8,
-                gxm::COLOR_SURFACE_LINEAR,
-                gxm::COLOR_SURFACE_SCALE_NONE,
-                gxm::OUTPUT_REGISTER_SIZE_32BIT,
-                width,
-                height,
-                width,
-                base as *mut _,
-            ) >= 0
-                && {
-                    result = make_render_target(width, height, 1, &mut self.render_target);
-                    result >= 0
-                }
+        let made = self.describe() && {
+            result = make_render_target(width, height, 1, &mut self.render_target);
+            result >= 0
         };
         if !made {
             render_log::line(format_args!("render target: creation failed: {:08x}\n", result));
             self.render_target = null_mut();
+            (self.pixels, self.width, self.height) = (null_mut(), 0, 0);
             // Safe: our block, mapped by for_gpu, used by nothing.
             unsafe {
                 gxm::sceGxmUnmapMemory(base as *mut _);
@@ -249,17 +248,72 @@ impl Target {
             }
             return false;
         }
-        self.texture = TextureObject::view(NO_TEXTURE);
-        // Safe: our block of width x height texels.
-        unsafe { gxm::sceGxmTextureInitLinear(&mut self.texture.gxm, base as *const _, gxm::TEXTURE_FORMAT_U8U8U8U8_ABGR, width, height, 0) };
-        self.pixels = base as *mut u32;
         self.block = uid;
-        self.width = width;
-        self.height = height;
         self.pixel_scale = if offscreen { 1 } else { 2 };
         self.scenes = 1;
         self.generation = next_generation();
         true
+    }
+
+    /// Its colour surface and texture over its memory, in its format.
+    fn describe(&mut self) -> bool {
+        self.texture = TextureObject::view(NO_TEXTURE);
+        let (color, texture) = if self.narrow {
+            (gxm::COLOR_FORMAT_U5U6U5_BGR, gxm::TEXTURE_FORMAT_U5U6U5_BGR)
+        } else {
+            (gxm::COLOR_FORMAT_A8B8G8R8, gxm::TEXTURE_FORMAT_U8U8U8U8_ABGR)
+        };
+        // Safe: our block of width x height pixels of 32 bits, valid out pointers.
+        unsafe {
+            gxm::sceGxmTextureInitLinear(&mut self.texture.gxm, self.pixels as *const _, texture, self.width, self.height, 0);
+            gxm::sceGxmColorSurfaceInit(
+                &mut self.surface,
+                color,
+                gxm::COLOR_SURFACE_LINEAR,
+                gxm::COLOR_SURFACE_SCALE_NONE,
+                gxm::OUTPUT_REGISTER_SIZE_32BIT,
+                self.width,
+                self.height,
+                self.width,
+                self.pixels as *mut _,
+            ) >= 0
+        }
+    }
+
+    /// 565 pixels (`narrow`) or RGBA ones from the next scene on; a change
+    /// empties it (the PSP's own framebuffer would show its bytes in the
+    /// other format). Scenes and draws before keep the description they were
+    /// given.
+    pub fn set_narrow(&mut self, narrow: bool) {
+        if !self.exists() || self.narrow == narrow {
+            return;
+        }
+        self.narrow = narrow;
+        self.describe();
+        render_log::line(format_args!("target {:08x}: {} bits a pixel\n", self.psp_address, if narrow { 16 } else { 32 }));
+        self.needs_clear = true;
+        self.generation = next_generation();
+    }
+
+    /// The texture format to sample it with, its alpha read as 1 (`opaque`) or not.
+    pub fn texture_format(&self, opaque: bool) -> u32 {
+        match (self.narrow, opaque) {
+            (true, _) => gxm::TEXTURE_FORMAT_U5U6U5_BGR,
+            (false, true) => gxm::TEXTURE_FORMAT_X8U8U8U8_1BGR,
+            (false, false) => gxm::TEXTURE_FORMAT_U8U8U8U8_ABGR,
+        }
+    }
+
+    /// A `width` x `height` texture of its part from pixel (x, 0) on.
+    fn view(&self, x: u32, width: u32, height: u32, opaque: bool) -> Option<gxm::Texture> {
+        let bytes = if self.narrow { 2 } else { 4 };
+        let mut texture = NO_TEXTURE;
+        // Safe: inside its memory (the callers check the part against its size).
+        let made = unsafe {
+            let data = (self.pixels as *const u8).add((x * bytes) as usize);
+            gxm::sceGxmTextureInitLinearStrided(&mut texture, data as *const _, self.texture_format(opaque), width, height, self.width * bytes)
+        };
+        (made >= 0).then_some(texture)
     }
 
     /// One of the off-screen targets (PSP pixels 1:1).
@@ -280,13 +334,7 @@ impl Target {
         if self.pixels.is_null() || x >= self.width {
             return None;
         }
-        let format = if opaque { gxm::TEXTURE_FORMAT_X8U8U8U8_1BGR } else { gxm::TEXTURE_FORMAT_U8U8U8U8_ABGR };
-        let mut texture = NO_TEXTURE;
-        // Safe: inside its memory (rows of `width` texels, `x` < `width`).
-        let made = unsafe {
-            gxm::sceGxmTextureInitLinearStrided(&mut texture, self.pixels.add(x as usize) as *const _, format, self.width - x, self.height, self.width * 4)
-        };
-        (made >= 0).then_some(texture)
+        self.view(x, self.width - x, self.height, opaque)
     }
 
     /// A `width` x `height` texture of its part from PSP x `x` on: a PSP
@@ -296,13 +344,7 @@ impl Target {
         if self.pixels.is_null() || self.pixel_scale != 1 || x + width > self.width || height > self.height {
             return None;
         }
-        let format = if opaque { gxm::TEXTURE_FORMAT_X8U8U8U8_1BGR } else { gxm::TEXTURE_FORMAT_U8U8U8U8_ABGR };
-        let mut texture = NO_TEXTURE;
-        // Safe: inside its memory (checked above).
-        let made = unsafe {
-            gxm::sceGxmTextureInitLinearStrided(&mut texture, self.pixels.add(x as usize) as *const _, format, width, height, self.width * 4)
-        };
-        (made >= 0).then_some(texture)
+        self.view(x, width, height, opaque)
     }
 
     /// Frees its render target and memory, to be made again at another size
@@ -373,8 +415,15 @@ impl Target {
         if self.pixels.is_null() || x >= self.width as usize || y >= self.height as usize {
             return 0;
         }
+        let at = y * self.width as usize + x;
         // Safe: inside the target's memory (uncached, GPU-written: read as is).
-        unsafe { core::ptr::read_volatile(self.pixels.add(y * self.width as usize + x)) }
+        unsafe {
+            if self.narrow {
+                nativeres_core::color::rgba_from_5650(core::ptr::read_volatile((self.pixels as *const u16).add(at)))
+            } else {
+                core::ptr::read_volatile(self.pixels.add(at))
+            }
+        }
     }
 }
 
@@ -1109,10 +1158,18 @@ impl Targets {
                 row[2 * x] = pixel;
                 row[2 * x + 1] = pixel;
             }
+            let mut words = width;
+            if target.narrow {
+                words = width / 2;
+                for x in 0..words {
+                    // (Doubled: the same pixel twice.)
+                    row[x] = nativeres_core::color::rgba_to_5650(row[2 * x]) as u32 * 0x1_0001;
+                }
+            }
             // Safe: two rows inside the target's memory.
             unsafe {
-                core::ptr::copy_nonoverlapping(row.as_ptr(), target.pixels.add(2 * y * width), width);
-                core::ptr::copy_nonoverlapping(row.as_ptr(), target.pixels.add((2 * y + 1) * width), width);
+                core::ptr::copy_nonoverlapping(row.as_ptr(), target.pixels.add(2 * y * words), words);
+                core::ptr::copy_nonoverlapping(row.as_ptr(), target.pixels.add((2 * y + 1) * words), words);
             }
         }
         target.needs_clear = false;

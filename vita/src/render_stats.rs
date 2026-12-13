@@ -34,6 +34,10 @@ pub struct RenderStats {
     pub stale_copies: u32,
     /// Glow passes of frames not drawn, made up for (core feedback).
     pub missed_passes: u32,
+    /// Glow buffers added onto the screen by tile (`Draws::draw_by_tile`),
+    /// and their tiles that may hold light.
+    pub glow_tile_draws: u32,
+    pub glow_tiles: u32,
     /// Targets filled from Sony's picture.
     pub seeded_targets: u32,
     /// Frames drawn in several scenes for off-screen targets (frame_loop.rs
@@ -196,14 +200,12 @@ pub struct RenderStats {
     /// those left to the GPU (a separate specular, clip distances, too many),
     /// those whose position format doesn't say whether they reach, and the
     /// time (`draw::DRAW_TIMING` only).
-    pub near_draws: u32,
-    pub near_cut: u32,
-    pub near_gone: u32,
-    pub near_asked: u32,
-    pub near_whole: u32,
-    pub near_missed: u32,
-    pub near_unknown: u32,
+    pub near: crate::near_pieces::Counts,
     pub near_us: u64,
+    /// Draws whose near pieces and grid the helper thread had worked out
+    /// (draw_ahead.rs), and those it had not reached.
+    pub ahead_used: u32,
+    pub ahead_late: u32,
     /// Textured linear draws whose grid test the memo answered (core
     /// `texel_grid::grid_sampling_memo`: their corners as before).
     pub texel_grid_memo_hits: u32,
@@ -352,6 +354,8 @@ impl RenderStats {
         stale_targets: 0,
         stale_copies: 0,
         missed_passes: 0,
+        glow_tile_draws: 0,
+        glow_tiles: 0,
         seeded_targets: 0,
         offscreen_frames: 0,
         moved_on_frames: 0,
@@ -420,14 +424,10 @@ impl RenderStats {
         uv_centre_draws: 0,
         uv_centre_generic: 0,
         pixel_edge_draws: 0,
-        near_draws: 0,
-        near_cut: 0,
-        near_gone: 0,
-        near_asked: 0,
-        near_whole: 0,
-        near_missed: 0,
-        near_unknown: 0,
+        near: crate::near_pieces::Counts::NONE,
         near_us: 0,
+        ahead_used: 0,
+        ahead_late: 0,
         texel_grid_memo_hits: 0,
         scissor_clips: 0,
         scissor_clip_missed: 0,
@@ -689,10 +689,12 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        "stale_targets={} stale_copies={} missed_passes={} seeded={} offscreen_frames={} lookup={}us tex_begin={}us tex_hash={}us palette={}us tex_finds={} tex_scans={} end={}us",
+        "stale_targets={} stale_copies={} missed_passes={} glow_tile_draws={} glow_tiles={} seeded={} offscreen_frames={} lookup={}us tex_begin={}us tex_hash={}us palette={}us tex_finds={} tex_scans={} end={}us",
         s.stale_targets,
         s.stale_copies,
         s.missed_passes,
+        s.glow_tile_draws,
+        s.glow_tiles,
         s.seeded_targets,
         s.offscreen_frames,
         per_frame(s.lookup_us),
@@ -736,15 +738,18 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        " near_draws={} near_cut={} near_gone={} near_asked={} near_whole={} near_missed={} near_unknown={} near={}us",
-        s.near_draws / frames,
-        s.near_cut / frames,
-        s.near_gone / frames,
-        s.near_asked / frames,
-        s.near_whole / frames,
-        s.near_missed / frames,
-        s.near_unknown / frames,
-        per_frame(s.near_us)
+        " near_draws={} near_bytes={} near_cut={} near_gone={} near_asked={} near_whole={} near_missed={} near_unknown={} near={}us ahead_used={} ahead_late={}",
+        s.near.draws / frames,
+        s.near.bytes / frames,
+        s.near.cut / frames,
+        s.near.gone / frames,
+        s.near.asked / frames,
+        s.near.whole / frames,
+        s.near.missed / frames,
+        s.near.unknown / frames,
+        per_frame(s.near_us),
+        s.ahead_used / frames,
+        s.ahead_late / frames
     );
     let _ = write!(text, " ");
     crate::heap::report(&mut text);

@@ -87,6 +87,17 @@ pub fn near_cut(title_id: &[u8]) -> bool {
     NEAR_CUT_GAMES.contains(&&title_id[..length])
 }
 
+/// Games whose screen targets hold 565 pixels while all draws are cut to
+/// that format (renderer `targets::NARROW_TARGETS`): the GPU's time in Need
+/// for Speed Underground Rivals' race, the same pixels.
+const NARROW_TARGET_GAMES: &[&[u8]] = NEAR_CUT_GAMES;
+
+/// Whether the game `title_id` (NUL-terminated or not) is one of them.
+pub fn narrow_targets(title_id: &[u8]) -> bool {
+    let length = title_id.iter().position(|&byte| byte == 0).unwrap_or(title_id.len());
+    NARROW_TARGET_GAMES.contains(&&title_id[..length])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,10 +105,10 @@ mod tests {
     #[test]
     fn only_listed_games_are_looked_through_for_near_triangles() {
         for nfs in [&b"ULES00025\0"[..], b"ULES00025", b"ULUS10007"] {
-            assert!(near_cut(nfs), "{:?}", nfs);
+            assert!(near_cut(nfs) && narrow_targets(nfs), "{:?}", nfs);
         }
         for other in [&b"ULES00318\0"[..], b"ULES00581", b"UCES00842", b"ULUS10442", b"\0", b""] {
-            assert!(!near_cut(other), "{:?}", other);
+            assert!(!near_cut(other) && !narrow_targets(other), "{:?}", other);
         }
     }
 

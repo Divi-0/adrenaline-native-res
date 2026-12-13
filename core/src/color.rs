@@ -56,6 +56,11 @@ fn pack(r: u32, g: u32, b: u32, a: u32) -> u32 {
     (a << 24) | (b << 16) | (g << 8) | r
 }
 
+/// A colour (red in the low byte) cut to 565 (red in the low bits).
+pub fn rgba_to_5650(color: u32) -> u16 {
+    ((color >> 3 & 0x1F) | (color >> 10 & 0x3F) << 5 | (color >> 19 & 0x1F) << 11) as u16
+}
+
 pub fn rgba_from_5650(raw: u16) -> u32 {
     let raw = raw as u32;
     pack(expand(raw, 5), expand(raw >> 5, 6), expand(raw >> 11, 5), 0xFF)
@@ -101,6 +106,13 @@ pub fn lerp_rgba_256(a: u32, b: u32, steps: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_565_colour_survives_being_spread_and_cut() {
+        for raw in 0..=u16::MAX {
+            assert_eq!(rgba_to_5650(rgba_from_5650(raw)), raw);
+        }
+    }
 
     #[test]
     fn white_and_black_convert_exactly() {

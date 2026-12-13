@@ -64,6 +64,7 @@ pub mod hidden_draws;
 pub mod index_memo;
 pub mod lighting;
 pub mod line;
+pub mod lit_tiles;
 pub mod log_ring;
 pub mod memory;
 pub mod menu_layout;

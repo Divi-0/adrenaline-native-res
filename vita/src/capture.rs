@@ -84,14 +84,16 @@ pub fn vram_probe(out: *mut u32) {
 /// ID (from our PSP plugin) is known or changes: VRAM vertices drawn from the
 /// plugin's copy (`raw_arena::VRAM_DIRECT`) unless the game is excluded, raw
 /// draws looked through for triangles next to the camera
-/// (`near_cut::RAW_DRAWS`) in the games that need it. A debug `vramdirect` or
-/// `nearcut 2` holds until the next game.
+/// (`near_cut::RAW_DRAWS`) in the games that need it, 565 screen targets
+/// (`targets::NARROW_TARGETS`). A debug `vramdirect`, `nearcut 2` or
+/// `target565` holds until the next game.
 fn apply_game_quirks(title_words: [u32; 2]) {
     let Some(title) = event_ring::unpack_title_id(title_words) else {
         return;
     };
     nativeres_core::raw_arena::VRAM_DIRECT.store(nativeres_core::game_quirks::vram_direct(&title), Ordering::Relaxed);
     nativeres_core::near_cut::RAW_DRAWS.store(nativeres_core::game_quirks::near_cut(&title), Ordering::Relaxed);
+    crate::targets::NARROW_TARGETS.store(nativeres_core::game_quirks::narrow_targets(&title), Ordering::Relaxed);
 }
 
 fn vram_table() -> *mut VramRequestTable {

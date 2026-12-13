@@ -22,7 +22,8 @@ use nativeres_core::blend::{self, BLEND_ENABLED};
 use nativeres_core::display_loop::AfterQuit;
 use nativeres_core::copy_back;
 use nativeres_core::feedback::Plan;
-use nativeres_core::frame::{draw_flags, texture_flags, Frame, TextureDescriptor, MAX_TEXTURES};
+use nativeres_core::lit_tiles::{Lit, LIT_TILES};
+use nativeres_core::frame::{draw_flags, texture_flags, Draw, Frame, TextureDescriptor, MAX_TEXTURES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
 use nativeres_core::opaque_source::{palette_texture_lowest_alpha, palette_texture_opaque};
@@ -317,6 +318,12 @@ pub struct FrameLoop {
     /// frame's number; the passes the frame drawn now makes up for.
     feedback_frame: (u32, u32),
     feedback_plan: Plan,
+    /// Where the glow buffer may hold light (core `lit_tiles`), as its
+    /// target was left in the scene of this `Target::generation`.
+    lit: Lit,
+    lit_generation: u32,
+    /// The draw of the scene that adds it onto the screen, if `lit` holds for it.
+    glow_onto: Option<usize>,
     last_drawn_us: u64,
     /// The last frame's draw loop, drawn in one target (`SCENE_SPLIT`'s
     /// automatic rule).
@@ -440,6 +447,9 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     last_drawn_frame: 0,
     feedback_frame: (0, 0),
     feedback_plan: Plan::Draw { missed: 0 },
+    lit: Lit::UNKNOWN,
+    lit_generation: 0,
+    glow_onto: None,
     last_drawn_us: 0,
     last_loop_us: 0,
     split_backoff: 0,
@@ -709,6 +719,8 @@ impl FrameLoop {
         self.display_use.drawing(render_count, frame.frame_number);
         crate::draw::opaque_memo_render_started();
         let start = now();
+        // (Stopped when this returns, before the frame is handed back.)
+        let _ahead = crate::draw_ahead::start(frame);
         DRAWN_DRAW_COUNT.store(frame.draw_count, Ordering::Relaxed);
 
         ext::frame_draw_started(frame);
@@ -731,6 +743,7 @@ impl FrameLoop {
                 targets.offscreen_for(framebuffer, render_count, offscreen::sampled_size(frame.textures(), framebuffer));
             }
         }
+        self.choose_format(targets, frame);
         self.plan_feedback(targets, frame);
         targets.publish_addresses();
         // God of War's bloom chain samples the screen mid-frame, in scenes
@@ -957,6 +970,30 @@ impl FrameLoop {
         }
     }
 
+    /// The colour format of the shown framebuffer's target: 16 bits a pixel
+    /// where all of `frame`'s draws there are cut to 565 and none reads its
+    /// alpha (`targets::NARROW_TARGETS`). As it was for a frame without any: a
+    /// change empties the target.
+    fn choose_format(&mut self, targets: &mut Targets, frame: &Frame) {
+        let shown = frame.shown_framebuffer;
+        let fits = |draw: &Draw| {
+            draw.flags & draw_flags::TARGET_FORMAT_MASK == draw_flags::TARGET_565 << draw_flags::TARGET_FORMAT_SHIFT
+                && !blend::reads_destination_alpha(draw.blend)
+                && frame.stencil_state_of(draw).is_none_or(|state| state.test().is_none())
+        };
+        let mut draws = frame.draws().iter().filter(|draw| draw.framebuffer == shown).peekable();
+        if draws.peek().is_none() {
+            return;
+        }
+        let narrow = targets::NARROW_TARGETS.load(Ordering::Relaxed) && draws.all(fits);
+        if narrow && targets.find(shown).is_none() {
+            targets.target_for(shown, self.render_count);
+        }
+        if let Some(target) = targets.targets.iter_mut().find(|target| target.psp_address == shown) {
+            target.set_narrow(narrow);
+        }
+    }
+
     /// What to do with `frame`'s glow buffer (core feedback): the frames
     /// before it that its target still lacks.
     fn plan_feedback(&mut self, targets: &mut Targets, frame: &Frame) {
@@ -1001,7 +1038,7 @@ impl FrameLoop {
                 target.last_used = render_count;
                 target.opaque_view.gxm = target.texture.gxm;
                 // Safe: a texture description of ours.
-                unsafe { gxm::sceGxmTextureSetFormat(&mut target.opaque_view.gxm, gxm::TEXTURE_FORMAT_X8U8U8U8_1BGR) };
+                unsafe { gxm::sceGxmTextureSetFormat(&mut target.opaque_view.gxm, target.texture_format(true)) };
                 self.textures[i] = if wanted.format == texture_format::BGR5650 { &target.opaque_view } else { &target.texture };
                 let (psp_width, psp_height) = target.psp_size();
                 self.uv_scales[i] = [wanted.width as f32 / psp_width as f32, wanted.height as f32 / psp_height as f32];
@@ -1051,7 +1088,7 @@ impl FrameLoop {
             } else {
                 target.opaque_view.gxm = target.texture.gxm;
                 // Safe: a texture description of ours.
-                unsafe { gxm::sceGxmTextureSetFormat(&mut target.opaque_view.gxm, gxm::TEXTURE_FORMAT_X8U8U8U8_1BGR) };
+                unsafe { gxm::sceGxmTextureSetFormat(&mut target.opaque_view.gxm, target.texture_format(true)) };
                 self.textures[i] = &target.opaque_view;
             }
             // Our target holds the PSP's 480x272 screen (an off-screen one
@@ -1475,6 +1512,9 @@ impl FrameLoop {
                     let black = if screen.is_null() { None } else { self.black_outside(frame, draw, t) };
                     // Safe: textures from the cache, targets or wide copies, alive this frame.
                     if let Some(texture) = unsafe { texture.as_ref() } {
+                        if self.glow_onto == Some(i) && self.from_targets[t] {
+                            draw::glow_tiles(self.lit.tiles());
+                        }
                         draw::draw_textured(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), texture, self.palettes[t], uv_scale, self.opaque_rows[t], self.lowest_alpha[t], self.from_targets[t], black);
                     }
                 }
@@ -1664,7 +1704,17 @@ impl FrameLoop {
                 // before it, as on the PSP.
                 let copy = &frame.copy_back;
                 let start_depth = (copy.address != 0 && copy.address == base && !copy.start_depth.is_nan()).then_some(copy.start_depth);
+                let target = &targets.offscreen[k];
+                let (cleared, known) = (target.needs_clear, target.generation == self.lit_generation);
                 targets.begin_offscreen_scene(k, self.render_count, origin_x, start_depth);
+                if framebuffer == frame.feedback.framebuffer {
+                    if cleared {
+                        self.lit.clear();
+                    } else if !known {
+                        self.lit = Lit::UNKNOWN; // drawn into since
+                    }
+                    self.lit_generation = targets.offscreen[k].generation;
+                }
                 if carry.0 {
                     targets.fill_screen_depth();
                 }
@@ -1693,15 +1743,33 @@ impl FrameLoop {
                 // sprites (core feedback).
                 let (fade, missed) = (feedback.fade as usize, self.feedback_plan.missed());
                 self.draw_draws(frame, range.start..at, framebuffer, None, None);
-                for pass in feedback.passes(missed) {
+                if (range.start..at).contains(&fade) {
+                    self.lit.fade(feedback.fade_color);
+                }
+                for (pass, tiles) in feedback.passes(missed) {
                     self.draw_draws(frame, pass, framebuffer, None, None);
                     self.draw_draws(frame, fade..fade + 1, framebuffer, None, None);
+                    self.lit.add(tiles);
+                    self.lit.fade(feedback.fade_color);
                 }
                 self.draw_draws(frame, at..range.end, framebuffer, None, None);
+                self.lit.add(feedback.own_lit());
                 stats().missed_passes += missed as u32;
             }
             None => {
+                if is_feedback && range.contains(&(feedback.fade as usize)) {
+                    self.lit.fade(feedback.fade_color);
+                }
+                // The glow buffer's add onto the screen by its light.
+                self.glow_onto = match offscreen_target {
+                    None if feedback.onto != 0 && LIT_TILES.load(Ordering::Relaxed) => {
+                        let held = targets.find_offscreen(feedback.framebuffer).map(|k| &targets.offscreen[k]);
+                        held.filter(|target| target.generation == self.lit_generation && !target.needs_clear).map(|_| feedback.onto as usize)
+                    }
+                    _ => None,
+                };
                 self.draw_draws(frame, range, framebuffer, None, None);
+                self.glow_onto = None;
             }
         }
         self.scene_offscreen = None;

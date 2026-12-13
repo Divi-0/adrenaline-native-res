@@ -25,12 +25,17 @@
 //! The buffer's own picture is kept: where a lamp hardly moves, its core
 //! gains 150 - 130 a frame and takes a dozen frames to fill up. So a frame
 //! drawn again (paused, held) doesn't run its pass a second time.
+//!
+//! With the sprites goes where they are (`Feedback::lit`): the buffer is
+//! black but for their tiles, where its add onto the screen takes a shorter
+//! program (core `lit_tiles`).
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::blend::{Equation, Factor, BLEND_ENABLED};
 use crate::frame::{draw_flags, test_flags, Draw, Frame, FrameVertex, TextureDescriptor, MAX_DRAWS, MAX_INDICES, MAX_VERTICES, NO_RING_INDICES};
+use crate::lit_tiles::{Tiles, SHIFT};
 use crate::memory::fold_vram_mirror;
 use crate::offscreen::reads_framebuffer;
 
@@ -67,6 +72,14 @@ pub struct Feedback {
     /// `missed[i]..missed[i + 1]`, after the frame's own draws
     /// (`Frame::missed_draws`).
     pub missed: [u32; PASSES + 1],
+    /// The colour the fade takes off.
+    pub fade_color: u32,
+    /// The first draw that adds the buffer onto the screen, each pixel where it
+    /// is in the buffer (`adds_one_to_one`); 0: none.
+    pub onto: u32,
+    /// The tiles whose samples may see the sprites of each of `missed`,
+    /// then of the frame's own.
+    pub lit: [Tiles; PASSES + 1],
 }
 
 /// What the display does with a frame's glow buffer.
@@ -93,7 +106,7 @@ impl Plan {
 }
 
 impl Feedback {
-    pub const NONE: Feedback = Feedback { framebuffer: 0, fade: 0, sprites: 0, sprites_end: 0, missed: [0; PASSES + 1] };
+    pub const NONE: Feedback = Feedback { framebuffer: 0, fade: 0, sprites: 0, sprites_end: 0, missed: [0; PASSES + 1], fade_color: 0, onto: 0, lit: [Tiles::NONE; PASSES + 1] };
 
     /// What to do for frame `number` when the buffer holds the picture
     /// frame `held` left in it (None: none, or an outdated one).
@@ -109,10 +122,15 @@ impl Feedback {
     }
 
     /// The draws of the last `missed` frames' passes, oldest first: indices
-    /// into `Frame::with_missed_draws`. Those older than the `PASSES` kept
-    /// take the oldest one's sprites, the nearest known.
-    pub fn passes(&self, missed: usize) -> impl Iterator<Item = Range<usize>> + '_ {
-        (1..=missed).rev().map(|age| PASSES - age.min(PASSES)).map(|i| self.missed[i] as usize..self.missed[i + 1] as usize)
+    /// into `Frame::with_missed_draws`, and their tiles. Those older than the
+    /// `PASSES` kept take the oldest one's sprites, the nearest known.
+    pub fn passes(&self, missed: usize) -> impl Iterator<Item = (Range<usize>, &Tiles)> + '_ {
+        (1..=missed).rev().map(|age| PASSES - age.min(PASSES)).map(|i| (self.missed[i] as usize..self.missed[i + 1] as usize, &self.lit[i]))
+    }
+
+    /// The tiles of the frame's own sprites.
+    pub fn own_lit(&self) -> &Tiles {
+        &self.lit[PASSES]
     }
 
     /// Where in a run of draws `range` the missed passes belong, if there.
@@ -201,10 +219,43 @@ pub fn find(frame: &Frame) -> Option<Feedback> {
             draw.flags & draw_flags::TEXTURED != 0 && textures.get(draw.texture as usize).is_some_and(|texture| reads_framebuffer(texture, framebuffer))
         });
         if one_run && !read_early && rest().all(|(_, draw)| is_sprite(draw, textures, framebuffer, shown)) {
-            return Some(Feedback { framebuffer, fade: fade as u32, sprites: sprites as u32, sprites_end: sprites_end as u32, ..Feedback::NONE });
+            let onto = draws.iter().enumerate().skip(sprites_end).find(|(_, draw)| {
+                draw.framebuffer == shown
+                    && draw.flags & draw_flags::TEXTURED != 0
+                    && textures.get(draw.texture as usize).is_some_and(|texture| reads_framebuffer(texture, framebuffer))
+            });
+            return Some(Feedback {
+                framebuffer,
+                fade: fade as u32,
+                sprites: sprites as u32,
+                sprites_end: sprites_end as u32,
+                fade_color: frame.vertices()[draws[fade].first_vertex as usize].color,
+                onto: onto.filter(|(_, draw)| fold_vram_mirror(textures[draw.texture as usize].address) == framebuffer && adds_one_to_one(frame, draw)).map_or(0, |(index, _)| index as u32),
+                ..Feedback::NONE
+            });
         }
     }
     None
+}
+
+/// Whether `draw` only adds its texture's texels to the target, each corner
+/// within `lit_tiles::SHIFT` of its place in the texture, without perspective: a
+/// black texel adds 0.
+fn adds_one_to_one(frame: &Frame, draw: &Draw) -> bool {
+    let tests = test_flags::ALPHA_TEST | test_flags::STENCIL_TEST | test_flags::LOGIC_OP | test_flags::COLOR_TEST;
+    if !is_blend(draw.blend, Equation::Add, None, Factor::One) || draw.tests & tests != 0 || draw.flags & draw_flags::FOG != 0 || writes_depth(draw) {
+        return false;
+    }
+    let texture = &frame.textures()[draw.texture as usize];
+    let (width, height) = (texture.width as f32, texture.height as f32);
+    let mut first_w = None;
+    triangles_of(frame, draw, &mut |triangle| {
+        let in_place = |corner: &FrameVertex| {
+            let w = *first_w.get_or_insert(corner.w);
+            (corner.u * width - corner.x).abs() <= SHIFT && (corner.v * height - corner.y).abs() <= SHIFT && (corner.w - w).abs() <= w.abs() / 1024.0
+        };
+        triangle.iter().all(in_place).then_some(())
+    }) == Some(true)
 }
 
 /// The sprites one frame added, in screen space.
@@ -221,6 +272,8 @@ struct Pass {
     textures: [TextureDescriptor; KEPT_DRAWS],
     corners: [u8; KEPT_CORNERS],
     vertices: [FrameVertex; KEPT_VERTICES],
+    /// The tiles whose samples may see them.
+    lit: Tiles,
 }
 
 impl Pass {
@@ -235,6 +288,7 @@ impl Pass {
         textures: unsafe { core::mem::zeroed() },
         corners: [0; KEPT_CORNERS],
         vertices: unsafe { core::mem::zeroed() },
+        lit: Tiles::NONE,
     };
 
     /// Adds a triangle to the draw whose vertices start at `first`, unless
@@ -249,6 +303,8 @@ impl Pass {
         {
             return Some(());
         }
+        let edge = |of: fn(&FrameVertex) -> f32, most: fn(f32, f32) -> f32| most(most(of(&triangle[0]), of(&triangle[1])), of(&triangle[2]));
+        self.lit.add_box([edge(|v| v.x, f32::min), edge(|v| v.y, f32::min), edge(|v| v.x, f32::max), edge(|v| v.y, f32::max)]);
         for corner in triangle {
             let known = self.vertices[first..self.vertex_count].iter().position(|vertex| vertex == corner);
             let number = match known {
@@ -266,18 +322,26 @@ impl Pass {
     }
 
     /// Keeps `frame`'s sprites; `framebuffer` stays 0 where one can't be
-    /// kept (too many, vertices not readable).
+    /// kept (too many, vertices not readable), all tiles marked.
     fn keep(&mut self, frame: &Frame, feedback: &Feedback) {
         self.frame_number = frame.frame_number;
         (self.framebuffer, self.draw_count, self.corner_count, self.vertex_count) = (0, 0, 0, 0);
+        self.lit = Tiles::NONE;
         let sprites = &frame.draws()[feedback.sprites as usize..feedback.sprites_end as usize];
         if sprites.len() > KEPT_DRAWS {
+            self.lit = Tiles::ALL;
             return;
         }
         for draw in sprites {
             let (first_vertex, first_index) = (self.vertex_count, self.corner_count);
-            if triangles_of(frame, draw, &mut |triangle| self.add_triangle(first_vertex, triangle)).is_none() {
-                return;
+            match triangles_of(frame, draw, &mut |triangle| self.add_triangle(first_vertex, triangle)) {
+                Some(true) => {}
+                // (The GPU, which draws this frame's own, may show more of them.)
+                Some(false) => self.lit = Tiles::ALL,
+                None => {
+                    self.lit = Tiles::ALL;
+                    return;
+                }
             }
             if self.corner_count == first_index {
                 continue;
@@ -335,11 +399,12 @@ impl Pass {
     }
 }
 
-/// Hands `take` the triangles of `draw` in screen space, raw or so already.
+/// Hands `take` the triangles of `draw` in screen space, raw or so already;
+/// whether those are all the GPU may show (`RawCorners::left_out`).
 /// None: another kind, raw vertices left in PSP RAM (big static ones: no
 /// sprites, `raw_arena::ListData`), or `take` gave None.
 #[inline(never)]
-fn triangles_of(frame: &Frame, draw: &Draw, take: &mut dyn FnMut(&[FrameVertex; 3]) -> Option<()>) -> Option<()> {
+fn triangles_of(frame: &Frame, draw: &Draw, take: &mut dyn FnMut(&[FrameVertex; 3]) -> Option<()>) -> Option<bool> {
     if draw.flags & (draw_flags::CACHED_VERTICES | draw_flags::RAW_SPRITES | draw_flags::RAW_PSP_RAM) != 0 {
         return None;
     }
@@ -349,7 +414,7 @@ fn triangles_of(frame: &Frame, draw: &Draw, take: &mut dyn FnMut(&[FrameVertex; 
         while let (Some(a), Some(b), Some(c)) = (indices.next(), indices.next(), indices.next()) {
             take(&[*vertices.get(a as usize)?, *vertices.get(b as usize)?, *vertices.get(c as usize)?])?;
         }
-        return Some(());
+        return Some(true);
     }
     let (transform, camera) = frame.raw_transform_of(draw)?;
     let colors = frame.raw_colors_of(draw).copied().unwrap_or_default();
@@ -357,7 +422,7 @@ fn triangles_of(frame: &Frame, draw: &Draw, take: &mut dyn FnMut(&[FrameVertex; 
     while let Some(a) = corners.next() {
         take(&[a, corners.next()?, corners.next()?])?;
     }
-    Some(())
+    Some(!corners.left_out)
 }
 
 /// The last `PASSES` frames' sprites (in `Capture`).
@@ -398,10 +463,12 @@ impl History {
             // Not kept, or no room: its fade alone.
             if let Some(pass) = self.passes.iter().find(|pass| pass.framebuffer == feedback.framebuffer && pass.frame_number == number) {
                 pass.write(frame, &mut draws);
+                feedback.lit[i] = pass.lit;
             }
         }
         feedback.missed[PASSES] = draws as u32;
         self.passes[self.next].keep(frame, &feedback);
+        feedback.lit[PASSES] = self.passes[self.next].lit;
         self.next = (self.next + 1) % PASSES;
         frame.feedback = feedback;
     }
@@ -470,7 +537,7 @@ mod tests {
         let draws = frame.with_missed_draws();
         let fade = draws[0];
         row(buffer, frame, &fade);
-        for pass in feedback.passes(plan.missed()) {
+        for (pass, _) in feedback.passes(plan.missed()) {
             draws[pass].iter().for_each(|draw| row(buffer, frame, draw));
             row(buffer, frame, &fade);
         }
@@ -516,6 +583,63 @@ mod tests {
         }
     }
 
+    /// The tiles said to be black are: the light of the race above, drawn
+    /// every third frame, lies in `Lit`'s tiles and their samples.
+    #[test]
+    fn the_buffer_is_black_outside_its_lit_tiles() {
+        use crate::lit_tiles::{Lit, TILE};
+        for step in [20.0, 1.0] {
+            let (mut buffer, mut lit, mut held) = ([0; 480], Lit::UNKNOWN, Some(0));
+            for frame in race(step).iter().filter(|frame| frame.frame_number % 3 == 0) {
+                let feedback = &frame.feedback;
+                let missed = feedback.plan(held, frame.frame_number).missed();
+                display(&mut buffer, frame, held);
+                held = Some(frame.frame_number);
+                lit.fade(feedback.fade_color);
+                for (_, tiles) in feedback.passes(missed) {
+                    lit.add(tiles);
+                    lit.fade(feedback.fade_color);
+                }
+                lit.add(feedback.own_lit());
+                let mut row = [false; 480 / TILE];
+                // (The lamps lie on rows 50 .. 66.)
+                lit.tiles().rects().filter(|rect| (rect.y..rect.y + rect.height).contains(&(56 / TILE))).for_each(|rect| row[rect.x..rect.x + rect.width].fill(true));
+                for x in (0..480).filter(|&x| buffer[x] != 0) {
+                    assert!(row[(x - 1) / TILE] && row[(x + 1) / TILE], "step {step} frame {} at {x}", frame.frame_number);
+                }
+                // (A row of lamps 3 tiles high, 4 frames long, at most 20 pixels apart.)
+                assert!(frame.frame_number < 6 || lit.tiles().count() <= 27, "{}", lit.tiles().count());
+            }
+        }
+    }
+
+    /// The draw that adds the buffer onto the screen is known where it shows
+    /// the buffer 1:1, whatever its vertices' order.
+    #[test]
+    fn the_add_of_the_buffer_is_found_where_it_is_one_to_one() {
+        let onto = |with: &dyn Fn(&mut Frame)| {
+            let mut frame = race_frame(5, 100.0);
+            let draw = frame.draws[3];
+            for vertex in &mut frame.vertices[draw.first_vertex as usize..][..6] {
+                (vertex.u, vertex.v) = (vertex.x / 512.0, vertex.y / 512.0);
+            }
+            with(&mut frame);
+            let mut history = History::new();
+            history.frame_done(&mut frame);
+            (frame.feedback.framebuffer, frame.feedback.onto)
+        };
+        assert_eq!(onto(&|_| ()), (GLOW, 3));
+        // Need for Speed's: a pixel wider and higher than what it shows.
+        assert_eq!(onto(&|frame| frame.vertices[18..24].iter_mut().for_each(|vertex| (vertex.x, vertex.y) = (vertex.x * 481.0 / 480.0, vertex.y * 273.0 / 272.0))), (GLOW, 3));
+        let not = |with: &dyn Fn(&mut Frame)| assert_eq!(onto(with), (GLOW, 0));
+        not(&|frame| frame.vertices[18].u += 1.5 / 512.0);
+        not(&|frame| frame.vertices[23].v *= 0.5);
+        not(&|frame| frame.vertices[20].w = 2.0);
+        not(&|frame| frame.draws[3].blend = BLEND_ENABLED | 4 | 5 << 4);
+        not(&|frame| frame.draws[3].tests = test_flags::ALPHA_TEST);
+        not(&|frame| frame.draws[3].flags |= draw_flags::FOG);
+    }
+
     /// Frames drawn one after the other draw nothing more than before; a
     /// buffer without a picture (new, outdated, from before a restart) starts
     /// empty with the passes known; after a long gap the oldest stands in.
@@ -531,7 +655,7 @@ mod tests {
         assert_eq!(Feedback::NONE.plan(Some(12), 12), Plan::Draw { missed: 0 });
         assert_eq!(frames[11].draws().len(), 4, "the missed ones lie after the frame's own");
         assert_eq!(frames[11].missed_draws().len(), 3);
-        let passes = |missed| feedback.passes(missed).collect::<Vec<_>>();
+        let passes = |missed| feedback.passes(missed).map(|(draws, _)| draws).collect::<Vec<_>>();
         assert_eq!(passes(2), [5..6, 6..7]);
         assert_eq!(passes(5), [4..5, 4..5, 4..5, 5..6, 6..7]);
         // The first frames have no past.
@@ -548,7 +672,7 @@ mod tests {
         let quad = |x: f32, color: u32| [(x, -0.1), (x, 0.1), (x + 0.1, -0.1), (x + 0.1, 0.1)].map(|(x, y)| [x - 0.2, y + 0.3, f32::from_bits(color), x, y, 0.25]);
         let lamps = [quad(0.5, 0xFF96_C8DC), quad(7.0, 0xFF96_C8DC), quad(0.1, 0xFF00_0000), quad(-0.5, 0xFF10_2030)];
         let bytes: Vec<u8> = [0u8; 2].into_iter().chain(lamps.iter().flatten().flatten().flat_map(|word| word.to_bits().to_le_bytes())).chain([0; 2]).collect();
-        let kept = {
+        let (kept, lit) = {
             let mut history = History::new();
             let mut frame = race_frame(1, 0.0);
             let camera = RawCamera {
@@ -579,11 +703,13 @@ mod tests {
             let missed = next.missed_draws().to_vec();
             assert_eq!(missed.len(), 1);
             assert_eq!(missed[0].flags & raw, 0);
-            next.draw_corners(&missed[0]).copied().collect::<Vec<_>>()
+            (next.draw_corners(&missed[0]).copied().collect::<Vec<_>>(), next.feedback.lit[PASSES - 1])
         };
         assert_eq!(kept.len(), 12, "two lamps of the four show something");
         assert!((kept[0].x - 360.0).abs() < 0.01 && kept[0].color == 0xFF96_C8DC, "{:?}", kept[0]);
         assert_eq!(kept[6].color, 0xFF10_2030);
+        // Lamps at x 360 .. 384 and 120 .. 144, y 122 .. 150.
+        assert_eq!(lit.rects().map(|rect| (rect.x, rect.width)).collect::<Vec<_>>(), [(7, 3), (22, 3)]);
     }
 
     /// Buffers that are cleared, drawn with other blends, read before their
