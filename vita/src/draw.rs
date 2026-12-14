@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use nativeres_core::black_texels::BlackOutside;
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use nativeres_core::lit_tiles::{Tiles, COLUMNS, ROWS};
-use nativeres_core::texel_grid::GridSampling;
+use nativeres_core::texel_grid::{GridSampling, KeptCorners};
 use nativeres_core::frame::{
     draw_flags, read_variant, test_flags, Draw, Frame, DIRECTIONAL_LIGHT_FLOATS, FrameVertex, GpuLights, GpuTransform, RawCamera, RawColors, RawTransform, ReadVariant,
     ReadWay, NO_RING_INDICES, RING_MEMO, RING_STRIP, STRIP_RUNS, stitched_strip, stitched_strip_count, LIST_STRIPS, strip_list_triangles,
@@ -474,8 +474,15 @@ impl<'a> VertexWindow<'a> {
 pub(crate) type Placed = (*const FrameVertex, *const u16, u32);
 
 /// `Draws::placed_vertices`, in memory from `alloc` (size, alignment).
+/// `kept`: the draw's corners, if its grid test kept them.
 #[inline(never)]
-pub(crate) fn placed_vertices(frame: &Frame, draw: &Draw, grid: &GridSampling, alloc: &mut dyn FnMut(u32, u32) -> *mut c_void) -> Option<Placed> {
+pub(crate) fn placed_vertices(
+    frame: &Frame,
+    draw: &Draw,
+    grid: &GridSampling,
+    kept: Option<&KeptCorners>,
+    alloc: &mut dyn FnMut(u32, u32) -> *mut c_void,
+) -> Option<Placed> {
     if !grid.upright || frame.separate_specular(draw) {
         return None;
     }
@@ -487,7 +494,7 @@ pub(crate) fn placed_vertices(frame: &Frame, draw: &Draw, grid: &GridSampling, a
     }
     // Safe: room for `count` of each.
     let (corners, numbers) = unsafe { (core::slice::from_raw_parts_mut(vertices, count), core::slice::from_raw_parts_mut(list, count)) };
-    if !nativeres_core::texel_grid::placed_corners(frame, draw, grid, corners) {
+    if !nativeres_core::texel_grid::placed_corners(frame, draw, grid, kept, corners) {
         return None;
     }
     numbers.iter_mut().enumerate().for_each(|(i, number)| *number = i as u16);
@@ -1803,6 +1810,8 @@ pub struct Draws {
     /// The texel grid results of small draws (HUD quads), by their corners
     /// (core `texel_grid::GridMemo`, debug `gridmemo`).
     grid_memo: nativeres_core::texel_grid::GridMemo,
+    /// The last camera's planes (near_pieces.rs).
+    near_view: near_pieces::View,
     /// The tiles where the next textured draw, the add of a glow buffer, may
     /// find light (`glow_tiles`, taken by it).
     lit_tiles: Option<Tiles>,
@@ -1829,6 +1838,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     index_primitive: gxm::PRIMITIVE_TRIANGLES,
     zero_alpha_memo: zero_alpha::Memo::new(),
     grid_memo: nativeres_core::texel_grid::GridMemo::new(),
+    near_view: near_pieces::View::NONE,
     lit_tiles: None,
 });
 
@@ -2661,7 +2671,7 @@ impl Draws {
             }
         } else if let ReadVariant::Fast { way, dither, .. } = variant {
             stats().cut_fast_draws += 1;
-            if matches!(way, ReadWay::Off | ReadWay::Precut) {
+            if matches!(way, ReadWay::Off | ReadWay::OffSpecular | ReadWay::Precut) {
                 stats().cut_off_draws += 1;
             }
             if dither {
@@ -3280,7 +3290,7 @@ impl Draws {
         }
         let mut counts = near_pieces::Counts::default();
         let start = draw_clock();
-        let pieces = near_pieces::find(frame, draw, source.stored, uv_scale, &mut frame_pool_alloc, &mut counts);
+        let pieces = near_pieces::find(frame, draw, source.stored, uv_scale, &mut self.near_view, &mut frame_pool_alloc, &mut counts);
         stats().near.add(&counts);
         stats().near_us += draw_clock().wrapping_sub(start);
         pieces
@@ -3298,7 +3308,7 @@ impl Draws {
         }
         match ahead {
             Some(entry) => entry.placed,
-            None => placed_vertices(frame, draw, grid, &mut frame_pool_alloc),
+            None => placed_vertices(frame, draw, grid, None, &mut frame_pool_alloc),
         }
     }
 
@@ -3545,7 +3555,7 @@ impl Draws {
         // which has.
         // (Nor has the one with the separate specular colour.)
         let stencil_tested = |variant: ReadVariant| {
-            matches!(variant, ReadVariant::Fast { stencil_test: true, .. } | ReadVariant::Fast { way: ReadWay::NormalSpecular, .. })
+            matches!(variant, ReadVariant::Fast { stencil_test: true, .. } | ReadVariant::Fast { way: ReadWay::NormalSpecular | ReadWay::OffSpecular, .. })
         };
         if snap.is_some() && choice.is_some_and(|variant| crate::programs::writes_stencil(variant) || stencil_tested(variant)) {
             choice = Some(ReadVariant::Generic);
@@ -4260,7 +4270,7 @@ impl Draws {
                 return;
             }
             let in_tiles = match lit_tiles {
-                Some(lit) if read && !tested && near.is_none() => self.draw_by_tile(&lit, read_variant, primitive, indices, index_count),
+                Some(lit) if read && !tested && near.is_none() => self.draw_by_tile(&lit, draw, read_variant, primitive, indices, index_count),
                 _ => false,
             };
             if index_count != 0 && !in_tiles {
@@ -4291,28 +4301,37 @@ impl Draws {
     }
 
     /// The add of a glow buffer (its state set) over the screen: where the
-    /// buffer may hold light (`lit`) as it is, elsewhere with the program
-    /// that dithers and cuts the target again, which is what adding black
-    /// comes to (core `lit_tiles`). False, nothing drawn: not a dithered add
-    /// into a 565 target over the whole screen, or hardly anything black.
+    /// buffer may hold light (`lit`) as it is. Elsewhere it adds black (core
+    /// `lit_tiles`): nothing, and nothing is drawn there, or with dithering
+    /// the target dithered and cut again, by the short program that does just
+    /// that. False, nothing drawn: not an add into a 565 target over the whole
+    /// screen, hardly anything black, or undithered and writing depth.
     ///
     /// # Safety
     /// As the sceGxmDraw it stands for: inside the scene, the draw's vertex
     /// streams set, `count` indices at `indices`.
     #[inline(never)]
-    unsafe fn draw_by_tile(&mut self, lit: &Tiles, variant: ReadVariant, primitive: u32, indices: *const u16, count: u32) -> bool {
+    unsafe fn draw_by_tile(&mut self, lit: &Tiles, draw: &Draw, variant: ReadVariant, primitive: u32, indices: *const u16, count: u32) -> bool {
         const TILE: u32 = nativeres_core::scissor::TILE;
-        let adds = matches!(variant, ReadVariant::Fast { way: ReadWay::Add, dither: true, green6: true, wide: false, .. });
+        let ReadVariant::Fast { way: ReadWay::Add, dither: dithered, green6: true, wide: false, .. } = variant else {
+            return false;
+        };
+        let writes_depth = draw.tests & test_flags::DEPTH_TEST != 0 && draw.tests & test_flags::DEPTH_WRITE_DISABLED == 0;
         let whole = self.state.clip_slot == Some(0) && self.state.scissor == Some([0, 0, TARGET_WIDTH - 1, TARGET_HEIGHT - 1]);
         let dark = lit.others();
-        if !adds || !whole || dark.count() < (COLUMNS * ROWS / 4) as u32 {
+        if (!dithered && writes_depth) || !whole || dark.count() < (COLUMNS * ROWS / 4) as u32 {
             return false;
         }
         let dither = ReadVariant::Fast { way: ReadWay::Invisible, keep_alpha: false, dither: true, green6: true, fogless: false, wide: false, stencil_test: false };
-        let Some(program) = self.programs.read_program(false, false, dither).map(|program| program.program) else {
-            return false;
+        let on_dark = if dithered {
+            let Some(program) = self.programs.read_program(false, false, dither) else {
+                return false;
+            };
+            Some((dark, program.program as *const c_void))
+        } else {
+            None
         };
-        for (tiles, program) in [(*lit, self.state.fragment_program), (dark, program as *const c_void)] {
+        for (tiles, program) in [(*lit, self.state.fragment_program)].into_iter().chain(on_dark) {
             self.use_programs(self.state.vertex_program, null(), null(), program);
             for rect in tiles.rects() {
                 let (left, top) = (rect.x as u32 * TILE, rect.y as u32 * TILE);
@@ -4329,6 +4348,7 @@ impl Draws {
 
     /// An untextured draw: the basic colour program, per-vertex colour.
     fn draw_colored(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices) {
+        let fade_tiles = self.lit_tiles.take();
         // The basic program has no clip distances: under a scissor the
         // region clip can't give exactly, it may draw past it (counted).
         if self.state.clip_slot.is_some_and(|slot| slot != 0) {
@@ -4411,8 +4431,41 @@ impl Draws {
         // Safe: vertices and indices in the frame pool, the programs set.
         unsafe {
             gxm::sceGxmSetVertexStream(context(), 0, out as *const c_void);
-            note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLES, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
+            let in_tiles = match fade_tiles {
+                Some(lit) if read => self.fade_by_tile(&lit, draw, read_variant, indices, index_count),
+                _ => false,
+            };
+            if !in_tiles {
+                note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLES, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
+            }
         }
+    }
+
+    /// The fade of a glow buffer (its state set, its target PSP pixels 1:1):
+    /// drawn where the buffer may hold light (`lit`), as it leaves black
+    /// black (core `lit_tiles`). False, nothing drawn: not a subtraction from
+    /// the whole buffer, or one that writes depth.
+    ///
+    /// # Safety
+    /// As the sceGxmDraw it stands for: inside the scene, the draw's vertex
+    /// stream set, `count` indices at `indices`.
+    unsafe fn fade_by_tile(&mut self, lit: &Tiles, draw: &Draw, variant: ReadVariant, indices: *const u16, count: u32) -> bool {
+        const TILE: u32 = nativeres_core::lit_tiles::TILE as u32;
+        let subtracts = matches!(variant, ReadVariant::Fast { way: ReadWay::Subtract, green6: true, .. });
+        let writes_depth = draw.tests & test_flags::DEPTH_TEST != 0 && draw.tests & test_flags::DEPTH_WRITE_DISABLED == 0;
+        let whole = [draw.scissor_left, draw.scissor_top, draw.scissor_right, draw.scissor_bottom] == [0, 0, 479, 271];
+        if !subtracts || writes_depth || !whole || *lit == Tiles::ALL {
+            return false;
+        }
+        for rect in lit.blocks().rects() {
+            let (left, top) = (rect.x as u32 * TILE, rect.y as u32 * TILE);
+            let (right, bottom) = (left + rect.width as u32 * TILE - 1, top + rect.height as u32 * TILE - 1);
+            gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_OUTSIDE, left, top, right, bottom);
+            note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLES, gxm::INDEX_FORMAT_U16, indices as *const c_void, count));
+        }
+        self.state.scissor = None; // the next draw sets its own
+        stats().fade_tiles += lit.blocks().count();
+        true
     }
 
     /// Draw `draw` for its depths alone (core `hidden_draws`

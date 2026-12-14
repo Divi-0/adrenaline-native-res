@@ -58,6 +58,13 @@ impl TripleBuffer {
         self.ready.load(Ordering::Acquire) & NEW != 0
     }
 
+    /// The slot of the frame `has_new` says is waiting. (Only until the next
+    /// publish: the caller keeps those off.)
+    pub fn newest(&self) -> Option<usize> {
+        let ready = self.ready.load(Ordering::Acquire);
+        (ready & NEW != 0).then_some((ready & !NEW) as usize)
+    }
+
     /// Capture thread: the building slot's frame is complete. Returns the
     /// slot to fill next (the old ready one; its frame is dropped if the
     /// display thread never took it).

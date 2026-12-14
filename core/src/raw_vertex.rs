@@ -19,6 +19,8 @@
 //! (its clip volume is -w <= z <= w, measured on the Vita;
 //! the shader puts its far plane out of reach).
 
+use core::mem::MaybeUninit;
+
 use crate::frame::{Frame, FrameVertex, GpuLights, GpuTransform, RawCamera, RawColors, RawTransform};
 use crate::raw_blocks;
 use crate::transform::ClipVertex;
@@ -198,10 +200,14 @@ pub fn decode_raw(bytes: &[u8], offset: usize, format: VertexFormat, layout: &Ve
     // Into words for the decoders (the arena doesn't align vertices); a
     // vertex has at most 68 bytes.
     let mut words = [0u32; 18];
-    for (word, chunk) in words.iter_mut().zip(vertex.chunks(4)) {
-        let mut four = [0u8; 4];
-        four[..chunk.len()].copy_from_slice(chunk);
-        *word = u32::from_le_bytes(four);
+    let whole = vertex.chunks_exact(4);
+    let rest = whole.remainder();
+    let mut slots = words.iter_mut();
+    for (chunk, word) in whole.zip(slots.by_ref()) {
+        *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    if let Some(word) = slots.next() {
+        *word = rest.iter().rev().fold(0, |word, &byte| word << 8 | byte as u32);
     }
     let vertex_bytes = VertexBytes::new(&words, 0);
     let raw = format.decode_3d(&vertex_bytes, layout)?;
@@ -226,6 +232,60 @@ pub fn skin(bones: &[f32], fields: &RawFields) -> ([f32; 3], [f32; 3]) {
     }
     (position, normal)
 }
+
+/// The pieces the near plane leaves of raw triangles (`near_cut::cut`), in
+/// screen space, into `out` (from its start; those that fit): what
+/// `RawCorners` gives for them, for a caller that knows its vertices and has
+/// them side by side. `bytes`: `vertices` of them, unskinned; `triangles`:
+/// three of their numbers each. How many corners.
+/// (Each vertex transformed once, the draw's blocks read where they lie: the
+/// iterator's copies of them cost more than the triangles of most draws.)
+#[inline(never)]
+pub fn cut_triangles(
+    frame: &Frame,
+    format: VertexFormat,
+    (transform, camera): (&RawTransform, &RawCamera),
+    colors: &RawColors,
+    (bytes, vertices): (&[u8], usize),
+    triangles: &[u16],
+    out: &mut [FrameVertex],
+) -> usize {
+    let layout = format.layout();
+    let uv = raw_blocks::raw_uv_of(camera, format, colors);
+    let lights = (colors.rules[0] == lighting::LIGHTS)
+        .then(|| frame.light_sets[..frame.light_set_count as usize].get((transform.light_set as usize).checked_sub(1)?))
+        .flatten()
+        .map(|lights| (lights, raw_blocks::normal_rows(transform, lights)));
+    let mut clip = [const { MaybeUninit::<ClipVertex>::uninit() }; MOST_CUT_VERTICES];
+    let vertices = vertices.min(MOST_CUT_VERTICES);
+    for (k, slot) in clip[..vertices].iter_mut().enumerate() {
+        let Some(fields) = decode_raw(bytes, k * layout.size as usize, format, &layout) else { return 0 }; // can't happen
+        let (model, normal) = raw_blocks::model_space(format, &[], fields.position, &[], fields.normal);
+        let mut vertex = raw_blocks::clip_vertex(transform, camera, colors, &uv, model, fields.texcoord, fields.color);
+        if let Some((lights, normal_rows)) = &lights {
+            let world = transform.world.map(|row| row[0] * model[0] + row[1] * model[1] + row[2] * model[2] + row[3]);
+            vertex.color = colors.lit_color_part(lights, normal_rows, fields.color, normal, world, crate::lighting::LitPart::Whole);
+        }
+        slot.write(vertex);
+    }
+    // Safe: the first `vertices` were just written.
+    let clip = unsafe { core::slice::from_raw_parts(clip.as_ptr() as *const ClipVertex, vertices) };
+    let viewport = crate::near_cut::Viewport::of_raw(camera);
+    let mut pieces = [ClipVertex::default(); 6];
+    let mut made = 0;
+    for triangle in triangles.chunks_exact(3) {
+        let (Some(&a), Some(&b), Some(&c)) = (clip.get(triangle[0] as usize), clip.get(triangle[1] as usize), clip.get(triangle[2] as usize)) else { continue };
+        let count = crate::near_cut::cut(&[a, b, c], &viewport, &mut pieces);
+        for (slot, corner) in out[made..].iter_mut().zip(&pieces[..count]) {
+            *slot = raw_blocks::clip_to_screen(camera, corner);
+            made += 1;
+        }
+    }
+    made
+}
+
+/// The most vertices `cut_triangles` takes at once.
+pub const MOST_CUT_VERTICES: usize = 48;
 
 /// A raw draw's triangle corners in screen space (three per triangle), its
 /// triangles cut at the near plane (`Frame::screen_corners`), worked out as
@@ -428,6 +488,62 @@ mod tests {
 
     fn transform() -> RawColors {
         RawColors { material: [10.0, 20.0, 30.0, 40.0], ..RawColors::default() }
+    }
+
+    /// `cut_triangles` gives `RawCorners`' corners, bit for bit: triangles on
+    /// both sides of the near plane, fogged, the colour as it is or lit.
+    #[test]
+    fn triangles_cut_side_by_side_are_the_iterator_s() {
+        let mut frame = crate::frame::new_boxed_frame();
+        frame.light_sets[0] = GpuLights {
+            to_light: [[0.6, 0.0, 0.8, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0; 4], [0.0; 4]],
+            half: [[0.3, 0.1, 0.9, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]],
+            diffuse: [[0.9, 0.5, 0.2, 0.0], [0.1, 0.3, 0.6, 0.0], [0.0; 4], [0.0; 4]],
+            specular: [[0.5, 0.5, 0.5, 1.0], [0.0; 4], [0.0; 4], [0.0; 4]],
+            ambient: [0.2, 0.2, 0.3, 1.0],
+            emissive: [0.0, 0.1, 0.0, 8.0],
+            material_ambient: [1.0, 0.8, 0.6, 1.0],
+            material_diffuse: [0.7, 0.9, 1.0, 0.0],
+            material_specular: [1.0, 1.0, 1.0, 0.0],
+            ..GpuLights::default()
+        };
+        frame.light_set_count = 1;
+        let camera = RawCamera {
+            view: [[1.0, 0.0, 0.1, 0.2], [0.0, 1.0, 0.0, -0.1], [-0.1, 0.0, 1.0, 0.0]],
+            projection: [[1.3, 0.0, 0.0, 0.0], [0.0, 2.1, 0.0, 0.0], [0.0, 0.0, -1.01, -0.4], [0.0, 0.0, -1.0, 0.0]],
+            viewport: [240.0, 136.0, 240.0, -136.0],
+            depth: [0.5, -0.5, 1808.0, 1912.0],
+            fog: [1.0, 3.0, 0.21, 0.0],
+            texture: [1.5, 0.75, 0.25, -0.5],
+        };
+        let mut seed = 77u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 16
+        };
+        let mut made = [0usize; 2];
+        for round in 0..400 {
+            let lit = round % 2 == 1;
+            let transform = RawTransform { world: [[2.0, 0.1, 0.0, 0.1], [0.0, 1.5, 0.2, 0.0], [0.1, 0.0, 2.5, -0.5]], light_set: lit as u16, ..Default::default() };
+            let format = VertexFormat(if lit { 0x142 } else { 0x112 });
+            let stride = format.layout().size as usize;
+            let mut colors = transform_colors(lit);
+            colors.scale = [0.0; 4];
+            let bytes: Vec<u8> = (0..MOST_CUT_VERTICES * stride).map(|_| next() as u8).collect();
+            let triangles: Vec<u16> = (0..48).map(|_| (next() % MOST_CUT_VERTICES as u32) as u16).collect();
+            let mut out = [FrameVertex::default(); 96];
+            let count = cut_triangles(&frame, format, (&transform, &camera), &colors, (&bytes, MOST_CUT_VERTICES), &triangles, &mut out);
+            let expected: Vec<FrameVertex> =
+                RawCorners::new(&frame, 0, format.0, (transform, camera), colors, &[], triangles.iter().copied(), false).over(&bytes).collect();
+            let bits = |v: &FrameVertex| [v.x, v.y, v.z, v.w, v.u, v.v, f32::from_bits(v.color), v.fog].map(f32::to_bits);
+            assert_eq!(out[..count].iter().map(bits).collect::<Vec<_>>(), expected.iter().map(bits).collect::<Vec<_>>(), "round {round}");
+            made[lit as usize] += count;
+        }
+        assert!(made[0] > 2000 && made[1] > 2000, "{made:?}");
+    }
+
+    fn transform_colors(lit: bool) -> RawColors {
+        RawColors { rules: [if lit { lighting::LIGHTS } else { lighting::NONE }, 0.0, 0.0, 0.0], ..transform() }
     }
 
     #[test]

@@ -6,6 +6,9 @@
 //!   `at_start_depth`: of them, depth-tested against the untouched start
 //!   depth 1.0; `depth_fail`, `stencil_fail`: failing those tests;
 //! - `alpha_kill`: dropped by the alpha test; `written`: reaching the target;
+//!   of those `opaque` / `see_through` with source alpha 255 / 0, `black` with
+//!   source colour 0, before blending; `spread`: the widest range of one
+//!   source channel (0: one colour everywhere);
 //! - `shaded`: the draw's written fragments a deferred GPU shades. Such a GPU
 //!   keeps per pixel the last opaque fragment that passed (a tag) and shades
 //!   it only when it must: when a fragment that needs the pixel below it
@@ -64,6 +67,12 @@ struct Counts {
     stencil_fails: u32,
     alpha_kills: u32,
     written: u32,
+    opaque: u32,
+    see_through: u32,
+    black: u32,
+    /// Every channel's lowest and highest source value (+ 1; 0: none yet).
+    lowest: [u16; 4],
+    highest: [u16; 4],
     shaded: u32,
     shaded_pixel: u32,
     tiles: u32,
@@ -251,6 +260,23 @@ pub fn alpha_killed() {
     });
 }
 
+/// What the fragment last `written` is before blending (0..255 each).
+pub fn source([r, g, b, a]: [u8; 4]) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let index = state.current;
+        let counts = state.draws.entry(index).or_default();
+        counts.opaque += (a == 255) as u32;
+        counts.see_through += (a == 0) as u32;
+        counts.black += (r | g | b == 0) as u32;
+        for (k, value) in [r, g, b, a].into_iter().enumerate() {
+            let value = value as u16 + 1;
+            counts.lowest[k] = if counts.lowest[k] == 0 { value } else { counts.lowest[k].min(value) };
+            counts.highest[k] = counts.highest[k].max(value);
+        }
+    });
+}
+
 /// The fragment last `covered` reaches the target.
 pub fn written(x: usize, y: usize) {
     STATE.with(|state| {
@@ -288,16 +314,18 @@ pub fn print(frame: &Frame) {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         state.end_scene();
+        let dithered = frame.draws().iter().filter(|draw| draw.flags & draw_flags::DITHER != 0).count();
+        println!("frag dither: matrix {:016x}, {dithered} of {} draws dithered", frame.dither_matrix, frame.draws().len());
         for (index, counts) in state.draws.iter() {
             let draw = &frame.draws()[*index];
             let texture = frame.textures().get(draw.texture as usize);
             let address = texture.map_or(0, |texture| texture.address);
             let texels = texture.filter(|_| draw.flags & draw_flags::TEXTURED != 0).map_or(0, |texture| texture.width as u32 * texture.height as u32);
             println!(
-                "frag stats: draw {index} fragments {} at_start_depth {} depth_fail {} stencil_fail {} fb {:08x} tex {address:08x} blend {:08x} tests {:x} flags {:x} verts {} idx {} alpha_kill {} written {} shaded {} shaded_px {} tiles {} new_tiles {} issue {} texels {texels} scale {} class {} fogmin {:.4} fogon {}",
+                "frag stats: draw {index} fragments {} at_start_depth {} depth_fail {} stencil_fail {} fb {:08x} tex {address:08x} blend {:08x} tests {:x} flags {:x} verts {} idx {} alpha_kill {} written {} opaque {} see_through {} black {} spread {} shaded {} shaded_px {} tiles {} new_tiles {} issue {} texels {texels} scale {} class {} fogmin {:.4} fogon {}",
                 counts.fragments, counts.at_start, counts.depth_fails, counts.stencil_fails,
                 draw.framebuffer, draw.blend, draw.tests, draw.flags, draw.vertex_count, draw.index_count,
-                counts.alpha_kills, counts.written, counts.shaded, counts.shaded_pixel, counts.tiles, counts.new_tiles, issued_indices(frame, draw), counts.scale, counts.class,
+                counts.alpha_kills, counts.written, counts.opaque, counts.see_through, counts.black, (0..4).map(|k| counts.highest[k] - counts.lowest[k]).max().unwrap_or(0), counts.shaded, counts.shaded_pixel, counts.tiles, counts.new_tiles, issued_indices(frame, draw), counts.scale, counts.class,
                 counts.fog_min_plus_one - 1.0, (draw.flags & draw_flags::FOG != 0) as u8
             );
             if std::env::var_os("REPLAY_FOG_PROOF").is_some() {

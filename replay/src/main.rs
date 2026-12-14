@@ -550,7 +550,8 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     // REPLAY_GRID_MEMO_CHECK=1: every draw's texel grid result through the
     // display thread's memo (core `texel_grid::grid_sampling_memo`), once
     // when it is new and once remembered, against testing it anew: must be
-    // the same (replay/tests/texel_grid.rs).
+    // the same (replay/tests/texel_grid.rs). Corners placed from those the
+    // grid test came across (`grid_sampling_keeping`): as from the draw.
     if std::env::var_os("REPLAY_GRID_MEMO_CHECK").is_some() {
         let mut memo = nativeres_core::texel_grid::GridMemo::new();
         let (mut grid, mut differ) = (0, 0);
@@ -559,7 +560,16 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
                 let fresh = nativeres_core::texel_grid::grid_sampling(&frame, draw);
                 let remembered = nativeres_core::texel_grid::grid_sampling_memo(&frame, draw, &mut memo);
                 grid += fresh.is_some() as u32;
-                differ += (fresh != remembered) as u32;
+                let mut kept = nativeres_core::texel_grid::KeptCorners::new();
+                let keeping = nativeres_core::texel_grid::grid_sampling_keeping(&frame, draw, &mut kept);
+                differ += (fresh != remembered || fresh != keeping) as u32;
+                let Some(sampling) = fresh.filter(|sampling| sampling.is_centre()) else { continue };
+                let placed = |kept| {
+                    let mut out = vec![nativeres_core::frame::FrameVertex::default(); 3 * sampling.triangles];
+                    let whole = nativeres_core::texel_grid::placed_corners(&frame, draw, &sampling, kept, &mut out);
+                    whole.then(|| out.iter().map(|corner| [corner.x, corner.y, corner.z, corner.w, corner.u, corner.v, corner.fog, f32::from_bits(corner.color)].map(f32::to_bits)).collect::<Vec<_>>())
+                };
+                differ += (placed(None) != placed(Some(&kept))) as u32;
             }
         }
         println!("grid memo check: {} draws twice, {grid} on the grid, {} memo hits, {differ} differ", frame.draws().len(), memo.hits);

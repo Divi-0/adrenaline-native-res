@@ -86,12 +86,23 @@ pub fn publish() {
     LAST_PUBLISHED_US.store(now, Ordering::Relaxed);
     // Safe: capture thread only.
     let producer = unsafe { PRODUCER.get() };
-    let next = BUFFER.publish(producer, now);
+    let published = frame(producer.building());
+    // (The helper may be at the frame we get back: out of it first.)
+    let next = crate::draw_ahead::publish(published, || frame(BUFFER.publish(producer, now)));
     // Fails harmlessly if already signalled.
     unsafe {
         sys::sceKernelSignalSema(PUBLISHED.load(Ordering::Acquire), 1);
-        (*frame(next)).clear();
+        (*next).clear();
     }
+}
+
+/// The published frame the display thread hasn't taken yet, or null. For
+/// `draw_ahead::arm`, which keeps the next publish off meanwhile.
+pub fn newest() -> *const Frame {
+    if !ALLOCATED.load(Ordering::Acquire) {
+        return core::ptr::null();
+    }
+    BUFFER.newest().map_or(core::ptr::null(), |slot| frame(slot))
 }
 
 /// Display thread: a frame it hasn't taken yet is there.

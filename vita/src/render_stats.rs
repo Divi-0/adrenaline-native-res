@@ -205,6 +205,8 @@ pub struct RenderStats {
     /// Draws whose near pieces and grid the helper thread had worked out
     /// (draw_ahead.rs), and those it had not reached.
     pub ahead_used: u32,
+    /// Frames it had begun with before the display thread took them.
+    pub ahead_begun: u32,
     pub ahead_late: u32,
     /// Textured linear draws whose grid test the memo answered (core
     /// `texel_grid::grid_sampling_memo`: their corners as before).
@@ -280,9 +282,13 @@ pub struct RenderStats {
     pub mid_flushes: u32,
     /// Frames drawn in two scenes (`frame_loop::SCENE_SPLIT`).
     pub split_scenes: u32,
+    /// Tiles of glow buffers faded (`Draws::fade_by_tile`; 510: all of one).
+    pub fade_tiles: u32,
     /// Frames whose screen's depth went from one of its scenes to the next
     /// (`frame_loop::SCENE_DEPTH`).
     pub depth_carry_frames: u32,
+    /// Of them with the depth in CDRAM (targets.rs `SplitDepth`).
+    pub depth_carry_cdram: u32,
     /// Off-screen scenes given the screen's depth (`Targets::fill_screen_depth`).
     pub depth_fills: u32,
     /// Off-screen runs drawn before the frame (core `offscreen::run_ahead`).
@@ -427,6 +433,7 @@ impl RenderStats {
         near: crate::near_pieces::Counts::NONE,
         near_us: 0,
         ahead_used: 0,
+        ahead_begun: 0,
         ahead_late: 0,
         texel_grid_memo_hits: 0,
         scissor_clips: 0,
@@ -462,7 +469,9 @@ impl RenderStats {
         list_strip_lists: 0,
         mid_flushes: 0,
         split_scenes: 0,
+        fade_tiles: 0,
         depth_carry_frames: 0,
+        depth_carry_cdram: 0,
         depth_fills: 0,
         runs_ahead: 0,
         split_missed: 0,
@@ -568,7 +577,7 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        "begin={}us loop={}us convert={}us indices={}us pool_kb={} pool_waits={} alpha_tested={} alpha_test_skipped={} ring_draws={} plain_draws={} lit_variant_draws={} flat_light_draws={} point_light_draws={} fixed_color_draws={} fix_b_draws={} cut_draws={} cut_fast_draws={} cut_off_draws={} wide_draws={} opaque_draws={} opaque_untested_draws={} opaque_rows_draws={} opaque_checked_draws={} opaque_memo_hits={} opaque_memo_reads={} opaque_memo_low={} opaque_memo_flushes={} opaque_memo_stale={} opaque_memo_outside={} opaque_memo_wide={} opaque_memo_mismatches={} opaque_memo_snapshots={} opaque_memo_capture_spans={} lowest_untested_draws={} hidden_draws={} depth_only_draws={} hidden={}us flat_draws={} const_draws={} white_draws={} nodepth_draws={} slope_draws={} slope_missed={} ge_filter_draws={} texel_grid_draws={} texel_snap_draws={} texel_snap_parts={} texel_snap_missed={} uv_centre_draws={} uv_centre_generic={} pixel_edge_draws={} texel_grid_memo_hits={} scissor_clips={} scissor_clip_missed={} ge_wide_draws={} ge_wide_missed={} ge_wide_inexact={} ge_gather_draws={} ge_gather_missed={} wide_target_textures={} wide_copies={} wide_copy_scenes={} black_draws={} black_culled={} black_kept={} black_skipped={} alpha0_draws={} alpha0_culled={} alpha0_kept={} alpha0_skipped={} alpha0_read={} alpha0={}us alpha0_fills={} alpha0_fill_bytes={} texel0_draws={} texel0_culled={} alpha0_as_list={} strip_draws={} strip_indices={} strip_corners={} list_strip_draws={} list_strip_indices={} list_strip_lists={} mid_flushes={} split_scenes={} depth_carry_frames={} depth_fills={} runs_ahead={} split_missed={} early_frames={} early_draws={} early_abandons={} early_refused={}/{}/{}/{}/{}/{}/{}/{} early_splits={} early_held={} prefetch_decodes={} prefetch_cached={} prefetch_skipped={} prefetch={}us opaque={}us ",
+        "begin={}us loop={}us convert={}us indices={}us pool_kb={} pool_waits={} alpha_tested={} alpha_test_skipped={} ring_draws={} plain_draws={} lit_variant_draws={} flat_light_draws={} point_light_draws={} fixed_color_draws={} fix_b_draws={} cut_draws={} cut_fast_draws={} cut_off_draws={} wide_draws={} opaque_draws={} opaque_untested_draws={} opaque_rows_draws={} opaque_checked_draws={} opaque_memo_hits={} opaque_memo_reads={} opaque_memo_low={} opaque_memo_flushes={} opaque_memo_stale={} opaque_memo_outside={} opaque_memo_wide={} opaque_memo_mismatches={} opaque_memo_snapshots={} opaque_memo_capture_spans={} lowest_untested_draws={} hidden_draws={} depth_only_draws={} hidden={}us flat_draws={} const_draws={} white_draws={} nodepth_draws={} slope_draws={} slope_missed={} ge_filter_draws={} texel_grid_draws={} texel_snap_draws={} texel_snap_parts={} texel_snap_missed={} uv_centre_draws={} uv_centre_generic={} pixel_edge_draws={} texel_grid_memo_hits={} scissor_clips={} scissor_clip_missed={} ge_wide_draws={} ge_wide_missed={} ge_wide_inexact={} ge_gather_draws={} ge_gather_missed={} wide_target_textures={} wide_copies={} wide_copy_scenes={} black_draws={} black_culled={} black_kept={} black_skipped={} alpha0_draws={} alpha0_culled={} alpha0_kept={} alpha0_skipped={} alpha0_read={} alpha0={}us alpha0_fills={} alpha0_fill_bytes={} texel0_draws={} texel0_culled={} alpha0_as_list={} strip_draws={} strip_indices={} strip_corners={} list_strip_draws={} list_strip_indices={} list_strip_lists={} mid_flushes={} split_scenes={} fade_tiles={} depth_carry_frames={} depth_carry_cdram={} depth_fills={} runs_ahead={} split_missed={} early_frames={} early_draws={} early_abandons={} early_refused={}/{}/{}/{}/{}/{}/{}/{} early_splits={} early_held={} prefetch_decodes={} prefetch_cached={} prefetch_skipped={} prefetch={}us opaque={}us ",
         per_frame(s.begin_us),
         per_frame(s.loop_us),
         per_frame(s.convert_us),
@@ -654,7 +663,9 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.list_strip_lists / frames,
         s.mid_flushes / frames,
         s.split_scenes,
+        s.fade_tiles,
         s.depth_carry_frames,
+        s.depth_carry_cdram,
         s.depth_fills,
         s.runs_ahead,
         s.split_missed,
@@ -738,7 +749,7 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        " near_draws={} near_bytes={} near_cut={} near_gone={} near_asked={} near_whole={} near_missed={} near_unknown={} near={}us ahead_used={} ahead_late={}",
+        " near_draws={} near_bytes={} near_cut={} near_gone={} near_asked={} near_whole={} near_missed={} near_unknown={} near_kept={} near_busy={} near_wrong={} near={}us ahead_begun={} ahead_used={} ahead_late={} ahead_full={}",
         s.near.draws / frames,
         s.near.bytes / frames,
         s.near.cut / frames,
@@ -747,9 +758,14 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.near.whole / frames,
         s.near.missed / frames,
         s.near.unknown / frames,
+        s.near.kept / frames,
+        crate::near_pieces::KEPT_BUSY.load(core::sync::atomic::Ordering::Relaxed),
+        crate::near_pieces::KEPT_WRONG.load(core::sync::atomic::Ordering::Relaxed),
         per_frame(s.near_us),
+        s.ahead_begun,
         s.ahead_used / frames,
-        s.ahead_late / frames
+        s.ahead_late / frames,
+        crate::draw_ahead::FULL.load(core::sync::atomic::Ordering::Relaxed)
     );
     let _ = write!(text, " ");
     crate::heap::report(&mut text);

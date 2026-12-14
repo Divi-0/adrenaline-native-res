@@ -32,6 +32,7 @@
 
 use crate::color;
 use crate::command::primitive::TRIANGLE_STRIP;
+use crate::near_boxes::{Box32, Boxes};
 use crate::frame::{degenerate, draw_flags, run_indices, run_triangles, strip_triangle, Draw, Frame, RawCamera, RawTransform};
 use crate::texgen_run::F4;
 use crate::transform::{clip_triangle, ClipVertex};
@@ -160,22 +161,34 @@ pub fn cut(triangle: &[ClipVertex; 3], viewport: &Viewport, out: &mut [ClipVerte
 pub type Planes = [[f32; 4]; 5];
 
 pub fn planes(transform: &RawTransform, camera: &RawCamera) -> Planes {
-    // A row over clip space taken back through a matrix with the last row 0 0 0 1.
-    let through = |row: [f32; 4], matrix: &[[f32; 4]; 3]| {
-        let mut out = [0.0f32; 4];
-        for (column, value) in out.iter_mut().enumerate() {
-            *value = row[0] * matrix[0][column] + row[1] * matrix[1][column] + row[2] * matrix[2][column];
-        }
-        out[3] += row[3];
-        out
-    };
+    planes_of(&view_planes(camera), transform)
+}
+
+/// A row over a space taken back through a matrix into it, its last row 0 0 0 1.
+#[inline(always)]
+fn through(row: [f32; 4], matrix: &[[f32; 4]; 3]) -> [f32; 4] {
+    let mut out = [0.0f32; 4];
+    for (column, value) in out.iter_mut().enumerate() {
+        *value = row[0] * matrix[0][column] + row[1] * matrix[1][column] + row[2] * matrix[2][column];
+    }
+    out[3] += row[3];
+    out
+}
+
+/// `planes` from the camera's (`view_planes`).
+pub fn planes_of(view: &Planes, transform: &RawTransform) -> Planes {
+    view.map(|row| through(row, &transform.world))
+}
+
+/// The camera's planes over world space: the same for every draw it sees.
+pub fn view_planes(camera: &RawCamera) -> Planes {
     let mix = |[a, b, c, d]: [f32; 4]| {
         let p = &camera.projection;
         let mut row = [0.0f32; 4];
         for (k, value) in row.iter_mut().enumerate() {
             *value = a * p[0][k] + b * p[1][k] + c * p[2][k] + d * p[3][k];
         }
-        through(through(row, &camera.view), &transform.world)
+        through(row, &camera.view)
     };
     // Screen position = centre + scale x clip / w, w > 0 in front.
     let Viewport { centre: [x, y], scale: [scale_x, scale_y] } = Viewport::of_raw(camera);
@@ -226,11 +239,12 @@ impl Sides {
         }
     }
 
-    /// Of the positions in a box, given as the sums and the differences of
-    /// its most and least x, y, z: whether none is past a plane, whether all
+    /// Of the positions in a box: whether none is past a plane, whether all
     /// are past the near plane; both certain.
     #[inline(always)]
-    fn of_box(&self, sums: [f32; 3], differences: [f32; 3]) -> (bool, bool) {
+    fn of_box(&self, Box32 { low, high }: &Box32) -> (bool, bool) {
+        let sums = [0, 1, 2].map(|axis| (high[axis] as i32 + low[axis] as i32) as f32);
+        let differences = [0, 1, 2].map(|axis| (high[axis] as i32 - low[axis] as i32) as f32);
         let side = |half: usize| {
             let middle = self.rest[half].mla_n(self.rows[0][half], sums[0]).mla_n(self.rows[1][half], sums[1]).mla_n(self.rows[2][half], sums[2]);
             let reach = |sum: F4, axis: usize| sum.mla_n(self.sizes[axis][half], -differences[axis]);
@@ -344,7 +358,10 @@ pub trait VertexSource {
 /// Marks the vertices of `first..end` a raw draw of `format` uses in `marks`
 /// (all zero before). `stored`: the draw's index runs (`runs`) or indices.
 /// Whether any is past a plane; None if a vertex lies outside `first..end`
-/// or can't be read.
+/// or can't be read. `boxes` (one per 32 vertices): vertices of known ones are
+/// read only if they straddle a plane, unknown ones are filled in (12-byte
+/// vertices only).
+#[allow(clippy::too_many_arguments)]
 pub fn find(
     stored: &[u16],
     runs: bool,
@@ -353,6 +370,7 @@ pub fn find(
     reached: &Reached,
     format: VertexFormat,
     source: &mut impl VertexSource,
+    mut boxes: Option<&mut Boxes>,
 ) -> Option<bool> {
     let vertices = end.checked_sub(first)?;
     let words = vertices.div_ceil(32) as usize;
@@ -374,23 +392,43 @@ pub fn find(
             seen[(slot / 32) as usize] |= 1 << (slot % 32);
         }
     }
-    let layout = format.layout();
-    let fields = Fields {
-        stride: layout.size as usize,
-        at: layout.position_offset as usize,
-        wide: (format.0 >> 7) & 3 == 2, // 16-bit positions, else 8-bit (`reach`)
-    };
+    let fields = Fields::of(format);
+    if fields.shape().is_none() || boxes.as_ref().is_some_and(|boxes| boxes.of.len() < words) {
+        boxes = None;
+    }
     let sides = Sides::new(reached);
     let most = source.most_words().max(1);
     let mut any = 0;
-    let mut word = 0;
-    while word < words {
-        // The next words with used vertices, read in one go (the few
-        // others between them too: cheaper than another burst).
-        let used = seen[word..].iter().take(most).take_while(|&&word| word != 0).count();
-        if used == 0 {
-            word += 1;
+    // Whether word `k`'s vertices have to be read: some are used, and their
+    // box doesn't say where they all lie.
+    let mut asks = |k: usize, behind: &mut [u32], boxes: &Option<&mut Boxes>| {
+        let known = boxes.as_ref().map(|boxes| boxes.of[k]).filter(|known| seen[k] != 0 && known.is_known());
+        match known.map(|known| sides.of_box(&known)) {
+            Some((true, _)) => false,
+            Some((_, true)) => {
+                behind[k] = seen[k];
+                any |= seen[k];
+                false
+            }
+            _ => seen[k] != 0,
+        }
+    };
+    let mut next = 0;
+    let mut marked = 0;
+    while next < words {
+        let word = next;
+        next += 1;
+        if !asks(word, behind, &boxes) {
             continue;
+        }
+        // The words after it that are read too, in one go.
+        let mut used = 1;
+        while next < words && used < most {
+            next += 1;
+            if !asks(next - 1, behind, &boxes) {
+                break;
+            }
+            used += 1;
         }
         let from = 32 * word as u32;
         let bytes = source.stretch(first + from, (32 * used as u32).min(vertices - from))?;
@@ -398,14 +436,45 @@ pub fn find(
             return None;
         }
         for (part, bytes) in (word..word + used).zip(bytes.chunks_exact((32 * fields.stride).max(1))) {
-            let (past_near, past_edge) = past_planes(bytes, &fields, reached, &sides);
+            let known = boxes.as_ref().is_some_and(|boxes| boxes.of[part].is_known());
+            let (past_near, past_edge) = past_planes(bytes, &fields, reached, &sides, known);
             behind[part] = past_near & seen[part];
             off[part] = past_edge & seen[part];
-            any |= behind[part] | off[part];
+            marked |= behind[part] | off[part];
+            if let Some(boxes) = boxes.as_mut().filter(|_| !known) {
+                // (The span's last ones: only its own, not what lies behind them.)
+                let own = (vertices as usize - 32 * part).min(32);
+                boxes.of[part] = box_of(bytes, &fields, own);
+                boxes.filled = true;
+            }
         }
-        word += used;
     }
-    Some(any != 0)
+    Some(any | marked != 0)
+}
+
+/// The box of the first `count` (at most 32) vertices at `bytes` (32 of them;
+/// `Fields::shape`).
+fn box_of(bytes: &[u8], fields: &Fields, count: usize) -> Box32 {
+    if let Some(shape) = fields.shape().filter(|_| count == 32 && bytes.len() >= 32 * fields.stride) {
+        // Safe: 32 whole vertices of that shape.
+        return unsafe { box_of_32(bytes.as_ptr(), shape) };
+    }
+    let value = |vertex: &[u8], axis: usize| i16::from_le_bytes([vertex[fields.at + 2 * axis], vertex[fields.at + 1 + 2 * axis]]);
+    bytes.chunks_exact(fields.stride).take(count).fold(Box32::UNKNOWN, |all, vertex| all.with([0, 1, 2].map(|axis| value(vertex, axis))))
+}
+
+/// Whether `find` can keep boxes of `format`'s vertices (`Boxes`).
+pub fn has_boxes(format: VertexFormat) -> bool {
+    Fields::of(format).shape().is_some()
+}
+
+/// Vertices with 16-bit positions at their end that are judged by boxes first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// 12 bytes: Need for Speed's track.
+    Twelve,
+    /// 16 bytes: its cars, with normals.
+    Sixteen,
 }
 
 /// Where a vertex's position lies (`past_planes`).
@@ -416,26 +485,51 @@ struct Fields {
     wide: bool,
 }
 
+impl Fields {
+    fn of(format: VertexFormat) -> Fields {
+        let layout = format.layout();
+        Fields {
+            stride: layout.size as usize,
+            at: layout.position_offset as usize,
+            wide: (format.0 >> 7) & 3 == 2, // 16-bit positions, else 8-bit (`reach`)
+        }
+    }
+
+    fn shape(&self) -> Option<Shape> {
+        match (self.wide, self.stride, self.at) {
+            (true, 12, 6) => Some(Shape::Twelve),
+            (true, 16, 10) => Some(Shape::Sixteen),
+            _ => None,
+        }
+    }
+}
+
 /// One bit per vertex of the 32 at `bytes`: past the near plane; in front of
-/// it and past an edge.
+/// it and past an edge. `straddle`: their box is known not to say.
 #[inline(never)]
-fn past_planes(bytes: &[u8], fields: &Fields, reached: &Reached, sides: &Sides) -> (u32, u32) {
+fn past_planes(bytes: &[u8], fields: &Fields, reached: &Reached, sides: &Sides, straddle: bool) -> (u32, u32) {
     let &Fields { stride, at, wide } = fields;
     if bytes.len() < 32 * stride || stride < at + if wide { 6 } else { 3 } {
         return (u32::MAX, 0); // can't happen: whole vertices
     }
-    if (wide, stride, at) == (true, 12, 6) {
+    if let Some(shape) = fields.shape() {
         // Most 32s lie on one side of every plane.
-        // Safe: 32 whole vertices (above).
-        let (sums, differences) = unsafe { box_of_12(bytes.as_ptr()) };
-        match sides.of_box(sums, differences) {
-            (true, _) => return (0, 0),
-            (_, true) => return (u32::MAX, 0),
-            _ => (),
+        if !straddle {
+            // Safe: 32 whole vertices (above).
+            match sides.of_box(&unsafe { box_of_32(bytes.as_ptr(), shape) }) {
+                (true, _) => return (0, 0),
+                (_, true) => return (u32::MAX, 0),
+                _ => (),
+            }
         }
         #[cfg(target_arch = "arm")]
         // Safe: 32 whole vertices.
-        return unsafe { neon::past_planes(reached, |k| neon::positions_of_12(bytes.as_ptr().add(k * 12))) };
+        return unsafe {
+            match shape {
+                Shape::Twelve => neon::past_planes(reached, |k| neon::positions(neon::ends_of_12(bytes.as_ptr().add(k * 12)))),
+                Shape::Sixteen => neon::past_planes(reached, |k| neon::positions(neon::ends_of_16(bytes.as_ptr().add(k * 16)))),
+            }
+        };
     }
     let (mut behind, mut off) = (0, 0);
     for done in (0..32).step_by(4) {
@@ -458,60 +552,81 @@ fn past_planes(bytes: &[u8], fields: &Fields, reached: &Reached, sides: &Sides) 
 }
 
 #[cfg(target_arch = "arm")]
-use neon::box_of_12;
+use neon::box_of_32;
 
-/// The box of 32 vertices of 12 bytes, 16-bit positions in their last 6: the
-/// sums and the differences of the most and the least x, y, z.
+/// The box of 32 vertices.
 #[cfg(not(target_arch = "arm"))]
-unsafe fn box_of_12(at: *const u8) -> ([f32; 3], [f32; 3]) {
-    let edge = |axis: usize, most: fn(i16, i16) -> i16| (0..32).map(|k| (at.add(12 * k + 6 + 2 * axis) as *const i16).read_unaligned()).reduce(most).unwrap_or(0) as f32;
-    let (low, high) = ([0, 1, 2].map(|axis| edge(axis, i16::min)), [0, 1, 2].map(|axis| edge(axis, i16::max)));
-    ([0, 1, 2].map(|axis| high[axis] + low[axis]), [0, 1, 2].map(|axis| high[axis] - low[axis]))
+unsafe fn box_of_32(at: *const u8, shape: Shape) -> Box32 {
+    let stride = if shape == Shape::Twelve { 12 } else { 16 };
+    (0..32).fold(Box32::UNKNOWN, |all, k| all.with([0, 1, 2].map(|axis| (at.add(stride * (k + 1) - 6 + 2 * axis) as *const i16).read_unaligned())))
 }
 
-/// `past_planes` for vertices of 12 bytes: the same sums in the same order, the
+/// `past_planes` for vertices of a `Shape`: the same sums in the same order, the
 /// answers gathered in NEON registers and moved to the core once for all 32
 /// vertices (a move waits for the NEON queue, ~20 cycles: one per plane and
 /// four vertices was most of the time).
 #[cfg(target_arch = "arm")]
 mod neon {
-    use super::Reached;
+    use super::{Box32, Reached, Shape};
     use core::arch::arm::*;
 
     /// Four vertices' x, y, z.
     type Positions = [float32x4_t; 3];
 
-    /// Of vertices of 12 bytes, the position in the last 6 (Need for Speed's
-    /// track): x, y, z are the upper halves of every second triple.
+    /// Four vertices' x, y, z in every second halfword (the upper ones),
+    /// something else of theirs in the others.
+    type Ends = [int16x8_t; 3];
+
+    /// Of 12 bytes: the last three of six halfwords, so every second triple.
     #[inline(always)]
-    pub unsafe fn positions_of_12(at: *const u8) -> Positions {
+    pub unsafe fn ends_of_12(at: *const u8) -> Ends {
         let triples = vld3q_s16(at as *const i16);
-        let upper = |halves: int16x8_t| vcvtq_f32_s32(vshrq_n_s32::<16>(vreinterpretq_s32_s16(halves)));
-        [upper(triples.0), upper(triples.1), upper(triples.2)]
+        [triples.0, triples.1, triples.2]
     }
 
-    /// `super::box_of_12`, all in NEON registers.
+    /// Of 16 bytes: the last three of eight halfwords, so the last three of
+    /// every second four.
     #[inline(always)]
-    pub unsafe fn box_of_12(at: *const u8) -> ([f32; 3], [f32; 3]) {
-        let first = vld3q_s16(at as *const i16);
-        let (mut low, mut high) = ([first.0, first.1, first.2], [first.0, first.1, first.2]);
-        for k in 1..8 {
-            let next = vld3q_s16(at.add(48 * k) as *const i16);
-            low = [vminq_s16(low[0], next.0), vminq_s16(low[1], next.1), vminq_s16(low[2], next.2)];
-            high = [vmaxq_s16(high[0], next.0), vmaxq_s16(high[1], next.1), vmaxq_s16(high[2], next.2)];
+    pub unsafe fn ends_of_16(at: *const u8) -> Ends {
+        let fours = vld4q_s16(at as *const i16);
+        [fours.1, fours.2, fours.3]
+    }
+
+    #[inline(always)]
+    pub unsafe fn positions(ends: Ends) -> Positions {
+        ends.map(|halves| vcvtq_f32_s32(vshrq_n_s32::<16>(vreinterpretq_s32_s16(halves))))
+    }
+
+    /// `super::box_of_32`.
+    #[inline(never)]
+    pub unsafe fn box_of_32(at: *const u8, shape: Shape) -> Box32 {
+        match shape {
+            Shape::Twelve => around(|k| ends_of_12(at.add(48 * k))),
+            Shape::Sixteen => around(|k| ends_of_16(at.add(64 * k))),
         }
-        let (mut sums, mut differences) = ([0.0; 3], [0.0; 3]);
+    }
+
+    /// The box of eight times four vertices, all in NEON registers.
+    #[inline(always)]
+    unsafe fn around(read: impl Fn(usize) -> Ends) -> Box32 {
+        let first = read(0);
+        let (mut low, mut high) = (first, first);
+        for k in 1..8 {
+            let next = read(k);
+            low = [vminq_s16(low[0], next[0]), vminq_s16(low[1], next[1]), vminq_s16(low[2], next[2])];
+            high = [vmaxq_s16(high[0], next[0]), vmaxq_s16(high[1], next[1]), vmaxq_s16(high[2], next[2])];
+        }
+        let mut all = Box32::UNKNOWN;
         for axis in 0..3 {
-            // (The even halfwords are texture coordinates and colours.)
+            // (The other halfwords are texture coordinates, colours, normals.)
             let odd = |values: int16x8_t| vmovn_s32(vshrq_n_s32::<16>(vreinterpretq_s32_s16(values)));
             let (low, high) = (odd(low[axis]), odd(high[axis]));
             let (low, high) = (vpmin_s16(low, low), vpmax_s16(high, high));
             let (low, high) = (vpmin_s16(low, low), vpmax_s16(high, high));
-            let both = vcvtq_f32_s32(vcombine_s32(vget_low_s32(vaddl_s16(high, low)), vget_low_s32(vsubl_s16(high, low))));
-            sums[axis] = vgetq_lane_f32::<0>(both);
-            differences[axis] = vgetq_lane_f32::<2>(both);
+            vst1_lane_s16::<0>(&mut all.low[axis], low);
+            vst1_lane_s16::<0>(&mut all.high[axis], high);
         }
-        (sums, differences)
+        all
     }
 
     /// Per vertex: past the near plane, past an edge and not that. A sum's next
@@ -889,7 +1004,7 @@ mod tests {
             let (mut seen, mut behind, mut off) = ([0u32; 2], [0u32; 2], [0u32; 2]);
             let mut marks = Marks { seen: &mut seen, behind: &mut behind, off: &mut off };
             let runs = [crate::command::primitive::TRIANGLE_STRIP as u16, 9, 3, 4, 40, 20];
-            assert_eq!(find(&runs, true, (3, 60), &mut marks, &reached, POSITIONS, &mut Rows::new(&positions, most)), Some(true));
+            assert_eq!(find(&runs, true, (3, 60), &mut marks, &reached, POSITIONS, &mut Rows::new(&positions, most), None), Some(true));
             let (mut past, mut aside) = (0, 0);
             for vertex in 3..60u32 {
                 let used = vertex < 12 || vertex >= 20;
@@ -906,47 +1021,67 @@ mod tests {
         }
     }
 
-    /// Vertices of 12 bytes (Need for Speed's track: 32 judged by their box
-    /// first) are marked as the same positions alone are.
+    /// Vertices judged 32 at a time by their box first (`Shape`: 12 bytes, Need
+    /// for Speed's track; 16, its cars) are marked as the same positions alone are.
     #[test]
-    fn vertices_of_twelve_bytes_are_marked_the_same() {
-        struct Bytes(Vec<u8>, usize);
+    fn vertices_with_boxes_are_marked_the_same() {
+        struct Bytes(Vec<u8>, usize, u32);
         impl VertexSource for Bytes {
             fn most_words(&self) -> usize {
                 2
             }
             fn stretch(&mut self, vertex: u32, count: u32) -> Option<&[u8]> {
+                self.2 += count.div_ceil(32);
                 self.0.get(vertex as usize * self.1..(vertex + count).next_multiple_of(32) as usize * self.1)
             }
         }
-        let twelve = VertexFormat(0x100 | 4 << 2 | 2); // 16-bit coordinates, 565 colours, positions
-        assert_eq!((twelve.layout().size, twelve.layout().position_offset), (12, 6));
-        let mut transform = object(-1.2);
-        transform.world[0][0] = 30.0;
-        let Reach::Some(reached) = reach(twelve, &planes(&transform, &camera())) else { panic!("reaches") };
-        const VERTICES: usize = 1024;
-        let (mut all, mut twelves) = (Vec::new(), Vec::new());
-        for k in 0..VERTICES as u32 {
-            // Groups around a place each, so that some lie on one side.
-            let place = [3, 13, 16].map(|shift| ((k / 32 + 1).wrapping_mul(2_654_435_761) >> shift) as i16);
-            let near = [5, 9, 15].map(|shift| ((k + 1).wrapping_mul(2_246_822_519) >> shift) as i16 / 8);
-            let position: Vec<u8> = (0..3).flat_map(|axis| place[axis].saturating_add(near[axis]).to_le_bytes()).collect();
-            all.extend(&position);
-            twelves.extend(k.to_le_bytes().iter().chain(&[k as u8, 0x7F]).chain(&position));
+        // 16-bit coordinates and 565 colours, or coordinates and normals, then positions.
+        for (format, stride) in [(VertexFormat(0x112), 12usize), (VertexFormat(0x142), 16)] {
+            assert_eq!((format.layout().size as usize, format.layout().position_offset as usize), (stride, stride - 6));
+            assert!(has_boxes(format) && !has_boxes(POSITIONS));
+            let mut transform = object(-1.2);
+            transform.world[0][0] = 30.0;
+            let Reach::Some(reached) = reach(format, &planes(&transform, &camera())) else { panic!("reaches") };
+            const VERTICES: usize = 1024;
+            let (mut all, mut whole) = (Vec::new(), Vec::new());
+            for k in 0..VERTICES as u32 {
+                // Groups around a place each, so that some lie on one side.
+                let place = [3, 13, 16].map(|shift| ((k / 32 + 1).wrapping_mul(2_654_435_761) >> shift) as i16);
+                let near = [5, 9, 15].map(|shift| ((k + 1).wrapping_mul(2_246_822_519) >> shift) as i16 / 8);
+                let position: Vec<u8> = (0..3).flat_map(|axis| place[axis].saturating_add(near[axis]).to_le_bytes()).collect();
+                all.extend(&position);
+                whole.extend(k.wrapping_mul(0x9E37_79B1).to_le_bytes().iter().cycle().take(stride - 6).chain(&position));
+            }
+            let mark = |format: VertexFormat, bytes: &[u8], stride: usize, vertices: usize, mut boxes: Option<&mut Boxes>| {
+                let (mut seen, mut behind, mut off) = ([0u32; VERTICES / 32], [0u32; VERTICES / 32], [0u32; VERTICES / 32]);
+                let mut marks = Marks { seen: &mut seen, behind: &mut behind, off: &mut off };
+                // (Words 4 to 7 in no triangle.)
+                let strip = crate::command::primitive::TRIANGLE_STRIP as u16;
+                let runs = [strip, 120, 0, strip, vertices as u16 - 270, 270];
+                let mut source = Bytes(bytes.to_vec(), stride, 0);
+                assert_eq!(find(&runs, true, (0, vertices as u32), &mut marks, &reached, format, &mut source, boxes.as_deref_mut()), Some(true));
+                (behind, off, source.2)
+            };
+            // (The last draw ends inside a 32: what lies behind it is no part of it.)
+            for vertices in [VERTICES, VERTICES - 5] {
+                let plain = mark(POSITIONS, &all, 6, vertices, None);
+                assert_eq!(mark(format, &whole, stride, vertices, None), plain);
+                // With boxes: filled in by the first search, for the next one only
+                // the straddling 32s are read; the marks stay the same.
+                let mut of = [Box32::UNKNOWN; VERTICES / 32];
+                let mut boxes = Boxes { of: &mut of, filled: false };
+                assert_eq!(mark(format, &whole, stride, vertices, Some(&mut boxes)), plain);
+                assert!(core::mem::take(&mut boxes.filled) && boxes.of.iter().enumerate().all(|(word, known)| known.is_known() != (4..8).contains(&word)));
+                let again = mark(format, &whole, stride, vertices, Some(&mut boxes));
+                assert!((again.0, again.1) == (plain.0, plain.1) && !boxes.filled);
+                assert!(again.2 > 2 && again.2 < plain.2 - 5, "{} of {} read", again.2, plain.2);
+            }
+            let (behind, off, _) = mark(format, &whole, stride, VERTICES, None);
+            let groups = |marks: &[u32], want: fn(u32) -> bool| marks.iter().filter(|&&word| want(word)).count();
+            let (whole, parts) = (groups(&behind, |word| word == u32::MAX), groups(&behind, |word| word != 0 && word != u32::MAX));
+            let clear = (8..VERTICES / 32).filter(|&word| behind[word] | off[word] == 0).count();
+            assert!(whole > 0 && parts > 0 && clear > 0, "every kind: {whole} {parts} {clear}");
         }
-        let mark = |format: VertexFormat, bytes: Vec<u8>, stride: usize| {
-            let (mut seen, mut behind, mut off) = ([0u32; VERTICES / 32], [0u32; VERTICES / 32], [0u32; VERTICES / 32]);
-            let mut marks = Marks { seen: &mut seen, behind: &mut behind, off: &mut off };
-            let runs = [crate::command::primitive::TRIANGLE_STRIP as u16, VERTICES as u16, 0];
-            assert_eq!(find(&runs, true, (0, VERTICES as u32), &mut marks, &reached, format, &mut Bytes(bytes, stride)), Some(true));
-            (behind, off)
-        };
-        let (behind, off) = mark(twelve, twelves, 12);
-        assert_eq!((behind, off), mark(POSITIONS, all, 6));
-        let groups = |marks: &[u32], want: fn(u32) -> bool| marks.iter().filter(|&&word| want(word)).count();
-        let (whole, parts) = (groups(&behind, |word| word == u32::MAX), groups(&behind, |word| word != 0 && word != u32::MAX));
-        let clear = (0..VERTICES / 32).filter(|&word| behind[word] | off[word] == 0).count();
-        assert!(whole > 0 && parts > 0 && clear > 0, "every kind: {whole} {parts} {clear}");
     }
 
     /// A box's answer is each of its vertices' own, by the sums made of them.
@@ -962,7 +1097,6 @@ mod tests {
             let small = [1, 16, 256, 4096][round % 4];
             let middle = [next(), next(), next()];
             let positions: Vec<[f32; 3]> = (0..32).map(|_| middle.map(|middle| middle.saturating_add(next() / small) as f32)).collect();
-            let edge = |most: fn(f32, f32) -> f32, axis: usize| positions.iter().map(|position| position[axis]).reduce(most).unwrap();
             let mut plane = |constant: f32| [next() as f32 * 1.1e-7, next() as f32 * 0.7e-6, next() as f32 * 1.3e-7, next() as f32 * constant];
             let reached = Reached {
                 near: (round % 5 != 0).then(|| plane(1.0e-6)),
@@ -972,9 +1106,8 @@ mod tests {
             let past = |row: &[f32; 4]| positions.iter().filter(|[x, y, z]| row[0] * x + row[1] * y + row[2] * z + row[3] < 0.0).count();
             let behind = reached.near.as_ref().map_or(0, past);
             let off: usize = reached.edges[..reached.edge_count].iter().map(past).sum();
-            let (low, high) = ([0, 1, 2].map(|axis| edge(f32::min, axis)), [0, 1, 2].map(|axis| edge(f32::max, axis)));
-            let (none_past, all_behind) =
-                Sides::new(&reached).of_box([0, 1, 2].map(|axis| high[axis] + low[axis]), [0, 1, 2].map(|axis| high[axis] - low[axis]));
+            let around = positions.iter().fold(Box32::UNKNOWN, |all, position| all.with(position.map(|value| value as i16)));
+            let (none_past, all_behind) = Sides::new(&reached).of_box(&around);
             assert!(!(none_past && all_behind));
             if none_past {
                 assert_eq!((behind, off), (0, 0), "round {round}");
@@ -1095,7 +1228,7 @@ mod tests {
         let (mut seen, mut behind, mut off) = ([0u32; 1], [0u32; 1], [0u32; 1]);
         let mut marks = Marks { seen: &mut seen, behind: &mut behind, off: &mut off };
         let mut rows = Rows::new(&positions, 1);
-        assert_eq!(find(&runs, true, (40, 54), &mut marks, &reached, POSITIONS, &mut rows), Some(true));
+        assert_eq!(find(&runs, true, (40, 54), &mut marks, &reached, POSITIONS, &mut rows, None), Some(true));
         assert_eq!((marks.behind[0], marks.off[0], rows.read), (0b11_1100_0011_0000, 0b1, 1));
         let expected = [Part::Gone(1), Part::Whole([42, 41, 43]), Part::Cut([42, 43, 44]), Part::Cut([44, 43, 45]), Part::Run(&runs[3..6]), Part::Gone(2)];
         let draw = Draw { flags: draw_flags::INDEX_RUNS, ..Default::default() };
@@ -1117,7 +1250,7 @@ mod tests {
         // A vertex outside the span, or unreadable: nothing is known.
         let mut none = |stored: &[u16], end: u32| {
             let mut marks = Marks { seen: &mut [0; 2], behind: &mut [0; 2], off: &mut [0; 2] };
-            find(stored, false, (40, end), &mut marks, &reached, POSITIONS, &mut Rows::new(&positions, 1))
+            find(stored, false, (40, end), &mut marks, &reached, POSITIONS, &mut Rows::new(&positions, 1), None)
         };
         assert_eq!(none(&[39], 54), None);
         assert_eq!(none(&[54], 54), None);

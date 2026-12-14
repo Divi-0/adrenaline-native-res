@@ -57,8 +57,14 @@ pub fn for_gpu(name: &'static [u8], bytes: u32) -> Option<GpuBlock> {
 /// units (the kernel's rule for CDRAM blocks). None if that would leave
 /// less than `CDRAM_RESERVE` free.
 pub fn for_gpu_cdram(name: &'static [u8], bytes: u32) -> Option<GpuBlock> {
+    for_gpu_cdram_keeping(name, bytes, CDRAM_RESERVE)
+}
+
+/// The same with `keep` bytes left free instead of `CDRAM_RESERVE`: for
+/// `movie_memory`, which gives the reserve back when a movie starts.
+pub fn for_gpu_cdram_keeping(name: &'static [u8], bytes: u32, keep: u32) -> Option<GpuBlock> {
     let bytes = bytes.next_multiple_of(CDRAM_UNIT);
-    if crate::blocks::free_cdram() < bytes + CDRAM_RESERVE {
+    if crate::blocks::free_cdram() < bytes + keep {
         return None;
     }
     allocate(name, sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, bytes, gxm::MEMORY_ATTRIB_READ | gxm::MEMORY_ATTRIB_WRITE)
@@ -71,7 +77,8 @@ pub const CDRAM_UNIT: u32 = 256 * 1024;
 /// starts a movie, and without it the game hangs for good (black screen, no
 /// error). God of War's intro movie after "New Game" (2026-11-22): runs
 /// with 2 MiB of CDRAM free, hangs with 1 MiB (our five 768 KiB off-screen
-/// targets of its title had taken 3 of the 4 MiB free).
+/// targets of its title had taken 3 of the 4 MiB free). Lent to the split
+/// depth between movies (movie_memory.rs).
 pub const CDRAM_RESERVE: u32 = 2 * 1024 * 1024;
 
 /// Cached main memory the CPU fills and the GPU reads (see the module's head).

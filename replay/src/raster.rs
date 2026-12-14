@@ -782,7 +782,7 @@ fn draw_one_black(
     let mut placed = Vec::new();
     if let Some(grid) = grid.filter(|grid| grid.is_centre()) {
         placed = vec![FrameVertex::default(); 3 * grid.triangles];
-        if !nativeres_core::texel_grid::placed_corners(frame, draw, &grid, &mut placed) {
+        if !nativeres_core::texel_grid::placed_corners(frame, draw, &grid, None, &mut placed) {
             placed.clear();
         }
     }
@@ -1225,6 +1225,7 @@ fn draw_triangle(
             }
             if counting {
                 frag_stats::written(x as usize, y as usize);
+                frag_stats::source([source.r, source.g, source.b, source.a].map(|value| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
             }
             if depth_write {
                 depth[index] = z;

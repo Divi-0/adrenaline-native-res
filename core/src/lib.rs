@@ -25,6 +25,7 @@
 #![cfg_attr(target_arch = "arm", feature(stdarch_arm_neon_intrinsics))]
 #![cfg_attr(not(test), no_std)]
 
+pub mod ahead_job;
 pub mod bench;
 pub mod black_texels;
 pub mod blend;
@@ -65,9 +66,11 @@ pub mod index_memo;
 pub mod lighting;
 pub mod line;
 pub mod lit_tiles;
+pub mod loan;
 pub mod log_ring;
 pub mod memory;
 pub mod menu_layout;
+pub mod near_boxes;
 pub mod near_cut;
 pub mod offscreen;
 pub mod opaque_memo;

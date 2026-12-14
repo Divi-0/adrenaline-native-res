@@ -43,11 +43,11 @@
 #                                   a white source with vertex alphas <= 15)
 #   nativeres_textured_read_{normal[keep],off}[test][dither]snap_f.cg
 #                                   the 5551 normal and off ways + TEXEL_SNAP (sprites and triangles on the texel grid)
-#   nativeres_textured_read_one565nofogdither_f.cg
-#                                   READ_ONE READ_565 NO_FOG READ_DITHER (one, one, add)
-#   nativeres_textured_read_normalspec565nofog[test]dither_f.cg
-#                                   the 565 normal way + READ_SPECULAR (LIGHTMODE 1's separate specular)
-#   nativeres_textured_read_{normal,off}565nofog[[test]dither]centre_f.cg
+#   nativeres_textured_read_one565nofog_f.cg
+#                                   READ_ONE READ_565 NO_FOG (one, one, add)
+#   nativeres_textured_read_{normal,off}spec565nofog[test]_f.cg
+#                                   the 565 normal and off ways + READ_SPECULAR (LIGHTMODE 1's separate specular)
+#   nativeres_textured_read_{normal,off}565nofog[test|dither]centre_f.cg
 #                                   the fogless 565 normal and off ways + TEXEL_SNAP SNAP_CENTRE (2D a hair off
 #                                   one texel per pixel: Need for Speed Underground Rivals)
 #   nativeres_textured_read_<way>widekeep[nofog][test][snap]_f.cg, nativeres_color_read_<way>widekeep_f.cg
@@ -132,12 +132,15 @@ for dither in "" dither; do
   if [ -z "$dither" ]; then
     variant nativeres_textured_read_f "UNTEXTURED READ_SUBTRACT READ_565" nativeres_color_read_subtract565_f
   fi
-  # One, one, add: textured 565, dithered, without fog only (ReadWay::One).
-  if [ -n "$dither" ]; then
-    variant nativeres_textured_read_f "READ_ONE READ_565 NO_FOG READ_DITHER" nativeres_textured_read_one565nofogdither_f
-    # The normal way with the separate specular colour (ReadWay::NormalSpecular).
-    variant nativeres_textured_read_f "READ_NORMAL READ_SPECULAR READ_565 NO_FOG READ_DITHER" nativeres_textured_read_normalspec565nofogdither_f
-    variant nativeres_textured_read_f "READ_NORMAL READ_SPECULAR READ_565 NO_FOG READ_TEST READ_DITHER" nativeres_textured_read_normalspec565nofogtestdither_f
+  # One, one, add: textured 565, undithered, without fog only (ReadWay::One).
+  if [ -z "$dither" ]; then
+    variant nativeres_textured_read_f "READ_ONE READ_565 NO_FOG" nativeres_textured_read_one565nofog_f
+    # The normal and off ways with the separate specular colour (ReadWay::NormalSpecular, OffSpecular).
+    for way in normal off; do
+      WAY=READ_$(echo $way | tr a-z A-Z)
+      variant nativeres_textured_read_f "$WAY READ_SPECULAR READ_565 NO_FOG" nativeres_textured_read_${way}spec565nofog_f
+      variant nativeres_textured_read_f "$WAY READ_SPECULAR READ_565 NO_FOG READ_TEST" nativeres_textured_read_${way}spec565nofogtest_f
+    done
   fi
   # Untextured only: normal blending of alpha 0 (ReadWay::Invisible).
   variant nativeres_textured_read_f "UNTEXTURED READ_INVISIBLE $DITHER" nativeres_color_read_invisible${dither}_f
@@ -256,6 +259,6 @@ for way in normal off; do
   WAY=READ_$(echo $way | tr a-z A-Z)
   variant nativeres_textured_read_f "$WAY READ_565 NO_FOG TEXEL_SNAP SNAP_CENTRE" nativeres_textured_read_${way}565nofogcentre_f
   variant nativeres_textured_read_f "$WAY READ_565 NO_FOG READ_DITHER TEXEL_SNAP SNAP_CENTRE" nativeres_textured_read_${way}565nofogdithercentre_f
-  variant nativeres_textured_read_f "$WAY READ_565 NO_FOG READ_TEST READ_DITHER TEXEL_SNAP SNAP_CENTRE" nativeres_textured_read_${way}565nofogtestdithercentre_f
+  variant nativeres_textured_read_f "$WAY READ_565 NO_FOG READ_TEST TEXEL_SNAP SNAP_CENTRE" nativeres_textured_read_${way}565nofogtestcentre_f
 done
 twins

@@ -36,7 +36,7 @@ use crate::gpu_memory::{self, GpuBlock};
 use crate::gpu_textures::TextureObject;
 use crate::render_stats::stats;
 use crate::basic_programs::{self, TextureVertex};
-use crate::{draw, frame_pool, gxm, render_log, sys, SingleThreaded};
+use crate::{draw, frame_pool, gxm, movie_memory, render_log, sys, SingleThreaded};
 use nativeres_core::debug_hooks::drain;
 use nativeres_core::frame_pool::RetiredObjects;
 
@@ -567,19 +567,28 @@ fn with_background(depth: *const gxm::DepthStencilSurface, start: Option<f32>) -
 /// over the shared depth's main memory (nothing is drawn with it between the
 /// two scenes), and CDRAM is tried again every `SPLIT_CDRAM_RETRY` frames.
 /// Off-screen targets come first: one that can't get CDRAM takes the block
-/// back (`release_split_depth`).
+/// back (`release_split_depth`). A frame that carries its depth through
+/// several scenes (`Targets::can_carry`) may also borrow the movies' reserve
+/// for it (movie_memory.rs): Need for Speed's race, 38.1 -> 36.7 ms of GPU
+/// live, 26.1 -> 27.3 fps.
 struct SplitDepth {
     surfaces: Option<[gxm::DepthStencilSurface; 3]>,
     cdram: Option<GpuBlock>,
+    /// `cdram` is borrowed from the movies' reserve.
+    borrowed: bool,
     /// Frames (`can_split` calls) until CDRAM is tried again (0: at the next).
     cdram_wait: u32,
+    /// The same for borrowing (`Targets::can_carry` calls).
+    borrow_wait: u32,
 }
 
-static SPLIT_DEPTH: SingleThreaded<SplitDepth> = SingleThreaded::new(SplitDepth { surfaces: None, cdram: None, cdram_wait: 0 });
+static SPLIT_DEPTH: SingleThreaded<SplitDepth> = SingleThreaded::new(SplitDepth { surfaces: None, cdram: None, borrowed: false, cdram_wait: 0, borrow_wait: 0 });
 /// The shared depth's memory (null before `shared_depth` made it).
 static SHARED_DEPTH_BASE: SingleThreaded<*mut u8> = SingleThreaded::new(null_mut());
 /// Frames (`can_split` calls) between tries for the CDRAM block.
 const SPLIT_CDRAM_RETRY: u32 = 300;
+/// Frames between tries to borrow it (a try without room is one system call).
+const BORROW_RETRY: u32 = 30;
 
 /// Float surfaces with force store / load over `base` (960x544 tiles).
 fn split_surfaces(base: *mut u8) -> Option<[gxm::DepthStencilSurface; 3]> {
@@ -604,29 +613,47 @@ fn split_surfaces(base: *mut u8) -> Option<[gxm::DepthStencilSurface; 3]> {
 /// `SplitDepth`; CDRAM tried again every `SPLIT_CDRAM_RETRY` calls); None
 /// without any depth memory. Called once per frame before its scenes
 /// (`Targets::can_split`): both scenes then take `current_split_depth`.
-fn split_depth() -> Option<&'static [gxm::DepthStencilSurface; 3]> {
+/// `borrow`: from the movies' reserve where nothing else is free.
+fn split_depth(borrow: bool) -> Option<&'static [gxm::DepthStencilSurface; 3]> {
     shared_depth();
     // Safe: display thread only; the statics never move.
     let (split, shared) = unsafe { (SPLIT_DEPTH.get(), *SHARED_DEPTH_BASE.get()) };
     if split.cdram.is_none() {
+        const NAME: &[u8] = b"NativeResSplitDepth\0";
+        let mut borrowed = false;
+        let mut block = None;
         if split.cdram_wait == 0 {
             split.cdram_wait = SPLIT_CDRAM_RETRY;
-            if let Some(block) = gpu_memory::for_gpu_cdram(b"NativeResSplitDepth\0", TARGET_BYTES) {
-                match split_surfaces(block.base as *mut u8) {
-                    Some(surfaces) => {
-                        render_log::line(format_args!("split depth: CDRAM ({} KiB CDRAM free now)\n", crate::blocks::free_cdram() / 1024));
-                        split.surfaces = Some(surfaces);
-                        split.cdram = Some(block);
-                    }
-                    // Safe: our block, used by nothing.
-                    None => unsafe {
-                        gxm::sceGxmUnmapMemory(block.base as *mut _);
-                        sys::free_block(block.uid);
-                    },
-                }
-            }
+            block = gpu_memory::for_gpu_cdram(NAME, TARGET_BYTES);
         } else {
             split.cdram_wait -= 1;
+        }
+        if borrow && block.is_none() {
+            if split.borrow_wait == 0 {
+                split.borrow_wait = BORROW_RETRY;
+                block = movie_memory::borrow_cdram(NAME, TARGET_BYTES);
+                borrowed = block.is_some();
+            } else {
+                split.borrow_wait -= 1;
+            }
+        }
+        if let Some(block) = block {
+            match split_surfaces(block.base as *mut u8) {
+                Some(surfaces) => {
+                    render_log::line(format_args!("split depth: CDRAM ({} KiB CDRAM free now{})\n", crate::blocks::free_cdram() / 1024, if borrowed { ", borrowed" } else { "" }));
+                    split.surfaces = Some(surfaces);
+                    split.cdram = Some(block);
+                    split.borrowed = borrowed;
+                }
+                // Safe: our block, used by nothing.
+                None => unsafe {
+                    gxm::sceGxmUnmapMemory(block.base as *mut _);
+                    sys::free_block(block.uid);
+                    if borrowed {
+                        movie_memory::give_back();
+                    }
+                },
+            }
         }
         if split.cdram.is_none() && split.surfaces.is_none() && !shared.is_null() {
             split.surfaces = split_surfaces(shared);
@@ -660,8 +687,9 @@ static DEPTH_FILL: SingleThreaded<(bool, *mut gxm::FragmentProgram)> = SingleThr
 /// No colour written: the depth fill's blend info.
 const NO_COLOUR: gxm::BlendInfo = gxm::BlendInfo::new(0, gxm::BLEND_FUNC_ADD, gxm::BLEND_FACTOR_ONE, gxm::BLEND_FACTOR_ZERO);
 
-/// Gives the split depth's CDRAM block back (an off-screen target needs the
-/// CDRAM); splits use the shared depth's main memory until the next try.
+/// Gives the split depth's CDRAM block back (an off-screen target or a movie
+/// needs the CDRAM); splits use the shared depth's main memory until the next
+/// try. No scene of ours is open.
 /// The GPU is drained first (a split frame may still read it).
 pub fn release_split_depth() -> bool {
     // Safe: display thread only.
@@ -676,8 +704,13 @@ pub fn release_split_depth() -> bool {
         sys::free_block(block.uid);
     }
     split.surfaces = if shared.is_null() { None } else { split_surfaces(shared) };
+    let borrowed = core::mem::take(&mut split.borrowed);
     split.cdram_wait = SPLIT_CDRAM_RETRY * 6;
-    render_log::line(format_args!("split depth: CDRAM given back for an off-screen target\n"));
+    split.borrow_wait = BORROW_RETRY;
+    if borrowed {
+        movie_memory::give_back();
+    }
+    render_log::line(format_args!("split depth: CDRAM given back{}\n", if borrowed { " to the movies' reserve" } else { " for an off-screen target" }));
     true
 }
 
@@ -1043,7 +1076,19 @@ impl Targets {
     /// the split depth's surfaces exist (made on the first call, CDRAM
     /// first: `SplitDepth`). Once per frame, before its scenes.
     pub fn can_split() -> bool {
-        split_depth().is_some()
+        split_depth(false).is_some()
+    }
+
+    /// `can_split` for a frame whose scenes of the screen carry the depth
+    /// (`begin_carried_scene`): its CDRAM also out of the movies' reserve.
+    pub fn can_carry() -> bool {
+        split_depth(true).is_some()
+    }
+
+    /// Whether the split depth lies in CDRAM now (statistics).
+    pub fn split_depth_in_cdram() -> bool {
+        // Safe: display thread only; a plain read.
+        unsafe { SPLIT_DEPTH.get().cdram.is_some() }
     }
 
     /// One of the two scenes of a split frame on target `index`

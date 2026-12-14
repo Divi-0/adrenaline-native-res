@@ -90,6 +90,51 @@ impl Fields4 {
     }
 }
 
+/// Four vertices' texgen sources where they come from the normals
+/// (`Texgen::normal_source`), lane by lane.
+#[derive(Clone, Copy)]
+pub struct Normals4([F4; 3]);
+
+impl Normals4 {
+    /// From the four vertices' source vectors.
+    #[inline(always)]
+    pub fn from_lanes(sources: &[[f32; 4]; 3]) -> Normals4 {
+        Normals4(sources.map(F4::from_lanes))
+    }
+
+    /// For texgen from anything else: not read.
+    #[inline(always)]
+    pub fn unused() -> Normals4 {
+        Normals4([F4::splat(0.0); 3])
+    }
+
+    /// The s16 normals at `normal_offset` of the vertices at `first + lane x
+    /// stride` (lanes as `Fields4::gather`'s), each value times `scale`, and
+    /// `normalized` (texgen source 2) as `lighting::normalize_or_001`.
+    ///
+    /// # Safety
+    /// As `Fields4::gather`.
+    #[inline(always)]
+    pub unsafe fn gather(first: *const u8, stride: usize, count: usize, normal_offset: usize, scale: f32, normalized: bool) -> Normals4 {
+        let at = [0, 1, 2, 3].map(|lane| first.add(lane.min(count - 1) * stride + normal_offset).cast::<i16>());
+        let [x, y, z] = [0, 1, 2].map(|row| F4::gather_i16(at.map(|at| at.add(row))).mul_n(scale));
+        if !normalized {
+            return Normals4([x, y, z]);
+        }
+        // The same steps in the same order as `lighting::inverse_sqrt`: a
+        // first guess from the bits, three Newton steps.
+        let length2 = x.mul(x).add(y.mul(y)).add(z.mul(z));
+        let half = length2.mul_n(0.5);
+        let mut scale = length2.inverse_sqrt_guess();
+        for _ in 0..3 {
+            scale = scale.mul(F4::splat(1.5).sub(half.mul(scale).mul(scale)));
+        }
+        // (0, 0, 1) for the zero vector. (16 bits: never infinite.)
+        let or = |value: F4, instead: f32| length2.where_above_zero(value.mul(scale), F4::splat(instead));
+        Normals4([or(x, 0.0), or(y, 0.0), or(z, 1.0)])
+    }
+}
+
 impl TexgenKernel {
     /// Four vertices to the frame, with their finished colours and (texgen
     /// from the normal) source vectors: `out[n]` for lanes n < out.len()
@@ -97,7 +142,7 @@ impl TexgenKernel {
     /// 0xFFFF if lane n is in front of the near plane, 0 if behind (where
     /// `frame_vertex` gives `None`; its `out` entry is garbage then).
     #[inline(always)]
-    pub fn transform4(&self, fields: &Fields4, colors: [u32; 4], normal: &[[f32; 4]; 3], out: &mut [FrameVertex], front: &mut [u16; 4]) {
+    pub fn transform4(&self, fields: &Fields4, colors: [u32; 4], normal: &Normals4, out: &mut [FrameVertex], front: &mut [u16; 4]) {
         let Fields4 { x, y, z, u: raw_u, v: raw_v } = *fields;
         // ((r0 x + r1 y) + r2 z) + r3 per row, as `frame_vertex`'s dot.
         let dot = |r: &[f32; 4]| x.mul_n(r[0]).mla_n(y, r[1]).mla_n(z, r[2]).add(F4::splat(r[3]));
@@ -113,7 +158,7 @@ impl TexgenKernel {
         let depth = F4::splat(self.depth_center).add(clip_z.mul_n(self.depth_scale).mul(over_w)).clamp01();
         let fog = match &self.fog_row {
             // Cut to the GE's 8 bits per lane, as `frame_vertex`.
-            Some(row) => F4::from_lanes(dot(row).lanes().map(crate::transform::ge_fog_factor)),
+            Some(row) => dot(row).ge_fog_factor(),
             None => F4::splat(1.0),
         };
         // `Texgen::uv`: source x matrix, row i as
@@ -122,27 +167,20 @@ impl TexgenKernel {
         let source = match self.source {
             0 => [x.mul_n(s), y.mul_n(s), z.mul_n(s)],
             1 => [raw_u.mul_n(s), raw_v.mul_n(s), F4::splat(0.0)],
-            _ => normal.map(F4::from_lanes),
+            _ => normal.0,
         };
         let m = &self.matrix;
         let row = |i: usize| source[0].mul_n(m[i]).mla_n(source[1], m[3 + i]).mla_n(source[2], m[6 + i]).add(F4::splat(m[9 + i]));
         let (mut u, mut v) = (row(0), row(1));
         let mut corner_w = clip_w;
         if self.projective {
-            let (mut us, mut vs, ws) = (u.lanes(), v.lanes(), row(2).lanes());
+            // (Divided in every lane, kept where q isn't 0.)
+            let q = row(2);
+            (u, v) = (q.where_zero(u, u.div(q)), q.where_zero(v, v.div(q)));
             // `Texgen::apply`: w / q where q > 0, the GE's per-pixel divide.
-            let per_pixel = crate::transform::PROJECTIVE_PER_PIXEL.load(core::sync::atomic::Ordering::Relaxed);
-            let mut cw = w;
-            for lane in 0..4 {
-                if ws[lane] != 0.0 {
-                    us[lane] /= ws[lane];
-                    vs[lane] /= ws[lane];
-                    if per_pixel && ws[lane] > 0.0 {
-                        cw[lane] /= ws[lane];
-                    }
-                }
+            if crate::transform::PROJECTIVE_PER_PIXEL.load(core::sync::atomic::Ordering::Relaxed) {
+                corner_w = q.where_above_zero(clip_w.div(q), clip_w);
             }
-            (u, v, corner_w) = (F4::from_lanes(us), F4::from_lanes(vs), F4::from_lanes(cw));
         }
         F4::store(out, [screen_x, screen_y, depth, corner_w, u, v, F4::from_bits(colors), fog]);
     }
@@ -229,6 +267,57 @@ impl F4 {
     #[inline(always)]
     pub(crate) fn mul_n(self, n: f32) -> F4 {
         unsafe { F4(core::arch::arm::vmulq_n_f32(self.0, n)) }
+    }
+
+    #[inline(always)]
+    fn sub(self, other: F4) -> F4 {
+        unsafe { F4(core::arch::arm::vsubq_f32(self.0, other.0)) }
+    }
+
+    /// self / other, lane by lane on the VFP (exact).
+    #[inline(always)]
+    fn div(self, other: F4) -> F4 {
+        let (a, b) = (self.lanes(), other.lanes());
+        F4::from_lanes([a[0] / b[0], a[1] / b[1], a[2] / b[2], a[3] / b[3]])
+    }
+
+    /// `lighting::inverse_sqrt`'s first guess.
+    #[inline(always)]
+    fn inverse_sqrt_guess(self) -> F4 {
+        use core::arch::arm::{vdupq_n_u32, vreinterpretq_f32_u32, vreinterpretq_u32_f32, vshrq_n_u32, vsubq_u32};
+        unsafe { F4(vreinterpretq_f32_u32(vsubq_u32(vdupq_n_u32(0x5F37_59DF), vshrq_n_u32::<1>(vreinterpretq_u32_f32(self.0))))) }
+    }
+
+    /// Per lane of self: `above` where it is above 0, else `not` (NaN: `not`).
+    #[inline(always)]
+    fn where_above_zero(self, above: F4, not: F4) -> F4 {
+        use core::arch::arm::{vbslq_f32, vcgtq_f32, vdupq_n_f32};
+        unsafe { F4(vbslq_f32(vcgtq_f32(self.0, vdupq_n_f32(0.0)), above.0, not.0)) }
+    }
+
+    /// Per lane of self: `zero` where it is 0 (or -0), else `not`.
+    #[inline(always)]
+    fn where_zero(self, zero: F4, not: F4) -> F4 {
+        use core::arch::arm::{vbslq_f32, vceqq_f32, vdupq_n_f32};
+        unsafe { F4(vbslq_f32(vceqq_f32(self.0, vdupq_n_f32(0.0)), zero.0, not.0)) }
+    }
+
+    /// `transform::ge_fog_factor` per lane: 0 where the sign is set, 255 / 256
+    /// where it isn't below that, else cut to 1 / 256 (not negative: the
+    /// conversion's cut is the floor).
+    #[inline(always)]
+    fn ge_fog_factor(self) -> F4 {
+        use core::arch::arm::{vbslq_f32, vcltq_f32, vcltq_s32, vcvtq_f32_s32, vcvtq_s32_f32, vdupq_n_f32, vdupq_n_s32, vmulq_n_f32, vreinterpretq_s32_f32};
+        if !crate::transform::FOG_8BIT.load(core::sync::atomic::Ordering::Relaxed) {
+            return self;
+        }
+        unsafe {
+            let most = vdupq_n_f32(255.0 / 256.0);
+            let cut = vmulq_n_f32(vcvtq_f32_s32(vcvtq_s32_f32(vmulq_n_f32(self.0, 256.0))), 1.0 / 256.0);
+            let capped = vbslq_f32(vcltq_f32(self.0, most), cut, most);
+            let negative = vcltq_s32(vreinterpretq_s32_f32(self.0), vdupq_n_s32(0));
+            F4(vbslq_f32(negative, vdupq_n_f32(0.0), capped))
+        }
     }
 
     /// self + a x n, the product rounded before the add (VMLA).
@@ -358,6 +447,36 @@ impl F4 {
     #[inline(always)]
     pub(crate) fn mul_n(self, n: f32) -> F4 {
         F4(self.0.map(|a| a * n))
+    }
+
+    #[inline(always)]
+    fn sub(self, other: F4) -> F4 {
+        self.zip(other, |a, b| a - b)
+    }
+
+    #[inline(always)]
+    fn div(self, other: F4) -> F4 {
+        self.zip(other, |a, b| a / b)
+    }
+
+    #[inline(always)]
+    fn inverse_sqrt_guess(self) -> F4 {
+        F4(self.0.map(|a| f32::from_bits(0x5F37_59DFu32.wrapping_sub(a.to_bits() >> 1))))
+    }
+
+    #[inline(always)]
+    fn where_above_zero(self, above: F4, not: F4) -> F4 {
+        F4(core::array::from_fn(|lane| if self.0[lane] > 0.0 { above.0[lane] } else { not.0[lane] }))
+    }
+
+    #[inline(always)]
+    fn where_zero(self, zero: F4, not: F4) -> F4 {
+        F4(core::array::from_fn(|lane| if self.0[lane] == 0.0 { zero.0[lane] } else { not.0[lane] }))
+    }
+
+    #[inline(always)]
+    fn ge_fog_factor(self) -> F4 {
+        F4(self.0.map(crate::transform::ge_fog_factor))
     }
 
     #[inline(always)]

@@ -297,7 +297,7 @@ pub enum ReadWay {
     /// 255 is the colour itself (`ge_blend_term`), so the GE's blend is
     /// max(d - s, 0), as the generic program works it out.
     Subtract,
-    /// One, one, add: textured, without fog, dithered, into 565 (Need for
+    /// One, one, add: textured, without fog, undithered, into 565 (Need for
     /// Speed Underground Rivals' lamps mirrored on the road). A term with
     /// factor 255 is the colour itself (`ge_blend_term`), so the GE's blend
     /// is min(c + d, 255). No alpha test: a tested draw takes the generic
@@ -305,10 +305,13 @@ pub enum ReadWay {
     One,
     /// `Normal` for draws lit with a separate specular colour (LIGHTMODE 1),
     /// which the other fast programs leave out: added after texturing, as
-    /// the generic program does. Textured, without fog, dithered, into 565
+    /// the generic program does. Textured, without fog, undithered, into 565
     /// (`ReadVariant::with_specular`): the cars of Need for Speed
     /// Underground Rivals.
     NormalSpecular,
+    /// `Off` with the separate specular colour, as `NormalSpecular`: an
+    /// opaque source's normal blend (`for_opaque_source`).
+    OffSpecular,
     /// Normal alpha blending of an untextured white source whose vertex
     /// alphas are all at most `WHITE_SOURCE_MAX_ALPHA`, dithered, into
     /// 5551 (`ReadVariant::for_white_source`, `white_source`): the source's
@@ -387,8 +390,8 @@ impl ReadVariant {
     /// leaves it out.
     pub fn with_specular(self) -> ReadVariant {
         match self {
-            ReadVariant::Fast { way: ReadWay::Normal, keep_alpha: false, dither: true, green6: true, fogless: true, wide: false, stencil_test: false } => {
-                ReadVariant::Fast { way: ReadWay::NormalSpecular, keep_alpha: false, dither: true, green6: true, fogless: true, wide: false, stencil_test: false }
+            ReadVariant::Fast { way: ReadWay::Normal, keep_alpha: false, dither: false, green6: true, fogless: true, wide: false, stencil_test: false } => {
+                ReadVariant::Fast { way: ReadWay::NormalSpecular, keep_alpha: false, dither: false, green6: true, fogless: true, wide: false, stencil_test: false }
             }
             _ => ReadVariant::Generic,
         }
@@ -485,9 +488,9 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
             // One, one, reverse subtract (565, untextured, undithered: the
             // one program made of it).
             (1, 1, 2) if green6 && flags & draw_flags::TEXTURED == 0 && !dither => ReadWay::Subtract,
-            // One, one, add (565, textured, dithered, no fog: the one
+            // One, one, add (565, textured, undithered, no fog: the one
             // program made of it).
-            (1, 1, 0) if green6 && dither && flags & (draw_flags::TEXTURED | draw_flags::FOG) == draw_flags::TEXTURED => ReadWay::One,
+            (1, 1, 0) if green6 && !dither && flags & (draw_flags::TEXTURED | draw_flags::FOG) == draw_flags::TEXTURED => ReadWay::One,
             _ => return ReadVariant::Generic,
         }
     };
@@ -1954,9 +1957,7 @@ impl Frame {
                 continue;
             };
             if strip.is_some() {
-                for (bytes, index) in out.chunks_exact_mut(2).zip(stitched_strip(stored)) {
-                    bytes.copy_from_slice(&index.to_le_bytes());
-                }
+                write_stitched_strip(stored, out);
                 self.draw_ring_index[i] = placed.offset / 2 | RING_STRIP;
                 continue;
             }
@@ -3266,6 +3267,35 @@ pub fn stitched_strip(runs: &[u16]) -> impl Iterator<Item = u16> + '_ {
     })
 }
 
+/// `stitched_strip`'s indices as little-endian bytes into `out`, which has
+/// room for all of them (`stitched_strip_count`, two bytes each). Run by run
+/// with one counting loop each: through the iterator an index cost the frame's
+/// end ~17 cycles (Need for Speed's race: 84,000 a frame, 3.3 ms).
+pub fn write_stitched_strip(runs: &[u16], out: &mut [u8]) {
+    let mut rest = out;
+    let (mut odd, mut last) = (false, None);
+    for run in runs.chunks_exact(3).filter(|run| run[1] >= 3) {
+        let (count, base) = (run[1], run[2]);
+        if let Some(last) = last {
+            let join = [last, base, base];
+            let joins = if odd { 3 } else { 2 };
+            let (to, after) = rest.split_at_mut(2 * joins);
+            for (bytes, index) in to.chunks_exact_mut(2).zip(join) {
+                bytes.copy_from_slice(&index.to_le_bytes());
+            }
+            rest = after;
+            odd = false; // (an odd length takes three: even again)
+        }
+        let (to, after) = rest.split_at_mut(2 * count as usize);
+        for (bytes, k) in to.chunks_exact_mut(2).zip(0..count) {
+            bytes.copy_from_slice(&base.wrapping_add(k).to_le_bytes());
+        }
+        rest = after;
+        odd ^= count % 2 != 0;
+        last = Some(base.wrapping_add(count - 1));
+    }
+}
+
 /// A triangle list (`list`, 3 corners a triangle) as one triangle strip with
 /// the same triangles in the same order, each with its corners in the same
 /// order (`strip_triangle`: i + 1, i, i + 2 at odd places), so the same
@@ -3743,6 +3773,29 @@ mod tests {
         assert_eq!(stitched_strip(&[strip, 4, 0, strip, 3, 10]).collect::<Vec<_>>(), [0, 1, 2, 3, 3, 10, 10, 11, 12]);
     }
 
+    /// The frame end's block writer gives the iterator's indices, for runs of
+    /// every length, odd and even joins, runs without a triangle and indices
+    /// past 65,535.
+    #[test]
+    fn a_stitched_strip_written_run_by_run_is_the_iterators() {
+        let strip = crate::command::primitive::TRIANGLE_STRIP as u16;
+        let mut seed = 9u32;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 12) % below
+        };
+        for round in 0..3_000 {
+            let longest = if round % 2 == 0 { 7 } else { 90 };
+            let runs: Vec<u16> = (0..1 + next(9)).flat_map(|_| [strip, next(longest) as u16, next(65_536) as u16]).collect();
+            let Some(count) = stitched_strip_count(&runs) else { continue };
+            let wanted: Vec<u8> = stitched_strip(&runs).flat_map(|index| index.to_le_bytes()).collect();
+            assert_eq!(wanted.len(), 2 * count as usize);
+            let mut written = vec![0xAA; wanted.len()];
+            write_stitched_strip(&runs, &mut written);
+            assert_eq!(written, wanted, "{runs:?}");
+        }
+    }
+
     #[test]
     fn the_longest_edge_counts_triangles_on_the_screen_only() {
         use super::{longest_edge_on_screen, FrameVertex};
@@ -4024,19 +4077,20 @@ mod tests {
         let fade = BLEND_ENABLED | crate::blend::BLEND_WRITES_ALPHA | 1 | 1 << 4 | 2 << 8;
         assert_eq!(fade, 0xA000_0211);
         assert_eq!(read_variant(f565 | draw_flags::BLEND, fade, false, true), fast(ReadWay::Subtract, false));
-        // One, one, add: textured, dithered, without fog only.
+        // One, one, add: textured, undithered, without fog only.
         let one = BLEND_ENABLED | 1 | 1 << 4;
-        let sky = f565 | draw_flags::TEXTURED | draw_flags::DITHER;
-        assert_eq!(read_variant(sky, one, false, true), fogless(ReadWay::One, true));
+        let sky = f565 | draw_flags::TEXTURED;
+        assert_eq!(read_variant(sky, one, false, true), fogless(ReadWay::One, false));
         assert_eq!(read_variant(sky | draw_flags::FOG, one, false, true), ReadVariant::Generic);
-        assert_eq!(read_variant(sky & !draw_flags::DITHER, one, false, true), ReadVariant::Generic);
+        assert_eq!(read_variant(sky | draw_flags::DITHER, one, false, true), ReadVariant::Generic);
         assert_eq!(read_variant(sky & !draw_flags::TEXTURED, one, false, true), ReadVariant::Generic);
         for c in 0..256 {
             assert_eq!(ge_blend_term(c, 255), c);
         }
         // A separate specular colour: the one fast program that adds it.
-        assert_eq!(fogless(ReadWay::Normal, true).with_specular(), fogless(ReadWay::NormalSpecular, true));
-        for without in [fogless(ReadWay::Normal, false), fogless(ReadWay::Add, true), fogless(ReadWay::Off, true), fast(ReadWay::Normal, true)] {
+        assert_eq!(fogless(ReadWay::Normal, false).with_specular(), fogless(ReadWay::NormalSpecular, false));
+        assert_eq!(crate::opaque_source::for_opaque_source(fogless(ReadWay::NormalSpecular, false)), fogless(ReadWay::OffSpecular, false));
+        for without in [fogless(ReadWay::Normal, true), fogless(ReadWay::Add, false), fogless(ReadWay::Off, false), fast(ReadWay::Normal, false)] {
             assert_eq!(without.with_specular(), ReadVariant::Generic);
         }
         assert_eq!(read_variant(dithered, fade, false, true), ReadVariant::Generic);

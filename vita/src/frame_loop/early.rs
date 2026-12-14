@@ -265,6 +265,8 @@ impl FrameLoop {
         // Safe: the slot the board named (`start_early`); see `start_early`
         // for what of it is read.
         let frame = unsafe { &*early.frame };
+        // (The helper would read that frame's end from where we put it.)
+        crate::draw_ahead::let_go();
         draw::set_early_frame_end(Some(EarlyFrameEnd { bases: early.bases, shown_framebuffer: early.framebuffer }));
         let mut since_clock = 0;
         while !early.stopped {

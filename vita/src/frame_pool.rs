@@ -269,6 +269,8 @@ pub fn close_segment(frame: u32) -> *const gxm::Notification {
     if state.memory.is_null() {
         return core::ptr::null();
     }
+    // (Memory for a frame that wasn't drawn then.)
+    crate::draw_ahead::let_go();
     if state.pool.segments_full() {
         let oldest = state.pool.oldest_segment().unwrap_or(0);
         if !state.wait_for(oldest) {

@@ -353,6 +353,10 @@ pub fn for_opaque_source(variant: ReadVariant) -> ReadVariant {
         ReadVariant::Fast { way: ReadWay::Normal | ReadWay::Precut, keep_alpha, dither, green6, fogless, wide: false, stencil_test: false } => {
             ReadVariant::Fast { way: ReadWay::Off, keep_alpha, dither, green6, fogless, wide: false, stencil_test: false }
         }
+        // (The specular added to the source, opaque or not: the same.)
+        ReadVariant::Fast { way: ReadWay::NormalSpecular, keep_alpha, dither, green6, fogless, wide: false, stencil_test: false } => {
+            ReadVariant::Fast { way: ReadWay::OffSpecular, keep_alpha, dither, green6, fogless, wide: false, stencil_test: false }
+        }
         other => other,
     }
 }

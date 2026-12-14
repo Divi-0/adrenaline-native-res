@@ -823,7 +823,7 @@ impl GenericUniforms {
 }
 
 /// Fast frame-read ways of the 16-bit targets (`ReadWay` up to `NormalSpecular`).
-const READ_WAYS: usize = 8;
+const READ_WAYS: usize = 9;
 
 /// The 8-bit targets' ways (`wide_way`): normal, add, FIX B (any other:
 /// no program).
@@ -937,10 +937,10 @@ fn read_centre_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Pro
     Some(match (way, dither, tested) {
         (ReadWay::Normal, false, false) => gxp(&nativeres_textured_read_normal565nofogcentre_f),
         (ReadWay::Normal, true, false) => gxp(&nativeres_textured_read_normal565nofogdithercentre_f),
-        (ReadWay::Normal, true, true) => gxp(&nativeres_textured_read_normal565nofogtestdithercentre_f),
+        (ReadWay::Normal, false, true) => gxp(&nativeres_textured_read_normal565nofogtestcentre_f),
         (ReadWay::Off | ReadWay::Precut, false, false) => gxp(&nativeres_textured_read_off565nofogcentre_f),
         (ReadWay::Off | ReadWay::Precut, true, false) => gxp(&nativeres_textured_read_off565nofogdithercentre_f),
-        (ReadWay::Off | ReadWay::Precut, true, true) => gxp(&nativeres_textured_read_off565nofogtestdithercentre_f),
+        (ReadWay::Off | ReadWay::Precut, false, true) => gxp(&nativeres_textured_read_off565nofogtestcentre_f),
         _ => return None,
     })
 }
@@ -1006,7 +1006,7 @@ fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Progr
 }
 
 fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::Program {
-    use ReadWay::{Add, FixB, Invisible, Normal, NormalSpecular, NormalWhite, Off, One, Precut, Subtract};
+    use ReadWay::{Add, FixB, Invisible, Normal, NormalSpecular, NormalWhite, Off, OffSpecular, One, Precut, Subtract};
     use shaders::*;
     let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test } = variant else {
         return if textured { gxp(&nativeres_textured_read_f) } else { gxp(&nativeres_color_read_f) };
@@ -1079,19 +1079,21 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
     if way == Subtract {
         return if green6 && !textured && !dither { gxp(&nativeres_color_read_subtract565_f) } else { null() };
     }
-    // `ReadWay::NormalSpecular`: textured 565 without fog, dithered
-    // (`ReadVariant::with_specular` makes no other).
-    if way == NormalSpecular {
-        return match (green6 && fogless && textured && dither, tested) {
-            (true, false) => gxp(&nativeres_textured_read_normalspec565nofogdither_f),
-            (true, true) => gxp(&nativeres_textured_read_normalspec565nofogtestdither_f),
+    // `ReadWay::NormalSpecular` and `OffSpecular`: textured 565 without fog,
+    // undithered (`ReadVariant::with_specular` makes no other).
+    if matches!(way, NormalSpecular | OffSpecular) {
+        return match (green6 && fogless && textured && !dither, way, tested) {
+            (true, NormalSpecular, false) => gxp(&nativeres_textured_read_normalspec565nofog_f),
+            (true, NormalSpecular, true) => gxp(&nativeres_textured_read_normalspec565nofogtest_f),
+            (true, _, false) => gxp(&nativeres_textured_read_offspec565nofog_f),
+            (true, _, true) => gxp(&nativeres_textured_read_offspec565nofogtest_f),
             _ => null(),
         };
     }
     // `ReadWay::One` has one program too: textured 565 without fog,
-    // dithered, untested (draw.rs sends its tested draws to the generic one).
+    // undithered, untested (draw.rs sends its tested draws to the generic one).
     if way == One {
-        return if green6 && fogless && textured && dither && !tested { gxp(&nativeres_textured_read_one565nofogdither_f) } else { null() };
+        return if green6 && fogless && textured && !dither && !tested { gxp(&nativeres_textured_read_one565nofog_f) } else { null() };
     }
     if green6 && fogless && textured {
         // Textured 565 draws without fog.
@@ -1108,7 +1110,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Off | Precut, true, false) => gxp(&nativeres_textured_read_off565nofogtest_f),
             (Off | Precut, false, true) => gxp(&nativeres_textured_read_off565nofogdither_f),
             (Off | Precut, true, true) => gxp(&nativeres_textured_read_off565nofogtestdither_f),
-            (Subtract | One | NormalSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | One | NormalSpecular | OffSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if green6 {
@@ -1134,7 +1136,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (true, Off | Precut, true, false) => gxp(&nativeres_textured_read_off565test_f),
             (true, Off | Precut, false, true) => gxp(&nativeres_textured_read_off565dither_f),
             (true, Off | Precut, true, true) => gxp(&nativeres_textured_read_off565testdither_f),
-            (_, Subtract | One | NormalSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (_, Subtract | One | NormalSpecular | OffSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if !textured {
@@ -1153,7 +1155,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Invisible, true, false) => gxp(&nativeres_color_read_invisiblekeep_f),
             (Invisible, false, true) => gxp(&nativeres_color_read_invisibledither_f),
             (Invisible, true, true) => gxp(&nativeres_color_read_invisiblekeepdither_f),
-            (Subtract | One | NormalSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | One | NormalSpecular | OffSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     // `ReadWay::Invisible` is untextured only (a textured draw never gets
@@ -1179,7 +1181,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
         (Add, true, true, true) => gxp(&nativeres_textured_read_addkeeptestdither_f),
         (Off | Precut, _, false, true) => gxp(&nativeres_textured_read_offdither_f),
         (Off | Precut, _, true, true) => gxp(&nativeres_textured_read_offtestdither_f),
-        (Subtract | One | NormalSpecular | FixB | NormalWhite, _, _, _) => null(), // above; FixB: 8-bit targets only
+        (Subtract | One | NormalSpecular | OffSpecular | FixB | NormalWhite, _, _, _) => null(), // above; FixB: 8-bit targets only
     }
 }
 

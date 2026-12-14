@@ -311,6 +311,7 @@ unsafe extern "C" fn begin_scene_hooked(
         crate::options_screen::left_game();
     }
     let drawn_early = DRAWN_EARLY.swap(false, Relaxed);
+    frame_loop::return_movie_memory();
     let ours = if !display_loop::ours_to_draw(screen) {
         frame_loop::clear_held_for_textures();
         false

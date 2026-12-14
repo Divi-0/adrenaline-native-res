@@ -495,7 +495,7 @@ const HASH_PREFETCH_AHEAD: usize = 512;
 /// (ARM `pld`, a hint: it never faults, past the end of a buffer too);
 /// nothing elsewhere.
 #[inline(always)]
-fn prefetch_line(address: *const u8) {
+pub(crate) fn prefetch_line(address: *const u8) {
     // Safe: `pld` only hints; it never faults or changes memory.
     #[cfg(target_arch = "arm")]
     unsafe {

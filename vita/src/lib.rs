@@ -78,6 +78,7 @@ pub mod io_hooks;
 pub mod log;
 pub mod mem;
 pub mod menu;
+pub mod movie_memory;
 pub mod near_pieces;
 pub mod options;
 pub mod options_screen;

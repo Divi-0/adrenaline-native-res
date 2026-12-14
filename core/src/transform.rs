@@ -1997,6 +1997,11 @@ impl Texgen {
         self.source >= 2
     }
 
+    /// Whether the source is the normal normalized (`normal_source`).
+    pub(crate) fn normalizes(&self) -> bool {
+        self.source == 2
+    }
+
     /// The source vector of texgen from the normal (sources 2 and 3): the
     /// normal normalized or as it is; (0, 0, 1) for `None`.
     #[inline]
@@ -2243,6 +2248,60 @@ mod texgen_tests {
         }
     }
 
+    /// s16 normals read four at a time (`Normals4::gather`) are
+    /// `normal_source`'s, through the kernel (a matrix that shows each part),
+    /// the zero vector and the ends of the range among them.
+    #[test]
+    fn normals_read_four_at_a_time_give_the_same_texgen() {
+        for (source, matrix) in [
+            (2, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+            (2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5, 0.0, 0.0, 0.0, 1.0]),
+            (2, [0.31, 0.12, 0.4, -0.2, 0.45, 0.1, 0.05, -0.3, 0.7, 0.5, 0.5, 1.0]),
+            (3, [0.5, 0.25, 0.0, 0.1, -0.5, 0.0, 0.2, 0.0, 0.0, 0.5, 0.5, 1.0]),
+        ] {
+            let format = VertexFormat(0x142);
+            let ge = ge_with(1 | source << 8, matrix);
+            let (transform, texgen) = (Transform::new(&ge, format), Texgen::of(&ge, format).unwrap());
+            let kernel = transform.texgen_kernel(&texgen).unwrap();
+            let mut seed = 0x9E37_79B9u32;
+            let mut next = move || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) as u16
+            };
+            for round in 0..5000 {
+                // 16-byte vertices: texture coordinates, normal, position.
+                let mut halves = [0u16; 32];
+                halves.iter_mut().for_each(|half| *half = next());
+                for lane in 0..4 {
+                    let normal = &mut halves[8 * lane + 2..8 * lane + 5];
+                    match (round + lane) % 7 {
+                        0 => normal.fill(0),
+                        1 => normal.copy_from_slice(&[0x8000, 0x7FFF, 0x8000]),
+                        2 => normal.copy_from_slice(&[0, 1, 0]),
+                        _ => {}
+                    }
+                }
+                let first = halves.as_ptr() as *const u8;
+                for count in [4usize, 2] {
+                    // Safe: four whole vertices of 16 bytes.
+                    let (fields, normals) = unsafe {
+                        (
+                            crate::texgen_run::Fields4::gather(first, 16, count, 10, 0),
+                            crate::texgen_run::Normals4::gather(first, 16, count, 4, format.normal_scale(), texgen.normalizes()),
+                        )
+                    };
+                    let mut out = [FrameVertex::default(); 4];
+                    kernel.transform4(&fields, [0; 4], &normals, &mut out[..count], &mut [0; 4]);
+                    for (lane, vertex) in out[..count].iter().enumerate() {
+                        let normal = [0, 1, 2].map(|k| halves[8 * lane + 2 + k] as i16 as f32 * (1.0 / 32768.0));
+                        let (u, v) = texgen.uv(&raw([0.0; 3], [0.0; 2]), Some(normal));
+                        assert_eq!([vertex.u, vertex.v].map(f32::to_bits), [u, v].map(f32::to_bits), "source {source} {normal:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// `TexgenKernel::transform4` gives what `frame_vertex` and `uv` give,
     /// bit for bit, and `None` lanes as its behind mask: every source,
     /// projective texgens, fog, vertices on both sides of the near plane.
@@ -2319,6 +2378,7 @@ mod texgen_tests {
                 }
                 let [x, y, z, u, v] = lanes;
                 let fields = crate::texgen_run::Fields4::from_lanes(x, y, z, u, v);
+                let sources = crate::texgen_run::Normals4::from_lanes(&sources);
                 for count in [4usize, 3, 1] {
                     let mut out = [FrameVertex::default(); 4];
                     let mut front = [0x1234u16; 4];

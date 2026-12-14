@@ -2607,10 +2607,14 @@ impl<'a> TexgenRun<'a> {
         // path reads it (`VertexReader::get_3d_lit`).
         let shaded = self.lit.is_some() || self.texgen.needs_normal();
         let normals = shaded && layout.normal_offset.is_some();
+        // s16 normals are read straight into lanes too, where only the
+        // texgen needs them.
+        let plain = self.lit.is_none() && (!self.texgen.needs_normal() || (normals && format.normal_format() == 2));
         match &self.direct {
-            // Unlit, no normals (NFS UR's menu: ~85 % of the texgen
-            // vertices): per vertex only its colour on the ARM side.
-            Some(common) if !shaded => texgen_pass_direct(&self.kernel, words, skew, n, format, layout, common, &mut finish, out),
+            // Unlit (NFS UR's menu: ~85 % of the texgen vertices; the race's
+            // reflections on the car, 3,960 vertices with normals): per
+            // vertex only its colour on the ARM side.
+            Some(common) if plain => texgen_pass_direct(&self.kernel, words, skew, n, format, layout, common, &mut finish, out),
             _ => texgen_pass(&self.kernel, n, out, |k, count| {
                 // Any format: each vertex decoded on its own.
                 let mut lanes = [[0.0f32; 4]; 5];
@@ -2630,7 +2634,7 @@ impl<'a> TexgenRun<'a> {
                     }
                 }
                 let [x, y, z, u, v] = lanes;
-                Some((crate::texgen_run::Fields4::from_lanes(x, y, z, u, v), colors, sources))
+                Some((crate::texgen_run::Fields4::from_lanes(x, y, z, u, v), colors, crate::texgen_run::Normals4::from_lanes(&sources)))
             }),
         }
     }
@@ -2816,7 +2820,7 @@ fn texgen_pass(
     kernel: &crate::texgen_run::TexgenKernel,
     n: u32,
     out: &mut [FrameVertex],
-    mut read4: impl FnMut(u32, u32) -> Option<(crate::texgen_run::Fields4, [u32; 4], [[f32; 4]; 3])>,
+    mut read4: impl FnMut(u32, u32) -> Option<(crate::texgen_run::Fields4, [u32; 4], crate::texgen_run::Normals4)>,
 ) -> Option<u64> {
     let mut front = [0u16; TEXGEN_CHUNK as usize + 4];
     let mut k = 0;
@@ -2892,9 +2896,9 @@ impl TexgenFinish<'_> {
     }
 }
 
-/// `texgen_pass` for an unlit draw without normals of an unskinned
-/// `CommonLayout` at an even address: positions and texture coordinates
-/// straight into lanes (`Fields4::gather`), the colour with one load per
+/// `texgen_pass` for an unlit draw of an unskinned `CommonLayout` at an even
+/// address (texgen from normals: s16 ones): positions, texture coordinates
+/// and normals straight into lanes (`Fields4::gather`, `Normals4::gather`), the colour with one load per
 /// vertex (`VertexFormat::read_common_color`, per colour format) and
 /// finished only when it changes (`TexgenFinish::finish_unlit`).
 #[allow(clippy::too_many_arguments)]
@@ -2912,19 +2916,33 @@ fn texgen_pass_direct(
 ) -> Option<u64> {
     let start = words.as_ptr() as *const u8;
     let stride = layout.size;
+    let to = out.as_ptr();
     let (position_offset, texcoord_offset) = (common.position_offset as usize, common.texcoord_offset as usize);
+    let normal_offset = layout.normal_offset.filter(|_| finish.texgen.needs_normal()).map(|offset| offset as usize);
+    let (normal_scale, normalized) = (format.normal_scale(), finish.texgen.normalizes());
     // Safe: `words` covers every field of the chunk's `n` vertices (its
     // span), the first starts at an even address and the stride is even.
     macro_rules! pass {
         ($color:literal) => {
             texgen_pass(kernel, n, out, |k, count| {
                 let first = unsafe { start.add((skew + stride * k) as usize) };
+                // Both sides are cold (the copier's bytes, the frame's next
+                // vertices): asked for eight vertices ahead.
+                crate::texture::prefetch_line(first.wrapping_add(8 * stride as usize));
+                crate::texture::prefetch_line(first.wrapping_add(10 * stride as usize));
+                for ahead in 8..12 {
+                    crate::texture::prefetch_line(to.wrapping_add(k as usize + ahead) as *const u8);
+                }
                 let fields = unsafe { crate::texgen_run::Fields4::gather(first, stride as usize, count as usize, position_offset, texcoord_offset) };
                 let colors = [0u32, 1, 2, 3].map(|lane| {
                     let vertex = unsafe { first.add(lane.min(count - 1) as usize * stride as usize) };
                     finish.finish_unlit(unsafe { VertexFormat::read_common_color::<$color>(vertex, common) })
                 });
-                Some((fields, colors, [[0.0; 4]; 3]))
+                let sources = match normal_offset {
+                    Some(offset) => unsafe { crate::texgen_run::Normals4::gather(first, stride as usize, count as usize, offset, normal_scale, normalized) },
+                    None => crate::texgen_run::Normals4::unused(),
+                };
+                Some((fields, colors, sources))
             })
         };
     }
@@ -4719,6 +4737,14 @@ impl DrawStateCache {
     }
 }
 
+/// Draws with dithering on and a matrix of zeros are not dithered (true, the
+/// default): the GE adds the matrix's value before its cut, so nothing. Need
+/// for Speed Underground Rivals draws everything that way; its dithered
+/// programs' extra read cost 2.4 of the race's 31.7 ms of GPU time, and the
+/// add of its glow buffer had to dither the whole screen again. Debug
+/// `zerodither`; acts at capture.
+pub static ZERO_DITHER_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 /// Works out a draw's state: render target, tests, scissor, texture (added
 /// to the frame with its palette) and blending. `None` if the frame is full.
 fn work_out_draw_state(catalog: &mut Catalog, stats: &mut FrameStats, palette: &mut LoadedPalette, ge: &GeState) -> Option<DrawState> {
@@ -4750,9 +4776,13 @@ fn work_out_draw_state(catalog: &mut Catalog, stats: &mut FrameStats, palette: &
     draw.flags |= target << draw_flags::TARGET_FORMAT_SHIFT;
     let colour_masked = ge.register(op::COLOR_MASK) & 0x00FF_FFFF == 0x00FF_FFFF;
     if target != 0 && ge.register(op::DITHER_ENABLE) & 1 != 0 && !ge.is_clear_mode() && !colour_masked {
-        draw.flags |= draw_flags::DITHER;
         let row = |index: u8| (ge.register(op::DITHER_ROW_0 + index) & 0xFFFF) as u64;
-        catalog.set_dither_matrix(row(0) | row(1) << 16 | row(2) << 32 | row(3) << 48);
+        let matrix = row(0) | row(1) << 16 | row(2) << 32 | row(3) << 48;
+        // A matrix of zeros adds nothing: not dithered (`ZERO_DITHER_OFF`).
+        if matrix != 0 || !ZERO_DITHER_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+            draw.flags |= draw_flags::DITHER;
+            catalog.set_dither_matrix(matrix);
+        }
     }
     // Back-face culling; never in clear mode (`draw_flags::CULL`).
     if ge.register(op::CULL_FACE_ENABLE) & 1 != 0 && !ge.is_clear_mode() {
@@ -5135,11 +5165,28 @@ mod tests {
         assert_eq!(crate::frame::target_channel_bits(state.draw.flags), Some([5, 5, 5, 1]));
         assert_ne!(state.draw.flags & draw_flags::DITHER, 0);
         drop(catalog);
-        assert_eq!(frame.dither_matrix, 0x000f0f | 0x00f0f1 << 16 | 0x000f0f << 32 | 0x0000f1 << 48);
+        let matrix = 0x000f0f | 0x00f0f1 << 16 | 0x000f0f << 32 | 0x0000f1 << 48;
+        assert_eq!(frame.dither_matrix, matrix);
+
+        // Dithering on with a matrix of zeros (all of Need for Speed
+        // Underground Rivals): nothing is added, so the draw isn't dithered,
+        // and the frame keeps the matrix of the draws that are.
+        let frame_pointer: *mut Frame = &mut *frame;
+        // Safe: as above.
+        let mut catalog = unsafe { Frame::catalog_raw(frame_pointer) };
+        for row in 0..4 {
+            // (The registers hold 16 bits.)
+            ge.set_register(cmd(op::DITHER_ROW_0 + row, 0xFF_0000));
+        }
+        let state = work_out_draw_state(&mut catalog, &mut stats, &mut palette, &ge).unwrap();
+        assert_eq!(state.draw.flags & draw_flags::DITHER, 0);
+        drop(catalog);
+        assert_eq!(frame.dither_matrix, matrix);
 
         let frame_pointer: *mut Frame = &mut *frame;
         // Safe: as above.
         let mut catalog = unsafe { Frame::catalog_raw(frame_pointer) };
+        ge.set_register(cmd(op::DITHER_ROW_0 + 3, 0x0000f1));
         let formats = [(0, Some([5, 6, 5, 0])), (2, Some([4, 4, 4, 4])), (3, None)];
         for (format, bits) in formats {
             ge.set_register(cmd(op::FRAMEBUFFER_PIXEL_FORMAT, format));

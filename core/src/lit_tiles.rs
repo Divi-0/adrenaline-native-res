@@ -14,6 +14,10 @@
 //! recording), and each fade takes its colour off all of them, so after a
 //! few (NFS: four) a tile nothing was added to is black (`Lit`).
 //!
+//! The fade itself takes a colour off the buffer, at least to 0: where it is
+//! black, nothing. It is drawn in the tiles that may hold light only
+//! (`Tiles::blocks`).
+//!
 //! A tile is 16x16 PSP pixels, 32x32 of the 2x target's: GXM's region clip
 //! works by such tiles (core `scissor::TILE`), so the parts meet without a
 //! gap or a pixel drawn twice, and all are the draw's own triangles:
@@ -97,6 +101,19 @@ impl Tiles {
         }
         let ends = self.0[0] | self.0[ROWS - 1];
         (self.0[0], self.0[ROWS - 1]) = (ends, ends);
+        self
+    }
+
+    /// Whole blocks of 2x2 tiles, for a target of PSP pixels 1:1: there a
+    /// tile of GXM's region clip is such a block, and two rectangles in one
+    /// would both draw all of it.
+    pub fn blocks(mut self) -> Tiles {
+        const LEFT: u32 = 0x5555_5555;
+        for rows in self.0.chunks_mut(2) {
+            let word = rows.iter().fold(0, |all, word| all | word);
+            let left = (word | word >> 1) & LEFT;
+            rows.fill((left | left << 1) & Self::ROW);
+        }
         self
     }
 
@@ -253,6 +270,28 @@ mod tests {
             }
             assert_eq!(tiles.count() + tiles.others().count(), (COLUMNS * ROWS) as u32);
         }
+    }
+
+    /// The rectangles of blocks begin and end between blocks: none shares a
+    /// 32x32 tile of a 1x target with another.
+    #[test]
+    fn blocks_of_tiles_share_no_tile_of_a_1x_target() {
+        let mut seed = 3u32;
+        for _ in 0..200 {
+            let mut tiles = Tiles::NONE;
+            for word in &mut tiles.0 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *word = (seed >> 4) & (seed >> 9) & (seed << 3) & Tiles::ROW;
+            }
+            let blocks = tiles.blocks();
+            assert!(tiles.0.iter().zip(&blocks.0).all(|(word, block)| word & !block == 0));
+            for rect in blocks.rects() {
+                assert_eq!((rect.x % 2, rect.width % 2, rect.y % 2), (0, 0, 0), "{rect:?}");
+                assert!(rect.height % 2 == 0 || rect.y + rect.height == ROWS, "{rect:?}");
+            }
+        }
+        assert_eq!(Tiles::ALL.blocks(), Tiles::ALL);
+        assert_eq!(Tiles::NONE.blocks(), Tiles::NONE);
     }
 
     /// Lamps moving over a buffer that saturates, is faded and cut to 5 bits

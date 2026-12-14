@@ -99,12 +99,18 @@ pub fn find(draws: &[Draw], textures: &[TextureDescriptor]) -> Option<Found> {
             let found = run.iter().filter(|draw| draw.flags & draw_flags::TEXTURED != 0).find_map(|draw| {
                 let index = draw.texture as usize;
                 let texture = textures.get(index)?;
+                // The texture's own words before any look at other draws: this
+                // is asked for every draw of every 16-bit run, and each look
+                // goes over the frame's draws. With those first, Need for
+                // Speed's 760 draws cost the capture 6.5 ms a frame.
+                if !copy_like(texture) || texture.format != format {
+                    return None;
+                }
                 let covers = run.iter().all(|draw| {
                     (draw.scissor_right as u32) < texture.width as u32 && (draw.scissor_bottom as u32) < texture.height as u32
                 });
                 let read_outside = |draws: &[Draw]| draws.iter().any(|draw| samples(draw, textures, texture.address));
-                let read_elsewhere = read_outside(&draws[..start]) || read_outside(&draws[end..]);
-                (copy_like(texture) && texture.format == format && covers && read_elsewhere).then_some(index)
+                (covers && (read_outside(&draws[..start]) || read_outside(&draws[end..]))).then_some(index)
             });
             if let Some(texture) = found {
                 return Some(Found { run: start..end, texture });
@@ -351,5 +357,76 @@ mod tests {
         full.texture_count = MAX_TEXTURES as u32;
         assert!(!apply(&mut full, true));
         assert_eq!(full.draws(), &draws[..]);
+    }
+
+    /// `find` as it was before its conditions were put in order of their
+    /// cost (2026-12-14): the reference for what it finds.
+    fn find_all_conditions(draws: &[Draw], textures: &[TextureDescriptor]) -> Option<Found> {
+        let mut start = 0;
+        while start < draws.len() {
+            let first = &draws[start];
+            let format = target_texture_format(first);
+            let mut end = start + 1;
+            while draws.get(end).is_some_and(|draw| draw.framebuffer == first.framebuffer && target_texture_format(draw) == format) {
+                end += 1;
+            }
+            if let Some(format) = format.filter(|_| in_vram(first.framebuffer)) {
+                let run = &draws[start..end];
+                let found = run.iter().filter(|draw| draw.flags & draw_flags::TEXTURED != 0).find_map(|draw| {
+                    let index = draw.texture as usize;
+                    let texture = textures.get(index)?;
+                    let covers = run.iter().all(|draw| {
+                        (draw.scissor_right as u32) < texture.width as u32 && (draw.scissor_bottom as u32) < texture.height as u32
+                    });
+                    let read_outside = |draws: &[Draw]| draws.iter().any(|draw| samples(draw, textures, texture.address));
+                    let read_elsewhere = read_outside(&draws[..start]) || read_outside(&draws[end..]);
+                    (copy_like(texture) && texture.format == format && covers && read_elsewhere).then_some(index)
+                });
+                if let Some(texture) = found {
+                    return Some(Found { run: start..end, texture });
+                }
+            }
+            start = end;
+        }
+        None
+    }
+
+    /// Small random frames, every condition met and missed often.
+    #[test]
+    fn the_order_of_the_conditions_changes_nothing_found() {
+        let mut seed = 5u32;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 12) % below
+        };
+        let (mut found, mut none) = (0, 0);
+        for _ in 0..20_000 {
+            let textures: Vec<TextureDescriptor> = (0..3)
+                .map(|_| TextureDescriptor {
+                    address: [COPY, COPY + 0x2_0000, SCREEN][next(3) as usize],
+                    format: next(3) as u8,
+                    width: 256,
+                    height: 256,
+                    buffer_width: if next(4) == 0 { 512 } else { 256 },
+                    swizzled: (next(4) == 0) as _,
+                    ..Default::default()
+                })
+                .collect();
+            let draws: Vec<Draw> = (0..1 + next(7))
+                .map(|_| Draw {
+                    framebuffer: [SCREEN, SCREEN, 0x0404_4000, COPY][next(4) as usize],
+                    flags: if next(4) == 0 { 0 } else { draw_flags::TEXTURED } | next(3) << draw_flags::TARGET_FORMAT_SHIFT,
+                    // (One more than there are: a texture the frame had no room for.)
+                    texture: next(4),
+                    scissor_right: if next(6) == 0 { 479 } else { 255 },
+                    scissor_bottom: 255,
+                    ..Default::default()
+                })
+                .collect();
+            let result = find(&draws, &textures);
+            assert_eq!(result, find_all_conditions(&draws, &textures));
+            if result.is_some() { found += 1 } else { none += 1 }
+        }
+        assert!(found > 500 && none > 500, "found {found}, none {none}");
     }
 }

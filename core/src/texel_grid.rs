@@ -49,6 +49,7 @@
 //! Sony's same frozen frame NFS's title 2.69 -> 1.02, the race HUD panel 2.95
 //! -> 2.12 (2026-12-10).
 
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::frame::{draw_flags, Draw, Frame, FrameVertex};
@@ -189,6 +190,58 @@ pub fn grid_sampling(frame: &Frame, draw: &Draw) -> Option<GridSampling> {
         return None;
     }
     Some(sampling)
+}
+
+/// The most corners `KeptCorners` holds: 128 triangles, 12 KiB (Need for
+/// Speed's race: its HUD text has 110).
+const MOST_KEPT: usize = 384;
+
+/// A draw's screen corners as `grid_sampling_keeping` came across them, for
+/// `placed_corners` to take instead of reading and transforming the vertices
+/// again.
+pub struct KeptCorners {
+    corners: [MaybeUninit<FrameVertex>; MOST_KEPT],
+    /// How many came; beyond `MOST_KEPT`: not all are held.
+    count: usize,
+}
+
+impl KeptCorners {
+    #[inline(always)]
+    pub const fn new() -> Self {
+        KeptCorners { corners: [const { MaybeUninit::uninit() }; MOST_KEPT], count: 0 }
+    }
+
+    fn keep(&mut self, corner: &FrameVertex) {
+        if let Some(slot) = self.corners.get_mut(self.count) {
+            slot.write(*corner);
+        }
+        self.count += 1;
+    }
+
+    /// The draw's corners, if they are `count` and all held.
+    fn all(&self, count: usize) -> Option<&[FrameVertex]> {
+        let held = self.corners.get(..self.count).filter(|_| self.count == count)?;
+        // Safe: the first `count` were written (`keep`).
+        Some(unsafe { core::slice::from_raw_parts(held.as_ptr() as *const FrameVertex, held.len()) })
+    }
+}
+
+impl Default for KeptCorners {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `grid_sampling`, the corners it came across into `kept` (a new one).
+pub fn grid_sampling_keeping(frame: &Frame, draw: &Draw, kept: &mut KeptCorners) -> Option<GridSampling> {
+    let setup = setup(frame, draw)?;
+    let offsets = TEXEL_SNAP.load(Ordering::Relaxed);
+    let centre = offsets && UV_CENTRE.load(Ordering::Relaxed);
+    let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
+    // (By reference: the iterator is 2.5 KiB, and the corners are 12.)
+    let mut corners = frame.screen_corners(draw);
+    let corners = corners.by_ref().inspect(|corner| kept.keep(corner));
+    classify(corners, &setup, offsets, centre, Some(&mut sampling)).then_some(sampling)
 }
 
 /// `grid_sampling`, the result remembered in `memo` for draws of at most
@@ -547,14 +600,32 @@ fn unit_one_way(corners: &[FrameVertex; 3], (width, height): (f32, f32)) -> bool
 /// (`UvPlane`): up to a sixteenth of a texel from the exact coordinate, which
 /// its filter shows. The corners take the plane's values, so the sample at
 /// the PSP pixel's centre, cut to 1/16 texel, is the GE's.
+///
+/// `kept`: the draw's corners from its grid test (`grid_sampling_keeping`),
+/// the same without them.
 #[inline(never)]
-pub fn placed_corners(frame: &Frame, draw: &Draw, grid: &GridSampling, out: &mut [FrameVertex]) -> bool {
+pub fn placed_corners(frame: &Frame, draw: &Draw, grid: &GridSampling, kept: Option<&KeptCorners>, out: &mut [FrameVertex]) -> bool {
     if !grid.centre || !grid.upright || !PIXEL_EDGES.load(Ordering::Relaxed) {
         return false;
     }
     let sprites = draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_SPRITES) != 0;
     let centre = viewport_centre(frame, draw);
-    let mut corners = frame.screen_corners(draw);
+    match kept.and_then(|kept| kept.all(out.len())) {
+        Some(kept) => place_all(&mut kept.iter().copied(), sprites, centre, out),
+        None => place_draw(frame, draw, sprites, centre, out),
+    }
+}
+
+/// `place_all` for the corners of `draw`. (Not inlined: they are read by an
+/// iterator of 2.5 KiB, no part of the caller's stack.)
+#[inline(never)]
+fn place_draw(frame: &Frame, draw: &Draw, sprites: bool, centre: Option<(f32, f32)>, out: &mut [FrameVertex]) -> bool {
+    place_all(&mut frame.screen_corners(draw), sprites, centre, out)
+}
+
+/// `placed_corners` for the draw's `corners`; false if they aren't as many
+/// as `out` holds.
+fn place_all(corners: &mut dyn Iterator<Item = FrameVertex>, sprites: bool, centre: Option<(f32, f32)>, out: &mut [FrameVertex]) -> bool {
     // A triangle at a time, a sprite's two together. (`out` is GPU memory,
     // slow to read: worked on here, then written.)
     for slots in out.chunks_mut(if sprites { 6 } else { 3 }) {
@@ -577,30 +648,33 @@ fn place(part: &mut [FrameVertex], sprites: bool, centre: Option<(f32, f32)>) {
     if part.len() % 3 != 0 || !part.chunks_exact(3).all(is_upright) {
         return; // no area (`classify` saw to the others)
     }
-    let x = |c: &FrameVertex| subpixel(c.x, centre.map(|centre| centre.0));
-    let y = |c: &FrameVertex| subpixel(c.y, centre.map(|centre| centre.1));
+    let (mut x, mut y) = ([0i32; 6], [0i32; 6]);
+    for ((x, y), corner) in x.iter_mut().zip(&mut y).zip(part.iter()) {
+        *x = subpixel(corner.x, centre.map(|centre| centre.0));
+        *y = subpixel(corner.y, centre.map(|centre| centre.1));
+    }
     // The corners the GE's planes come from.
-    let mut from = [part[0], part[1], part[2]];
+    let mut from = [0, 1, 2];
     if sprites && part.len() == 6 {
         // (As `sprite_offset`; a rotated sprite keeps its first triangle's.)
         let (a, b) = (part[0], part[4]);
-        let at = |x: f32, y: f32| part.iter().find(|c| c.x == x && c.y == y).copied();
+        let at = |x: f32, y: f32| part.iter().position(|c| c.x == x && c.y == y);
         let (left, right, top, bottom) = (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y));
         if let (Some(top_left), Some(top_right), Some(bottom_left)) = (at(left, top), at(right, top), at(left, bottom)) {
             from = [top_left, top_right, bottom_left];
         }
     }
-    let (px, py) = ([x(&from[0]), x(&from[1]), x(&from[2])], [y(&from[0]), y(&from[1]), y(&from[2])]);
+    let (px, py) = (from.map(|k| x[k]), from.map(|k| y[k]));
     let plane = |t: [f32; 3]| UvPlane::new(px, py, t.map(|t| ge_math::truncate24(t) as f64));
-    let (u, v) = (plane(from.map(|c| c.u)), plane(from.map(|c| c.v)));
-    for corner in part {
+    let (u, v) = (plane(from.map(|k| part[k].u)), plane(from.map(|k| part[k].v)));
+    for (corner, (x, y)) in part.iter_mut().zip(x.into_iter().zip(y)) {
         // The first pixel whose centre is at or past the edge.
-        let (edge_x, edge_y) = ((x(corner) + 7) >> 4, (y(corner) + 7) >> 4);
+        let (edge_x, edge_y) = (x.wrapping_add(7) >> 4, y.wrapping_add(7) >> 4);
         *corner = FrameVertex {
             x: edge_x as f32,
             y: edge_y as f32,
-            u: u.exact(16 * edge_x, 16 * edge_y),
-            v: v.exact(16 * edge_x, 16 * edge_y),
+            u: u.exact(edge_x << 4, edge_y << 4),
+            v: v.exact(edge_x << 4, edge_y << 4),
             ..*corner
         };
     }
@@ -635,11 +709,13 @@ fn viewport_centre(frame: &Frame, draw: &Draw) -> Option<(f32, f32)> {
 /// 1/16 toward zero (`ge_math::add`): left of and above the centre the
 /// position rounds up, right of and below it down (Kenka Bancho's button
 /// hints at y 11.98 are at 12, its stamp at y 215.98 at 215.94: measured
-/// against Sony's picture). Through mode: floor(x x 16).
-fn subpixel(value: f32, centre: Option<f32>) -> i64 {
+/// against Sony's picture). Through mode: floor(x x 16). (In 32 bits: the
+/// GE's screen coordinates end at 4096, and the A9 converts to 64 only in
+/// software.)
+fn subpixel(value: f32, centre: Option<f32>) -> i32 {
     match centre {
-        Some(centre) => (centre * 16.0) as i64 + ((value - centre) * 16.0) as i64,
-        None => ge_math::floor(value * 16.0) as i64,
+        Some(centre) => ((centre * 16.0) as i32).wrapping_add(((value - centre) * 16.0) as i32),
+        None => ge_math::floor(value * 16.0) as i32,
     }
 }
 
@@ -715,19 +791,25 @@ struct UvPlane {
 }
 
 impl UvPlane {
-    fn new(x: [i64; 3], y: [i64; 3], values: [f64; 3]) -> Self {
+    fn new(x: [i32; 3], y: [i32; 3], values: [f64; 3]) -> Self {
         // SharedShift: 14 - the largest exponent of a value that isn't 0.
         let exponent = |v: f64| ((v.to_bits() >> 52) & 0x7FF) as i32 - 1023;
         let largest = values.iter().filter(|&&v| v != 0.0).map(|&v| exponent(v)).max();
         let shift = largest.map_or(0, |e| 14 - e);
-        let z = values.map(|v| (v * ge_math::pow2(shift)) as i64);
+        // (15 bits: whole in 32.)
+        let to_unit = ge_math::pow2(shift);
+        let z = values.map(|v| (v * to_unit) as i32);
         let scale = ge_math::pow2(-shift);
-        let det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+        // a x b - c x d of differences between two corners.
+        let area = |a: i32, b: i32, c: i32, d: i32| a as i64 * b as i64 - c as i64 * d as i64;
+        let from_first = |p: &[i32; 3]| (p[1].wrapping_sub(p[0]), p[2].wrapping_sub(p[0]));
+        let ((x1, x2), (y1, y2), (z1, z2)) = (from_first(&x), from_first(&y), from_first(&z));
+        let det = area(x1, y2, x2, y1);
         if det == 0 {
-            return UvPlane { base: z[0] << 14, kx: 0, ky: 0, scale };
+            return UvPlane { base: (z[0] as i64) << 14, kx: 0, ky: 0, scale };
         }
-        let nx = (z[1] - z[0]) * (y[2] - y[0]) - (z[2] - z[0]) * (y[1] - y[0]);
-        let ny = (z[2] - z[0]) * (x[1] - x[0]) - (z[1] - z[0]) * (x[2] - x[0]);
+        let nx = area(z1, y2, z2, y1);
+        let ny = area(z2, x1, z1, x2);
         let (q, e) = ge_math::setup_recip(det.unsigned_abs());
         let sign = if det < 0 { -1 } else { 1 };
         let kx = (sign * nx * q) >> (e + 2);
@@ -744,7 +826,7 @@ impl UvPlane {
         if above(mid, top) {
             core::mem::swap(&mut mid, &mut top);
         }
-        let cross = (x[bot] - x[top]) * (y[mid] - y[top]) - (y[bot] - y[top]) * (x[mid] - x[top]);
+        let cross = area(x[bot].wrapping_sub(x[top]), y[mid].wrapping_sub(y[top]), y[bot].wrapping_sub(y[top]), x[mid].wrapping_sub(x[top]));
         let flat = y[top] == y[mid] || y[mid] == y[bot];
         let right = cross > 0 && !flat;
         let mut anchor = 0;
@@ -754,20 +836,32 @@ impl UvPlane {
                 anchor = i;
             }
         }
-        UvPlane { base: (z[anchor] << 14) - kx * x[anchor] - ky * y[anchor], kx, ky, scale }
+        UvPlane { base: ((z[anchor] as i64) << 14) - kx * x[anchor] as i64 - ky * y[anchor] as i64, kx, ky, scale }
+    }
+
+    /// The plane's value at subpixel (x, y), in 2^-14 units.
+    fn value(&self, x: i32, y: i32) -> i64 {
+        self.base + self.kx * x as i64 + self.ky * y as i64
     }
 
     /// The plane's value at subpixel (x, y), not floored, for a vertex the
     /// GPU interpolates from: a 64th of a unit up, so that where the GE's
     /// value is a whole unit the GPU's float rounding doesn't fall below it.
-    fn exact(&self, x: i64, y: i64) -> f32 {
-        ((self.base + self.kx * x + self.ky * y + (1 << 8)) as f64 / 16384.0 * self.scale) as f32
+    fn exact(&self, x: i32, y: i32) -> f32 {
+        (to_f64(self.value(x, y) + (1 << 8)) / 16384.0 * self.scale) as f32
     }
 
     /// The plane's value at subpixel (x, y), floored, as a float24.
-    fn at(&self, x: i64, y: i64) -> f32 {
-        ge_math::truncate24((((self.base + self.kx * x + self.ky * y) >> 14) as f64 * self.scale) as f32)
+    fn at(&self, x: i32, y: i32) -> f32 {
+        ge_math::truncate24((to_f64(self.value(x, y) >> 14) * self.scale) as f32)
     }
+}
+
+/// `value as f64`, its halves converted by the VFP (the compiler's own call
+/// works on the bits). The high half is exact, so the sum rounds once, as the
+/// call does.
+fn to_f64(value: i64) -> f64 {
+    (value >> 32) as i32 as f64 * 4294967296.0 + value as u32 as f64
 }
 
 /// The GE's sample offset of a sprite on the grid (`GridSampling`), from
@@ -824,8 +918,8 @@ pub fn ge_offset(corners: [&FrameVertex; 3], area: &[&FrameVertex], (width, heig
     let sizes = [width, height];
     // The offset at PSP pixel (px, py): the GE's 1/16-texel position there
     // (GetTextureCoordinatesGE, TexelFixed) against the texel ours takes.
-    let offset_at = |px: i64, py: i64| -> Option<[i32; 2]> {
-        let (cx, cy) = (16 * px + 8, 16 * py + 8);
+    let offset_at = |px: i32, py: i32| -> Option<[i32; 2]> {
+        let (cx, cy) = ((px << 4) + 8, (py << 4) + 8);
         let qv = q_plane.at(cx, cy);
         if !(qv > 0.0) || qv.to_bits() >> 23 >= 126 + 127 {
             return None;
@@ -845,7 +939,7 @@ pub fn ge_offset(corners: [&FrameVertex; 3], area: &[&FrameVertex], (width, heig
     // middle, and the middle.
     let count = area.len() as f32;
     let middle = (area.iter().map(|c| c.x).sum::<f32>() / count, area.iter().map(|c| c.y).sum::<f32>() / count);
-    let pixel = |(px, py): (f32, f32)| (ge_math::floor(px) as i64, ge_math::floor(py) as i64);
+    let pixel = |(px, py): (f32, f32)| (ge_math::floor(px) as i32, ge_math::floor(py) as i32);
     let inward = |c: &FrameVertex| {
         let (dx, dy) = (middle.0 - c.x, middle.1 - c.y);
         let length = libm_hypot(dx, dy);
@@ -1134,7 +1228,7 @@ mod tests {
 
     /// The GE's sample at PSP pixel (px, py) in 1/16 texels (TexelFixed) of a
     /// triangle's coordinate plane, w = 1.
-    fn ge_sample(from: [&FrameVertex; 3], value: fn(&FrameVertex) -> f32, texels: f32, px: i64, py: i64) -> i32 {
+    fn ge_sample(from: [&FrameVertex; 3], value: fn(&FrameVertex) -> f32, texels: f32, px: i32, py: i32) -> i32 {
         let centre = Some((240.0, 136.0));
         let x = from.map(|c| subpixel(c.x, centre.map(|c| c.0)));
         let y = from.map(|c| subpixel(c.y, centre.map(|c| c.1)));
@@ -1167,7 +1261,7 @@ mod tests {
                 // corners, is the GE's.
                 let [a, b, c] = placed;
                 let det = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-                for (px, py) in [(left as i64, 247), (left as i64 + 40, 255), (right as i64 - 1, 272)] {
+                for (px, py) in [(left as i32, 247), (left as i32 + 40, 255), (right as i32 - 1, 272)] {
                     let (dx, dy) = (px as f32 + 0.5 - a.x, py as f32 + 0.5 - a.y);
                     let (i, j) = ((dx * (c.y - a.y) - dy * (c.x - a.x)) / det, (dy * (b.x - a.x) - dx * (b.y - a.y)) / det);
                     let (u, v) = (a.u + i * (b.u - a.u) + j * (c.u - a.u), a.v + i * (b.v - a.v) + j * (c.v - a.v));
@@ -1177,6 +1271,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The corners' planes as they were worked out in 64-bit integers
+    /// throughout: what `subpixel` and `UvPlane` have to give, bit for bit.
+    struct WidePlane {
+        base: i64,
+        kx: i64,
+        ky: i64,
+        scale: f64,
+    }
+
+    fn wide_subpixel(value: f32, centre: Option<f32>) -> i64 {
+        match centre {
+            Some(centre) => (centre * 16.0) as i64 + ((value - centre) * 16.0) as i64,
+            None => ge_math::floor(value * 16.0) as i64,
+        }
+    }
+
+    impl WidePlane {
+        fn new(x: [i64; 3], y: [i64; 3], values: [f64; 3]) -> Self {
+            let exponent = |v: f64| ((v.to_bits() >> 52) & 0x7FF) as i32 - 1023;
+            let largest = values.iter().filter(|&&v| v != 0.0).map(|&v| exponent(v)).max();
+            let shift = largest.map_or(0, |e| 14 - e);
+            let z = values.map(|v| (v * ge_math::pow2(shift)) as i64);
+            let scale = ge_math::pow2(-shift);
+            let det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+            if det == 0 {
+                return WidePlane { base: z[0] << 14, kx: 0, ky: 0, scale };
+            }
+            let nx = (z[1] - z[0]) * (y[2] - y[0]) - (z[2] - z[0]) * (y[1] - y[0]);
+            let ny = (z[2] - z[0]) * (x[1] - x[0]) - (z[1] - z[0]) * (x[2] - x[0]);
+            let e = 63 - det.unsigned_abs().leading_zeros() as i32;
+            let index = (((det.unsigned_abs() as u128) << 16) >> e) as i64 - 65536;
+            let (k, m) = ge_math::SETUP_RECIP[(index >> 8) as usize];
+            let q = (2 * k as i64 + m as i64 * (index & 255)) >> 8;
+            let sign = if det < 0 { -1 } else { 1 };
+            let (kx, ky) = ((sign * nx * q) >> (e + 2), (sign * ny * q) >> (e + 2));
+            let mut order = [0usize, 1, 2];
+            order.sort_by_key(|&k| (y[k], x[k]));
+            let [top, mid, bot] = order;
+            let cross = (x[bot] - x[top]) * (y[mid] - y[top]) - (y[bot] - y[top]) * (x[mid] - x[top]);
+            let right = cross > 0 && y[top] != y[mid] && y[mid] != y[bot];
+            let anchor = (0..3).min_by_key(|&k| (if right { -x[k] } else { x[k] }, y[k])).unwrap();
+            WidePlane { base: (z[anchor] << 14) - kx * x[anchor] - ky * y[anchor], kx, ky, scale }
+        }
+
+        fn exact(&self, x: i64, y: i64) -> f32 {
+            ((self.base + self.kx * x + self.ky * y + (1 << 8)) as f64 / 16384.0 * self.scale) as f32
+        }
+
+        fn at(&self, x: i64, y: i64) -> f32 {
+            ge_math::truncate24((((self.base + self.kx * x + self.ky * y) >> 14) as f64 * self.scale) as f32)
+        }
+    }
+
+    #[test]
+    fn planes_in_32_bits_are_those_in_64() {
+        let mut seed = 0x1234_5678u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut place_in = |from: f32, to: f32| from + (to - from) * (random() >> 8) as f32 / (1 << 24) as f32;
+        for round in 0..200_000 {
+            // Mostly on the screen, sometimes anywhere the GE's 4096 x 4096
+            // reach, or so small and far out that the gradients are steep.
+            let (low, high) = [(0.0, 480.0), (-2048.0, 2048.0), (100.0, 103.0)][round % 3];
+            let centre = [Some(240.0), Some(136.0 + 1.0 / 16.0), None][round / 3 % 3];
+            let mut x = [0.0f32; 3].map(|_| place_in(low, high));
+            let mut y = [0.0f32; 3].map(|_| place_in(low, high));
+            if round % 5 < 3 {
+                (x[2], y[1]) = (x[0], y[0]); // half an upright rectangle
+            }
+            if round % 64 == 0 {
+                (x[1], y[1]) = (x[0], y[0]); // no area
+            }
+            let reach = [1.0, 0.01, 40.0, 0.0][round / 7 % 4];
+            let t = [0.0f32; 3].map(|_| ge_math::truncate24(place_in(-reach, reach)) as f64);
+            let (wide_x, wide_y) = (x.map(|x| wide_subpixel(x, centre)), y.map(|y| wide_subpixel(y, centre)));
+            let (x, y) = (x.map(|x| subpixel(x, centre)), y.map(|y| subpixel(y, centre)));
+            assert_eq!((x.map(i64::from), y.map(i64::from)), (wide_x, wide_y));
+            let (plane, wide) = (UvPlane::new(x, y, t), WidePlane::new(wide_x, wide_y, t));
+            assert_eq!((plane.base, plane.kx, plane.ky, plane.scale), (wide.base, wide.kx, wide.ky, wide.scale), "{x:?} {y:?} {t:?}");
+            for (px, py) in [(x[0], y[0]), (x[1], y[2]), (8, 8), (7672, 4344)] {
+                let ours = [plane.exact(px, py), plane.at(px, py)];
+                let wide = [wide.exact(px as i64, py as i64), wide.at(px as i64, py as i64)];
+                assert_eq!(ours.map(f32::to_bits), wide.map(f32::to_bits), "{x:?} {y:?} {t:?} at {px},{py}");
+            }
+        }
+    }
+
+    #[test]
+    fn whole_numbers_to_doubles_round_once() {
+        for value in [0, 1, -1, i32::MAX as i64, i32::MIN as i64, u32::MAX as i64, 1 << 32, -(1 << 32), (1 << 53) + 1, -(1 << 53) - 1, (1 << 54) + 3, i64::MAX, i64::MIN] {
+            assert_eq!(to_f64(value), value as f64, "{value}");
+        }
+    }
+
+    #[test]
+    fn corners_kept_from_the_grid_test_are_given_only_whole() {
+        let mut kept = KeptCorners::new();
+        assert!(kept.all(0).is_some_and(|corners| corners.is_empty()));
+        for k in 0..MOST_KEPT {
+            kept.keep(&corner(k as f32, 0.0, 0.0, 0.0));
+        }
+        assert!(kept.all(MOST_KEPT).is_some_and(|corners| corners.iter().enumerate().all(|(k, corner)| corner.x == k as f32)));
+        assert!(kept.all(MOST_KEPT - 3).is_none());
+        kept.keep(&FrameVertex::default());
+        assert!(kept.all(MOST_KEPT + 1).is_none() && kept.all(MOST_KEPT).is_none());
     }
 
     /// Need for Speed's music banner, its middle tile (2 x 64 texels, 47 rows

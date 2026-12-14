@@ -257,9 +257,10 @@ pub const SETUP_RECIP: [(i32, i32); 256] = [
 /// n / det x 2^14 comes out as (n q) >> (e + 2) (`GESetupRecip`).
 pub fn setup_recip(abs_det: u64) -> (i64, i32) {
     let e = 63 - abs_det.leading_zeros() as i32;
-    let index = (((abs_det as u128) << 16) >> e) as i64 - 65536;
-    let (k, m) = SETUP_RECIP[(index >> 8) as usize];
-    ((2 * k as i64 + m as i64 * (index & 255)) >> 8, e)
+    // The 16 bits below the top one.
+    let index = (if e >= 16 { abs_det >> (e - 16) } else { abs_det << (16 - e) }) as i32 - 65536;
+    let (k, m) = SETUP_RECIP[(index >> 8) as usize & 255];
+    (((2 * k + m * (index & 255)) >> 8) as i64, e)
 }
 
 /// The GE's adder (`GEAdd`): the smaller term truncated to the larger's precision.

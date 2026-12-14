@@ -4,12 +4,58 @@
 //! display thread at the draw, or ahead of it (draw_ahead.rs).
 
 use core::ffi::c_void;
+use core::mem::{size_of, MaybeUninit};
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
-use nativeres_core::frame::{draw_flags, stitched_strip_count, Draw, Frame, FrameVertex};
+use nativeres_core::frame::{draw_flags, stitched_strip_count, Draw, Frame, FrameVertex, RawCamera};
+use nativeres_core::near_boxes::{Box32, Boxes, Found, KeptBoxes, Span, KEEP_BOXES};
 use nativeres_core::near_cut::{self, KeptStrip, Marks, Part, Reach};
 use nativeres_core::vertex::VertexFormat;
 
 use crate::draw::{raw_window, run_triangles, write_runs, VertexWindow};
+use crate::heap;
+
+/// The boxes kept of draws' vertices (30 KiB of our heap, made when first
+/// asked for: only games whose raw draws are looked through have them), and
+/// whether a thread uses them.
+static KEPT: AtomicPtr<KeptBoxes> = AtomicPtr::new(null_mut());
+static KEPT_IN_USE: AtomicBool = AtomicBool::new(false);
+static KEPT_REFUSED: AtomicBool = AtomicBool::new(false);
+/// Draws whose marks from kept boxes weren't those of their vertices
+/// (`KEEP_BOXES` 2; render statistics `near_wrong`, since the start).
+pub static KEPT_WRONG: AtomicU32 = AtomicU32::new(0);
+/// Times the other thread had them (render statistics `near_busy`).
+pub static KEPT_BUSY: AtomicU32 = AtomicU32::new(0);
+
+/// `work` with the kept boxes; None if there are none, or the other thread
+/// (the display thread, the helper of draw_ahead.rs) has them: neither waits
+/// for the other, which may not be running.
+fn with_kept<R>(work: impl FnOnce(&mut KeptBoxes) -> R) -> Option<R> {
+    if KEEP_BOXES.load(Ordering::Relaxed) == 0 || KEPT_REFUSED.load(Ordering::Relaxed) {
+        return None;
+    }
+    if (0..64).all(|_| KEPT_IN_USE.swap(true, Ordering::Acquire)) {
+        KEPT_BUSY.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let mut kept = KEPT.load(Ordering::Relaxed);
+    if kept.is_null() {
+        kept = heap::alloc(size_of::<KeptBoxes>()) as *mut KeptBoxes;
+        if kept.is_null() {
+            KEPT_REFUSED.store(true, Ordering::Relaxed);
+        } else {
+            // Safe: ours alone; all zeros are whole numbers, and entries
+            // without vertices.
+            unsafe { kept.write_bytes(0, 1) };
+            KEPT.store(kept, Ordering::Relaxed);
+        }
+    }
+    // Safe: only one thread at a time (`KEPT_IN_USE`).
+    let result = unsafe { kept.as_mut() }.map(work);
+    KEPT_IN_USE.store(false, Ordering::Release);
+    result
+}
 
 /// A draw without its triangles next to the camera, and their pieces.
 #[derive(Clone, Copy)]
@@ -40,10 +86,12 @@ pub struct Counts {
     /// `near_cut::reach` can't judge.
     pub missed: u32,
     pub unknown: u32,
+    /// Draws whose vertices' boxes were known from frames before.
+    pub kept: u32,
 }
 
 impl Counts {
-    pub const NONE: Counts = Counts { asked: 0, bytes: 0, draws: 0, cut: 0, gone: 0, whole: 0, missed: 0, unknown: 0 };
+    pub const NONE: Counts = Counts { asked: 0, bytes: 0, draws: 0, cut: 0, gone: 0, whole: 0, missed: 0, unknown: 0, kept: 0 };
 
     pub fn add(&mut self, other: &Counts) {
         self.asked += other.asked;
@@ -54,6 +102,7 @@ impl Counts {
         self.whole += other.whole;
         self.missed += other.missed;
         self.unknown += other.unknown;
+        self.kept += other.kept;
     }
 }
 
@@ -103,6 +152,27 @@ impl near_cut::VertexSource for Stretches<'_> {
     }
 }
 
+/// A camera's planes over world space (core `near_cut::view_planes`), for the
+/// draws after the first that it sees: one per thread.
+pub struct View {
+    frame: u32,
+    camera: usize,
+    planes: near_cut::Planes,
+}
+
+impl View {
+    pub const NONE: View = View { frame: 0, camera: 0, planes: [[0.0; 4]; 5] };
+
+    fn of(&mut self, frame: &Frame, camera: &RawCamera) -> &near_cut::Planes {
+        let known = (frame.frame_number, camera as *const RawCamera as usize);
+        if (self.frame, self.camera) != known {
+            (self.frame, self.camera) = known;
+            self.planes = near_cut::view_planes(camera);
+        }
+        &self.planes
+    }
+}
+
 /// `draw` (a raw one, its indices `stored`) without its triangles next to the
 /// camera, in memory from `alloc` (size, alignment; null: no room). None: it
 /// has none, or is drawn as it is. `uv_scale`: multiplies the pieces' texture
@@ -112,6 +182,7 @@ pub fn find(
     draw: &Draw,
     stored: Option<&[u16]>,
     uv_scale: [f32; 2],
+    view: &mut View,
     alloc: &mut dyn FnMut(u32, u32) -> *mut c_void,
     counts: &mut Counts,
 ) -> Option<NearPieces> {
@@ -119,7 +190,7 @@ pub fn find(
         return None;
     }
     let (transform, camera) = frame.raw_transform_of(draw)?;
-    match near_cut::reach(VertexFormat(draw.vertex_format), &near_cut::planes(transform, camera)) {
+    match near_cut::reach(VertexFormat(draw.vertex_format), &near_cut::planes_of(view.of(frame, camera), transform)) {
         Reach::Some(reached) => {
             counts.asked += 1;
             cut_out(frame, draw, stored?, uv_scale, &reached, alloc, counts)
@@ -135,6 +206,61 @@ pub fn find(
             None
         }
     }
+}
+
+/// `near_cut::find` for `draw`'s vertices `first..end` (`source`: from vertex
+/// 0 on), with the boxes kept of them where they lie in PSP RAM.
+/// (Not inlined: the boxes, 6 KiB, are on the stack only here.)
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn mark(
+    frame: &Frame,
+    draw: &Draw,
+    stored: &[u16],
+    (first, end): (u32, u32),
+    source: &[u8],
+    marks: &mut Marks,
+    reached: &near_cut::Reached,
+    counts: &mut Counts,
+) -> Option<bool> {
+    let format = VertexFormat(draw.vertex_format);
+    let stride = format.layout().size as usize;
+    let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
+    let mut stretches = Stretches { source, stride, room: [0; STRETCH_BYTES / 4], bytes: 0 };
+    let mut room = [MaybeUninit::<Box32>::uninit(); MOST_VERTICES / 32];
+    let (mut boxes, mut looked_up): (Option<Boxes>, Option<(Span, Found)>) = (None, None);
+    if draw.flags & draw_flags::RAW_PSP_RAM != 0 && near_cut::has_boxes(format) && end > first {
+        let at = |vertex: u32| source.as_ptr() as usize + vertex as usize * stride;
+        let span = Span { address: at(first) as u32, vertices: end - first };
+        // Two positions' y, z. Safe: whole vertices of `source` (the caller).
+        let samples = [first, end - 1].map(|vertex| unsafe { ((at(vertex) + 8) as *const u32).read_unaligned() });
+        let room = &mut room[..span.vertices.div_ceil(32) as usize];
+        room.fill(MaybeUninit::new(Box32::UNKNOWN));
+        // Safe: just filled in.
+        let of = unsafe { core::slice::from_raw_parts_mut(room.as_mut_ptr() as *mut Box32, room.len()) };
+        if let Some(found) = with_kept(|kept| kept.look_up(span, frame.frame_number, samples, of)) {
+            counts.kept += found.known as u32;
+            looked_up = Some((span, found));
+            boxes = Some(Boxes { of, filled: false });
+        }
+    }
+    let any = near_cut::find(stored, runs, (first, end), marks, reached, format, &mut stretches, boxes.as_mut());
+    counts.bytes += stretches.bytes;
+    if let (Some(boxes), Some((span, found)), Some(_)) = (boxes.filter(|boxes| boxes.filled), looked_up, any) {
+        with_kept(|kept| kept.keep(span, frame.frame_number, found, boxes.of));
+    }
+    if KEEP_BOXES.load(Ordering::Relaxed) == 2 && looked_up.is_some_and(|(_, found)| found.known) {
+        // Marked again from the vertices themselves.
+        let hash = |marks: &Marks| marks.behind.iter().chain(marks.off.iter()).fold(0x811C_9DC5u32, |hash, &word| (hash ^ word).wrapping_mul(0x0100_0193));
+        let from_boxes = hash(marks);
+        for words in [&mut *marks.seen, &mut *marks.behind, &mut *marks.off] {
+            words.fill(0);
+        }
+        let again = near_cut::find(stored, runs, (first, end), marks, reached, format, &mut stretches, None);
+        KEPT_WRONG.fetch_add((again != any || hash(marks) != from_boxes) as u32, Ordering::Relaxed);
+        return again;
+    }
+    any
 }
 
 /// `find` for a draw that may have such triangles.
@@ -161,13 +287,7 @@ fn cut_out(
     let source = unsafe { core::slice::from_raw_parts(base as *const u8, region_end - base) };
     let (mut seen, mut behind, mut off) = ([0u32; MOST_VERTICES / 32], [0u32; MOST_VERTICES / 32], [0u32; MOST_VERTICES / 32]);
     let mut marks = Marks { seen: &mut seen, behind: &mut behind, off: &mut off };
-    let any = {
-        let mut stretches = Stretches { source, stride, room: [0; STRETCH_BYTES / 4], bytes: 0 };
-        let any = near_cut::find(stored, runs, (first, end), &mut marks, reached, format, &mut stretches);
-        counts.bytes += stretches.bytes;
-        any?
-    };
-    if !any {
+    if !mark(frame, draw, stored, (first, end), source, &mut marks, reached, counts)? {
         return None;
     }
     if frame.separate_specular(draw) {
@@ -243,20 +363,16 @@ fn cut_pieces(frame: &Frame, draw: &Draw, stored: &[u16], first: u32, marks: &Ma
     let mut numbered = [0u16; 3 * BATCH];
     let mut copied = [u32::MAX; 3 * BATCH];
     let (mut batched, mut held, mut made) = (0usize, 0usize, 0usize);
-    let mut cut_batch = |batch: &[u8], numbered: &[u16]| {
-        // (The iterator `Frame::screen_corners` has: no second copy of its code.)
-        let indices = Frame::corners_of_stored(&Draw::default(), numbered);
-        let pieces = nativeres_core::raw_vertex::RawCorners::new(frame, 0, draw.vertex_format, (*transform, *camera), *colors, &[], indices, false).over(batch);
-        for (slot, corner) in out[made..].iter_mut().zip(pieces) {
-            *slot = corner;
-            made += 1;
-        }
+    const { assert!(3 * BATCH <= nativeres_core::raw_vertex::MOST_CUT_VERTICES) };
+    let mut cut_batch = |batch: &[u8], held: usize, numbered: &[u16]| {
+        let format = VertexFormat(draw.vertex_format);
+        made += nativeres_core::raw_vertex::cut_triangles(frame, format, (transform, camera), colors, (batch, held), numbered, &mut out[made..]);
     };
     let mut readable = true;
     near_cut::split(draw, stored, first, marks, &mut |part| {
         let Part::Cut(triangle) = part else { return };
         if batched == BATCH || (held + 3) * stride > BATCH_BYTES {
-            cut_batch(&batch, &numbered[..3 * batched]);
+            cut_batch(&batch, held, &numbered[..3 * batched]);
             (batched, held) = (0, 0);
         }
         for (number, &vertex) in numbered[3 * batched..].iter_mut().zip(&triangle) {
@@ -276,7 +392,7 @@ fn cut_pieces(frame: &Frame, draw: &Draw, stored: &[u16], first: u32, marks: &Ma
         batched += 1;
     });
     if batched != 0 {
-        cut_batch(&batch, &numbered[..3 * batched]);
+        cut_batch(&batch, held, &numbered[..3 * batched]);
     }
     readable.then_some(made)
 }

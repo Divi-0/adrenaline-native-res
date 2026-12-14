@@ -41,7 +41,7 @@ use crate::gpu_textures::TextureObject;
 use crate::render_stats::stats;
 use crate::targets::{self, Targets, SONY_PICTURE, SONY_PICTURE_STRIDE, TARGET_COUNT, TARGET_HEIGHT, TARGET_WIDTH};
 use crate::textures::{self, FrameInfo};
-use crate::{ext, frame_pool, gxm, options, palettes, render_log, sys, wide_targets, SingleThreaded};
+use crate::{ext, frame_pool, gxm, movie_memory, options, palettes, render_log, sys, wide_targets, SingleThreaded};
 
 /// Menu option "NativeRes Texture Filter" (menu.c points at this byte): 0 =
 /// as the game asks (mostly nearest, so every texel becomes a hard 2x2 block
@@ -136,6 +136,7 @@ const SPLIT_BACKOFF_FRAMES: u32 = 8;
 const KICK_FIRST: u32 = 0;
 const KICK_FLUSH: u32 = 1;
 const KICK_LAST: u32 = 2;
+const KICK_SCENE: u32 = 4;
 #[inline(always)]
 fn scene_kick(kind: u32, b: u32) -> *const gxm::Notification {
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::SceneKick, kind, b) as usize as *const gxm::Notification
@@ -514,6 +515,16 @@ pub fn render_frame() -> bool {
     shown
 }
 
+/// Display thread, at the start of each display pass, whatever it shows: CDRAM
+/// a starting movie waits for is given back (movie_memory.rs). Not while a
+/// frame begun early has its scene open: the next pass, then.
+pub fn return_movie_memory() {
+    // Safe: the display thread, as `render_frame`.
+    if unsafe { FRAME_LOOP.get() }.early.is_none() {
+        movie_memory::display_pass();
+    }
+}
+
 /// Display thread, while the PSP runs its XMB (the game was quit): what
 /// the targets hold is the quit game's, never to be shown again (the next
 /// game's start showed it until its first frame of ours).
@@ -521,6 +532,7 @@ pub fn leave_game() {
     // Safe: the display thread, as `render_frame`.
     let (state, targets) = unsafe { (FRAME_LOOP.get(), targets::targets()) };
     targets.forget();
+    movie_memory::leave_game();
     state.frame_pending = false;
     // The frame waiting in the handover is the quit game's too (published
     // while the HOME menu was open): taken now, so only the next game's
@@ -707,7 +719,11 @@ impl FrameLoop {
         if let Some(outcome) = self.finish_early(targets, frame) {
             return outcome;
         }
-        self.draw_frame_full(targets, frame)
+        let outcome = self.draw_frame_full(targets, frame);
+        if outcome == Outcome::Drawn {
+            crate::draw_ahead::arm();
+        }
+        outcome
     }
 
     /// `draw_frame` from its start.
@@ -1519,6 +1535,10 @@ impl FrameLoop {
                     }
                 }
             } else {
+                // The glow buffer's fade, by its light (as of before it).
+                if i == frame.feedback.fade as usize && framebuffer == frame.feedback.framebuffer && LIT_TILES.load(Ordering::Relaxed) {
+                    draw::glow_tiles(self.lit.tiles());
+                }
                 draw::draw_colored(frame, draw, draw::DrawIndices::of_frame(frame, draw, i));
             }
             self.note_contents(frame, draw, false);
@@ -1659,10 +1679,11 @@ impl FrameLoop {
             }
             let mut carries = offscreen::depth_chain_carries(draws, &chain[..chain_count.min(chain.len())]);
             let carrying = carries.iter().any(|&(load, store)| load || store);
-            if !carrying || SCENE_DEPTH.load(Ordering::Relaxed) == 0 || chain_count > chain.len() || !Targets::can_split() {
+            if !carrying || SCENE_DEPTH.load(Ordering::Relaxed) == 0 || chain_count > chain.len() || !Targets::can_carry() {
                 carries = [(false, false); 8];
             } else {
                 stats().depth_carry_frames += 1;
+                stats().depth_carry_cdram += Targets::split_depth_in_cdram() as u32;
             }
             let mut link_number = 0;
             for (number, (framebuffer, range)) in offscreen::runs_without(draws, apart).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {
@@ -1748,8 +1769,8 @@ impl FrameLoop {
                 }
                 for (pass, tiles) in feedback.passes(missed) {
                     self.draw_draws(frame, pass, framebuffer, None, None);
-                    self.draw_draws(frame, fade..fade + 1, framebuffer, None, None);
                     self.lit.add(tiles);
+                    self.draw_draws(frame, fade..fade + 1, framebuffer, None, None);
                     self.lit.fade(feedback.fade_color);
                 }
                 self.draw_draws(frame, at..range.end, framebuffer, None, None);
@@ -1757,9 +1778,7 @@ impl FrameLoop {
                 stats().missed_passes += missed as u32;
             }
             None => {
-                if is_feedback && range.contains(&(feedback.fade as usize)) {
-                    self.lit.fade(feedback.fade_color);
-                }
+                let fades = is_feedback && range.contains(&(feedback.fade as usize));
                 // The glow buffer's add onto the screen by its light.
                 self.glow_onto = match offscreen_target {
                     None if feedback.onto != 0 && LIT_TILES.load(Ordering::Relaxed) => {
@@ -1770,6 +1789,9 @@ impl FrameLoop {
                 };
                 self.draw_draws(frame, range, framebuffer, None, None);
                 self.glow_onto = None;
+                if fades {
+                    self.lit.fade(feedback.fade_color);
+                }
             }
         }
         self.scene_offscreen = None;
@@ -1784,8 +1806,12 @@ impl FrameLoop {
         stats().loop_us += end_start - loop_start;
         draw::end_draws();
         let notification = if is_last { frame_pool::close_segment(self.render_count) } else { null() };
+        // Safe: null or the frame pool's notification.
+        let segment = unsafe { notification.as_ref() }.map_or(0, |notification| notification.value);
+        let kick = scene_kick(if is_last { KICK_LAST } else { KICK_SCENE }, segment);
+        let fragment = if is_last { notification } else { kick_fragment(kick) };
         // Safe: the display thread's context, inside the scene.
-        let result = unsafe { gxm::sceGxmEndScene(gxm::context(), null(), notification) };
+        let result = unsafe { gxm::sceGxmEndScene(gxm::context(), kick, fragment) };
         finish_scene_if_wanted();
         if result < 0 && is_last {
             frame_pool::scene_failed();
