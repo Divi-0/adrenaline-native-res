@@ -323,6 +323,11 @@ pub static SPECULAR_PROGRAM: AtomicU32 = AtomicU32::new(1);
 /// pixels. Debug `oneprogram`.
 pub static ONE_PROGRAM: AtomicU32 = AtomicU32::new(1);
 
+/// Raw 3D sprites added onto a 565 target by their own program (1, default;
+/// core `ReadWay::SpriteAdd`) or the one every draw takes (0); the same
+/// pixels. Debug `spriteprogram`.
+pub static SPRITE_PROGRAM: AtomicU32 = AtomicU32::new(1);
+
 /// Whether textured `draw` may take the flat program: no fog, no specular
 /// part (the two parts it leaves out).
 fn flat_shading(frame: &Frame, draw: &Draw) -> bool {
@@ -2851,12 +2856,13 @@ impl Draws {
                 (raw.uniforms, Some(raw_skinning(raw)))
             }
             RawSetChoice::Sprites => (self.programs.sprites.uniforms, None),
+            RawSetChoice::FactorSprites => (self.programs.factor_sprites.uniforms, None),
         };
         let switched = program as *const c_void != self.state.vertex_program;
         let matrix = self.native_matrix();
         // A switch reserves below (`switched`).
         self.set_programs(program, uniforms.wvp, matrix, fragment, false);
-        let bones_changed = set != RawSetChoice::Sprites && draw.bones != self.state.bones;
+        let bones_changed = !set.is_sprites() && draw.bones != self.state.bones;
         if switched
             || !core::ptr::eq(transform, self.state.raw_transform)
             || !core::ptr::eq(colors, self.state.raw_colors)
@@ -2884,7 +2890,7 @@ impl Draws {
             self.state.raw_transform = transform;
             self.state.raw_colors = colors;
             // Sprites have no bones: the raw programs set theirs again.
-            self.state.bones = if set == RawSetChoice::Sprites { u32::MAX } else { draw.bones };
+            self.state.bones = if set.is_sprites() { u32::MAX } else { draw.bones };
             self.state.uv_scale = uv_scale;
         }
         self.use_raw_viewport(camera);
@@ -3588,6 +3594,22 @@ impl Draws {
                 choice = Some(twin);
             }
         }
+        // Alpha-tested raw sprites added onto a 565 target: flat, so the program that
+        // takes their factors from the vertices (Need for Speed's smoke).
+        if tested
+            && snap.is_none()
+            && programs_ready
+            && draw.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES | draw_flags::DOUBLE_COLOR) == draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES
+            && SPRITE_PROGRAM.load(Ordering::Relaxed) != 0
+            && !crate::shaders::psp_depth()
+        {
+            if let Some(sprites) = choice.and_then(ReadVariant::for_sprites) {
+                if self.programs.factor_sprites.ready() && self.programs.read_program(true, tested, sprites).is_some() {
+                    choice = Some(sprites);
+                    stats().sprite_add_draws += 1;
+                }
+            }
+        }
         let read_variant = choice.unwrap_or(ReadVariant::Generic);
         let (read_program, read_tex_size) = match choice {
             Some(variant) if programs_ready => match self.programs.read_program(true, tested, variant) {
@@ -3949,7 +3971,7 @@ impl Draws {
             };
             // The smallest raw program that takes the draw's weights and lights.
             let set = if sprites {
-                RawSetChoice::Sprites
+                if read && matches!(read_variant, ReadVariant::Fast { way: ReadWay::SpriteAdd, .. }) { RawSetChoice::FactorSprites } else { RawSetChoice::Sprites }
             } else {
                 let weights = if (draw.vertex_format >> 9) & 3 != 0 { ((draw.vertex_format >> 14) & 7) + 1 } else { 0 };
                 let lit_with_lights = !colors.is_some_and(|colors| colors.rules[0] < 2.5);
@@ -4009,6 +4031,7 @@ impl Draws {
             };
             let program = match set {
                 RawSetChoice::Sprites => self.programs.sprites.program_for(draw.vertex_format),
+                RawSetChoice::FactorSprites => self.programs.factor_sprites.program_for(draw.vertex_format),
                 RawSetChoice::Raw(variant, color) => self.programs.raw_set(variant, color).program_for(draw.vertex_format),
             };
             let in_psp_ram = draw.flags & draw_flags::RAW_PSP_RAM != 0;
@@ -4916,6 +4939,14 @@ enum RawSetChoice {
     Raw(RawVariant, RawColor),
     /// nativeres_raw_sprite_v.cg.
     Sprites,
+    /// nativeres_raw_sprite_factors_v.cg, for `ReadWay::SpriteAdd`.
+    FactorSprites,
+}
+
+impl RawSetChoice {
+    fn is_sprites(self) -> bool {
+        matches!(self, RawSetChoice::Sprites | RawSetChoice::FactorSprites)
+    }
 }
 
 /// The raw program for a draw with `weights` skinning weights (0 without),

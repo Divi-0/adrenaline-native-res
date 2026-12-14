@@ -754,6 +754,9 @@ pub struct SpriteSet {
     color_bytes_b: *const ProgramParameter,
     color32_b: *const ProgramParameter,
     corner: *const ProgramParameter,
+    /// nativeres_raw_sprite_factors_v.cg (`ReadWay::SpriteAdd`), which has
+    /// no corner table of its own.
+    factors: bool,
     pub uniforms: RawUniforms,
     /// Vertex k's corner number, k % 4, for every vertex number a raw window
     /// can hold (192 KiB, at least 3 bytes per vertex, two per pair: <
@@ -822,8 +825,8 @@ impl GenericUniforms {
     }
 }
 
-/// Fast frame-read ways of the 16-bit targets (`ReadWay` up to `NormalSpecular`).
-const READ_WAYS: usize = 9;
+/// Fast frame-read ways of the 16-bit targets (`ReadWay` up to `SpriteAdd`).
+const READ_WAYS: usize = 10;
 
 /// The 8-bit targets' ways (`wide_way`): normal, add, FIX B (any other:
 /// no program).
@@ -1090,6 +1093,11 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             _ => null(),
         };
     }
+    // `ReadWay::SpriteAdd`, alpha-tested only: raw sprites, their vertices from the program
+    // with the factors (`Programs::factor_sprites`).
+    if way == ReadWay::SpriteAdd {
+        return if green6 && fogless && textured && !dither && tested { gxp(&nativeres_sprite_add565test_f) } else { null() };
+    }
     // `ReadWay::One` has one program too: textured 565 without fog,
     // undithered, untested (draw.rs sends its tested draws to the generic one).
     if way == One {
@@ -1110,7 +1118,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Off | Precut, true, false) => gxp(&nativeres_textured_read_off565nofogtest_f),
             (Off | Precut, false, true) => gxp(&nativeres_textured_read_off565nofogdither_f),
             (Off | Precut, true, true) => gxp(&nativeres_textured_read_off565nofogtestdither_f),
-            (Subtract | One | NormalSpecular | OffSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | One | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if green6 {
@@ -1136,7 +1144,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (true, Off | Precut, true, false) => gxp(&nativeres_textured_read_off565test_f),
             (true, Off | Precut, false, true) => gxp(&nativeres_textured_read_off565dither_f),
             (true, Off | Precut, true, true) => gxp(&nativeres_textured_read_off565testdither_f),
-            (_, Subtract | One | NormalSpecular | OffSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (_, Subtract | One | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if !textured {
@@ -1155,7 +1163,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Invisible, true, false) => gxp(&nativeres_color_read_invisiblekeep_f),
             (Invisible, false, true) => gxp(&nativeres_color_read_invisibledither_f),
             (Invisible, true, true) => gxp(&nativeres_color_read_invisiblekeepdither_f),
-            (Subtract | One | NormalSpecular | OffSpecular | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | One | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     // `ReadWay::Invisible` is untextured only (a textured draw never gets
@@ -1181,7 +1189,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
         (Add, true, true, true) => gxp(&nativeres_textured_read_addkeeptestdither_f),
         (Off | Precut, _, false, true) => gxp(&nativeres_textured_read_offdither_f),
         (Off | Precut, _, true, true) => gxp(&nativeres_textured_read_offtestdither_f),
-        (Subtract | One | NormalSpecular | OffSpecular | FixB | NormalWhite, _, _, _) => null(), // above; FixB: 8-bit targets only
+        (Subtract | One | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite, _, _, _) => null(), // above; FixB: 8-bit targets only
     }
 }
 
@@ -1246,7 +1254,8 @@ impl ReadProgram {
         let mut missing = generic && generic_uniforms.cut.iter().chain(&generic_uniforms.dither).any(|parameter| parameter.is_null());
         if textured {
             self.fog_and_scale = parameter(fragment_gxp, b"uFogAndScale\0");
-            missing |= self.fog_and_scale.is_null();
+            // (The sprites' program has the colour scale in its vertices' factors.)
+            missing |= self.fog_and_scale.is_null() && !matches!(variant, ReadVariant::Fast { way: ReadWay::SpriteAdd, .. });
             self.tex_size = parameter(fragment_gxp, b"uTexSize\0");
             if generic || tested {
                 self.alpha_test = parameter(fragment_gxp, b"uAlphaTest\0");
@@ -1333,6 +1342,9 @@ pub struct Programs {
     /// The variants with a fixed colour format (`fixed_raw_sets`).
     raw_fixed: [RawSet; FIXED_VARIANTS * FIXED_COLORS],
     pub sprites: SpriteSet,
+    /// The same with the fragment program's factors worked out per vertex
+    /// (`ReadWay::SpriteAdd`).
+    pub factor_sprites: SpriteSet,
     blend: [BlendProgram; MAX_BLEND_PROGRAMS],
     blend_count: usize,
     /// Draws into 16-bit PSP targets (`read_index`).
@@ -1521,7 +1533,7 @@ const WEIGHT_FORMATS: [u8; 4] = TEXCOORD_FORMATS;
 const WEIGHT_SIZES: [u32; 4] = [1, 1, 2, 4];
 
 impl SpriteSet {
-    const fn new() -> SpriteSet {
+    const fn new(factors: bool) -> SpriteSet {
         SpriteSet {
             tried: false,
             ready: false,
@@ -1533,6 +1545,7 @@ impl SpriteSet {
             color_bytes_b: null(),
             color32_b: null(),
             corner: null(),
+            factors,
             uniforms: RawUniforms::NONE,
             corners: null_mut(),
             formats: [0; RAW_PROGRAMS],
@@ -1548,7 +1561,7 @@ impl SpriteSet {
             return self.ready;
         }
         self.tried = true;
-        let program = gxp(&shaders::nativeres_raw_sprite_v);
+        let program = if self.factors { gxp(&shaders::nativeres_raw_sprite_factors_v) } else { gxp(&shaders::nativeres_raw_sprite_v) };
         let Some(id) = register(program) else {
             render_log::line(format_args!("sprite program: invalid or not registered\n"));
             return false;
@@ -1566,6 +1579,10 @@ impl SpriteSet {
         if inputs.iter().any(|parameter| parameter.is_null()) || !self.uniforms.all_found() || self.uniforms.material.is_null() || !self.uniforms.unlit_rules_found() {
             render_log::line(format_args!("sprite program: parameters missing\n"));
             return false;
+        }
+        if self.factors {
+            self.ready = true;
+            return true;
         }
         let Some(block) = crate::gpu_memory::gpu_input(b"NativeResSpriteCorners\0", SPRITE_CORNERS as u32) else {
             render_log::line(format_args!("sprite program: no corner table\n"));
@@ -1695,7 +1712,8 @@ impl Programs {
             raw_lit1_point: RawSet::new(RawVariant::Lit1Point, RawColor::Any),
             raw_lit4_point: RawSet::new(RawVariant::Lit4Point, RawColor::Any),
             raw_fixed: fixed_raw_sets(),
-            sprites: SpriteSet::new(),
+            sprites: SpriteSet::new(false),
+            factor_sprites: SpriteSet::new(true),
             blend: [NO_BLEND_PROGRAM; MAX_BLEND_PROGRAMS],
             blend_count: 0,
             read: [const { ReadProgram::new() }; READ_PROGRAMS],
@@ -1733,7 +1751,8 @@ impl Programs {
         for i in 0..FIXED_VARIANTS * FIXED_COLORS {
             fixed.add(i).write(fixed_raw_set(i));
         }
-        addr_of_mut!((*place).sprites).write(SpriteSet::new());
+        addr_of_mut!((*place).sprites).write(SpriteSet::new(false));
+        addr_of_mut!((*place).factor_sprites).write(SpriteSet::new(true));
         let blend = addr_of_mut!((*place).blend) as *mut BlendProgram;
         for i in 0..MAX_BLEND_PROGRAMS {
             blend.add(i).write(NO_BLEND_PROGRAM);

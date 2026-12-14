@@ -312,6 +312,13 @@ pub enum ReadWay {
     /// `Off` with the separate specular colour, as `NormalSpecular`: an
     /// opaque source's normal blend (`for_opaque_source`).
     OffSpecular,
+    /// `Add` for raw 3D sprites (`ReadVariant::for_sprites`): flat, so what
+    /// is the same all over a sprite comes from its vertices
+    /// (nativeres_sprite_add565test_f.cg: 23 instructions a pixel instead of 34,
+    /// 8 instead of 14 where the alpha test kills it). Textured, alpha-tested, without
+    /// fog, undithered, into 565: the tyre smoke and sparks of Need for Speed
+    /// Underground Rivals, up to 4.5 million pixels a frame.
+    SpriteAdd,
     /// Normal alpha blending of an untextured white source whose vertex
     /// alphas are all at most `WHITE_SOURCE_MAX_ALPHA`, dithered, into
     /// 5551 (`ReadVariant::for_white_source`, `white_source`): the source's
@@ -394,6 +401,17 @@ impl ReadVariant {
                 ReadVariant::Fast { way: ReadWay::NormalSpecular, keep_alpha: false, dither: false, green6: true, fogless: true, wide: false, stencil_test: false }
             }
             _ => ReadVariant::Generic,
+        }
+    }
+
+    /// The variant for raw 3D sprites without colour doubling that would
+    /// take this one: `SpriteAdd`, if it has a program for it.
+    pub fn for_sprites(self) -> Option<ReadVariant> {
+        match self {
+            ReadVariant::Fast { way: ReadWay::Add, keep_alpha: false, dither: false, green6: true, fogless: true, wide: false, stencil_test: false } => {
+                Some(ReadVariant::Fast { way: ReadWay::SpriteAdd, keep_alpha: false, dither: false, green6: true, fogless: true, wide: false, stencil_test: false })
+            }
+            _ => None,
         }
     }
 
@@ -4111,6 +4129,52 @@ mod tests {
                 assert_eq!(ge, (target as i32 - color as i32).max(0), "colour {color}, target {target}");
             }
         }
+    }
+
+    /// nativeres_sprite_add565test_f.cg's arithmetic against the GE's, for every
+    /// vertex colour, texel, alpha and target value.
+    #[test]
+    fn sprites_are_added_as_the_ge_adds_them() {
+        let floor = |x: f32| x.floor();
+        // (p + 1) t >> 8, the texel an ulp or two off its place.
+        for p in 0..256u32 {
+            let factor = p as f32 * (255.0 / 256.0) + 255.0 / 256.0;
+            for t in 0..256u32 {
+                for off in [0, 1, 2, u32::MAX, u32::MAX - 1] {
+                    let texel = f32::from_bits((t as f32 / 255.0).to_bits().wrapping_add(if t == 0 { 0 } else { off }));
+                    assert_eq!(floor(factor * texel + 1.0 / 512.0) as u32, ((p + 1) * t) >> 8, "{p} {t}");
+                }
+            }
+        }
+        // Blended and cut to 5 and 6 bits.
+        for a in 0..256u32 {
+            let k = [a as f32 / 256.0 + 1.0 / 512.0, a as f32 / 512.0 + 1.0 / 1024.0];
+            for c in 0..256u32 {
+                let term = ge_blend_term(c, a);
+                for d in 0..256u32 {
+                    let sum = c as f32 * k[0] + (d as f32 + k[1]);
+                    let wanted = (term + d).min(255) as i32;
+                    for (step, scale, less, bits) in [(0.125, 8.25, 0.375, 5), (0.25, 4.0625, 0.46875, 6)] {
+                        let widened = floor(sum * step) * scale - less;
+                        let byte = widened.clamp(0.0, 255.0).round_ties_even() as u32;
+                        assert_eq!(byte, quantize_like_the_ge(wanted, 0, bits), "{c} {a} {d} {bits}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_fogless_undithered_565_add_has_a_sprite_program() {
+        let f565 = draw_flags::TEXTURED | draw_flags::BLEND | draw_flags::TARGET_565 << draw_flags::TARGET_FORMAT_SHIFT;
+        let add = crate::blend::BLEND_ENABLED | crate::blend::BLEND_WRITES_ALPHA | 0x14;
+        let sprites = read_variant(f565, add, false, true).for_sprites();
+        assert!(matches!(sprites, Some(ReadVariant::Fast { way: ReadWay::SpriteAdd, green6: true, fogless: true, dither: false, .. })));
+        for (flags, blend) in [(f565 | draw_flags::FOG, add), (f565 | draw_flags::DITHER, add), (f565, add ^ 0x40)] {
+            assert_eq!(read_variant(flags, blend, false, true).for_sprites(), None);
+        }
+        let f5551 = f565 & !draw_flags::TARGET_FORMAT_MASK | draw_flags::TARGET_5551 << draw_flags::TARGET_FORMAT_SHIFT;
+        assert_eq!(read_variant(f5551, add, false, true).for_sprites(), None);
     }
 
     /// The 565 programs' green cut: 6 bits widened = v & 0xFC | v >> 6, and

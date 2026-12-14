@@ -1,0 +1,44 @@
+// NativeRes: fragment program for raw 3D sprites added (source alpha, one)
+// onto a 565 target, alpha-tested, without fog, undithered (core frame.rs
+// `ReadWay::SpriteAdd`): Need for Speed Underground Rivals' tyre smoke and
+// sparks, a hundred sprites over each other.
+//
+// The same pixels as nativeres_textured_read_f.cg's READ_ADD + READ_565 +
+// NO_FOG + READ_TEST, whose comments say why each step is the GE's. A
+// sprite is flat (nativeres_raw_sprite_v.cg: w 1, B's colour at all four
+// corners), so what that program works out per pixel and is the same all
+// over the sprite comes from the vertex program (SPRITE_FACTORS): vColor =
+// (p + 1) x 255 / 256, p the colour 0..255. Not for draws with colour
+// doubling (no clamp at 255 here: (p + 1) t >> 8 never passes it).
+//
+// With the alpha test, one-sided (alpha from uAlphaTest.x up): all the
+// sprites seen have one.
+//
+// Compiled on the Vita with the shader compiler app (README.md "Shaders").
+
+#define FLOOR(x) ((x) - frac(x))
+
+__nativecolor __regformat unsigned char4 main(
+	__regformat unsigned char4 target : FRAGCOLOR,
+	float2 vTexcoord : TEXCOORD0,
+	float4 vColor : TEXCOORD1,
+	uniform sampler2D tex,
+	uniform float4 uAlphaTest
+	)
+{
+	// (p + 1) t >> 8: the texel arrives as t / 255 within a few ulp, the
+	// product is a multiple of 1/256 (TEXEL_WHOLE there).
+	float4 c = FLOOR(vColor * tex2D(tex, vTexcoord) + (1.0f / 512.0f));
+	if (c.a < uAlphaTest.x)
+		discard;
+	// The source's term T = (2c + 1)(2a + 1) / 1024 = c k.x + k.y, never whole
+	// before its cut: floor(floor(T) + d) and floor((floor(T) + d) x step)
+	// are floor((T + d) x step) for every whole d, step 1/8 or 1/4. A step
+	// past the last one widens past 255, where the conversion to bytes
+	// saturates.
+	float2 k = c.a * float2(1.0f / 256.0f, 1.0f / 512.0f) + float2(1.0f / 512.0f, 1.0f / 1024.0f);
+	float3 d = (float3)target.rgb;
+	float3 steps = FLOOR((c.rgb * k.x + (d + k.y)) * float3(0.125f, 0.25f, 0.125f));
+	// The alpha: a 565 target has none.
+	return (unsigned char4)float4(steps * float3(8.25f, 4.0625f, 8.25f) - float3(0.375f, 0.46875f, 0.375f), 255.0f);
+}

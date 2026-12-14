@@ -520,6 +520,10 @@ embed_twin!(nativeres_raw_lit4flat_5551_v, nativeres_raw_lit4flat_5551_pspdepth_
 embed_twin!(nativeres_raw_lit4flat_4444_v, nativeres_raw_lit4flat_4444_pspdepth_v);
 embed_twin!(nativeres_raw_lit4flat_8888_v, nativeres_raw_lit4flat_8888_pspdepth_v);
 embed_twin!(nativeres_raw_sprite_v, nativeres_raw_sprite_pspdepth_v);
+// Raw sprites added onto 565 targets (ReadWay::SpriteAdd): the vertex program
+// that works out the fragment program's factors, and that one (alpha-tested).
+embed_gxp!(nativeres_raw_sprite_factors_v);
+embed_gxp!(nativeres_sprite_add565test_f);
 // The basic programs (basic_programs.rs): untextured draws and clears;
 // full-screen quads and textured draws without our textured program.
 embed_gxp!(nativeres_color_v);

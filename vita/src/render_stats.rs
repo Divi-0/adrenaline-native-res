@@ -38,6 +38,8 @@ pub struct RenderStats {
     /// and their tiles that may hold light.
     pub glow_tile_draws: u32,
     pub glow_tiles: u32,
+    /// Raw sprites added by their own program (core `ReadWay::SpriteAdd`).
+    pub sprite_add_draws: u32,
     /// Targets filled from Sony's picture.
     pub seeded_targets: u32,
     /// Frames drawn in several scenes for off-screen targets (frame_loop.rs
@@ -362,6 +364,7 @@ impl RenderStats {
         missed_passes: 0,
         glow_tile_draws: 0,
         glow_tiles: 0,
+        sprite_add_draws: 0,
         seeded_targets: 0,
         offscreen_frames: 0,
         moved_on_frames: 0,
@@ -700,12 +703,13 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        "stale_targets={} stale_copies={} missed_passes={} glow_tile_draws={} glow_tiles={} seeded={} offscreen_frames={} lookup={}us tex_begin={}us tex_hash={}us palette={}us tex_finds={} tex_scans={} end={}us",
+        "stale_targets={} stale_copies={} missed_passes={} glow_tile_draws={} glow_tiles={} sprite_add_draws={} seeded={} offscreen_frames={} lookup={}us tex_begin={}us tex_hash={}us palette={}us tex_finds={} tex_scans={} end={}us",
         s.stale_targets,
         s.stale_copies,
         s.missed_passes,
         s.glow_tile_draws,
         s.glow_tiles,
+        s.sprite_add_draws,
         s.seeded_targets,
         s.offscreen_frames,
         per_frame(s.lookup_us),

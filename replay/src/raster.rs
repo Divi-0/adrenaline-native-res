@@ -1278,6 +1278,9 @@ fn draw_triangle(
                 let alpha = if bits[3] == 0 { p & 0xFF00_0000 } else { channel(24, bits[3], 0) };
                 *pixel = alpha | channel(16, bits[2], dither) | channel(8, bits[1], dither) | channel(0, bits[0], dither);
             }
+            if counting {
+                frag_stats::left(destination.to_rgba(), *pixel);
+            }
         }
     }
 }

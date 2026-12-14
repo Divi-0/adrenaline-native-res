@@ -23,6 +23,10 @@
 // go through world, view and projection one after the other, as in
 // nativeres_raw_v.cg (uFormat.x, uWorld, uView, uProj, uFog).
 //
+// SPRITE_FACTORS (nativeres_raw_sprite_factors_v, scripts/shader-variants.sh):
+// vColor = (colour 0..255 + 1) x 255 / 256, what nativeres_sprite_add565test_f.cg
+// multiplies the texel by.
+//
 // Compiled on the Vita with the shader compiler app (README.md "Shaders").
 
 float High(float value, float inverse)
@@ -176,5 +180,9 @@ void main(
 		color = float4(255.0f, 255.0f, 255.0f, 255.0f);
 	else if (uColors.z > 0.5f)
 		color.rgb = float3(255.0f, 255.0f, 255.0f);
+#ifdef SPRITE_FACTORS
+	vColor = color * (255.0f / 256.0f) + (255.0f / 256.0f);
+#else
 	vColor = color * (1.0f / 255.0f);
+#endif
 }
