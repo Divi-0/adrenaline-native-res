@@ -351,8 +351,16 @@ impl LoadedPalette {
     }
 
     /// What tells loaded palettes apart: address and length.
-    fn key(&self) -> (u32, u32) {
+    pub(crate) fn key(&self) -> (u32, u32) {
         (self.address, self.word_count)
+    }
+
+    /// The palette with this `key` loaded again (as `load`).
+    pub(crate) fn load_again(&mut self, key: (u32, u32)) {
+        if key != self.key() {
+            (self.address, self.word_count) = key;
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     /// The words restored from a saved state (`given`), for a fill from
@@ -493,6 +501,8 @@ pub struct Recorder<'a> {
     /// The curves queued with raw rooms, whose tiles the next same curve
     /// copies (`patch::MEMO`); `None`: none copied.
     pub curve_memo: Option<&'a mut crate::patch::CurveMemo>,
+    /// Lists called again in this walk (`list_memo`); `None`: all walked.
+    pub lists: Option<&'a mut crate::list_memo::ListMemo>,
 }
 
 impl CommandVisitor for Recorder<'_> {
@@ -521,9 +531,41 @@ impl CommandVisitor for Recorder<'_> {
         self.visit_prims_now(prims, ge, memory);
         crate::cycles::add(crate::cycles::PRIMS, started);
     }
+
+    #[inline(always)]
+    fn enter_list<M: PspMemory>(&mut self, target: u32, ge: &mut GeState, memory: &mut M) -> bool {
+        self.lists.is_some() && self.repeat_list(target, ge, memory)
+    }
+
+    #[inline(always)]
+    fn list_returned(&mut self, pc: u32, ge: &mut GeState) {
+        if self.lists.is_some() {
+            self.remember_list(pc, ge);
+        }
+    }
 }
 
 impl Recorder<'_> {
+    /// `ListMemo::enter` with what this recorder records into.
+    #[inline(never)]
+    fn repeat_list<M: PspMemory>(&mut self, target: u32, ge: &mut GeState, memory: &mut M) -> bool {
+        let (Some(lists), Some(frame), Some(builder)) = (self.lists.as_deref_mut(), self.frame.as_deref_mut(), self.builder.as_deref_mut()) else {
+            return false;
+        };
+        let mut walked = crate::list_memo::Walked { ge, builder, stream: self.stream, frame, palette: self.palette, stats: self.stats };
+        lists.enter(target, &mut walked, memory)
+    }
+
+    /// `ListMemo::returned`, likewise.
+    #[inline(never)]
+    fn remember_list(&mut self, pc: u32, ge: &mut GeState) {
+        let (Some(lists), Some(frame), Some(builder)) = (self.lists.as_deref_mut(), self.frame.as_deref_mut(), self.builder.as_deref_mut()) else {
+            return;
+        };
+        let mut walked = crate::list_memo::Walked { ge, builder, stream: self.stream, frame, palette: self.palette, stats: self.stats };
+        lists.returned(physical(pc), &mut walked);
+    }
+
     fn visit_now<M: PspMemory>(&mut self, command: Command, ge: &GeState, memory: &mut M) {
         crate::phase::enter(crate::phase::RECORD);
         match command.opcode() {
@@ -539,7 +581,13 @@ impl Recorder<'_> {
                 self.stats.visit(command, ge, memory);
                 self.visit_curve(command, ge, memory);
             }
-            _ => self.stats.visit(command, ge, memory),
+            _ => {
+                // A transfer may write lists or vertices (`list_memo`).
+                if let Some(lists) = self.lists.as_deref_mut().filter(|_| command.opcode() == op::TRANSFER_START) {
+                    lists.clear();
+                }
+                self.stats.visit(command, ge, memory)
+            }
         }
     }
 
@@ -5634,6 +5682,7 @@ mod tests {
             builder: None,
             curves: None,
             curve_memo: None,
+            lists: None,
         };
         recorder.visit(cmd(op::CLUT_LOAD, blocks), ge, &mut TestMemory::default());
     }

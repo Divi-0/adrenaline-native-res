@@ -262,6 +262,24 @@ pub trait CommandVisitor {
         }
     }
 
+    /// The list at `target` (physical) was just called. True: the visitor
+    /// did what walking it would do (its draws, and `ge` as after it); the
+    /// walk goes on behind the CALL (`list_memo`).
+    #[inline(always)]
+    fn enter_list<M: PspMemory>(&mut self, _target: u32, _ge: &mut GeState, _memory: &mut M) -> bool {
+        false
+    }
+
+    /// The RET at `pc` was just run (`ge.offset` is the caller's again).
+    #[inline(always)]
+    fn list_returned(&mut self, _pc: u32, _ge: &mut GeState) {}
+
+    /// Whether the visitor wants nothing at all, so that a list may be
+    /// skipped without it (`enter_list` of the visitor next to it).
+    #[inline(always)]
+    fn sees_nothing(&self) -> bool {
+        false
+    }
 }
 
 /// Most PRIM commands `walk` hands over at once.
@@ -533,8 +551,11 @@ fn walk_list(
             // "visible" and fall through, which visits a superset of draws.
             op::BOUNDING_BOX_JUMP => {}
 
-            op::CALL => next_pc = call(list, ge, command, next_pc),
-            op::RET => next_pc = ret(list, ge, next_pc),
+            op::CALL => next_pc = call_or_repeat(list, ge, command, next_pc, visitor, memory),
+            op::RET => {
+                next_pc = ret(list, ge, next_pc);
+                visitor.list_returned(pc, ge);
+            }
 
             op::END => {
                 let previous = window.word(memory, pc.wrapping_sub(4)).map(Command);
@@ -709,8 +730,12 @@ fn run_plain_commands(
                     done += 1;
                     let after = pc.wrapping_add(4 * done as u32);
                     next_pc = Some(match command.opcode() {
-                        op::CALL => call(list, ge, command, after),
-                        _ => ret(list, ge, after),
+                        op::CALL => call_or_repeat(list, ge, command, after, visitor, memory),
+                        _ => {
+                            let next = ret(list, ge, after);
+                            visitor.list_returned(after.wrapping_sub(4), ge);
+                            next
+                        }
                     });
                     ge.set_register(command);
                     break;
@@ -783,6 +808,25 @@ fn call(list: &mut DisplayList, ge: &GeState, command: Command, next_pc: u32) ->
         }
     }
     next_pc
+}
+
+/// `call`, or on behind the CALL if the visitor has the list's outcome
+/// already (`CommandVisitor::enter_list`).
+#[inline(always)]
+fn call_or_repeat(
+    list: &mut DisplayList,
+    ge: &mut GeState,
+    command: Command,
+    next_pc: u32,
+    visitor: &mut impl CommandVisitor,
+    memory: &mut impl PspMemory,
+) -> u32 {
+    let depth = list.stack_len;
+    let target = call(list, ge, command, next_pc);
+    if list.stack_len != depth && visitor.enter_list(physical(target), ge, memory) {
+        return ret(list, ge, next_pc);
+    }
+    target
 }
 
 /// RET: the return point's address (offset and BASE restored), or

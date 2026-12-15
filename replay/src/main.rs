@@ -251,6 +251,14 @@ fn main() -> ExitCode {
     if std::env::var("NATIVERES_LIT_ONCE").is_ok_and(|value| value == "0") {
         nativeres_core::recorder::LIT_ONCE.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // NATIVERES_LIST_MEMO=1: lists called again in a frame taken from their
+    // first call, 2: walked and compared (`list_memo::MODE`; on the Vita in
+    // the games of `game_quirks::repeated_lists`); the pictures must be the
+    // same.
+    if let Some(mode) = std::env::var("NATIVERES_LIST_MEMO").ok().and_then(|value| value.parse::<u32>().ok()) {
+        nativeres_core::list_memo::MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+        nativeres_core::list_memo::WANTED.store(mode != 0, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_CYCLES=<mask>: the core's cycle parts (`cycles::MEASURED`,
     // bit = part; 0 = all) timed with the PC's time stamp counter, printed
     // per frame after --bench (x86 cycles: they only locate, the Vita judges).
@@ -392,6 +400,22 @@ fn new_direct_lists() -> Option<&'static mut nativeres_core::frame_builder::Dire
     unsafe { Some(&mut *(std::alloc::alloc_zeroed(layout) as *mut nativeres_core::frame_builder::DirectLists)) }
 }
 
+/// The memo of lists called again (`list_memo`), if NATIVERES_LIST_MEMO
+/// asks for it.
+fn new_list_memo() -> Option<&'static mut nativeres_core::list_memo::ListMemo> {
+    if !nativeres_core::list_memo::wanted() {
+        return None;
+    }
+    let layout = std::alloc::Layout::new::<nativeres_core::list_memo::ListMemo>();
+    // Safe: zeroed memory of the right size, made by `init_zeroed`; kept for
+    // the whole run.
+    unsafe {
+        let place = std::alloc::alloc_zeroed(layout) as *mut nativeres_core::list_memo::ListMemo;
+        nativeres_core::list_memo::ListMemo::init_zeroed(place);
+        Some(&mut *place)
+    }
+}
+
 /// The raw arena's size, as the Vita's (nativeres_render.c RAW_ARENA_BYTES).
 const RAW_ARENA_BYTES: usize = 6 * 1024 * 1024;
 
@@ -417,6 +441,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     capture.set_gpu_transform(gpu_transform());
     capture.set_vertex_cache(new_vertex_cache());
     capture.set_direct_lists(new_direct_lists());
+    capture.set_list_memo(new_list_memo());
     // `--copier`: the vertex memory goes through the draw stream's copier
     // (copied before the jobs are recorded, as the Vita's copy_thread.rs).
     if copier() {
@@ -476,6 +501,9 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     }
     let stats = stats.ok_or("the dump contains no complete frame")?;
     early_check::report();
+    if nativeres_core::list_memo::wanted() {
+        println!("list memo: {:?}, draws {}", stats.lists, frame.draw_count);
+    }
     if stats.approximated_draws > 0 {
         let reasons: Vec<String> = nativeres_core::recorder::approx::NAMES
             .iter()
@@ -972,6 +1000,7 @@ fn bench(dump_path: &str, runs: u32, only: Option<&str>) -> Result<(), String> {
     capture.set_vertex_cache(new_vertex_cache());
     // The raw draws written by the capture thread itself, as on the Vita.
     capture.set_direct_lists(new_direct_lists());
+    capture.set_list_memo(new_list_memo());
     let mut frame = new_frame();
     let mut store = Box::new(BlockStore::new());
     let modes = [("walk", Mode::WalkOnly), ("stats", Mode::Stats), ("produce", Mode::Produce), ("full", Mode::Full)];

@@ -2775,6 +2775,11 @@ impl RawTables<'_> {
         count.checked_sub(1).map(|last| (count as u32, &self.raw_transforms[last]))
     }
 
+    /// The raw transform with this `Draw::transform` number.
+    pub fn raw_transform(&self, number: u32) -> Option<&RawTransform> {
+        self.raw_transforms[..*self.raw_transform_count as usize].get((number as usize).checked_sub(1)?)
+    }
+
     /// Replaces the newest raw transform's bookkeeping (`raw_blocks`: the
     /// same entry found again for other inputs).
     pub fn restamp_last_raw_transform(&mut self, inputs_change: u32, lighting_change: u32) {
@@ -2794,6 +2799,25 @@ impl RawTables<'_> {
         self.raw_transforms[count] = transform;
         *self.raw_transform_count += 1;
         Some(count as u32 + 1)
+    }
+
+    /// Whether `count` more raw transforms fit.
+    pub fn has_raw_transforms_for(&self, count: u32) -> bool {
+        *self.raw_transform_count as usize + count as usize <= MAX_RAW_TRANSFORMS
+    }
+
+    /// Raw transform `number` of an unlit draw with another world matrix:
+    /// the newest if it is that (so draws can be joined), else a new one.
+    /// `None` if the table is full.
+    pub fn moved_raw_transform(&mut self, number: u32, world: [[f32; 4]; 3]) -> Option<u32> {
+        let moved = RawTransform { world, inputs_change: 0, ..*self.raw_transform(number)? };
+        if let Some((newest, last)) = self.last_raw_transform() {
+            let same_world = (0..3).all(|r| (0..4).all(|c| last.world[r][c].to_bits() == world[r][c].to_bits()));
+            if same_world && (last.camera, last.light_set, last.lighting_key) == (moved.camera, moved.light_set, moved.lighting_key) {
+                return Some(newest);
+            }
+        }
+        self.push_raw_transform(moved)
     }
 
     /// The `RawTransform::camera` index for `camera`: one of the newest

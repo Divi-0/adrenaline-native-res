@@ -151,6 +151,8 @@ pub struct Capture {
     curves: crate::patch::CurveScratch,
     /// Curves whose tiles the next same one copies (`patch::MEMO`).
     curve_memo: crate::patch::CurveMemo,
+    /// Lists called again in a walk (`list_memo`; `None`: every call walked).
+    lists: Option<&'static mut crate::list_memo::ListMemo>,
     /// `WALK_ON_AT_PAUSE` for this capture (tests); None: the switch.
     pub walk_on_at_pause: Option<bool>,
     /// The frame walked on at a PAUSE: its flip samples the textures again.
@@ -180,6 +182,7 @@ impl Capture {
             builder: FrameBuilder::new(),
             curves: crate::patch::CurveScratch::new(),
             curve_memo: crate::patch::CurveMemo::new(),
+            lists: None,
             walk_on_at_pause: None,
             sample_at_flip: false,
         }
@@ -355,6 +358,17 @@ impl Capture {
         let active = self.builder.begin_frame(wanted, self.stream.vertex_cache_mut());
         self.stream.set_raw_tables_with_consumer(!active);
         self.builder.begin_early(&mut self.stream);
+    }
+
+    /// Gives the capture its memo of lists called again (`list_memo`);
+    /// returns the one it had.
+    pub fn set_list_memo(&mut self, lists: Option<&'static mut crate::list_memo::ListMemo>) -> Option<&'static mut crate::list_memo::ListMemo> {
+        core::mem::replace(&mut self.lists, lists)
+    }
+
+    /// Whether it has one.
+    pub fn has_list_memo(&self) -> bool {
+        self.lists.is_some()
     }
 
     /// Gives the capture thread's builder the board its frames' progress is
@@ -614,7 +628,13 @@ impl Capture {
             let result = if self.walk_only {
                 walk(&mut self.queue[0], &mut self.ge, overlaid, &mut NoTrace, MAX_COMMANDS_PER_WALK, &mut commands)
             } else {
+                // What it remembers holds for one walk (`list_memo`).
+                let mut lists = self.lists.as_deref_mut().filter(|_| crate::list_memo::wanted() && self.builder.is_active());
+                if let Some(lists) = lists.as_deref_mut() {
+                    lists.clear();
+                }
                 let recorder = Recorder {
+                    lists,
                     stats: &mut self.current_frame,
                     frame: frame.as_deref_mut(),
                     palette: &mut self.palette,
@@ -845,6 +865,11 @@ impl CommandVisitor for NoTrace {
     fn batches_prims(&self) -> bool {
         true
     }
+
+    #[inline(always)]
+    fn sees_nothing(&self) -> bool {
+        true
+    }
 }
 
 /// Hands every command to two visitors, the first one first.
@@ -879,6 +904,16 @@ impl<A: CommandVisitor, B: CommandVisitor> CommandVisitor for Both<A, B> {
         }
     }
 
+    /// A list may only be skipped if the second visitor misses nothing.
+    #[inline(always)]
+    fn enter_list<M: PspMemory>(&mut self, target: u32, ge: &mut GeState, memory: &mut M) -> bool {
+        self.1.sees_nothing() && self.0.enter_list(target, ge, memory)
+    }
+
+    #[inline(always)]
+    fn list_returned(&mut self, pc: u32, ge: &mut GeState) {
+        self.0.list_returned(pc, ge);
+    }
 }
 
 impl<T: CommandVisitor> CommandVisitor for &mut T {
@@ -900,6 +935,10 @@ impl<T: CommandVisitor> CommandVisitor for &mut T {
         (**self).visit_prims(prims, ge, memory);
     }
 
+    #[inline(always)]
+    fn sees_nothing(&self) -> bool {
+        (**self).sees_nothing()
+    }
 }
 
 impl Default for Capture {
@@ -1703,6 +1742,105 @@ mod tests {
         capture.set_direct_lists(Some(crate::frame_builder::DirectLists::boxed()));
         let raw = capture.builder.raw_arena().expect("the builder holds the cache's arena");
         assert_eq!(raw.bytes().len(), crate::raw_arena::WINDOW_BYTES as usize);
+    }
+
+    /// What a frame draws, whichever draws were joined and wherever its
+    /// vertices were copied to: per run of vertices its draw's state, world
+    /// matrix, primitive type, count and first position.
+    fn runs_of(frame: &Frame) -> Vec<String> {
+        let mut runs = Vec::new();
+        for draw in &frame.draws[..frame.draw_count as usize] {
+            let world = frame.raw_transforms[draw.transform as usize - 1].world;
+            let state = crate::frame::Draw { first_vertex: 0, vertex_count: 0, first_index: 0, index_count: 0, transform: 0, ..*draw };
+            let stride = crate::vertex::VertexFormat(draw.vertex_format).layout().size;
+            for run in frame.indices[draw.first_index as usize..][..draw.index_count as usize].chunks_exact(3) {
+                // Safe: the arena the capture copied this run's vertices into.
+                let vertex = unsafe { core::slice::from_raw_parts(frame.raw_vertices.add((draw.first_vertex + run[2] as u32 * stride) as usize), stride as usize) };
+                runs.push(format!("{state:?} {world:?} {} x {} {vertex:?}", run[0], run[1]));
+            }
+        }
+        runs
+    }
+
+    /// A list called again in the walk is taken from its first call
+    /// (`list_memo`): the frame and the GE's state come out as if it had been
+    /// walked; with another world matrix too. Where a register it doesn't set
+    /// changed, or memory may have (a transfer), it is walked.
+    #[test]
+    fn a_list_called_again_gives_what_walking_it_gives() {
+        crate::raw_arena::ENABLED.store(true, core::sync::atomic::Ordering::Relaxed);
+        crate::list_memo::WANTED.store(true, core::sync::atomic::Ordering::Relaxed);
+        let float = |value: f32| value.to_bits() >> 8;
+        let (main, model, other) = (0x0890_0000, 0x0891_0000, 0x0892_0000);
+        // Textured strips of float positions with 16-bit texture coordinates.
+        let format = 2 | 3 << 7;
+        let mut memory = TestMemory::default();
+        for vertex in 0..24u32 {
+            memory.write(0x08A0_0000 + 16 * vertex, &[vertex, (vertex as f32).to_bits(), 2f32.to_bits(), (-3f32).to_bits()]);
+        }
+        let part = |texture: u32, vertices: u32| {
+            [
+                cmd(op::BASE, 0x08_0000),
+                cmd(op::VERTEX_TYPE, format),
+                cmd(op::VERTEX_ADDRESS, vertices),
+                cmd(op::TEXTURE_MAP_ENABLE, 1),
+                cmd(op::TEXTURE_FORMAT, 3),
+                cmd(op::TEXTURE_SIZE_0, 4 | 4 << 8),
+                cmd(op::TEXTURE_ADDRESS_0, texture),
+                cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x08_0010),
+                cmd(op::PRIM, 4 << 16 | 4),
+            ]
+        };
+        memory.write(model, &[&part(0xB0_0000, 0xA0_0000)[..], &part(0xB1_0000, 0xA0_0040)[..], &[cmd(op::RET, 0)]].concat());
+        memory.write(other, &[&part(0xB2_0000, 0xA0_0080)[..], &[cmd(op::RET, 0)]].concat());
+        let call = |list: u32| [cmd(op::BASE, 0x08_0000), cmd(op::CALL, list & 0xFF_FFFF)];
+        let moved = |x: f32| [cmd(op::WORLD_MATRIX_NUMBER, 9), cmd(op::WORLD_MATRIX_DATA, float(x))];
+        let transfer = [
+            cmd(op::TRANSFER_SOURCE, 0xC0_0000),
+            cmd(op::TRANSFER_SOURCE_WIDTH, 0x08_0010),
+            cmd(op::TRANSFER_DESTINATION, 0xC1_0000),
+            cmd(op::TRANSFER_DESTINATION_WIDTH, 0x08_0010),
+            cmd(op::TRANSFER_SIZE, 3),
+            cmd(op::TRANSFER_START, 1),
+        ];
+        memory.write(0x08C0_0000, &[0; 4]);
+        let end = [cmd(op::FINISH, 0), cmd(op::END, 0)];
+        // Each case: what follows the model's first call, and how many calls
+        // are taken from it, how many of them moved, how many walked again.
+        let cases: [(&str, Vec<u32>, (u32, u32, u32)); 8] = [
+            ("right after it", call(model).to_vec(), (1, 0, 0)),
+            ("after another list", [call(other), call(model), call(other)].concat(), (2, 0, 0)),
+            ("elsewhere", [moved(5.0), call(model), moved(6.0), call(model), moved(0.0), call(model)].concat(), (3, 2, 0)),
+            ("another blend mode", [vec![cmd(op::ALPHA_BLEND_ENABLE, 1)], call(model).to_vec(), call(model).to_vec()].concat(), (1, 0, 1)),
+            ("a register it sets itself", [vec![cmd(op::TEXTURE_ADDRESS_0, 0xB5_0000)], call(model).to_vec()].concat(), (1, 0, 0)),
+            ("another view", [vec![cmd(op::VIEW_MATRIX_NUMBER, 9), cmd(op::VIEW_MATRIX_DATA, float(2.0))], call(model).to_vec()].concat(), (0, 0, 1)),
+            ("after a transfer", [&transfer[..], &call(model)[..]].concat(), (0, 0, 0)),
+            ("a draw of the caller goes on", [call(model).to_vec(), vec![cmd(op::PRIM, 4 << 16 | 4)]].concat(), (1, 0, 0)),
+        ];
+        for (name, rest, expected) in cases {
+            memory.write(main, &[&list_3d(format)[..], &call(model)[..], &rest[..], &end[..]].concat());
+            let mut outcomes = Vec::new();
+            for with_memo in [false, true] {
+                let mut capture = Box::new(Capture::new());
+                capture.set_gpu_transform(true);
+                let arena = Box::leak(vec![crate::frame::FrameVertex::default(); 16].into_boxed_slice());
+                let cache = Box::leak(Box::new(crate::vertex_cache::VertexCache::new(arena)));
+                cache.set_raw_arena(Box::leak(vec![0u8; crate::raw_arena::WINDOW_BYTES as usize].into_boxed_slice()));
+                capture.set_vertex_cache(Some(cache));
+                capture.set_direct_lists(Some(crate::frame_builder::DirectLists::boxed()));
+                capture.set_list_memo(with_memo.then(crate::list_memo::ListMemo::boxed));
+                let mut frame = crate::frame::new_boxed_frame();
+                capture.handle(Event::ListEnqueued { list: main, stall: 0, id: 0, context: 0 }, &mut memory, Some(&mut frame));
+                let state: Vec<u32> = (0x10..=0xEFu8).filter(|opcode| !matches!(opcode, 0x3A..=0x41)).map(|opcode| capture.ge.register(opcode)).collect();
+                let (vertex_address, palette) = (capture.ge.vertex_address, capture.palette.key());
+                let stats = capture.handle(shown(), &mut memory, Some(&mut frame)).unwrap();
+                let lists = stats.lists;
+                assert!(stats.direct.prims > 0, "{name}: drawn raw");
+                outcomes.push(((runs_of(&frame), stats.draws, stats.vertices, stats.direct.prims, state, vertex_address, palette), (lists.repeated, lists.moved, lists.missed)));
+            }
+            assert_eq!(outcomes[0].0, outcomes[1].0, "{name}");
+            assert_eq!((outcomes[0].1, outcomes[1].1), ((0, 0, 0), expected), "{name}");
+        }
     }
 
     #[test]

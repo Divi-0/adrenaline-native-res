@@ -26,6 +26,7 @@ use nativeres_core::psp_link::{copy_method, SpanTable, VramRequestTable, VRAM_RE
 use nativeres_core::early_frame::EarlyBoard;
 use nativeres_core::frame_builder::DirectLists;
 use nativeres_core::index_memo::IndexMemo;
+use nativeres_core::list_memo::ListMemo;
 use nativeres_core::vertex_cache::VertexCache;
 use nativeres_core::report::{self, TextBuffer};
 use nativeres_core::stats::FrameStats;
@@ -85,7 +86,8 @@ pub fn vram_probe(out: *mut u32) {
 /// plugin's copy (`raw_arena::VRAM_DIRECT`) unless the game is excluded, raw
 /// draws looked through for triangles next to the camera
 /// (`near_cut::RAW_DRAWS`) in the games that need it, 565 screen targets
-/// (`targets::NARROW_TARGETS`). A debug `vramdirect`, `nearcut 2` or
+/// (`targets::NARROW_TARGETS`), lists called again taken from their first
+/// call (`list_memo::WANTED`). A debug `vramdirect`, `nearcut 2` or
 /// `target565` holds until the next game.
 fn apply_game_quirks(title_words: [u32; 2]) {
     let Some(title) = event_ring::unpack_title_id(title_words) else {
@@ -94,6 +96,35 @@ fn apply_game_quirks(title_words: [u32; 2]) {
     nativeres_core::raw_arena::VRAM_DIRECT.store(nativeres_core::game_quirks::vram_direct(&title), Ordering::Relaxed);
     nativeres_core::near_cut::RAW_DRAWS.store(nativeres_core::game_quirks::near_cut(&title), Ordering::Relaxed);
     crate::targets::NARROW_TARGETS.store(nativeres_core::game_quirks::narrow_targets(&title), Ordering::Relaxed);
+    nativeres_core::list_memo::WANTED.store(nativeres_core::game_quirks::repeated_lists(&title), Ordering::Relaxed);
+}
+
+/// The capture's memo of lists called again in a frame (core `list_memo`,
+/// ~29 KiB of our heap), made for the games that want it and given back when
+/// another one starts. Without room: every list walked.
+fn make_list_memo(capture: &mut Capture) {
+    let wanted = nativeres_core::list_memo::WANTED.load(Ordering::Relaxed);
+    if wanted == capture.has_list_memo() {
+        return;
+    }
+    if !wanted {
+        if let Some(memo) = capture.set_list_memo(None) {
+            crate::heap::free(memo as *mut ListMemo as *mut c_void);
+        }
+        return;
+    }
+    let place = crate::heap::alloc_zeroed(core::mem::size_of::<ListMemo>()) as *mut ListMemo;
+    if place.is_null() {
+        log::append(b"list memo: no memory\n");
+        return;
+    }
+    // Safe: zeroed, ours alone, of the right size; 8-byte aligned, as a memo
+    // needs (words).
+    capture.set_list_memo(Some(unsafe {
+        ListMemo::init_zeroed(place);
+        &mut *place
+    }));
+    log::append(b"list memo ready\n");
 }
 
 fn vram_table() -> *mut VramRequestTable {
@@ -2503,6 +2534,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             if header.title_id != quirks_title {
                 quirks_title = header.title_id;
                 apply_game_quirks(header.title_id);
+                make_list_memo(&mut state.capture);
             }
         }
         if header.magic != event_ring::MAGIC || header.version != event_ring::VERSION {

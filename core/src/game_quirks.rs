@@ -98,6 +98,19 @@ pub fn narrow_targets(title_id: &[u8]) -> bool {
     NARROW_TARGET_GAMES.contains(&&title_id[..length])
 }
 
+/// Games that call the same lists several times a frame, only their world
+/// matrix changed: the later calls are taken from the first (`list_memo`).
+/// Of the games tested only Need for Speed Underground Rivals (more than
+/// half of a race frame's commands); the others' walks would pay for the
+/// look-up and find nothing.
+const REPEATED_LIST_GAMES: &[&[u8]] = NEAR_CUT_GAMES;
+
+/// Whether the game `title_id` (NUL-terminated or not) is one of them.
+pub fn repeated_lists(title_id: &[u8]) -> bool {
+    let length = title_id.iter().position(|&byte| byte == 0).unwrap_or(title_id.len());
+    REPEATED_LIST_GAMES.contains(&&title_id[..length])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,10 +118,10 @@ mod tests {
     #[test]
     fn only_listed_games_are_looked_through_for_near_triangles() {
         for nfs in [&b"ULES00025\0"[..], b"ULES00025", b"ULUS10007"] {
-            assert!(near_cut(nfs) && narrow_targets(nfs), "{:?}", nfs);
+            assert!(near_cut(nfs) && narrow_targets(nfs) && repeated_lists(nfs), "{:?}", nfs);
         }
         for other in [&b"ULES00318\0"[..], b"ULES00581", b"UCES00842", b"ULUS10442", b"\0", b""] {
-            assert!(!near_cut(other) && !narrow_targets(other), "{:?}", other);
+            assert!(!near_cut(other) && !narrow_targets(other) && !repeated_lists(other), "{:?}", other);
         }
     }
 

@@ -223,6 +223,8 @@ pub struct FrameStats {
     pub cache: crate::vertex_cache::CacheStats,
     /// The raw draws the capture thread wrote itself (`frame_builder`).
     pub direct: crate::frame_builder::DirectStats,
+    /// Lists called again (`list_memo`).
+    pub lists: crate::list_memo::ListStats,
 
     // Frame building (phase 2 renderer), only counted when it runs.
     /// 3D draws not rendered: skinned ones (bone weights).
@@ -343,6 +345,7 @@ impl FrameStats {
             transfers_skipped: 0,
             cache: crate::vertex_cache::CacheStats { hits: 0, misses: 0, stored: 0, full: 0, cpu_only: 0, changing: 0, quick: 0, repeated: 0, raw_runs: 0, raw_bytes: 0, raw_full: 0, raw_lit: 0, raw_psp_ram: 0, raw_psp_ram_bytes: 0, raw_converted: 0, raw_gathered: 0, raw_full_at: [0; 4], raw_kept: 0 },
             direct: crate::frame_builder::DirectStats::EMPTY,
+            lists: crate::list_memo::ListStats::EMPTY,
             skipped_3d_draws: 0,
             skipped_point_line_draws: 0,
             unreadable_draws: 0,

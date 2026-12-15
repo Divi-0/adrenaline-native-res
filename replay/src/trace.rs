@@ -187,6 +187,10 @@ impl CommandVisitor for DrawTracer {
         self.wants_all
     }
 
+    fn sees_nothing(&self) -> bool {
+        !self.wants_all
+    }
+
     fn visit<M: PspMemory>(&mut self, command: Command, ge: &GeState, memory: &mut M) {
         self.opcode_counts[command.opcode() as usize] += 1;
         if command.opcode() == op::PRIM {

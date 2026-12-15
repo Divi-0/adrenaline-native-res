@@ -134,6 +134,44 @@ impl DirectLists {
     }
 }
 
+/// Where the draws written so far end (`FrameBuilder::list_mark`).
+#[derive(Clone, Copy)]
+pub struct ListMark {
+    draws: u32,
+    indices: u32,
+    /// The newest draw's index count: a list's first draw may join it.
+    last_index_count: u32,
+    /// `DirectStats::prims`.
+    prims: u32,
+}
+
+/// The draws a list wrote (`FrameBuilder::list_draws`): `first..end` of
+/// `DirectLists::draws`, with the indices `first_index..index_end` of them
+/// only (its first draw may have joined the one before the list, and draws
+/// after the list may join its last).
+#[derive(Clone, Copy, Debug)]
+pub struct ListDraws {
+    first: u32,
+    end: u32,
+    first_index: u32,
+    index_end: u32,
+}
+
+impl ListDraws {
+    pub const EMPTY: ListDraws = ListDraws { first: 0, end: 0, first_index: 0, index_end: 0 };
+
+    /// The part of `draw` (one of `first..end`) the list wrote.
+    #[inline]
+    fn part_of(&self, draw: &Draw) -> Draw {
+        if draw.first_index & MEMO_INDICES != 0 {
+            return *draw; // its corners lie in the index memo, all its own
+        }
+        let first_index = draw.first_index.max(self.first_index);
+        let end = (draw.first_index + draw.index_count).min(self.index_end);
+        Draw { first_index, index_count: end - first_index, ..*draw }
+    }
+}
+
 /// The previous raw draw's table entries and what they were worked out
 /// from. A draw with the same vertex format, the same transform inputs (by
 /// their change numbers, `TransformInputs::changes`) and the same raw colours
@@ -696,6 +734,154 @@ impl FrameBuilder {
             });
         }
         Some(Ok(()))
+    }
+
+    /// Where the draws written so far end; `None` while inactive.
+    pub fn list_mark(&self) -> Option<ListMark> {
+        let lists = self.lists.as_deref().filter(|_| self.active)?;
+        let last_index_count = (self.counts.draw_count as usize).checked_sub(1).map_or(0, |last| lists.draws[last].index_count);
+        Some(ListMark { draws: self.counts.draw_count, indices: self.counts.index_count, last_index_count, prims: self.stats.prims })
+    }
+
+    /// The draws written since `mark`, if `prims` PRIMs were walked since
+    /// and each was written here: `None` if the recorder has some of them,
+    /// some were left out, or nothing was written.
+    pub fn list_draws(&self, mark: &ListMark, prims: u32) -> Option<ListDraws> {
+        let lists = self.lists.as_deref().filter(|_| self.active)?;
+        if self.stats.prims - mark.prims != prims || self.counts.overflowed != 0 {
+            return None;
+        }
+        // The draw before may have grown by the list's first PRIMs.
+        let joined = (mark.draws as usize).checked_sub(1).map(|last| &lists.draws[last]).filter(|last| last.index_count != mark.last_index_count);
+        if joined.is_some_and(|last| last.first_index & MEMO_INDICES != 0) {
+            return None;
+        }
+        let first = mark.draws - joined.is_some() as u32;
+        let draws = ListDraws { first, end: self.counts.draw_count, first_index: mark.indices, index_end: self.counts.index_count };
+        (draws.first < draws.end).then_some(draws)
+    }
+
+    /// Writes the draws of a list again (`list_memo`), as walking it again
+    /// would: the same vertices, table entries and indices; `world`: with
+    /// this world matrix (rows) in place of theirs. False if they can't be
+    /// (no room; the GPU lights them, which depends on the world matrix):
+    /// nothing is written then.
+    pub fn repeat_draws(&mut self, frame: *mut Frame, stream: &mut DrawStream, from: &ListDraws, world: Option<[[f32; 4]; 3]>, prims: u32) -> bool {
+        let Some(lists) = self.lists.as_deref_mut().filter(|_| self.active) else {
+            return false;
+        };
+        let (draws, indices) = (from.end - from.first, from.index_end - from.first_index);
+        if self.order_count + 2 >= MAX_ORDER
+            || (self.counts.draw_count + draws) as usize > MAX_DRAWS
+            || (self.counts.index_count + indices) as usize > MAX_INDICES
+        {
+            return false;
+        }
+        // Safe: while active the raw tables are this thread's
+        // (`DrawStream::set_raw_tables_with_consumer`).
+        let mut tables = unsafe { Frame::raw_tables_raw(frame) };
+        if world.is_some() {
+            let unlit = |draw: &Draw| tables.raw_transform(draw.transform).is_some_and(|transform| transform.light_set == 0);
+            if !lists.draws[from.first as usize..from.end as usize].iter().all(unlit) || !tables.has_raw_transforms_for(draws) {
+                return false;
+            }
+        }
+        // As `try_record` starts a stretch after a fallback segment.
+        let before = self.order_count.checked_sub(1).map(|last| lists.order[last]);
+        let starts_stretch = !matches!(before, Some(Stretch::Direct { .. }));
+        if starts_stretch {
+            self.counts.merge_floor = self.counts.draw_count;
+            let first = self.counts.draw_count;
+            lists.order[self.order_count] = Stretch::Direct { first, end: first };
+            if let Some(board) = self.board.filter(|_| self.early) {
+                if let Some(Stretch::Fallback { segment }) = before {
+                    board.close_segment(segment, stream.queued_counts().0);
+                    stream.wake_consumer();
+                }
+                board.set_direct(self.order_count, first);
+            }
+            self.order_count += 1;
+        }
+        // The draws' old transform and what stands for it now.
+        let mut moved = (0, 0);
+        for number in from.first..from.end {
+            let mut draw = from.part_of(&lists.draws[number as usize]);
+            if let Some(world) = world {
+                if moved.0 != draw.transform {
+                    let place = tables.moved_raw_transform(draw.transform, world).expect("checked: room for one each");
+                    moved = (draw.transform, place);
+                }
+                draw.transform = moved.1;
+            }
+            if draw.first_index & MEMO_INDICES == 0 {
+                let (source, at) = (draw.first_index as usize, self.counts.index_count as usize);
+                lists.indices.copy_within(source..source + draw.index_count as usize, at);
+                draw.first_index = at as u32;
+                self.counts.index_count += draw.index_count;
+                // Joined with the draw before as `Geometry::finish_raw_draw`
+                // joins them.
+                if self.counts.draw_count > self.counts.merge_floor {
+                    let previous = &mut lists.draws[self.counts.draw_count as usize - 1];
+                    if previous.same_state(&draw)
+                        && previous.first_vertex == draw.first_vertex
+                        && previous.first_index + previous.index_count == draw.first_index
+                    {
+                        previous.index_count += draw.index_count;
+                        continue;
+                    }
+                }
+            }
+            lists.draws[self.counts.draw_count as usize] = draw;
+            self.counts.draw_count += 1;
+        }
+        // The next call goes on after other vertices than these.
+        self.last_run = None;
+        self.stats.prims += prims;
+        if self.early && (starts_stretch || self.counts.draw_count.wrapping_sub(self.checkpoint_draws) >= crate::early_frame::CHECKPOINT_DRAWS) {
+            self.publish_checkpoint(stream);
+        }
+        true
+    }
+
+    /// Whether the draws `new` (just written with the world matrix `world`)
+    /// are what `repeat_draws` would have made of `old`, but for where their
+    /// vertices were copied to (`list_memo`'s check mode).
+    pub fn same_list_draws(&self, frame: *mut Frame, old: &ListDraws, new: &ListDraws, world: &[f32; 12]) -> bool {
+        let Some(lists) = self.lists.as_deref() else {
+            return false;
+        };
+        // Safe: as in `repeat_draws`.
+        let tables = unsafe { Frame::raw_tables_raw(frame) };
+        let world = crate::transform::rows_of_4x3(world);
+        // Draws may have joined otherwise: compared run by run.
+        let runs = |list: &ListDraws| {
+            let list = *list;
+            lists.draws[list.first as usize..list.end as usize].iter().flat_map(move |draw| {
+                let part = list.part_of(draw);
+                let size = if part.flags & draw_flags::INDEX_RUNS != 0 { 3 } else { part.index_count.max(1) };
+                (0..part.index_count / size).map(move |run| (part, part.first_index + run * size, size))
+            })
+        };
+        let same = |(a, at_a, size): (Draw, u32, u32), (b, at_b, size_b): (Draw, u32, u32)| {
+            let (Some(ta), Some(tb)) = (tables.raw_transform(a.transform), tables.raw_transform(b.transform)) else {
+                return false;
+            };
+            let in_lists = (a.first_index | b.first_index) & MEMO_INDICES == 0 && a.flags & draw_flags::INDEX_RUNS != 0;
+            a.same_state(&Draw { transform: a.transform, ..b })
+                && size == size_b
+                && (ta.camera, ta.light_set, ta.lighting_key) == (tb.camera, tb.light_set, tb.lighting_key)
+                && tb.world == world
+                // Runs: the same primitive type and count.
+                && (!in_lists || lists.indices[at_a as usize..at_a as usize + 2] == lists.indices[at_b as usize..at_b as usize + 2])
+        };
+        let (mut a, mut b) = (runs(old), runs(new));
+        loop {
+            match (a.next(), b.next()) {
+                (None, None) => return true,
+                (Some(a), Some(b)) if same(a, b) => {}
+                _ => return false,
+            }
+        }
     }
 
     /// Before the frame's end rewrites it in place (`finish_frame`, the
