@@ -70,6 +70,30 @@ const PRIM_SPRITES: u16 = 6;
 /// bench runs (pictures are wrong then).
 pub static REDRAW_SKIP: AtomicU32 = AtomicU32::new(0);
 
+/// What a draw's preparation takes over from the draws before it instead of
+/// working it out again (`memos`, a bit each): a race frame of Need for Speed
+/// has ~800 draws of 23 kinds of state, ~250 objects and ~160 textures.
+/// Everything remembered is a function of what it is remembered by: the same
+/// picture. All on by default; debug `drawmemo <bits>`, 0 = as before.
+pub static DRAW_MEMO: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The bits of `DRAW_MEMO`.
+pub mod memos {
+    /// The opaque check asks no vertices of a format without alpha.
+    pub const NO_ALPHA: u32 = 1;
+    /// Objects far from the camera (near_pieces.rs), and the helper's sweep
+    /// for the draws that need it (draw_ahead.rs).
+    pub const NEAR: u32 = 2;
+    /// A texture's words with the draw's filter, wrap mode and palette.
+    pub const TEXTURE: u32 = 4;
+    /// The raw program for a format, its colour rules and light set.
+    pub const PROGRAM: u32 = 8;
+}
+
+pub(crate) fn draw_memo(bit: u32) -> bool {
+    DRAW_MEMO.load(Ordering::Relaxed) & bit != 0
+}
+
 /// Debug `uniformreuse 0|1` (1, default): a frame-read draw keeps the
 /// fragment uniform buffer of the read draw before it when its program and
 /// every value it would write are the same (`ReadUniforms`), and a vertex
@@ -829,10 +853,17 @@ fn vertices_reach(frame: &Frame, draw: &Draw, indices: DrawIndices, target: u8) 
     // Lit by the GPU: its light set decides the alpha (core
     // `lit_alpha_reaches`).
     let lights = frame.raw_light_set_of(draw);
+    let format = VertexFormat(draw.vertex_format);
+    // A format without vertex alpha (no colour, or 565: 255) asks no vertex:
+    // the rules decide, as they would after the span, the window and the
+    // marks were worked out (Need for Speed: 9 of 10 draws).
+    if draw_memo(memos::NO_ALPHA) && matches!(format.color_format_bits(), 0..=4) {
+        let alpha = (format.color_format_bits() == 4).then_some(0xFF);
+        return colors.alpha_reaches_lit(lights, alpha, target);
+    }
     let Some((base, region_end)) = raw_window(frame, draw) else {
         return false;
     };
-    let format = VertexFormat(draw.vertex_format);
     let layout = format.layout();
     let stride = layout.size as usize;
     // A span in the plugin's VRAM copy whose bytes are unchanged since it
@@ -1721,7 +1752,55 @@ struct GxmState {
     /// The scissor clip slot bound as the vertex programs' uniform buffer 1
     /// (`bind_clip_slot`; None: not known).
     clip_slot: Option<usize>,
+    /// The last raw draw's program (`memos::PROGRAM`).
+    raw_choice: Option<RawChoice>,
 }
+
+/// A raw draw's program with all it was chosen by (the numbers: entries of
+/// the frame's tables, which stay as they are while the scene is drawn).
+#[derive(Clone, Copy)]
+struct RawChoice {
+    format: u32,
+    raw_colors: u32,
+    light_set: u16,
+    clips: bool,
+    variant: RawVariant,
+    color: RawColor,
+    program: *mut c_void,
+}
+
+/// Texture words kept (`memos::TEXTURE`), by the texture's number in the frame.
+const TEXTURE_WORDS: usize = 128;
+
+/// The words of a texture as a draw set them, and what they were made from.
+#[derive(Clone, Copy)]
+struct TextureKey {
+    words: [u32; 4],
+    palette: usize,
+    /// The draw's flags that go into the words.
+    flags: u32,
+    /// Bit 0: filtered linearly, bit 1: the program names the level.
+    sampling: u32,
+}
+
+impl TextureKey {
+    fn same(&self, other: &Self) -> bool {
+        self.palette == other.palette && self.flags == other.flags && self.sampling == other.sampling && same_words(&self.words, &other.words)
+    }
+}
+
+struct KeptTexture {
+    key: TextureKey,
+    texture: gxm::Texture,
+}
+
+const NO_TEXTURE: KeptTexture = KeptTexture {
+    key: TextureKey { words: [0; 4], palette: 0, flags: u32::MAX, sampling: 0 },
+    texture: gxm::Texture { control_words: [0; 4] },
+};
+
+/// Display thread only (`draw_textured`).
+static KEPT_TEXTURES: SingleThreaded<[KeptTexture; TEXTURE_WORDS]> = SingleThreaded::new([NO_TEXTURE; TEXTURE_WORDS]);
 
 const FORGOTTEN: GxmState = GxmState {
     vertex_program: null(),
@@ -1742,6 +1821,7 @@ const FORGOTTEN: GxmState = GxmState {
     textured_far: 0.0,
     read_uniforms: None,
     clip_slot: None,
+    raw_choice: None,
 };
 
 /// The scissor clip slots' use (`clip_slot_for`): the scene each was last
@@ -2899,6 +2979,67 @@ impl Draws {
         self.use_raw_viewport(camera);
     }
 
+    /// The smallest raw program that takes `draw`'s weights and lights, and its
+    /// program for the draw's format (null: no place for it). Remembered from
+    /// the draw before (`memos::PROGRAM`).
+    fn raw_program(&mut self, frame: &Frame, draw: &Draw, colors: Option<&RawColors>) -> (RawVariant, RawColor, *mut c_void) {
+        let transform = frame.raw_transform_of(draw).map(|(transform, _)| transform);
+        let light_set = transform.map_or(0, |transform| transform.light_set);
+        let clips = self.state.clip_slot.is_some_and(|slot| slot != 0);
+        let known = self.state.raw_choice.filter(|known| {
+            known.format == draw.vertex_format && known.raw_colors == draw.raw_colors && known.light_set == light_set && known.clips == clips && !clips
+        });
+        if let Some(known) = known.filter(|_| draw_memo(memos::PROGRAM)) {
+            stats().fixed_color_draws += (known.color != RawColor::Any) as u32;
+            return (known.variant, known.color, known.program);
+        }
+        let weights = if (draw.vertex_format >> 9) & 3 != 0 { ((draw.vertex_format >> 14) & 7) + 1 } else { 0 };
+        let lit_with_lights = !colors.is_some_and(|colors| colors.rules[0] < 2.5);
+        let plain = RAW_PLAIN.load(Ordering::Relaxed) != 0;
+        let variants = RAW_VARIANTS.load(Ordering::Relaxed) != 0;
+        let mut variant = raw_variant(weights, lit_with_lights, plain, variants);
+        // Point lights: only the point-light programs take them (core
+        // `LightingRegisters::raw_ready`: at most four bones; recorded
+        // so only while they exist, `make_arenas`).
+        let point = lit_with_lights
+            && frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(has_point_lights);
+        if point {
+            variant = variant.point();
+        } else if variant != variant.flat() && RAW_FLAT_LIGHTS.load(Ordering::Relaxed) != 0 {
+            let flat = frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(flat_lights);
+            if flat && self.programs.raw_set(variant.flat(), RawColor::Any).ready() {
+                variant = variant.flat();
+            }
+        }
+        if !self.programs.raw_set(variant, RawColor::Any).ready() {
+            variant = RawVariant::Full;
+        }
+        // Under a scissor the region clip can't give exactly, the
+        // program with clip distances: the generic one
+        // (nativeres_raw_v.cg SCISSOR_CLIP; `draw_state` bound the
+        // draw's clip slot already). Point lights only the point-light
+        // programs take, which have none: counted.
+        let clips = self.state.clip_slot.is_some_and(|slot| slot != 0);
+        if clips && !variant.point_lights() {
+            variant = RawVariant::Full;
+        } else if clips {
+            stats().scissor_clip_missed += 1;
+        }
+        // The program for the draw's colour format, if there is one.
+        let mut color = RawColor::Any;
+        if !clips && variant != RawVariant::Full && !variant.point_lights() && RAW_FIXED_COLOR.load(Ordering::Relaxed) != 0 {
+            let fixed = RawColor::of_format(draw.vertex_format);
+            if self.programs.raw_set(variant, fixed).ready() {
+                color = fixed;
+            }
+        }
+        stats().fixed_color_draws += (color != RawColor::Any) as u32;
+        let program = self.programs.raw_set(variant, color).program_for(draw.vertex_format) as *mut c_void;
+        // (Not a missing one: the next draw asks again.)
+        self.state.raw_choice = (!program.is_null()).then_some(RawChoice { format: draw.vertex_format, raw_colors: draw.raw_colors, light_set, clips, variant, color, program });
+        (variant, color, program)
+    }
+
     /// The raw programs' bones and uSkin (nativeres_raw_v.cg): the programs
     /// with four or eight bones get as many (the format's, zeros for the
     /// rest) and skin where uSkin.x is 1; the one-bone programs get bone 0
@@ -3972,51 +4113,13 @@ impl Draws {
                 n if n <= frame.raw_colors_count => frame.raw_colors.get(n as usize - 1),
                 _ => None,
             };
+            let mut raw_program = None;
             // The smallest raw program that takes the draw's weights and lights.
             let set = if sprites {
                 if read && matches!(read_variant, ReadVariant::Fast { way: ReadWay::SpriteAdd, .. }) { RawSetChoice::FactorSprites } else { RawSetChoice::Sprites }
             } else {
-                let weights = if (draw.vertex_format >> 9) & 3 != 0 { ((draw.vertex_format >> 14) & 7) + 1 } else { 0 };
-                let lit_with_lights = !colors.is_some_and(|colors| colors.rules[0] < 2.5);
-                let plain = RAW_PLAIN.load(Ordering::Relaxed) != 0;
-                let variants = RAW_VARIANTS.load(Ordering::Relaxed) != 0;
-                let mut variant = raw_variant(weights, lit_with_lights, plain, variants);
-                // Point lights: only the point-light programs take them (core
-                // `LightingRegisters::raw_ready`: at most four bones; recorded
-                // so only while they exist, `make_arenas`).
-                let point = lit_with_lights
-                    && frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(has_point_lights);
-                if point {
-                    variant = variant.point();
-                } else if variant != variant.flat() && RAW_FLAT_LIGHTS.load(Ordering::Relaxed) != 0 {
-                    let flat = frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(flat_lights);
-                    if flat && self.programs.raw_set(variant.flat(), RawColor::Any).ready() {
-                        variant = variant.flat();
-                    }
-                }
-                if !self.programs.raw_set(variant, RawColor::Any).ready() {
-                    variant = RawVariant::Full;
-                }
-                // Under a scissor the region clip can't give exactly, the
-                // program with clip distances: the generic one
-                // (nativeres_raw_v.cg SCISSOR_CLIP; `draw_state` bound the
-                // draw's clip slot already). Point lights only the point-light
-                // programs take, which have none: counted.
-                let clips = self.state.clip_slot.is_some_and(|slot| slot != 0);
-                if clips && !variant.point_lights() {
-                    variant = RawVariant::Full;
-                } else if clips {
-                    stats().scissor_clip_missed += 1;
-                }
-                // The program for the draw's colour format, if there is one.
-                let mut color = RawColor::Any;
-                if !clips && variant != RawVariant::Full && !variant.point_lights() && RAW_FIXED_COLOR.load(Ordering::Relaxed) != 0 {
-                    let fixed = RawColor::of_format(draw.vertex_format);
-                    if self.programs.raw_set(variant, fixed).ready() {
-                        color = fixed;
-                        stats().fixed_color_draws += 1;
-                    }
-                }
+                let (variant, color, program) = self.raw_program(frame, draw, colors);
+                raw_program = Some(program);
                 match variant {
                     RawVariant::Plain | RawVariant::Plain4 => stats().plain_draws += 1,
                     RawVariant::Lit1 | RawVariant::Lit4 => stats().lit_variant_draws += 1,
@@ -4035,7 +4138,7 @@ impl Draws {
             let program = match set {
                 RawSetChoice::Sprites => self.programs.sprites.program_for(draw.vertex_format),
                 RawSetChoice::FactorSprites => self.programs.factor_sprites.program_for(draw.vertex_format),
-                RawSetChoice::Raw(variant, color) => self.programs.raw_set(variant, color).program_for(draw.vertex_format),
+                RawSetChoice::Raw(..) => raw_program.unwrap_or(null_mut()),
             };
             let in_psp_ram = draw.flags & draw_flags::RAW_PSP_RAM != 0;
             let (Some(blocks), Some(colors)) = (frame.raw_transform_of(draw), colors) else {
@@ -4188,42 +4291,52 @@ impl Draws {
             if wide_texture && !wide_filter && linear {
                 stats().ge_wide_inexact += 1;
             }
-            let filter = if linear { gxm::TEXTURE_FILTER_LINEAR } else { gxm::TEXTURE_FILTER_POINT };
-            let address = |clamp: u32| if draw.flags & clamp != 0 { gxm::TEXTURE_ADDR_CLAMP } else { gxm::TEXTURE_ADDR_REPEAT };
-            // Safe: our copy of the texture state.
-            unsafe {
-                gxm::sceGxmTextureSetMinFilter(&mut gxm_texture, filter);
-                gxm::sceGxmTextureSetMagFilter(&mut gxm_texture, filter);
-                gxm::sceGxmTextureSetUAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_U));
-                gxm::sceGxmTextureSetVAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_V));
-                // Mip levels (menu "NativeRes Distant Textures"): the GPU picks
-                // the level; blended between two with the GE's "mip linear"
-                // filters; the bias from the capture (lod bias field 31 + 8 x
-                // levels, measured with `draw_mip_test`). Textures without
-                // levels have a mip count of 0.
-                if draw.flags & draw_flags::MIPS != 0 && gxm::sceGxmTextureGetMipmapCount(&gxm_texture) > 1 {
-                    let mip_filter = if draw.flags & draw_flags::MIP_LINEAR != 0 {
-                        gxm::TEXTURE_MIP_FILTER_ENABLED
-                    } else {
-                        gxm::TEXTURE_MIP_FILTER_DISABLED
-                    };
-                    gxm::sceGxmTextureSetMipFilter(&mut gxm_texture, mip_filter);
-                    if draw.flags & draw_flags::MIP_SLOPE != 0 {
-                        // Slope mode: the SLOPE_LOD program names the level
-                        // (no bias: its bits hold the slope base); without
-                        // one, level 0 only.
-                        gxm::sceGxmTextureSetLodBias(&mut gxm_texture, 31);
-                        if !slope_levels {
-                            gxm::sceGxmTextureSetMipmapCount(&mut gxm_texture, 1);
+            const KEPT_FLAGS: u32 =
+                draw_flags::CLAMP_U | draw_flags::CLAMP_V | draw_flags::MIPS | draw_flags::MIP_LINEAR | draw_flags::MIP_SLOPE | draw_flags::MIP_BIAS_MASK;
+            let key = TextureKey { words: gxm_texture.control_words, palette: palette as usize, flags: draw.flags & KEPT_FLAGS, sampling: linear as u32 | (slope_levels as u32) << 1 };
+            // Safe: display thread only.
+            let kept = &mut unsafe { KEPT_TEXTURES.get() }[draw.texture as usize % TEXTURE_WORDS];
+            if draw_memo(memos::TEXTURE) && kept.key.same(&key) {
+                gxm_texture = kept.texture;
+            } else {
+                let filter = if linear { gxm::TEXTURE_FILTER_LINEAR } else { gxm::TEXTURE_FILTER_POINT };
+                let address = |clamp: u32| if draw.flags & clamp != 0 { gxm::TEXTURE_ADDR_CLAMP } else { gxm::TEXTURE_ADDR_REPEAT };
+                // Safe: our copy of the texture state.
+                unsafe {
+                    gxm::sceGxmTextureSetMinFilter(&mut gxm_texture, filter);
+                    gxm::sceGxmTextureSetMagFilter(&mut gxm_texture, filter);
+                    gxm::sceGxmTextureSetUAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_U));
+                    gxm::sceGxmTextureSetVAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_V));
+                    // Mip levels (menu "NativeRes Distant Textures"): the GPU picks
+                    // the level; blended between two with the GE's "mip linear"
+                    // filters; the bias from the capture (lod bias field 31 + 8 x
+                    // levels, measured with `draw_mip_test`). Textures without
+                    // levels have a mip count of 0.
+                    if draw.flags & draw_flags::MIPS != 0 && gxm::sceGxmTextureGetMipmapCount(&gxm_texture) > 1 {
+                        let mip_filter = if draw.flags & draw_flags::MIP_LINEAR != 0 {
+                            gxm::TEXTURE_MIP_FILTER_ENABLED
+                        } else {
+                            gxm::TEXTURE_MIP_FILTER_DISABLED
+                        };
+                        gxm::sceGxmTextureSetMipFilter(&mut gxm_texture, mip_filter);
+                        if draw.flags & draw_flags::MIP_SLOPE != 0 {
+                            // Slope mode: the SLOPE_LOD program names the level
+                            // (no bias: its bits hold the slope base); without
+                            // one, level 0 only.
+                            gxm::sceGxmTextureSetLodBias(&mut gxm_texture, 31);
+                            if !slope_levels {
+                                gxm::sceGxmTextureSetMipmapCount(&mut gxm_texture, 1);
+                            }
+                        } else {
+                            let bias = 31 + ((draw.flags & draw_flags::MIP_BIAS_MASK) >> draw_flags::MIP_BIAS_SHIFT) as u8 as i8 as i32;
+                            gxm::sceGxmTextureSetLodBias(&mut gxm_texture, bias.clamp(0, 63) as u32);
                         }
-                    } else {
-                        let bias = 31 + ((draw.flags & draw_flags::MIP_BIAS_MASK) >> draw_flags::MIP_BIAS_SHIFT) as u8 as i8 as i32;
-                        gxm::sceGxmTextureSetLodBias(&mut gxm_texture, bias.clamp(0, 63) as u32);
+                    }
+                    if !palette.is_null() {
+                        gxm::sceGxmTextureSetPalette(&mut gxm_texture, palette);
                     }
                 }
-                if !palette.is_null() {
-                    gxm::sceGxmTextureSetPalette(&mut gxm_texture, palette);
-                }
+                *kept = KeptTexture { key, texture: gxm_texture };
             }
             self.use_texture(&gxm_texture);
         }

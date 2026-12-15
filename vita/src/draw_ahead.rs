@@ -21,10 +21,10 @@ use core::ptr::null_mut;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use nativeres_core::ahead_job::{AheadJob, Taken};
-use nativeres_core::frame::{draw_flags, Draw, Frame};
+use nativeres_core::frame::{draw_flags, Draw, Frame, MAX_DRAWS};
 use nativeres_core::texel_grid::{self, GridSampling, KeptCorners};
 
-use crate::draw::{placed_vertices, Placed};
+use crate::draw::{draw_memo, memos, placed_vertices, Placed};
 use crate::near_pieces::{self, NearPieces, View};
 use crate::render_stats::stats;
 use crate::{frame_pool, frames, sys, SingleThreaded};
@@ -122,6 +122,25 @@ impl Stretch {
     }
 }
 
+/// The sweep (`sweep`): the frame's draws from `SWEPT_FROM` up to `SWEPT_TO`
+/// (addresses; 0: none) with a bit each in `TO_LOOK_AT`, set if `look_at` may
+/// find something. Draws without it need nothing: known long before the
+/// helper's slow work gets to them, which is for the few with it.
+static SWEPT_FROM: AtomicUsize = AtomicUsize::new(0);
+static SWEPT_TO: AtomicUsize = AtomicUsize::new(0);
+static TO_LOOK_AT: [AtomicU32; MAX_DRAWS / 32] = [const { AtomicU32::new(0) }; MAX_DRAWS / 32];
+
+fn is_to_look_at(index: usize) -> bool {
+    TO_LOOK_AT.get(index / 32).is_none_or(|bits| bits.load(Ordering::Relaxed) >> (index % 32) & 1 != 0)
+}
+
+/// Whether the sweep found that the draw at `at` needs nothing.
+fn needs_nothing(at: usize) -> bool {
+    let to = SWEPT_TO.load(Ordering::Acquire);
+    let from = SWEPT_FROM.load(Ordering::Relaxed);
+    at < to && at >= from && !is_to_look_at((at - from) / size_of::<Draw>())
+}
+
 /// The frame's last draws, gone through first, and those before them.
 static LAST: Stretch = Stretch::new(0, TAIL_ENTRIES);
 static FRONT: Stretch = Stretch::new(TAIL_ENTRIES, MOST_ENTRIES - TAIL_ENTRIES);
@@ -150,6 +169,7 @@ fn block() -> *mut u8 {
 fn forget() {
     LAST.forget();
     FRONT.forget();
+    SWEPT_TO.store(0, Ordering::Release);
     DISPLAY_AT.store(0, Ordering::Relaxed);
 }
 
@@ -243,6 +263,10 @@ pub fn publish(published: *mut Frame, swap: impl FnOnce() -> *mut Frame) -> *mut
 pub fn of_draw(draw: &Draw) -> Ahead {
     let at = draw as *const Draw as usize;
     DISPLAY_AT.store(at, Ordering::Relaxed);
+    if needs_nothing(at) {
+        stats().ahead_used += 1;
+        return Ahead::Nothing;
+    }
     let Some(stretch) = [&LAST, &FRONT].into_iter().find(|stretch| stretch.has(at)) else {
         stats().ahead_late += (LAST.from.load(Ordering::Relaxed) != 0) as u32; // (the helper has begun)
         return Ahead::Unknown;
@@ -310,29 +334,50 @@ impl Room {
     }
 }
 
-/// Goes through `frame`'s draws, the last ones first, until all are done, the
-/// block's end or the job's.
+/// Goes through `frame`'s draws that may need something (`sweep`), the last
+/// ones first, until all are done, the block's end or the job's.
 ///
 /// # Safety
 /// `block` is `BLOCK_BYTES` long, aligned to 64 and nobody else's.
 unsafe fn work(frame: &Frame, block: *mut u8) {
     const { assert!(align_of::<Entry>() <= 64 && MOST_ENTRIES * size_of::<Entry>() < BLOCK_BYTES / 2) };
     let mut room = Room { block, used: MOST_ENTRIES * size_of::<Entry>(), full: false };
+    let mut view = View::NONE;
+    let swept = draw_memo(memos::NEAR) && sweep(frame, &mut view);
     let last = frame.draws().len().saturating_sub(TAIL.load(Ordering::Relaxed) as usize);
-    go_through(frame, last..frame.draws().len(), &LAST, &mut room);
-    go_through(frame, 0..last, &FRONT, &mut room);
+    go_through(frame, last..frame.draws().len(), &LAST, &mut room, &mut view, swept);
+    go_through(frame, 0..last, &FRONT, &mut room, &mut view, swept);
+}
+
+/// Which of `frame`'s draws may need something, from their state, object and
+/// format: no vertex is read. False: stopped before the end.
+fn sweep(frame: &Frame, view: &mut View) -> bool {
+    let draws = frame.draws();
+    let base = draws.as_ptr() as usize;
+    SWEPT_FROM.store(base, Ordering::Relaxed);
+    for (word, part) in draws.chunks(32).enumerate() {
+        if JOB.is_stopped() || word >= TO_LOOK_AT.len() {
+            return false;
+        }
+        let bits = part.iter().enumerate().fold(0, |bits, (k, draw)| {
+            let wanted = draw.flags & draw_flags::TEXTURED != 0 && (texel_grid::may_be_on_grid(frame, draw) || near_pieces::may_have(frame, draw, view));
+            bits | (wanted as u32) << k
+        });
+        TO_LOOK_AT[word].store(bits, Ordering::Relaxed);
+        SWEPT_TO.store(base + (32 * word + part.len()) * size_of::<Draw>(), Ordering::Release);
+    }
+    true
 }
 
 /// `work` for the draws `range`, their answers into `stretch`'s entries.
 ///
 /// # Safety
 /// As `work`, `room` its block.
-unsafe fn go_through(frame: &Frame, range: core::ops::Range<usize>, stretch: &Stretch, room: &mut Room) {
+unsafe fn go_through(frame: &Frame, range: core::ops::Range<usize>, stretch: &Stretch, room: &mut Room, view: &mut View, swept: bool) {
     let draws = frame.draws();
     let base = draws.as_ptr() as usize;
     let entries = (room.block as *mut Entry).add(stretch.first_entry);
     let (mut count, mut next) = (0, range.start);
-    let mut view = View::NONE;
     stretch.from.store(base + next * size_of::<Draw>(), Ordering::Release);
     while !JOB.is_stopped() && !room.full && count < stretch.most_entries {
         // Overtaken: on behind the draw the display thread is at. (It may be
@@ -346,7 +391,7 @@ unsafe fn go_through(frame: &Frame, range: core::ops::Range<usize>, stretch: &St
             }
         }
         let Some(draw) = draws[..range.end].get(next) else { return };
-        let found = look_at(frame, draw, &mut view, room);
+        let found = if swept && !is_to_look_at(next) { None } else { look_at(frame, draw, view, room) };
         if room.full {
             FULL.fetch_add(1, Ordering::Relaxed);
             return; // what it found is not whole

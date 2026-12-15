@@ -10,10 +10,10 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use nativeres_core::frame::{draw_flags, stitched_strip_count, Draw, Frame, FrameVertex, RawCamera};
 use nativeres_core::near_boxes::{Box32, Boxes, Found, KeptBoxes, Span, KEEP_BOXES};
-use nativeres_core::near_cut::{self, KeptStrip, Marks, Part, Reach};
+use nativeres_core::near_cut::{self, FarObjects, KeptStrip, Marks, Part, Reach};
 use nativeres_core::vertex::VertexFormat;
 
-use crate::draw::{raw_window, run_triangles, write_runs, VertexWindow};
+use crate::draw::{draw_memo, memos, raw_window, run_triangles, write_runs, VertexWindow};
 use crate::heap;
 
 /// The boxes kept of draws' vertices (30 KiB of our heap, made when first
@@ -158,19 +158,53 @@ pub struct View {
     frame: u32,
     camera: usize,
     planes: near_cut::Planes,
+    far: FarObjects,
 }
 
 impl View {
-    pub const NONE: View = View { frame: 0, camera: 0, planes: [[0.0; 4]; 5] };
+    pub const NONE: View = View { frame: 0, camera: 0, planes: [[0.0; 4]; 5], far: FarObjects::NONE };
 
     fn of(&mut self, frame: &Frame, camera: &RawCamera) -> &near_cut::Planes {
         let known = (frame.frame_number, camera as *const RawCamera as usize);
-        if (self.frame, self.camera) != known {
+        // (Number 0: a frame still being recorded, as the next one drawn early.)
+        if (self.frame, self.camera) != known || frame.frame_number == 0 {
             (self.frame, self.camera) = known;
             self.planes = near_cut::view_planes(camera);
         }
         &self.planes
     }
+}
+
+/// Where raw `draw`'s vertices can lie about the camera's planes
+/// (`near_cut::reach`), from its object and format alone. None: not a draw
+/// `find` looks at.
+fn reach_of(frame: &Frame, draw: &Draw, view: &mut View) -> Option<Reach> {
+    if !near_cut::raw_draws_on() || draw.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES) != draw_flags::RAW_VERTICES {
+        return None;
+    }
+    let format = VertexFormat(draw.vertex_format);
+    let positions = near_cut::ranged_positions(format);
+    let remember = draw_memo(memos::NEAR);
+    if remember {
+        if positions == 0 {
+            return Some(Reach::Unknown);
+        }
+        view.far.of_frame(frame.frame_number);
+        if view.far.is_far(draw.transform, positions) {
+            return Some(Reach::Nowhere);
+        }
+    }
+    let (transform, camera) = frame.raw_transform_of(draw)?;
+    let reach = near_cut::reach(format, &near_cut::planes_of(view.of(frame, camera), transform));
+    if remember && matches!(reach, Reach::Nowhere) {
+        view.far.note(draw.transform, positions);
+    }
+    Some(reach)
+}
+
+/// False if `find` has nothing to say about `draw`, known without a vertex read.
+pub fn may_have(frame: &Frame, draw: &Draw, view: &mut View) -> bool {
+    matches!(reach_of(frame, draw, view), Some(Reach::Some(_) | Reach::Whole))
 }
 
 /// `draw` (a raw one, its indices `stored`) without its triangles next to the
@@ -186,11 +220,7 @@ pub fn find(
     alloc: &mut dyn FnMut(u32, u32) -> *mut c_void,
     counts: &mut Counts,
 ) -> Option<NearPieces> {
-    if !near_cut::raw_draws_on() || draw.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES) != draw_flags::RAW_VERTICES {
-        return None;
-    }
-    let (transform, camera) = frame.raw_transform_of(draw)?;
-    match near_cut::reach(VertexFormat(draw.vertex_format), &near_cut::planes_of(view.of(frame, camera), transform)) {
+    match reach_of(frame, draw, view)? {
         Reach::Some(reached) => {
             counts.asked += 1;
             cut_out(frame, draw, stored?, uv_scale, &reached, alloc, counts)

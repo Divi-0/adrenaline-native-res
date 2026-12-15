@@ -1038,6 +1038,24 @@ mod tests {
         assert_eq!(raw_vertex_span(&frame, &Draw { index_count: 0, ..draw }), None);
     }
 
+    /// A format without vertex alpha (no colour, 565): the rules alone answer
+    /// as the scan of its vertices does (vita draw.rs `memos::NO_ALPHA`).
+    #[test]
+    fn formats_without_alpha_need_no_vertex() {
+        let bytes = [0u8; 64];
+        for colors in rule_sets() {
+            for target in [1, 128, 255] {
+                let five65 = VertexFormat(0x112);
+                let scanned = colors.least_alpha_reaching_lit(None, target).is_some_and(|least| {
+                    used_alphas_reach(five65, &bytes, &[0, 1, 2], false, (0, 3), least, &mut [0])
+                });
+                assert_eq!(colors.alpha_reaches_lit(None, Some(0xFF), target), scanned, "{colors:?} {target}");
+                assert_eq!(lowest_vertex_alpha(five65, &bytes), Some(0xFF));
+                assert_eq!(lowest_vertex_alpha(VertexFormat(0x142), &bytes), None);
+            }
+        }
+    }
+
     /// Colour rules of every kind `alpha_always_255` knows.
     fn rule_sets() -> Vec<RawColors> {
         let plain = RawColors { material: [255.0, 255.0, 255.0, 255.0], ..RawColors::default() };

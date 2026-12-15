@@ -33,7 +33,7 @@
 use crate::color;
 use crate::command::primitive::TRIANGLE_STRIP;
 use crate::near_boxes::{Box32, Boxes};
-use crate::frame::{degenerate, draw_flags, run_indices, run_triangles, strip_triangle, Draw, Frame, RawCamera, RawTransform};
+use crate::frame::{degenerate, draw_flags, run_indices, run_triangles, strip_triangle, Draw, Frame, RawCamera, RawTransform, MAX_RAW_TRANSFORMS};
 use crate::texgen_run::F4;
 use crate::transform::{clip_triangle, ClipVertex};
 use crate::vertex::VertexFormat;
@@ -268,12 +268,56 @@ pub enum Reach {
     Unknown,
 }
 
+/// Whether a format's positions have a range `reach` knows (1 = 8-bit, 2 =
+/// 16-bit ones; 0: not), which with the object is all its answer depends on.
+pub fn ranged_positions(format: VertexFormat) -> u8 {
+    let position = (format.0 >> 7) & 3;
+    if !(position == 1 || position == 2) || format.is_through() || format.morph_count() != 1 || format.has_weights() {
+        return 0;
+    }
+    position as u8
+}
+
+/// The objects of a frame whose vertices reach nowhere near the camera
+/// (`Reach::Nowhere`), so that the next draw of one needs no planes: most
+/// objects have several draws, and Need for Speed draws most of them twice.
+pub struct FarObjects {
+    frame: u32,
+    /// Per `Draw::transform` number - 1: `ranged_positions` known to be far.
+    far: [u8; MAX_RAW_TRANSFORMS],
+}
+
+impl FarObjects {
+    pub const NONE: FarObjects = FarObjects { frame: 0, far: [0; MAX_RAW_TRANSFORMS] };
+
+    /// Forgets the objects of another frame than number `frame`. A frame
+    /// still being recorded (drawn early) has no number yet, 0: nothing is
+    /// kept of it.
+    pub fn of_frame(&mut self, frame: u32) {
+        if self.frame != frame {
+            *self = FarObjects { frame, ..FarObjects::NONE };
+        }
+    }
+
+    pub fn is_far(&self, transform: u32, positions: u8) -> bool {
+        self.far.get((transform as usize).wrapping_sub(1)).is_some_and(|far| far & positions != 0)
+    }
+
+    pub fn note(&mut self, transform: u32, positions: u8) {
+        if self.frame == 0 {
+            return;
+        }
+        if let Some(far) = self.far.get_mut((transform as usize).wrapping_sub(1)) {
+            *far |= positions;
+        }
+    }
+}
+
 /// Where the vertices of an unskinned draw can lie about `planes`, from its
 /// position format alone: 8- and 16-bit positions lie in [-1, 1] after the
 /// format's scale.
 pub fn reach(format: VertexFormat, planes: &Planes) -> Reach {
-    let position = (format.0 >> 7) & 3;
-    if !(position == 1 || position == 2) || format.is_through() || format.morph_count() != 1 || format.has_weights() {
+    if ranged_positions(format) == 0 {
         return Reach::Unknown;
     }
     let mut reached = Reached { near: None, edges: [[0.0; 4]; 4], edge_count: 0 };
@@ -1256,5 +1300,30 @@ mod tests {
         assert_eq!(none(&[54], 54), None);
         assert_eq!(none(&[70], 80), None);
         assert_eq!(none(&[41], 54), Some(false));
+    }
+
+    #[test]
+    fn far_objects_are_known_by_number_and_position_size_for_one_frame() {
+        let mut far = FarObjects::NONE;
+        far.of_frame(7);
+        far.note(3, 2);
+        assert!(far.is_far(3, 2) && !far.is_far(3, 1) && !far.is_far(2, 2) && !far.is_far(4, 2));
+        // No object, and one past the table: never known.
+        for transform in [0, MAX_RAW_TRANSFORMS as u32 + 1] {
+            far.note(transform, 2);
+            assert!(!far.is_far(transform, 2));
+        }
+        far.of_frame(7);
+        assert!(far.is_far(3, 2));
+        far.of_frame(8);
+        assert!(!far.is_far(3, 2));
+        // A frame still being recorded has no number yet (0): the next one
+        // that is drawn early has none either, so nothing is kept for it.
+        far.of_frame(0);
+        far.note(3, 2);
+        far.of_frame(0);
+        assert!(!far.is_far(3, 2));
+        // Formats `reach` can't judge have no number.
+        assert_eq!([0x112, 0x92, 0x192, 0x80_0112].map(|format| ranged_positions(VertexFormat(format))), [2, 1, 0, 0]);
     }
 }

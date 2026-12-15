@@ -408,6 +408,12 @@ struct Setup {
     stretched: bool,
 }
 
+/// False if `draw` is known not to be on the grid without a vertex read:
+/// `grid_sampling` and its siblings give None.
+pub fn may_be_on_grid(frame: &Frame, draw: &Draw) -> bool {
+    setup(frame, draw).is_some()
+}
+
 /// The draw's `Setup`, or None if it can't be on the grid (switch off, not
 /// a textured linear draw without mip levels, perspective, no texture).
 fn setup(frame: &Frame, draw: &Draw) -> Option<Setup> {
