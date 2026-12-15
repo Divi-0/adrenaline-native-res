@@ -16,7 +16,7 @@
 //
 // Compiled on the Vita with the shader compiler app (README.md "Shaders").
 
-#define FLOOR(x) ((x) - frac(x))
+#define WHOLE(x) (abs(x) - frac(abs(x)))
 
 __nativecolor __regformat unsigned char4 main(
 	__regformat unsigned char4 target : FRAGCOLOR,
@@ -32,17 +32,18 @@ __nativecolor __regformat unsigned char4 main(
 	// alpha < lo (uAlphaTest.x = lo - 0.5), the same before the floor.
 	if (x.a < uAlphaTest.x + 0.5f)
 		discard;
-	// n = -c, c the GE's whole colour; all four channels at once, the target
-	// as a share of 1 and one offset for 5 and 6 bits: as ONE_CUT there.
-	float4 n = -FLOOR(x);
-	// The source's term T = (2c + 1)(2a + 1) / 1024 = c k.x + k.y, never whole
-	// before its cut: floor(floor(T) + d) and floor((floor(T) + d) x step)
+	// m = -(c + 1/2), c the GE's whole colour: offset and floor in one
+	// instruction, as WHOLE and what follows there (ONE_CUT).
+	float4 m = -0.5f - WHOLE(x);
+	// The source's term T = (2c + 1)(2a + 1) / 1024 = m.rgb m.a / 256, never
+	// whole before its cut: floor(floor(T) + d) and floor((floor(T) + d) x step)
 	// are floor((T + d) x step) for every whole d, step 1/8 or 1/4. A step
 	// past the last one widens past 255, where the conversion to bytes
 	// saturates.
 	const float4 step = float4(0.125f, 0.25f, 0.125f, 0.125f);
-	float2 k = n.a * float2(1.0f / 256.0f, -1.0f / 512.0f) + float2(-1.0f / 512.0f, 1.0f / 1024.0f);
-	float4 h = FLOOR((n.rgbb * k.x + k.y) * step + (float4)target.rgbb * (step * (1.0f + 1.0f / 524288.0f)));
+	float4 y = m.rgbb * m.a * (step * (1.0f / 256.0f)) + (float4)target.rgbb * (step * (1.0f + 1.0f / 524288.0f));
 	// The alpha: a 565 target has none.
-	return (unsigned char4)(h * float4(8.25f, 4.0625f, 8.25f, 8.25f) - 0.46875f);
+	const float4 widen = float4(8.25f, 4.0625f, 8.25f, 8.25f);
+	float4 h = 0.46875f / widen - WHOLE(y);
+	return (unsigned char4)(abs(h) * widen);
 }

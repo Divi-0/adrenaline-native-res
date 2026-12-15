@@ -4223,9 +4223,10 @@ mod tests {
 
     /// The 565 programs without fog (nativeres_textured_read_f.cg, ONE_CUT)
     /// in their own arithmetic, for every input: the relative bias in place
-    /// of an added one, the cut's floor joined with the one before it, one
-    /// offset for the widening of 5 and 6 bits, the target as a share of 1
-    /// (the add also in nativeres_sprite_add565test_f.cg).
+    /// of an added one, the cut's floor joined with the one before it, the
+    /// offsets of the widening and of the blend's 2c + 1 taken into the
+    /// floors before them, the target as a share of 1 (the add also in
+    /// nativeres_sprite_add565test_f.cg).
     /// `to_byte`: the conversion at the end (nearest, ties to even, saturating).
     mod one_cut {
         use super::*;
@@ -4233,21 +4234,30 @@ mod tests {
         const BIAS: f32 = 1.0 + 1.0 / 524288.0;
         /// (bits, the cut's step, the widening's factor).
         const CHANNELS: [(u32, f32, f32); 2] = [(5, 0.125, 8.25), (6, 0.25, 4.0625)];
+        /// What the target's share may be off.
+        const ULPS: [f32; 3] = [1.0 - 2.0e-7, 1.0, 1.0 + 2.0e-7];
 
         fn floor(value: f32) -> f32 {
             value.floor()
         }
 
+        /// The conversion to a byte, which takes a share of 1.
         fn to_byte(value: f32) -> u32 {
-            value.round_ties_even().clamp(0.0, 255.0) as u32
+            (value * 255.0).round_ties_even().clamp(0.0, 255.0) as u32
         }
 
-        fn widened(h: f32, widen: f32) -> u32 {
-            to_byte(h * widen - 0.46875)
+        /// The program's end: |offset - floor(|y|)| x factor.
+        fn widened(y: f32, widen: f32) -> u32 {
+            to_byte((0.46875 / widen - floor(y.abs())).abs() * (widen / 255.0))
         }
 
         fn cut(value: i32, bits: u32) -> u32 {
             quantize_like_the_ge(value, 0, bits)
+        }
+
+        /// -(c + 1/2) of a whole colour c, as the programs hold it.
+        fn half_below(x: f32) -> f32 {
+            -0.5 - floor(x.abs())
         }
 
         #[test]
@@ -4260,11 +4270,12 @@ mod tests {
                             // The texel and the per-draw factor a few ulp off either way.
                             for error in [1.0 - 3.0e-7f32, 1.0, 1.0 + 3.0e-7] {
                                 let share = texel as f32 / 255.0 * error;
-                                let x = (color + 1) as f32 * share * (scale as f32 * step * (255.0 / 256.0) * BIAS);
-                                assert_eq!(widened(floor(x), widen), cut(shaded as i32, bits), "{color} x {texel} x {scale}, {bits} bits");
+                                let q = -((color + 1) as f32);
+                                let x = q * share * (scale as f32 * step * (255.0 / 256.0) * BIAS);
+                                assert_eq!(widened(x, widen), cut(shaded as i32, bits), "{color} x {texel} x {scale}, {bits} bits");
                                 // Whole, for the blends.
-                                let x = (color + 1) as f32 * share * (scale as f32 * (255.0 / 256.0) * BIAS);
-                                assert_eq!((-floor(x)).max(-255.0), -(shaded as f32));
+                                let x = q * share * (scale as f32 * (255.0 / 256.0) * BIAS);
+                                assert_eq!((-half_below(x)).min(255.5), shaded as f32 + 0.5);
                             }
                         }
                     }
@@ -4277,11 +4288,13 @@ mod tests {
             for color in 0..=255u32 {
                 for texel in 0..=255u32 {
                     let alpha = ((color + 1) * texel) >> 8;
-                    let x = (color + 1) as f32 * (texel as f32 / 255.0) * (255.0 / 256.0 * BIAS);
-                    assert_eq!(to_byte(floor(x) - 0.46875), alpha);
-                    // "alpha < lo" before the floor; uAlphaTest.x = lo - 0.5.
+                    let x = -((color + 1) as f32) * (texel as f32 / 255.0) * (255.0 / 256.0 * BIAS);
+                    assert_eq!(widened(x, 1.0), alpha);
+                    // "alpha < lo" before the floor and after it; uAlphaTest.x = lo - 0.5.
                     for lo in [alpha, alpha + 1] {
-                        assert_eq!(x < (lo as f32 - 0.5) + 0.5, alpha < lo, "{color} x {texel}, {lo}");
+                        let limit = lo as f32 - 0.5;
+                        assert_eq!(x.abs() < limit + 0.5, alpha < lo, "{color} x {texel}, {lo}");
+                        assert_eq!(half_below(x) > -limit - 0.5, alpha < lo, "{color} x {texel}, {lo}");
                     }
                 }
             }
@@ -4291,25 +4304,26 @@ mod tests {
         fn blends_are_cut_as_the_ges() {
             for (bits, step, widen) in CHANNELS {
                 for target in 0..=255u32 {
-                    let d = target as f32 / 255.0;
-                    for color in 0..=255u32 {
-                        let n = -(color as f32);
-                        // One, one, add: the colour with its fraction (the last one is the hardest).
-                        for fraction in [0.0, 255.0 / 256.0] {
-                            let x = (color as f32 + fraction) * step * BIAS;
-                            assert_eq!(widened(floor(d * (255.0 * step * BIAS) + x), widen), cut((target + color).min(255) as i32, bits), "{target} + {color}");
-                        }
-                        for alpha in 0..=255u32 {
-                            let a = -(alpha as f32);
-                            let [x, y, z, w] = [a * (-1.0 / 256.0) + 1.0 / 512.0, a * (255.0 / 256.0) + 511.0 * 255.0 / 512.0, a / 512.0 - 1025.0 / 1024.0, a / 512.0 - 1.0 / 1024.0];
-                            let value = (d * y + z) - floor(n * x + w);
-                            let wanted = (ge_blend_term(color, alpha) + ge_blend_term(target, 255 - alpha)) as i32;
-                            assert_eq!(widened(floor(value * step + 0.5 * step), widen), cut(wanted, bits), "normal {color} {alpha} {target}");
+                    for error in ULPS {
+                        let d = target as f32 / 255.0 * error;
+                        for color in 0..=255u32 {
+                            // One, one, add: the colour with its fraction (the last one is the hardest).
+                            for fraction in [0.0, 255.0 / 256.0] {
+                                let x = (color as f32 + fraction) * step * BIAS;
+                                assert_eq!(widened(d * (255.0 * step * BIAS) + x, widen), cut((target + color).min(255) as i32, bits), "{target} + {color}");
+                            }
+                            let c = color as f32 + 0.5;
+                            for alpha in 0..=255u32 {
+                                let a = -(alpha as f32) - 0.5;
+                                let [x, y, z, w] = [a * (1.0 / 256.0), a * (255.0 / 256.0) + 255.0, a * (1.0 / 512.0) - 0.5, a * (1.0 / 1048576.0)];
+                                let value = (d * y + z) - floor(c * x + w);
+                                let wanted = (ge_blend_term(color, alpha) + ge_blend_term(target, 255 - alpha)) as i32;
+                                assert_eq!(widened(value * step, widen), cut(wanted, bits), "normal {color} {alpha} {target}");
 
-                            let [x, y] = [a * (1.0 / 256.0) - 1.0 / 512.0, a * (-1.0 / 512.0) + 1.0 / 1024.0];
-                            let h = floor((n * x + y) * step + d * (255.0 * step * BIAS));
-                            let wanted = (ge_blend_term(color, alpha) + target).min(255) as i32;
-                            assert_eq!(widened(h, widen), cut(wanted, bits), "add {color} {alpha} {target}");
+                                let y = c * -a * (step * (1.0 / 256.0)) + d * (255.0 * step * BIAS);
+                                let wanted = (ge_blend_term(color, alpha) + target).min(255) as i32;
+                                assert_eq!(widened(y, widen), cut(wanted, bits), "add {color} {alpha} {target}");
+                            }
                         }
                     }
                 }

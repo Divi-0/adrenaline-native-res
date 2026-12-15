@@ -185,9 +185,9 @@
 #endif
 
 // ONE_CUT: the 565 programs without fog and dither in as few instructions as
-// the compiler was brought to (2026-12-14; opaque 19 -> 14, with the alpha
-// test and the separate specular 30 -> 25, the normal blend 29 -> 24, one,
-// one, add 27 -> 15, add 26 -> 21). The same results for every input (core
+// the compiler was brought to (2026-12-16; opaque 19 -> 14 -> 10, the normal
+// blend 29 -> 24 -> 19, with the alpha test 36 -> 31 -> 26, add 26 -> 21 -> 16,
+// one, one, add 27 -> 15 -> 12). The same results for every input (core
 // frame.rs tests `one_cut`):
 // - A whole part before the cut's own floor is left out where the cut takes
 //   it anyway: floor(floor(x) / 8) = floor(x / 8). The clamp to 255 too: a
@@ -197,10 +197,16 @@
 //   are short of it is made up by a factor, 1 + 2^-19, in the per-draw
 //   constant, in place of an added 1/512 (an instruction).
 // - 5 bits widened are 8 h + (h >> 2), 6 bits 4 h + (h >> 4): h x 8.25 and
-//   h x 4.0625 less 0.46875 both lie within a half of them, one constant for
-//   the three channels.
+//   h x 4.0625 less 0.46875 both lie within a half of them.
+// - The GPU has "constant - floor(x)" in one instruction (VFRC), so what is
+//   added to a floor goes into it: the 0.46875 (divided by the factor after
+//   it, then the sign is dropped: below 0 only for h = 0, where it rounds to
+//   0 either way) and the 1/2 of the blends' 2 c + 1.
+// - WHOLE takes floor(|x|): the sign costs nothing to drop, so values stay
+//   negated where an instruction gave them so, and the |..| keeps the
+//   compiler from joining x - frac(x) with the product x comes from (three
+//   instructions in place of two).
 // - The target as a share of 1 (one conversion for all channels, not three).
-// - The colour negated: the compiler makes -floor(x) in one instruction.
 // - The written alpha means nothing (565 has none), but for the "off"
 //   programs': whole, for GXM's blending (`ReadWay::Precut`).
 #if defined(READ_565) && defined(NO_FOG) && !defined(UNTEXTURED) && !defined(READ_DITHER) && !defined(PSP_DEPTH) && !defined(GE_FILTER)
@@ -530,62 +536,66 @@ __nativecolor __regformat unsigned char4 main(
 {
 #ifdef ONE_CUT
 	// ONE_CUT above. Colour and specular came times w (screen-linear).
+#define WHOLE(x) (abs(x) - frac(abs(x)))
 	float overW = 1.0f / vFog.y;
-	float4 p1 = FLOOR(vColor * overW * 255.0f + 1.01f); // p + 1
+	float4 q = 0.0f - WHOLE(vColor * overW * 255.0f + 1.01f); // -(p + 1)
 #ifdef TEXEL_SNAP
 #define SHARE (1.0f / 256.0f) // SnapTexel's whole values
 #else
 #define SHARE (255.0f / 256.0f)
 #endif
 #define BIASED (1.0f + 1.0f / 524288.0f)
+	const float3 widen = float3(8.25f, 4.0625f, 8.25f);
 #if defined(READ_OFF) || defined(READ_ONE)
-	// The modulated colour in steps of the cut, the alpha in whole ones.
+	// The modulated colour, negated, in steps of the cut, the alpha in whole ones.
 	const float4 step = float4(0.125f, 0.25f, 0.125f, 1.0f);
-	float4 x = p1 * SAMPLE(tex, vTexcoord) * (float4(uFogAndScale.aaa, 1.0f) * (step * SHARE * BIASED));
+	float4 x = q * SAMPLE(tex, vTexcoord) * (float4(uFogAndScale.aaa, 1.0f) * (step * SHARE * BIASED));
 #ifdef READ_TEST
 	// alpha < lo (uAlphaTest.x = lo - 0.5), the same before the floor.
-	if (x.a < uAlphaTest.x + 0.5f)
+	if (abs(x.a) < uAlphaTest.x + 0.5f)
 		discard;
 #endif
 #ifdef READ_SPECULAR
-	x += FLOOR(vSpecular * overW * 255.0f + 0.01f).rgbb * (uFogAndScale.a * float4(0.125f, 0.25f, 0.125f, 0.0f));
+	x += (0.0f - WHOLE(vSpecular * overW * 255.0f + 0.01f)).rgbb * (uFogAndScale.a * float4(0.125f, 0.25f, 0.125f, 0.0f));
 #endif
 #ifdef READ_ONE
 	// One, one, add: terms with factor 255 are the values themselves.
-	x = (float4)target * (float4(0.125f, 0.25f, 0.125f, 0.0f) * BIASED) + x;
+	x = (float4)target * (float4(0.125f, 0.25f, 0.125f, 0.0f) * BIASED) + abs(x);
 #endif
-	float4 h = FLOOR(x);
-	return (unsigned char4)(h * float4(8.25f, 4.0625f, 8.25f, 1.0f) - 0.46875f);
+	float4 h = float4(0.46875f / widen, 0.46875f) - WHOLE(x);
+	return (unsigned char4)(abs(h) * float4(widen, 1.0f));
 #else
 	const float4 step = float4(0.125f, 0.25f, 0.125f, 0.125f);
-	// n = -c, c the GE's whole colour.
-	float4 x = p1 * SAMPLE(tex, vTexcoord) * (float4(uFogAndScale.aaa, 1.0f) * (SHARE * BIASED));
-	float4 n = -FLOOR(x);
+	// m = -(c + 1/2), c the GE's whole colour.
+	float4 x = q * SAMPLE(tex, vTexcoord) * (float4(uFogAndScale.aaa, 1.0f) * (SHARE * BIASED));
+	float4 m = -0.5f - WHOLE(x);
 #ifdef READ_TEST
-	if (n.a > -uAlphaTest.x)
+	// alpha < lo: -alpha - 1/2 above -lo, half-way between lo - 1's and lo's.
+	if (m.a > -uAlphaTest.x - 0.5f)
 		discard;
 #endif
 #ifdef READ_SPECULAR
-	n.rgb = max(n.rgb - FLOOR(vSpecular * overW * 255.0f + 0.01f) * uFogAndScale.aaa, -255.0f);
-#else
-	n.rgb = max(n.rgb, -255.0f);
+	m.rgb += (0.0f - WHOLE(vSpecular * overW * 255.0f + 0.01f)) * uFogAndScale.aaa;
 #endif
+	float3 c = min(-m.rgb, 255.5f); // c + 1/2
 #ifdef READ_ADD
-	// The source's term T = (2c + 1)(2a + 1) / 1024 = c K + K / 2 with
-	// K = (2a + 1) / 512 is never whole, at least 1/1024 from it on either
-	// side: floor((floor(T) + d) x step) = floor(T step + d step).
-	float2 k = n.a * float2(1.0f / 256.0f, -1.0f / 512.0f) + float2(-1.0f / 512.0f, 1.0f / 1024.0f);
-	float4 h = FLOOR((n.rgbb * k.x + k.y) * step + (float4)target.rgbb * (step * BIASED));
+	// The source's term T = (2c + 1)(2a + 1) / 1024 = (c + 1/2)(a + 1/2) / 256
+	// is never whole, at least 1/1024 from it on either side:
+	// floor((floor(T) + d) x step) = floor(T step + d step).
+	float4 y = c.rgbb * -m.a * (step * (1.0f / 256.0f)) + (float4)target.rgbb * (step * BIASED);
 #else
-	// The normal blend as READ_NORMAL below, with -a, -c and the target's
-	// factor times 255.
-	float4 k = n.a * float4(-1.0f / 256.0f, 255.0f / 256.0f, 1.0f / 512.0f, 1.0f / 512.0f)
-		+ float4(1.0f / 512.0f, 511.0f * 255.0f / 512.0f, -1025.0f / 1024.0f, -1.0f / 1024.0f);
+	// The normal blend as READ_NORMAL below. The source's term is taken
+	// negated, T' = -T - less than 1/1024 (k.w), so floor(T) = -1 - floor(T').
+	// The target's, (2d + 1)(511 - 2a) / 1024 = (d + 1/2) K with K = 1 + m.a / 256
+	// = d K + K / 2, is never whole either, so nor is their sum: no bias
+	// before the cut. k.y: K for the target as a share; k.z: K / 2 - 1.
+	float4 k = m.a * float4(1.0f / 256.0f, 255.0f / 256.0f, 1.0f / 512.0f, 1.0f / 1048576.0f) + float4(0.0f, 255.0f, -0.5f, 0.0f);
 	float4 d = (float4)target.rgbb * (1.0f / 255.0f);
-	float4 value = (d * k.y + k.z) - floor(n.rgbb * k.x + k.w);
-	float4 h = FLOOR(value * step + 0.5f * step);
+	float4 negated = c.rgbb * k.x + k.w;
+	float4 y = ((d * k.y + k.z) - floor(negated)) * step;
 #endif
-	return (unsigned char4)(h * float4(8.25f, 4.0625f, 8.25f, 8.25f) - 0.46875f);
+	float4 h = float4(0.46875f / widen, 0.46875f / 8.25f) - WHOLE(y);
+	return (unsigned char4)(abs(h) * float4(widen, 8.25f));
 #endif
 #else
 	// c: the colour as whole values 0..255 (textured: the GE's own;
