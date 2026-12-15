@@ -1221,6 +1221,7 @@ impl DrawStream {
         }
         stats.frame_overflows += consumer.frame_overflows;
         stats.curve_corners_shared += core::mem::take(&mut consumer.curve_corners_shared);
+        stats.long_runs += core::mem::take(&mut consumer.long_runs);
         stats.curve_draws += core::mem::take(&mut consumer.curve_draws);
         stats.curve_raw_tiles += core::mem::take(&mut consumer.curve_raw_tiles);
         stats.curve_memo_copied += core::mem::take(&mut consumer.curve_memo_copied);

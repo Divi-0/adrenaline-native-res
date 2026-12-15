@@ -241,6 +241,16 @@ fn main() -> ExitCode {
     if let Some(mode) = std::env::var("NATIVERES_TEXGEN_RUNS").ok().and_then(|value| value.parse::<u8>().ok()) {
         nativeres_core::recorder::TEXGEN_RUNS.store(mode, std::sync::atomic::Ordering::Relaxed);
     }
+    // NATIVERES_LONG_RUNS=0: long PRIMs decoded corner by corner as before
+    // (`recorder::LONG_RUNS`); the frames must be the same.
+    if std::env::var("NATIVERES_LONG_RUNS").is_ok_and(|value| value == "0") {
+        nativeres_core::recorder::LONG_RUNS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    // NATIVERES_LIT_ONCE=0: bare positions lit one by one as before
+    // (`recorder::LIT_ONCE`); the frames must be the same.
+    if std::env::var("NATIVERES_LIT_ONCE").is_ok_and(|value| value == "0") {
+        nativeres_core::recorder::LIT_ONCE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_CYCLES=<mask>: the core's cycle parts (`cycles::MEASURED`,
     // bit = part; 0 = all) timed with the PC's time stamp counter, printed
     // per frame after --bench (x86 cycles: they only locate, the Vita judges).

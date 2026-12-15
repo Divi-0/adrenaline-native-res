@@ -2103,6 +2103,7 @@ fn record_on_cpu(
                     } else {
                         geometry.finish_draw(draw);
                     }
+                    stats.long_runs += (count as usize > RUN_VERTICES) as u32;
                     return;
                 }
                 Run::FrameFull => {
@@ -2954,8 +2955,27 @@ fn texgen_pass_direct(
     }
 }
 
-/// Most vertices `record_3d_run` takes; longer draws take the general path.
+/// Most vertices `record_3d_run` takes of a batch; longer PRIMs are runs of
+/// their own (`LONG_RUNS`).
 const RUN_VERTICES: usize = 64;
+
+/// Most vertices of a long run; longer PRIMs take the general path.
+const LONG_RUN_VERTICES: usize = 4096;
+
+/// A single PRIM of more than `RUN_VERTICES` vertices decoded on the CPU is
+/// one run too where the memory can lend its words in one piece (true,
+/// default), instead of going corner by corner through the general path
+/// (false). The same triangles either way. Need for Speed Underground
+/// Rivals' cars have untextured strips of some hundred vertices. Debug
+/// `longruns`, replay NATIVERES_LONG_RUNS.
+pub static LONG_RUNS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Runs lit on the CPU whose vertices have neither a normal nor a colour,
+/// under directional lights only, light one vertex for all of them (true,
+/// default) or each on its own (false, the same colour every time). Need for
+/// Speed Underground Rivals' cars: black parts of bare positions, half of the
+/// recorder's time at a race start. Debug `litonce`, replay NATIVERES_LIT_ONCE.
+pub static LIT_ONCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Words a run can span: the biggest vertex (8 float weights, float texture
 /// coordinates, colour, float normal and position: 68 bytes) times
@@ -2993,7 +3013,7 @@ pub(crate) fn triangle_count(primitive_type: u32, count: u32) -> u32 {
 /// triangles added as indices. Leaves the geometry unchanged and answers
 /// `NotHandled` for what the general path does differently: a vertex
 /// behind the near plane (its triangles are cut), unreadable data, more
-/// than RUN_VERTICES vertices.
+/// than RUN_VERTICES vertices in a batch (a single PRIM: `LONG_RUNS`).
 ///
 /// Gives the triangles the general path gives, in the same order. (In a
 /// batch the vertices of a PRIM's incomplete last triangle are stored too,
@@ -3069,15 +3089,19 @@ fn record_3d_run_now(
     if used == 0 {
         return Run::Recorded { transform: 0, cached: None };
     }
-    if used > RUN_VERTICES {
+    // Long runs are transformed here, as the general path does it: not for the
+    // GPU transform and not cached (both made for runs of RUN_VERTICES).
+    let long = used > RUN_VERTICES;
+    if long && (calls.len() != 1 || used > LONG_RUN_VERTICES || !LONG_RUNS.load(core::sync::atomic::Ordering::Relaxed)) {
         return Run::NotHandled;
     }
+    let gpu = if long { GpuRun { wanted: false, cache: None, ..gpu } } else { gpu };
     let stride = layout.size;
     let address = calls[0].vertex_address;
     let skew = address & 3;
     let span = skew + stride * (used as u32 - 1) + format.bytes_used(layout);
     let word_count = span.div_ceil(4) as usize;
-    if word_count > RUN_WORDS {
+    if word_count > RUN_WORDS && !long {
         return Run::NotHandled;
     }
 
@@ -3251,6 +3275,8 @@ fn record_3d_run_now(
                 // as they are; only where the range couldn't be read whole).
                 None => match memory.borrow_words(first_word, word_count) {
                     Some(words) => place(geometry, words, words, None),
+                    // Too long for the copy below.
+                    None if long => return Run::NotHandled,
                     None => {
                         // Across two memory blocks: copied first.
                         let mut copy = [0u32; RUN_WORDS];
@@ -4520,7 +4546,15 @@ fn store_lit_run<const GPU: bool>(
     run_color: &RunColor,
 ) -> Run {
     let has_normals = layout.normal_offset.is_some();
+    // Vertices with nothing to light them by but the draw's own state: one
+    // colour, worked out once.
+    let alike = !has_normals && layout.color_offset.is_none() && lighting.same_without_normals() && LIT_ONCE.load(core::sync::atomic::Ordering::Relaxed);
+    let blank = Raw3d { position: [0.0; 3], texcoord: [0.0; 2], color: None, weights: [0.0; MAX_WEIGHTS] };
+    let shared = alike.then(|| run_color.of(Some(lighting.color(&blank, None))));
     let color = |bytes: &VertexBytes, raw: &Raw3d| {
+        if shared.is_some() {
+            return shared;
+        }
         let normal = if has_normals { Some(format.decode_normal(bytes, layout)?) } else { None };
         Some(run_color.of(Some(lighting.color(raw, normal))))
     };
@@ -6672,6 +6706,135 @@ mod tests {
         fn borrow_words(&mut self, address: u32, count: usize) -> Option<&[u32]> {
             let first = (address.checked_sub(self.base)? / 4) as usize;
             self.words.get(first..first + count)
+        }
+    }
+
+    /// PRIMs of more than RUN_VERTICES vertices as one run (`LONG_RUNS`): the
+    /// triangles of the general path, bit by bit, for strips, lists and fans,
+    /// unlit and lit; one with a vertex behind the near plane still takes the
+    /// general path.
+    #[test]
+    fn long_prims_are_one_run_with_the_same_triangles() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let float24 = |value: f32| value.to_bits() >> 8;
+        let count = 347u32; // a list's last two vertices make no triangle
+        for lit in [false, true] {
+            for primitive_type in [primitive::TRIANGLES, primitive::TRIANGLE_STRIP, primitive::TRIANGLE_FAN] {
+                for behind in [false, true] {
+                    let mut ge = ge_for_3d();
+                    // 8888 colour, float normal, float position.
+                    ge.set_register(cmd(op::VERTEX_TYPE, (7 << 2) | (3 << 5) | (3 << 7)));
+                    ge.vertex_address = VERTICES;
+                    if lit {
+                        for (register, value) in [
+                            (op::LIGHTING_ENABLE, 1),
+                            (op::LIGHT_ENABLE_0, 1),
+                            (op::LIGHT_TYPE_0, 1),
+                            (op::LIGHT_X_0, float24(0.3)),
+                            (op::LIGHT_X_0 + 2, float24(1.0)),
+                            (op::LIGHT_AMBIENT_0 + 1, 0xC0_C0C0),
+                            (op::LIGHT_AMBIENT_0 + 2, 0x80_8080),
+                            (op::MATERIAL_UPDATE, 3),
+                            (op::MATERIAL_SPECULAR, 0xFF_FFFF),
+                            (op::MATERIAL_SPECULAR_COEFFICIENT, float24(4.0)),
+                            (op::AMBIENT_COLOR, 0x20_2020),
+                        ] {
+                            ge.set_register(cmd(register, value));
+                        }
+                    }
+                    let words: Vec<u32> = (0..count)
+                        .flat_map(|i| {
+                            let turn = i as f32 * 0.37;
+                            let z = if behind && i == 200 { -3.0 } else { 0.4 * (turn * 1.7).sin() };
+                            let (x, y) = (3.0 * turn.cos(), 2.0 * turn.sin() + i as f32 * 0.013);
+                            let color = 0x8000_0000 | i.wrapping_mul(0x0012_3457) & 0x7FFF_FFFF;
+                            [color, turn.sin().to_bits(), 0.2f32.to_bits(), turn.cos().to_bits(), x.to_bits(), y.to_bits(), z.to_bits()]
+                        })
+                        .collect();
+                    let record = |long: bool| {
+                        LONG_RUNS.store(long, Relaxed);
+                        let mut memory = Lending { base: VERTICES, words: words.clone() };
+                        let (mut frame, mut stats) = (new_boxed_frame(), FrameStats::new());
+                        record_now(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, &[cmd(op::PRIM, primitive_type << 16 | count)]);
+                        LONG_RUNS.store(true, Relaxed);
+                        let corners: Vec<[u32; 8]> = frame
+                            .draws()
+                            .iter()
+                            .flat_map(|draw| frame.screen_corners(draw))
+                            .map(|v| [v.x, v.y, v.z, v.w, v.u, v.v, f32::from_bits(v.color), v.fog].map(f32::to_bits))
+                            .collect();
+                        (corners, stats.long_runs)
+                    };
+                    let ((old, old_runs), (new, new_runs)) = (record(false), record(true));
+                    let case = format!("lit {lit}, primitive {primitive_type}, behind {behind}");
+                    assert!(old.len() > 300, "{case}: {} corners", old.len());
+                    assert!(old == new, "{case}: other triangles");
+                    assert_eq!((old_runs, new_runs), (0, !behind as u32), "{case}: long runs");
+                }
+            }
+        }
+    }
+
+    /// Bare positions lit by the CPU light one vertex for all (`LIT_ONCE`): the
+    /// colours of lighting each, under directional lights; a point light
+    /// still gives each vertex its own.
+    #[test]
+    fn bare_positions_are_lit_once() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let float24 = |value: f32| value.to_bits() >> 8;
+        for point in [false, true] {
+            for skinned in [false, true] {
+                let mut ge = ge_for_3d();
+                // Float positions; skinned: one float weight before them.
+                ge.set_register(cmd(op::VERTEX_TYPE, (3 << 7) | if skinned { 3 << 9 } else { 0 }));
+                ge.vertex_address = VERTICES;
+                if skinned {
+                    ge.set_register(cmd(op::BONE_MATRIX_NUMBER, 0));
+                    for value in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] {
+                        ge.set_register(cmd(op::BONE_MATRIX_DATA, float24(value)));
+                    }
+                }
+                for (register, value) in [
+                    (op::LIGHTING_ENABLE, 1),
+                    (op::LIGHT_ENABLE_0, 1),
+                    (op::LIGHT_TYPE_0, if point { 0x101 } else { 1 }),
+                    (op::LIGHT_X_0, float24(0.3)),
+                    (op::LIGHT_X_0 + 2, float24(2.0)),
+                    (op::LIGHT_ATTENUATION_A_0, float24(0.5)),
+                    (op::LIGHT_ATTENUATION_A_0 + 1, float24(0.3)),
+                    (op::LIGHT_AMBIENT_0 + 1, 0xC0_A060),
+                    (op::LIGHT_AMBIENT_0 + 2, 0x80_8080),
+                    (op::MATERIAL_AMBIENT, 0x10_2030),
+                    (op::MATERIAL_DIFFUSE, 0x60_8040),
+                    (op::MATERIAL_SPECULAR, 0x20_2020),
+                    (op::MATERIAL_SPECULAR_COEFFICIENT, float24(4.0)),
+                    (op::AMBIENT_COLOR, 0x20_2020),
+                ] {
+                    ge.set_register(cmd(register, value));
+                }
+                let words: Vec<u32> = (0..90)
+                    .flat_map(|i| {
+                        let turn = i as f32 * 0.37;
+                        let position = [3.0 * turn.cos(), 2.0 * turn.sin(), 0.3 * (turn * 1.7).sin()].map(f32::to_bits);
+                        skinned.then_some(1f32.to_bits()).into_iter().chain(position)
+                    })
+                    .collect();
+                let record = |once: bool| {
+                    LIT_ONCE.store(once, Relaxed);
+                    let mut memory = Lending { base: VERTICES, words: words.clone() };
+                    let mut frame = new_boxed_frame();
+                    record_now(&mut frame, &mut FrameStats::new(), &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, &[cmd(op::PRIM, primitive::TRIANGLE_STRIP << 16 | 90)]);
+                    LIT_ONCE.store(true, Relaxed);
+                    frame.draws().iter().flat_map(|draw| frame.screen_corners(draw)).collect::<Vec<FrameVertex>>()
+                };
+                let (each, once) = (record(false), record(true));
+                let case = format!("point light {point}, skinned {skinned}");
+                assert!(each.len() >= 88 * 3 - 6, "{case}: {} corners", each.len());
+                assert!(each == once, "{case}: other vertices");
+                let colors = each.iter().map(|vertex| vertex.color).collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(colors.len() == 1, !point, "{case}: {} colours", colors.len());
+                assert!(colors.iter().all(|color| color & 0xFF_FFFF != 0), "{case}: lit");
+            }
         }
     }
 

@@ -208,6 +208,13 @@ impl VertexLighting<'_> {
         }
         self.transform.lit_color(self.lights, raw, normal)
     }
+
+    /// Whether every vertex of a format without normals and colours gets the
+    /// same lit colour: its normal is (0, 0, 1) (`lit_color`), and no light
+    /// looks at the position (all directional).
+    pub fn same_without_normals(&self) -> bool {
+        !self.lights.needs_position
+    }
 }
 
 /// Everything per draw folded together so that a vertex goes from its raw

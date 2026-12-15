@@ -149,6 +149,9 @@ pub struct FrameStats {
     /// Corners of curve tiles that took a vertex already made for an earlier
     /// triangle of the tile (`patch::SHARED_CORNERS`).
     pub curve_corners_shared: u32,
+    /// PRIMs of more than 64 vertices decoded on the CPU as one run
+    /// (`recorder::LONG_RUNS`).
+    pub long_runs: u32,
     /// Curves queued for the recorder thread to tessellate (`patch::SPLIT`).
     pub curves_to_recorder: u32,
     /// Curve jobs' tiles drawn raw (`patch::RAW_TILES`).
@@ -305,6 +308,7 @@ impl FrameStats {
             curves: 0,
             curve_draws: 0,
             curve_corners_shared: 0,
+            long_runs: 0,
             curves_to_recorder: 0,
             curve_raw_tiles: 0,
             curve_memo_hits: 0,
