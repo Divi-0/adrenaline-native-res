@@ -87,7 +87,7 @@ pub fn vram_probe(out: *mut u32) {
 /// draws looked through for triangles next to the camera
 /// (`near_cut::RAW_DRAWS`) in the games that need it, 565 screen targets
 /// (`targets::NARROW_TARGETS`), lists called again taken from their first
-/// call (`list_memo::WANTED`). A debug `vramdirect`, `nearcut 2` or
+/// call (`list_memo::WANTED`), the game's palette pool (`GAME_POOL`). A debug `vramdirect`, `nearcut 2` or
 /// `target565` holds until the next game.
 fn apply_game_quirks(title_words: [u32; 2]) {
     let Some(title) = event_ring::unpack_title_id(title_words) else {
@@ -97,6 +97,9 @@ fn apply_game_quirks(title_words: [u32; 2]) {
     nativeres_core::near_cut::RAW_DRAWS.store(nativeres_core::game_quirks::near_cut(&title), Ordering::Relaxed);
     crate::targets::NARROW_TARGETS.store(nativeres_core::game_quirks::narrow_targets(&title), Ordering::Relaxed);
     nativeres_core::list_memo::WANTED.store(nativeres_core::game_quirks::repeated_lists(&title), Ordering::Relaxed);
+    let pool = nativeres_core::game_quirks::palette_pool(&title).unwrap_or_default();
+    GAME_POOL[0].store(pool.offset, Ordering::Relaxed);
+    GAME_POOL[1].store(pool.size, Ordering::Relaxed);
 }
 
 /// The capture's memo of lists called again in a frame (core `list_memo`,
@@ -770,6 +773,18 @@ pub fn set_span_wait(on: u32) {
     SPAN_WAIT.store(on != 0, Ordering::Relaxed);
 }
 
+/// Debug `palettepool 0|1`: the part of VRAM a game keeps its palettes in
+/// (`game_quirks::palette_pool`) is copied as a whole (1, default), or each
+/// palette as a span of its own (0).
+static PALETTE_POOL: AtomicBool = AtomicBool::new(true);
+
+pub fn set_palette_pool(on: u32) {
+    PALETTE_POOL.store(on != 0, Ordering::Relaxed);
+}
+
+/// The running game's palette pool: offset in VRAM, size (0: none).
+static GAME_POOL: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
 /// The span address the requests were last set up for (0: none).
 static SPAN_ADDRESS_SEEN: AtomicU32 = AtomicU32::new(0);
 
@@ -797,6 +812,8 @@ fn update_spans(vram: &mut VramRequests) {
         vram.set_spans_on(false);
     }
     vram.set_spans_on(address != 0);
+    let [offset, size] = GAME_POOL.each_ref().map(|word| word.load(Ordering::Relaxed));
+    vram.set_palette_pool(PALETTE_POOL.load(Ordering::Relaxed).then_some(VramRange { offset, size }));
 }
 
 /// Writes `spans` into the plugin's list (`SpanTable`: the sequence odd

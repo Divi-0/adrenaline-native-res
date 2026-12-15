@@ -111,6 +111,21 @@ pub fn repeated_lists(title_id: &[u8]) -> bool {
     REPEATED_LIST_GAMES.contains(&&title_id[..length])
 }
 
+/// The part of VRAM the game `title_id` (NUL-terminated or not) keeps all
+/// its palettes in, if it has one: copied as a whole for the walk instead of
+/// palette by palette (`vram_requests::PalettePool`, which says why).
+///
+/// The most it may take; it starts where the textures end.
+///
+/// - Need for Speed Underground Rivals: palettes from VRAM's end down to
+///   0x041F4800 at most, in the menus and on every track seen (13 dumps,
+///   three drives; 2026-12-15).
+pub fn palette_pool(title_id: &[u8]) -> Option<crate::vram_requests::VramRange> {
+    use crate::vram_requests::{VramRange, VRAM_SIZE};
+    const NFS_POOL: u32 = 0x1F_4000;
+    near_cut(title_id).then_some(VramRange { offset: NFS_POOL, size: VRAM_SIZE - NFS_POOL })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,10 +133,10 @@ mod tests {
     #[test]
     fn only_listed_games_are_looked_through_for_near_triangles() {
         for nfs in [&b"ULES00025\0"[..], b"ULES00025", b"ULUS10007"] {
-            assert!(near_cut(nfs) && narrow_targets(nfs) && repeated_lists(nfs), "{:?}", nfs);
+            assert!(near_cut(nfs) && narrow_targets(nfs) && repeated_lists(nfs) && palette_pool(nfs).is_some(), "{:?}", nfs);
         }
         for other in [&b"ULES00318\0"[..], b"ULES00581", b"UCES00842", b"ULUS10442", b"\0", b""] {
-            assert!(!near_cut(other) && !narrow_targets(other) && !repeated_lists(other), "{:?}", other);
+            assert!(!near_cut(other) && !narrow_targets(other) && !repeated_lists(other) && palette_pool(other).is_none(), "{:?}", other);
         }
     }
 
