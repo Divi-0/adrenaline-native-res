@@ -2170,12 +2170,18 @@ impl Frame {
     /// specular after texturing (`screen_corners_part`).
     pub fn separate_specular(&self, draw: &Draw) -> bool {
         let lights = match self.raw_transform_of(draw) {
-            Some((transform, _)) => self.raw_colors_of(draw).filter(|colors| colors.rules[0] == crate::raw_vertex::lighting::LIGHTS).and_then(|_| {
-                self.light_sets[..self.light_set_count as usize].get((transform.light_set as usize).checked_sub(1)?)
-            }),
+            Some(_) => self.raw_light_set_of(draw),
             None => self.transform_of(draw).and_then(|transform| self.light_set_of(transform)),
         };
         draw.flags & draw_flags::RAW_SPRITES == 0 && lights.is_some_and(GpuLights::separate_specular)
+    }
+
+    /// The lighting of a raw draw lit by the GPU (its colour rules say
+    /// `raw_vertex::lighting::LIGHTS`, its `RawTransform::light_set`).
+    pub fn raw_light_set_of(&self, draw: &Draw) -> Option<&GpuLights> {
+        let (transform, _) = self.raw_transform_of(draw)?;
+        self.raw_colors_of(draw).filter(|colors| colors.rules[0] == crate::raw_vertex::lighting::LIGHTS)?;
+        self.light_sets[..self.light_set_count as usize].get((transform.light_set as usize).checked_sub(1)?)
     }
 
     /// `screen_corners` with `part` of a GPU-lit colour as the corners'

@@ -826,6 +826,9 @@ fn vertices_reach(frame: &Frame, draw: &Draw, indices: DrawIndices, target: u8) 
     }) else {
         return false;
     };
+    // Lit by the GPU: its light set decides the alpha (core
+    // `lit_alpha_reaches`).
+    let lights = frame.raw_light_set_of(draw);
     let Some((base, region_end)) = raw_window(frame, draw) else {
         return false;
     };
@@ -853,7 +856,7 @@ fn vertices_reach(frame: &Frame, draw: &Draw, indices: DrawIndices, target: u8) 
                 memo_asked = true;
                 stats().opaque_memo_capture_spans += 1;
                 if let Some(lowest) = copy_span_lowest(draw, base, stop, format) {
-                    if colors.alpha_reaches(Some(lowest), target) {
+                    if colors.alpha_reaches_lit(lights, Some(lowest), target) {
                         if memo_mode != 2 {
                             return true;
                         }
@@ -875,7 +878,7 @@ fn vertices_reach(frame: &Frame, draw: &Draw, indices: DrawIndices, target: u8) 
     }
     if memo_on && !memo_asked {
         if let Some(lowest) = copy_span_lowest(draw, start, stop, format) {
-            if colors.alpha_reaches(Some(lowest), target) {
+            if colors.alpha_reaches_lit(lights, Some(lowest), target) {
                 if memo_mode != 2 {
                     return true;
                 }
@@ -888,15 +891,15 @@ fn vertices_reach(frame: &Frame, draw: &Draw, indices: DrawIndices, target: u8) 
     if OPAQUE_USED_ONLY.load(Ordering::Relaxed) == 0 {
         // Safe: inside the block the GPU reads the draw from (checked above).
         let bytes = unsafe { core::slice::from_raw_parts(start as *const u8, stop - start) };
-        return colors.alpha_reaches(lowest_vertex_alpha(format, bytes), target);
+        return colors.alpha_reaches_lit(lights, lowest_vertex_alpha(format, bytes), target);
     }
     // Only the vertices the draw uses, each read once, and only as far as
     // the first one whose alpha the rules don't take to `target` (core
     // `used_alphas_reach`): the same answer for what the draw draws.
     if layout.color_offset.is_none() {
-        return colors.alpha_reaches(None, target);
+        return colors.alpha_reaches_lit(lights, None, target);
     }
-    let Some(least) = colors.least_alpha_reaching(target) else {
+    let Some(least) = colors.least_alpha_reaching_lit(lights, target) else {
         return false;
     };
     let Some(stored) = indices.stored else {

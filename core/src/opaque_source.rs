@@ -18,9 +18,9 @@
 //! alphas between vertices of alpha 255 are 255, and so are filtered texels
 //! between opaque ones.
 
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::frame::{draw_flags, Draw, Frame, RawColors, ReadVariant, ReadWay};
+use crate::frame::{draw_flags, Draw, Frame, GpuLights, RawColors, ReadVariant, ReadWay};
 use crate::raw_vertex::lighting;
 use crate::vertex::VertexFormat;
 
@@ -124,15 +124,72 @@ pub fn lowest_vertex_alpha(format: VertexFormat, vertices: &[u8]) -> Option<u8> 
     })
 }
 
+/// GPU-lit draws whose light set gives every vertex an alpha of 255
+/// (`lit_alpha_reaches`) count as opaque sources: on by default; off: only
+/// those made opaque, as before. Debug `litopaque`.
+pub static LIT_OPAQUE: AtomicBool = AtomicBool::new(true);
+
+/// True if every vertex of a draw lit by the GPU with `lights` ends up with
+/// an alpha of at least `target`, when the lowest vertex alpha is `lowest`
+/// (None: the vertices have no colour).
+///
+/// The GE's lights add nothing to the alpha: a light's colour factor has
+/// alpha 1 (2 x 0 + 1), so each light's term ((2 x 0 + 1)(2m + 1)) >> 10
+/// is 0 (ppsspp-ref GPU/Software/Lighting.cpp). The emission has no alpha
+/// either. What is left is the ambient product ((2a + 1)(2m + 1)) >> 10 of
+/// AMBIENT_ALPHA a and the material's ambient alpha m (the vertex's alpha
+/// under MATERIAL_UPDATE): 255 exactly when both are 255. The vertex
+/// programs compute that product as the GE (nativeres_raw_v.cg, core
+/// `GpuLights::ge_color_part`); the float ones (point lights outside God
+/// of War's set) saturate(a m), at least as low: both are asked. A draw
+/// made opaque (`material_diffuse` w) has 255.
+pub fn lit_alpha_reaches(lights: &GpuLights, lowest: Option<u8>, target: u8) -> bool {
+    if target == 0 || lights.material_diffuse[3] > 0.5 {
+        return true;
+    }
+    let to8 = |value: f32| ((value * 255.0 + 0.5) as i32).clamp(0, 255) as u32;
+    let (material, material_float) = if lights.from_vertex[0] > 0.5 {
+        let Some(alpha) = lowest else {
+            return false;
+        };
+        (alpha as u32, alpha as f32 * (1.0 / 255.0))
+    } else {
+        (to8(lights.material_ambient[3]), lights.material_ambient[3])
+    };
+    let ge = ((2 * to8(lights.ambient[3]) + 1) * (2 * material + 1)) >> 10;
+    let float = (lights.ambient[3] * material_float).clamp(0.0, 1.0) * 255.0;
+    ge >= target as u32 && float >= target as f32
+}
+
 impl RawColors {
     /// True if every vertex of a raw draw with these colour rules ends up
     /// with alpha 255 when the lowest vertex alpha is `lowest` (None: the
     /// vertices have no colour). Each rule (`RawColors::color`: ambient
     /// lighting, opaque, doubling, replace) keeps a higher alpha at least
     /// as high, so the lowest one decides. Lit by the GPU's lights: only
-    /// when the draw is made opaque (the lights' alpha isn't looked at).
+    /// when the draw is made opaque (the lights' alpha isn't looked at;
+    /// `alpha_reaches_lit` looks).
     pub fn alpha_always_255(&self, lowest: Option<u8>) -> bool {
         self.alpha_reaches(lowest, 0xFF)
+    }
+
+    /// `alpha_reaches`, with the light set of a draw lit by the GPU
+    /// (`lights`, None if it has none) asked as well (`lit_alpha_reaches`,
+    /// while `LIT_OPAQUE` is on): a draw that isn't made opaque reaches
+    /// `target` when its lights give that alpha. Other draws as
+    /// `alpha_reaches`.
+    pub fn alpha_reaches_lit(&self, lights: Option<&GpuLights>, lowest: Option<u8>, target: u8) -> bool {
+        if self.alpha_reaches(lowest, target) {
+            return true;
+        }
+        self.rules[0] == lighting::LIGHTS
+            && LIT_OPAQUE.load(Ordering::Relaxed)
+            && lights.is_some_and(|lights| lit_alpha_reaches(lights, lowest, target))
+    }
+
+    /// `least_alpha_reaching` for `alpha_reaches_lit`.
+    pub fn least_alpha_reaching_lit(&self, lights: Option<&GpuLights>, target: u8) -> Option<u8> {
+        least_reaching(|lowest| self.alpha_reaches_lit(lights, Some(lowest), target))
     }
 
     /// True if every vertex of a raw draw with these colour rules ends up
@@ -161,24 +218,30 @@ impl RawColors {
     /// emission, doubling, the opaque and replace rules set it), so the
     /// answer is a threshold, found by halving 0..255.
     pub fn least_alpha_reaching(&self, target: u8) -> Option<u8> {
-        if !self.alpha_reaches(Some(0xFF), target) {
-            return None;
-        }
-        if self.alpha_reaches(Some(0), target) {
-            return Some(0);
-        }
-        // 0 fails, 255 passes: the threshold lies in (low, high].
-        let (mut low, mut high) = (0u8, 0xFFu8);
-        while high - low > 1 {
-            let middle = low + (high - low) / 2;
-            if self.alpha_reaches(Some(middle), target) {
-                high = middle;
-            } else {
-                low = middle;
-            }
-        }
-        Some(high)
+        least_reaching(|lowest| self.alpha_reaches(Some(lowest), target))
     }
+}
+
+/// The lowest vertex alpha for which `reaches` holds, None if not even 255
+/// does; `reaches` must hold for every alpha above one for which it holds.
+fn least_reaching(reaches: impl Fn(u8) -> bool) -> Option<u8> {
+    if !reaches(0xFF) {
+        return None;
+    }
+    if reaches(0) {
+        return Some(0);
+    }
+    // 0 fails, 255 passes: the threshold lies in (low, high].
+    let (mut low, mut high) = (0u8, 0xFFu8);
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if reaches(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    Some(high)
 }
 
 /// True if every vertex a raw draw uses has an alpha (widened to 8 bits as
@@ -875,6 +938,88 @@ mod tests {
         let lit = RawColors { rules: [lighting::LIGHTS, 0.0, 0.0, 0.0], ..plain };
         assert!(!lit.alpha_always_255(Some(255)));
         assert!(RawColors { rules: [lighting::LIGHTS, 1.0, 0.0, 0.0], ..plain }.alpha_always_255(Some(255)));
+    }
+
+    /// Light sets of every kind the alpha depends on: ambient alpha,
+    /// material ambient alpha or the vertex's, made opaque or not, with
+    /// lights that add colour (diffuse, specular, a point light's ambient).
+    fn light_sets() -> Vec<GpuLights> {
+        let mut sets = Vec::new();
+        for ambient in [255u32, 254, 200, 128, 1, 0] {
+            for material in [255u32, 254, 128, 0] {
+                for from_vertex in [0.0, 1.0] {
+                    for opaque in [0.0, 1.0] {
+                        for point in [0.0, 1.0] {
+                            let mut lights = GpuLights::default();
+                            lights.ambient = [0.3, 0.3, 0.3, ambient as f32 / 255.0];
+                            lights.material_ambient = [1.0, 1.0, 1.0, material as f32 / 255.0];
+                            lights.material_diffuse = [1.0, 1.0, 1.0, opaque];
+                            lights.material_specular = [1.0, 1.0, 1.0, 1.0];
+                            lights.emissive = [0.2, 0.2, 0.2, 4.0];
+                            lights.from_vertex = [from_vertex; 4];
+                            lights.to_light[0] = [0.0, 0.0, 1.0, point];
+                            lights.half[0] = if point > 0.5 { [1.0, 0.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0, 0.0] };
+                            lights.diffuse[0] = [1.0, 1.0, 1.0, 0.0];
+                            lights.specular[0] = [1.0, 1.0, 1.0, 1.0 - point];
+                            lights.light_ambient[0] = [0.5, 0.5, 0.5, 0.0];
+                            sets.push(lights);
+                        }
+                    }
+                }
+            }
+        }
+        sets
+    }
+
+    #[test]
+    fn the_lights_alpha_is_the_ambient_product_alone() {
+        let rows = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        for lights in light_sets() {
+            for vertex_alpha in [255u32, 254, 128, 0] {
+                let vertex = vertex_alpha << 24 | 0x00C0_8040;
+                // What the vertex programs give (the GE's integer lighting
+                // and the float one), facing the light and away from it.
+                let lit = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.6, 0.0, 0.8]].iter().flat_map(|&normal| {
+                    [
+                        lights.ge_color_part(vertex, normal, &rows, [0.0, 0.0, -2.0], crate::lighting::LitPart::Primary),
+                        lights.float_color_part(vertex, normal, &rows, [0.0, 0.0, -2.0], crate::lighting::LitPart::Primary),
+                    ]
+                });
+                let lowest = lit.map(|color| color >> 24).min().unwrap();
+                for target in 0..=255u8 {
+                    let reaches = lit_alpha_reaches(&lights, Some(vertex_alpha as u8), target);
+                    // Never a yes the programs' alpha falls short of.
+                    assert!(!reaches || lowest >= target as u32, "{lights:?} vertex {vertex:08x} target {target}: lit alpha {lowest}");
+                    if target == 255 {
+                        assert_eq!(reaches, lowest == 255, "{lights:?} vertex {vertex:08x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lit_draws_reach_by_their_lights() {
+        let plain = RawColors { material: [255.0, 255.0, 255.0, 255.0], ..RawColors::default() };
+        let lit = RawColors { rules: [lighting::LIGHTS, 0.0, 0.0, 0.0], ..plain };
+        let mut lights = GpuLights { ambient: [0.2, 0.2, 0.2, 1.0], material_ambient: [1.0; 4], ..GpuLights::default() };
+        assert!(lit.alpha_reaches_lit(Some(&lights), Some(0), 255));
+        assert!(!lit.alpha_reaches_lit(None, Some(255), 255));
+        assert_eq!(lit.least_alpha_reaching_lit(Some(&lights), 255), Some(0));
+        // The ambient from the vertex (MATERIAL_UPDATE): its alpha decides.
+        lights.from_vertex = [1.0, 0.0, 0.0, 0.0];
+        assert_eq!(lit.least_alpha_reaching_lit(Some(&lights), 255), Some(255));
+        assert!(!lit.alpha_reaches_lit(Some(&lights), None, 255));
+        lights.ambient[3] = 254.0 / 255.0;
+        assert_eq!(lit.least_alpha_reaching_lit(Some(&lights), 255), None);
+        // Other rules: their lights aren't asked.
+        let ambient = RawColors { rules: [lighting::VERTEX_MATERIAL, 0.0, 0.0, 0.0], ..plain };
+        assert_eq!(ambient.alpha_reaches_lit(Some(&lights), Some(255), 255), ambient.alpha_reaches(Some(255), 255));
+        // Switched off: as before.
+        LIT_OPAQUE.store(false, Ordering::Relaxed);
+        let off = lit.alpha_reaches_lit(Some(&GpuLights { ambient: [0.0, 0.0, 0.0, 1.0], material_ambient: [1.0; 4], ..GpuLights::default() }), Some(255), 255);
+        LIT_OPAQUE.store(true, Ordering::Relaxed);
+        assert!(!off);
     }
 
     #[test]
