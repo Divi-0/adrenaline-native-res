@@ -1844,6 +1844,53 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_tracks_lists_are_remembered_to_its_second_pass() {
+        // NFS's Nexus East (2026-12-16) draws 155 lists, most of them twice:
+        // with room for 112 the memo started over in the middle of the first
+        // pass, and the second one walked 129 lists again.
+        crate::raw_arena::ENABLED.store(true, core::sync::atomic::Ordering::Relaxed);
+        crate::list_memo::WANTED.store(true, core::sync::atomic::Ordering::Relaxed);
+        const LISTS: u32 = 155;
+        let format = 2 | 3 << 7;
+        let mut memory = TestMemory::default();
+        for vertex in 0..4u32 {
+            memory.write(0x08A0_0000 + 16 * vertex, &[vertex, (vertex as f32).to_bits(), 2f32.to_bits(), (-3f32).to_bits()]);
+        }
+        let model = |number: u32| 0x0891_0000 + 64 * number;
+        for number in 0..LISTS {
+            // A textured strip: what goes to the GPU raw is remembered.
+            let list = [
+                cmd(op::BASE, 0x08_0000),
+                cmd(op::VERTEX_TYPE, format),
+                cmd(op::VERTEX_ADDRESS, 0xA0_0000),
+                cmd(op::TEXTURE_MAP_ENABLE, 1),
+                cmd(op::TEXTURE_FORMAT, 3),
+                cmd(op::TEXTURE_SIZE_0, 4 | 4 << 8),
+                cmd(op::TEXTURE_ADDRESS_0, 0xB0_0000),
+                cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x08_0010),
+                cmd(op::PRIM, 4 << 16 | 4),
+                cmd(op::RET, 0),
+            ];
+            memory.write(model(number), &list);
+        }
+        let pass: Vec<u32> = (0..LISTS).flat_map(|number| [cmd(op::BASE, 0x08_0000), cmd(op::CALL, model(number) & 0xFF_FFFF)]).collect();
+        let main = 0x0890_0000;
+        memory.write(main, &[&list_3d(format)[..], &pass[..], &pass[..], &[cmd(op::FINISH, 0), cmd(op::END, 0)]].concat());
+        let mut capture = Box::new(Capture::new());
+        capture.set_gpu_transform(true);
+        let arena = Box::leak(vec![crate::frame::FrameVertex::default(); 16].into_boxed_slice());
+        let cache = Box::leak(Box::new(crate::vertex_cache::VertexCache::new(arena)));
+        cache.set_raw_arena(Box::leak(vec![0u8; crate::raw_arena::WINDOW_BYTES as usize].into_boxed_slice()));
+        capture.set_vertex_cache(Some(cache));
+        capture.set_direct_lists(Some(crate::frame_builder::DirectLists::boxed()));
+        capture.set_list_memo(Some(crate::list_memo::ListMemo::boxed()));
+        let mut frame = crate::frame::new_boxed_frame();
+        capture.handle(Event::ListEnqueued { list: main, stall: 0, id: 0, context: 0 }, &mut memory, Some(&mut frame));
+        let lists = capture.handle(shown(), &mut memory, Some(&mut frame)).unwrap().lists;
+        assert_eq!((lists.repeated, lists.missed, lists.restarts), (LISTS, 0, 0));
+    }
+
+    #[test]
     fn a_transfer_in_a_sub_list_that_rewrites_the_caller_is_seen_after_ret() {
         // The walk keeps the caller's command window during a CALL; a block
         // transfer in the sub-list rewrites the caller's next commands, which

@@ -103,26 +103,25 @@ fn apply_game_quirks(title_words: [u32; 2]) {
 }
 
 /// The capture's memo of lists called again in a frame (core `list_memo`,
-/// ~29 KiB of our heap), made for the games that want it and given back when
-/// another one starts. Without room: every list walked.
+/// behind the vertex cache's tables: `LIST_MEMO_OFFSET`), used only in the
+/// games that want it. Without those tables there is none, and every list is
+/// walked: nothing is drawn raw then either.
 fn make_list_memo(capture: &mut Capture) {
     let wanted = nativeres_core::list_memo::WANTED.load(Ordering::Relaxed);
     if wanted == capture.has_list_memo() {
         return;
     }
     if !wanted {
-        if let Some(memo) = capture.set_list_memo(None) {
-            crate::heap::free(memo as *mut ListMemo as *mut c_void);
-        }
+        capture.set_list_memo(None);
         return;
     }
-    let place = crate::heap::alloc_zeroed(core::mem::size_of::<ListMemo>()) as *mut ListMemo;
+    let place = LIST_MEMO_PLACE.load(Ordering::Relaxed);
     if place.is_null() {
-        log::append(b"list memo: no memory\n");
         return;
     }
-    // Safe: zeroed, ours alone, of the right size; 8-byte aligned, as a memo
-    // needs (words).
+    // Safe: in a block that is never freed; the only reference to it was the
+    // capture's, given back above. `init_zeroed` writes all that is read
+    // before it is written.
     capture.set_list_memo(Some(unsafe {
         ListMemo::init_zeroed(place);
         &mut *place
@@ -611,6 +610,13 @@ pub static VERTEX_ARENA_VERTICES: AtomicU32 = AtomicU32::new(0);
 /// in phycont memory, whose blocks come in whole MiB, since the cache is on
 /// by default (2026-11-06) and main memory is short.
 const VERTEX_CACHE_TABLE_BYTES: usize = (core::mem::size_of::<VertexCache>() + 0xF_FFFF) & !0xF_FFFF;
+/// Where the list memo (`make_list_memo`, ~48 KiB) lies: behind the tables
+/// (~1.03 MiB), in the rest of the block's second MiB, which nothing else
+/// uses.
+const LIST_MEMO_OFFSET: usize = core::mem::size_of::<VertexCache>().next_multiple_of(64);
+const _: () = assert!(LIST_MEMO_OFFSET + core::mem::size_of::<ListMemo>() <= VERTEX_CACHE_TABLE_BYTES);
+/// The list memo's place, once the block is made.
+static LIST_MEMO_PLACE: AtomicPtr<ListMemo> = AtomicPtr::new(core::ptr::null_mut());
 #[no_mangle]
 #[used]
 #[allow(non_upper_case_globals)]
@@ -642,6 +648,7 @@ fn make_vertex_cache() -> Option<&'static mut VertexCache> {
         let mut base: *mut c_void = core::ptr::null_mut();
         sys::sceKernelGetMemBlockBase(block, &mut base);
         core::ptr::write_bytes(base as *mut u8, 0, size);
+        LIST_MEMO_PLACE.store((base as *mut u8).add(LIST_MEMO_OFFSET) as *mut ListMemo, Ordering::Relaxed);
         let place = base as *mut VertexCache;
         VertexCache::init_zeroed(place, core::slice::from_raw_parts_mut(arena, vertices));
         // The raw arena, if the display made one (before the vertex arena,
@@ -1399,10 +1406,17 @@ impl VitaBlocks<'_> {
         }
         false
     }
-    /// Records the block holding the span at `address` (one block:
-    /// `VramRequests::span_ready`) in the active dump.
-    fn record_span_block(&mut self, address: u32) {
-        let block = address & !(BLOCK_SIZE - 1);
+    /// Records the blocks holding the `bytes` at `address`, a span (one
+    /// block, or two in the palette pool: `VramRequests::span_ready`), in the
+    /// active dump.
+    fn record_span_blocks(&mut self, address: u32, bytes: u32) {
+        let first = address & !(BLOCK_SIZE - 1);
+        for block in (first..address + bytes).step_by(BLOCK_SIZE as usize) {
+            self.record_span_block(block);
+        }
+    }
+
+    fn record_span_block(&mut self, block: u32) {
         let source = platform::psp_memory(block, BLOCK_SIZE);
         if source.is_null() {
             return;
@@ -1489,11 +1503,11 @@ impl BlockSource for VitaBlocks<'_> {
                 Some(false) => self.wait_for_span(address, bytes),
                 None => return self.defer(address, bytes),
             };
-            // A dump records the span's block as the copy holds it: the
-            // block itself is not asked of the plugin, so a read through it
+            // A dump records the span's blocks as the copy holds them: the
+            // blocks themselves are not asked of the plugin, so a read through it
             // would find it missing and the dump would lack the palette.
             if ready && self.dump.is_active() {
-                self.record_span_block(address);
+                self.record_span_blocks(address, bytes);
             }
             return ready;
         }

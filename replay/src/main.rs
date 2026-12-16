@@ -559,6 +559,23 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
             frame.palettes().len(),
             frame.palette_word_count
         );
+        // Where they and the textures next to them lie in VRAM (as
+        // `vram_requests::PalettePool` has to tell them apart).
+        let in_vram = |address: u32| (0x0400_0000..0x0420_0000).contains(&nativeres_core::memory::physical(address));
+        let mut palettes: Vec<(u32, u32)> =
+            frame.palettes().iter().filter(|palette| in_vram(palette.address)).map(|palette| (palette.address, 4 * palette.word_count)).collect();
+        palettes.sort();
+        let mut textures: Vec<(u32, u32)> = frame
+            .textures()
+            .iter()
+            .filter(|texture| in_vram(texture.address))
+            .map(|texture| (texture.address, nativeres_core::texture::data_size(texture).unwrap_or(0)))
+            .collect();
+        textures.sort();
+        for (name, ranges) in [("palettes", palettes), ("textures", textures)] {
+            let ranges: Vec<String> = ranges.iter().map(|(address, size)| format!("{address:08x}+{size:x}")).collect();
+            println!("{name} in VRAM: {}", ranges.join(" "));
+        }
     }
     if std::env::args().any(|arg| arg == "--opcodes") {
         tracer.print_opcode_counts();

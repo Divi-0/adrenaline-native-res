@@ -50,15 +50,19 @@ pub fn wanted() -> bool {
     WANTED.load(Ordering::Relaxed) && MODE.load(Ordering::Relaxed) != 0
 }
 
-/// Lists remembered at a time (NFS's race: 88 to 105 a frame).
-const ENTRIES: usize = 112;
+/// Lists remembered at a time. NFS's race has 88 to 105 a frame at the start
+/// and 142 to 155 in its heaviest places (Nexus East), where a list comes
+/// again up to 115 others later. A full memo starts over, so one too small
+/// takes hardly any list of the world's second pass from its first.
+const ENTRIES: usize = 192;
 /// Registers an entry may differ in from the shared set.
 const DIFFERENCES: usize = 26;
 /// The longest list taken, in words.
 const MAX_WORDS: u32 = 4096;
 /// `ListMemo::slots`: no entry.
 const NONE: u8 = u8::MAX;
-const SLOTS: usize = 256;
+/// Twice and more the entries: a list not there is found missing soon.
+const SLOTS: usize = 512;
 
 /// Counted per frame for the capture log (`FrameStats::lists`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -337,7 +341,7 @@ pub struct Walked<'a> {
     pub stats: &'a mut crate::stats::FrameStats,
 }
 
-/// The lists of the walk so far (~27 KiB; made once outside the capture).
+/// The lists of the walk so far (~50 KiB; made once outside the capture).
 pub struct ListMemo {
     /// The registers entries are kept as differences from, and the view,
     /// projection and texgen matrices and the bones' change number all

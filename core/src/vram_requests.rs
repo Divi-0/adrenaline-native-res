@@ -221,12 +221,13 @@ impl PalettePool {
     /// into `range`). True if the part to copy changed.
     ///
     /// What is above a later start was copied with the rest; below an
-    /// earlier one it has to be copied first (`ready_from`). It goes back
-    /// down only by `POOL_PIECE_BYTES` or more: the highest textures come and
-    /// go with the view, and each change is a new table for the plugin.
+    /// earlier one it has to be copied first (`ready_from`). However little
+    /// lower the textures end, it goes down there: the game puts palettes in
+    /// that room. (A new table for the plugin each time, but a texture that
+    /// comes and goes with the view counts for [`KEEP_FRAMES`] frames more.)
     fn set_start(&mut self, textures_end: u32) -> bool {
         let start = textures_end.next_multiple_of(4).clamp(self.range.offset, self.end());
-        if start <= self.start && self.start - start < POOL_PIECE_BYTES {
+        if start == self.start {
             return false;
         }
         self.start = start;
@@ -545,7 +546,8 @@ impl VramRequests {
     /// an exact span ([`SpanRequests`]): Some(true) if the plugin's copy
     /// holds it, Some(false) if not yet (requested now; counted as missing,
     /// as an unready block), None if it can't be a span (spans off, too big,
-    /// across a block, the list full): then ask for its blocks
+    /// across two blocks outside the palette pool, the list full): then ask
+    /// for its blocks
     /// ([`VramRequests::block_ready`]).
     pub fn span_ready(&mut self, address: u32, bytes: u32) -> Option<bool> {
         if !self.spans_on || bytes == 0 || bytes > MAX_SPAN_BYTES {
@@ -553,10 +555,12 @@ impl VramRequests {
         }
         let offset = address.checked_sub(VRAM_START)?;
         let last = offset.checked_add(bytes - 1)?;
-        if last >= VRAM_SIZE || offset / BLOCK_SIZE != last / BLOCK_SIZE {
+        let range = VramRange { offset, size: bytes };
+        let one_block = offset / BLOCK_SIZE == last / BLOCK_SIZE;
+        if last >= VRAM_SIZE || !(one_block || self.spans.pool.holds(range)) {
             return None;
         }
-        let ready = self.spans.read(VramRange { offset, size: bytes }, self.frame + 1)?;
+        let ready = self.spans.read(range, self.frame + 1)?;
         if !ready {
             if self.first_missing == 0 {
                 self.first_missing = address;
@@ -644,6 +648,9 @@ impl VramRequests {
                 // as missing, so the walk stops here and waits, and copied
                 // again in full.
                 self.refresh_wanted[block] = true;
+                if self.first_missing == 0 {
+                    self.first_missing = address;
+                }
                 self.missing += 1;
                 return false;
             }
@@ -1295,7 +1302,49 @@ mod tests {
             generation += 1;
         }
         assert_eq!(requests.spans().ranges().last().map(|range| range.offset + range.size), Some(VRAM_SIZE));
-        assert_eq!(starts(&requests), Some(0x1F_5180), "a little room below is not worth a new table");
+        assert_eq!(starts(&requests), Some(0x1F_4C00), "back down to the textures that are left");
+    }
+
+    #[test]
+    fn the_pool_follows_the_textures_of_the_track() {
+        // NFS's Nexus East (2026-12-16): at the start textures end at
+        // 0x1F4380; later they end at 0x1F3D00 and the palettes begin at
+        // 0x1F3EA0. Each of these had the walk wait 14 to 25 ms.
+        let mut requests = Box::new(VramRequests::new());
+        requests.set_spans_on(true);
+        requests.set_palette_pool(crate::game_quirks::palette_pool(b"ULES00025"));
+        let high = VRAM_START + 0x1F_FC00;
+        let mut generation = 1;
+        let mut frames = |requests: &mut VramRequests, textures_end: u32, count: u32| {
+            for _ in 0..count {
+                requests.span_ready(high, 1024);
+                let texture = VramRange { offset: textures_end - 0x200, size: 0x200 };
+                requests.plan(Some(&mut [texture].into_iter()), generation - 1);
+                requests.published(generation);
+                generation += 1;
+            }
+        };
+        frames(&mut requests, 0x1F_4380, 3);
+        assert_eq!(requests.span_ready(high, 1024), Some(true));
+        frames(&mut requests, 0x1F_3D00, KEEP_FRAMES + 4);
+        for offset in [0x1F_3EA0, 0x1F_3F60, 0x1F_4060, 0x1F_40A0, 0x1F_4160, 0x1F_41E0] {
+            assert_eq!(requests.span_ready(VRAM_START + offset, 64), Some(true), "{offset:x}");
+        }
+    }
+
+    #[test]
+    fn a_palette_across_two_blocks_is_answered_from_the_pool() {
+        // NFS's Nexus East (2026-12-16): 64 bytes at 0x1F3FE0. Asked for as
+        // blocks they were distrusted after a pause: 16-24 ms waits.
+        let mut requests = pooled();
+        let palette = VRAM_START + 0x1F_7FE0;
+        assert_eq!(requests.span_ready(palette, 64), Some(false), "the pool is asked for");
+        requests.plan(Some(&mut no_textures()), 0);
+        requests.published(1);
+        requests.plan(Some(&mut no_textures()), 1);
+        assert_eq!(requests.span_ready(palette, 64), Some(true));
+        // Outside the pool a span lies in one block.
+        assert_eq!(requests.span_ready(VRAM_START + 0x10_03E0, 64), None);
     }
 
     #[test]

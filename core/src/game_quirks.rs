@@ -118,11 +118,11 @@ pub fn repeated_lists(title_id: &[u8]) -> bool {
 /// The most it may take; it starts where the textures end.
 ///
 /// - Need for Speed Underground Rivals: palettes from VRAM's end down to
-///   0x041F4800 at most, in the menus and on every track seen (13 dumps,
-///   three drives; 2026-12-15).
+///   0x041F3EA0 at most (Nexus East, 17 dumps, 2026-12-16); 0x041F4800 in
+///   the menus and on the other tracks dumped.
 pub fn palette_pool(title_id: &[u8]) -> Option<crate::vram_requests::VramRange> {
     use crate::vram_requests::{VramRange, VRAM_SIZE};
-    const NFS_POOL: u32 = 0x1F_4000;
+    const NFS_POOL: u32 = 0x1F_2000;
     near_cut(title_id).then_some(VramRange { offset: NFS_POOL, size: VRAM_SIZE - NFS_POOL })
 }
 
