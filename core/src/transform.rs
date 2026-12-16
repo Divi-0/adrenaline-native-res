@@ -1953,6 +1953,15 @@ pub static PROJECTIVE_PER_PIXEL: core::sync::atomic::AtomicBool = core::sync::at
 /// overflow the frame's `MAX_VERTICES` and take ~90 ms of capture.
 pub static RAW_TEXGEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
+/// Texgen from the normalized normal goes raw too (`Texgen::raw_rows`, the
+/// program nativeres_raw_normaltexgen_v.cg; debug `normaltexgen`, replay
+/// `--no-normal-texgen`; the display switches it off where the program is
+/// missing). Need for Speed Underground Rivals adds its cars' reflections
+/// over the paint with an equal-depth test: from the CPU route a corner
+/// could snap to another step of the GPU's sub-pixel grid than the paint's,
+/// and the triangle failed the test for a frame.
+pub static RAW_TEXGEN_NORMAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Texgen {
     source: u32,
@@ -1997,6 +2006,27 @@ impl Texgen {
         // No texture coordinates in the format: the source is 0.
         let scale = if format.0 & 3 == 0 { 0.0 } else { self.texcoord_scale };
         Some([scale * m[0], scale * m[4], m[9], m[10]])
+    }
+
+    /// The texgen from the normalized normal as the raw program works it out
+    /// (`RawColors::texgen` and `texgen_v`): u and v each the dot product of
+    /// their row with (normal, 1). Not projective, no skinning weights (the
+    /// source is the vertex's own normal), and not for draws lit with
+    /// lights (their programs have no texgen). `None` otherwise, or while
+    /// `RAW_TEXGEN_NORMAL` or `RAW_TEXGEN` is off.
+    pub fn raw_rows(&self, format: VertexFormat, lit_with_lights: bool) -> Option<[[f32; 4]; 2]> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let on = RAW_TEXGEN.load(Relaxed) && RAW_TEXGEN_NORMAL.load(Relaxed);
+        if !on || self.source != 2 || self.projective || lit_with_lights || !format.has_normals() || format.0 & (3 << 9) != 0 {
+            return None;
+        }
+        let m = &self.matrix;
+        Some([0, 1].map(|row| [m[row], m[3 + row], m[6 + row], m[9 + row]]))
+    }
+
+    /// Whether the raw programs can do this texgen: `raw_form` or `raw_rows`.
+    pub fn goes_raw(&self, format: VertexFormat, lit_with_lights: bool) -> bool {
+        self.raw_form(format).is_some() || self.raw_rows(format, lit_with_lights).is_some()
     }
 
     /// Whether the source is the normal (lit draws decode it; others don't).
@@ -2135,6 +2165,29 @@ mod texgen_tests {
         let mut projective = plain;
         projective[11] = 2.0;
         assert!(Texgen::of(&ge_with(1 | 1 << 8, projective), format).unwrap().raw_form(format).is_none());
+    }
+
+    /// `raw_rows` only for the normalized normal of an unskinned format with
+    /// normals, not projective, in draws not lit with lights; with them `uv`.
+    #[test]
+    fn raw_rows_only_for_the_normal_of_unlit_unskinned_draws() {
+        let matrix = [-0.0849, -0.0043, 0.0, -0.4923, 0.0205, 0.0, 0.0195, 0.4996, 0.0, 0.5, -0.15, 1.0];
+        let format = VertexFormat(0x142);
+        let of = |source: u32, matrix| Texgen::of(&ge_with(1 | source << 8, matrix), format).unwrap();
+        let texgen = of(2, matrix);
+        let [u, v] = texgen.raw_rows(format, false).expect("rows");
+        let normal = texgen.normal_source(Some([0.3, -0.2, 0.7]));
+        let row = |r: [f32; 4]| normal[0] * r[0] + normal[1] * r[1] + normal[2] * r[2] + r[3];
+        assert_eq!((row(u), row(v)), texgen.uv(&raw([0.0; 3], [0.0; 2]), Some([0.3, -0.2, 0.7])));
+        assert!(texgen.goes_raw(format, false) && !texgen.goes_raw(format, true), "lit with lights: no program");
+        for source in [0, 1, 3] {
+            assert!(of(source, matrix).raw_rows(format, false).is_none(), "source {source}");
+        }
+        let mut projective = matrix;
+        projective[8] = 0.5;
+        assert!(of(2, projective).raw_rows(format, false).is_none());
+        assert!(texgen.raw_rows(VertexFormat(0x142 | 1 << 9), false).is_none(), "skinned");
+        assert!(texgen.raw_rows(VertexFormat(0x102), false).is_none(), "no normals");
     }
 
     #[test]

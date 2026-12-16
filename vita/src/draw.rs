@@ -3054,6 +3054,7 @@ impl Draws {
             set_raw_uniforms(buffer, &uniforms, matrix, (transform, camera), uv_scale, &format_uniform, &raw_uv, colors);
             if let Some(skinning) = skinning {
                 set_uniform(buffer, skinning.scale, 4, floats(&colors.scale));
+                set_uniform(buffer, skinning.texgen_v, 4, floats(&colors.texgen_v));
                 if skinning.variant.lights() {
                     if let Some(lights) = raw_light_set(frame, transform) {
                         // The point-light programs read the whole set, the others
@@ -3091,7 +3092,10 @@ impl Draws {
         let lit_with_lights = !colors.is_some_and(|colors| colors.rules[0] < 2.5);
         let plain = RAW_PLAIN.load(Ordering::Relaxed) != 0;
         let variants = RAW_VARIANTS.load(Ordering::Relaxed) != 0;
-        let mut variant = raw_variant(weights, lit_with_lights, plain, variants);
+        // Texture coordinates from the normal: only its own program has
+        // them (recorded raw only while that exists, `make_arenas`).
+        let normal_texgen = colors.is_some_and(RawColors::texgen_from_normal);
+        let mut variant = if normal_texgen { RawVariant::NormalTexgen } else { raw_variant(weights, lit_with_lights, plain, variants) };
         // Point lights: only the point-light programs take them (core
         // `LightingRegisters::raw_ready`: at most four bones; recorded
         // so only while they exist, `make_arenas`).
@@ -3111,17 +3115,17 @@ impl Draws {
         // Under a scissor the region clip can't give exactly, the
         // program with clip distances: the generic one
         // (nativeres_raw_v.cg SCISSOR_CLIP; `draw_state` bound the
-        // draw's clip slot already). Point lights only the point-light
-        // programs take, which have none: counted.
+        // draw's clip slot already). Point lights and texgen from the normal
+        // only their own programs take, which have none: counted.
         let clips = self.state.clip_slot.is_some_and(|slot| slot != 0);
-        if clips && !variant.point_lights() {
+        if clips && !variant.point_lights() && !normal_texgen {
             variant = RawVariant::Full;
         } else if clips {
             stats().scissor_clip_missed += 1;
         }
         // The program for the draw's colour format, if there is one.
         let mut color = RawColor::Any;
-        if !clips && variant != RawVariant::Full && !variant.point_lights() && RAW_FIXED_COLOR.load(Ordering::Relaxed) != 0 {
+        if !clips && variant.fixed_index().is_some() && RAW_FIXED_COLOR.load(Ordering::Relaxed) != 0 {
             let fixed = RawColor::of_format(draw.vertex_format);
             if self.programs.raw_set(variant, fixed).ready() {
                 color = fixed;
@@ -4270,7 +4274,7 @@ impl Draws {
                 let (variant, color, program) = self.raw_program(frame, draw, colors);
                 raw_program = Some(program);
                 match variant {
-                    RawVariant::Plain | RawVariant::Plain4 => stats().plain_draws += 1,
+                    RawVariant::Plain | RawVariant::Plain4 | RawVariant::NormalTexgen => stats().plain_draws += 1,
                     RawVariant::Lit1 | RawVariant::Lit4 => stats().lit_variant_draws += 1,
                     RawVariant::Lit1Flat | RawVariant::Lit4Flat => {
                         stats().lit_variant_draws += 1;
@@ -5373,10 +5377,11 @@ struct RawSkinning {
     lights: *const ProgramParameter,
     skin: *const ProgramParameter,
     bones: *const ProgramParameter,
+    texgen_v: *const ProgramParameter,
 }
 
 fn raw_skinning(set: &crate::programs::RawSet) -> RawSkinning {
-    RawSkinning { variant: set.variant, scale: set.scale, lights: set.lights, skin: set.skin, bones: set.bones }
+    RawSkinning { variant: set.variant, scale: set.scale, lights: set.lights, skin: set.skin, bones: set.bones, texgen_v: set.texgen_v }
 }
 
 /// The uniforms all raw programs (and the sprite program) share.
@@ -5819,6 +5824,9 @@ pub fn make_arenas(phycont: bool) {
             let point = draws.programs.raw_set(RawVariant::Lit1Point, RawColor::Any).ready()
                 && draws.programs.raw_set(RawVariant::Lit4Point, RawColor::Any).ready();
             nativeres_core::lighting::POINT_LIGHTS_GPU.store(point, Ordering::Relaxed);
+            // Texgen from the normal the same (its program writes no PSP depth).
+            let normal_texgen = !crate::shaders::psp_depth() && draws.programs.raw_set(RawVariant::NormalTexgen, RawColor::Any).ready();
+            nativeres_core::transform::RAW_TEXGEN_NORMAL.store(normal_texgen, Ordering::Relaxed);
             crate::capture::set_zero_copy(arenas::map_psp_ram_for_gpu() as u32);
             // The index memo's corners, read in place (`index_memo`).
             crate::capture::map_index_memo_for_gpu_when(true);

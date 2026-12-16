@@ -62,6 +62,20 @@ pub fn rgba(channels: [f32; 4]) -> u32 {
 }
 
 impl RawColors {
+    /// Whether the texture coordinates come from the normal (`texgen_source`).
+    #[inline]
+    pub fn texgen_from_normal(&self) -> bool {
+        self.texgen_source[0] == 2.0
+    }
+
+    /// The texture coordinates of a vertex with this model-space normal for
+    /// texgen from the normal, as nativeres_raw_normaltexgen_v.cg works them out.
+    #[inline]
+    fn normal_texcoord(&self, normal: [f32; 3]) -> [f32; 2] {
+        let [x, y, z] = crate::lighting::normalize_or_001(normal);
+        [&self.texgen, &self.texgen_v].map(|row| x * row[0] + y * row[1] + z * row[2] + row[3])
+    }
+
     /// The colour a raw vertex with colour `vertex` (`None`: none) ends up
     /// with, as the shader works it out (whole numbers, so exactly).
     pub fn color(&self, vertex: Option<u32>) -> u32 {
@@ -262,6 +276,9 @@ pub fn cut_triangles(
         let Some(fields) = decode_raw(bytes, k * layout.size as usize, format, &layout) else { return 0 }; // can't happen
         let (model, normal) = raw_blocks::model_space(format, &[], fields.position, &[], fields.normal);
         let mut vertex = raw_blocks::clip_vertex(transform, camera, colors, &uv, model, fields.texcoord, fields.color);
+        if colors.texgen_from_normal() {
+            [vertex.u, vertex.v] = colors.normal_texcoord(normal);
+        }
         if let Some((lights, normal_rows)) = &lights {
             let world = transform.world.map(|row| row[0] * model[0] + row[1] * model[1] + row[2] * model[2] + row[3]);
             vertex.color = colors.lit_color_part(lights, normal_rows, fields.color, normal, world, crate::lighting::LitPart::Whole);
@@ -391,6 +408,9 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
         let fields = decode_raw(self.bytes, offset, self.format, &self.layout)?;
         let (model, normal) = raw_blocks::model_space(self.format, self.bones, fields.position, &fields.weights, fields.normal);
         let mut vertex = raw_blocks::clip_vertex(&self.transform, &self.camera, &self.colors, &self.uv, model, self.texcoord(&fields), fields.color);
+        if self.colors.texgen_from_normal() {
+            [vertex.u, vertex.v] = self.colors.normal_texcoord(normal);
+        }
         if let Some((lights, normal_rows)) = &self.lights {
             // World space as the program's: uWorld's rows times (model, 1).
             let world = self.transform.world.map(|row| row[0] * model[0] + row[1] * model[1] + row[2] * model[2] + row[3]);
@@ -529,6 +549,11 @@ mod tests {
             let stride = format.layout().size as usize;
             let mut colors = transform_colors(lit);
             colors.scale = [0.0; 4];
+            if round % 8 == 5 {
+                // Texgen from the normal.
+                (colors.texgen, colors.texgen_v) = ([0.4, -0.3, 0.1, 0.5], [0.02, 0.5, -0.2, -0.15]);
+                colors.texgen_source = [2.0, 0.0, 0.0, 0.0];
+            }
             let bytes: Vec<u8> = (0..MOST_CUT_VERTICES * stride).map(|_| next() as u8).collect();
             let triangles: Vec<u16> = (0..48).map(|_| (next() % MOST_CUT_VERTICES as u32) as u16).collect();
             let mut out = [FrameVertex::default(); 96];

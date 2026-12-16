@@ -84,6 +84,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-raw-texgen") {
         nativeres_core::transform::RAW_TEXGEN.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-normal-texgen`: texgen from the normal on the CPU route, as before
+    // 2026-12-16 (core `transform::RAW_TEXGEN_NORMAL`, debug `normaltexgen 0`).
+    if args.iter().any(|arg| arg == "--no-normal-texgen") {
+        nativeres_core::transform::RAW_TEXGEN_NORMAL.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-curves`: BEZIER / SPLINE commands left out, as before 2026-11-28
     // (core `patch::CURVES`, debug `curves 0`).
     if args.iter().any(|arg| arg == "--no-curves") {

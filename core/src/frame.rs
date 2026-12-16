@@ -988,8 +988,11 @@ pub struct RawColors {
     /// Texgen (`transform::Texgen::raw_form`): the texture coordinates'
     /// scale u, v and offset u, v (the program's uRawUv) in place of the
     /// camera's (`raw_blocks::raw_uv_of`), where `texgen_source[0]` is 1
-    /// (texgen from the raw texture coordinates); 0: no texgen.
+    /// (texgen from the raw texture coordinates); 0: no texgen. 2: texgen
+    /// from the normalized normal n (`Texgen::raw_rows`): u = `texgen` . (n, 1),
+    /// v = `texgen_v` . (n, 1) (nativeres_raw_normaltexgen_v.cg).
     pub texgen: [f32; 4],
+    pub texgen_v: [f32; 4],
     pub texgen_source: [f32; 4],
 }
 
@@ -1054,7 +1057,7 @@ const GPU_TRANSFORM_WORDS: usize = core::mem::size_of::<GpuTransform>() / 4;
 const GPU_LIGHTS_WORDS: usize = core::mem::size_of::<GpuLights>() / 4;
 const _: () = assert!(core::mem::size_of::<GpuTransform>() == 48 * 4);
 const RAW_COLORS_WORDS: usize = core::mem::size_of::<RawColors>() / 4;
-const _: () = assert!(core::mem::size_of::<RawColors>() == 28 * 4);
+const _: () = assert!(core::mem::size_of::<RawColors>() == 32 * 4);
 const _: () = assert!(core::mem::size_of::<GpuLights>() == 104 * 4);
 
 impl GpuTransform {

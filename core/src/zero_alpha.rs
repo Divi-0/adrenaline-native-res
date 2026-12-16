@@ -401,10 +401,10 @@ pub struct RawUv {
 
 impl RawUv {
     /// None where the coordinates aren't the vertex's own in this way: none
-    /// in the format, morphed vertices. Texgen draws that go raw take their
+    /// in the format, morphed vertices, texgen from the normal. Other texgen draws that go raw take their
     /// texgen's scale and offset (`raw_blocks::raw_uv_of`).
     pub fn new(format: VertexFormat, camera: &crate::frame::RawCamera, colors: &crate::frame::RawColors) -> Option<Self> {
-        if format.morph_count() != 1 || format.0 & 3 == 0 {
+        if format.morph_count() != 1 || format.0 & 3 == 0 || colors.texgen_from_normal() {
             return None;
         }
         let layout = format.layout();

@@ -489,6 +489,8 @@ embed_twin!(nativeres_raw_lit4flat_v, nativeres_raw_lit4flat_pspdepth_v);
 // The lit ones for light sets with point lights (generic colour only).
 embed_twin!(nativeres_raw_lit1point_v, nativeres_raw_lit1point_pspdepth_v);
 embed_twin!(nativeres_raw_lit4point_v, nativeres_raw_lit4point_pspdepth_v);
+// Texture coordinates from the normal (programs.rs `RawVariant::NormalTexgen`); no PSP-depth twin.
+embed_gxp!(nativeres_raw_normaltexgen_v);
 // Each of those six with the vertex colour format fixed (programs.rs
 // `RawColor`): without colour (the material), 5650, 5551, 4444, 8888.
 embed_twin!(nativeres_raw_plain_none_v, nativeres_raw_plain_none_pspdepth_v);

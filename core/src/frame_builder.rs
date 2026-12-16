@@ -1475,11 +1475,12 @@ impl<M: PspMemory> Writer<'_, '_, M> {
     ) -> Result<(), usize> {
         let sprites = call.count / 2;
         let drawable = crate::raw_arena::SPRITES.load(Ordering::Relaxed);
-        // The sprite program has neither lights nor FIX A (nativeres_raw_sprite_v.cg).
+        // The sprite program has neither lights, FIX A nor normals (nativeres_raw_sprite_v.cg).
         if !drawable
             || !crate::recorder::sprites_suit_raw(format, sprites)
             || colors.rules[0] == crate::raw_vertex::lighting::LIGHTS
             || colors.scale[3] != 0.0
+            || colors.texgen_from_normal()
         {
             return Err(fallback::SPRITES);
         }

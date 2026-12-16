@@ -15,7 +15,8 @@
 //! - the 3D program (nativeres_3d_v.cg): the same outputs for vertices in
 //!   model space (the GPU transform and lighting);
 //! - the raw programs (nativeres_raw_v.cg and its variants _raw_plain_v,
-//!   _raw_lit1_v, _raw_lit4_v, _raw_lit1flat_v, _raw_lit4flat_v, _raw_lit1point_v, _raw_lit4point_v): raw PSP vertices, one patched program per
+//!   _raw_lit1_v, _raw_lit4_v, _raw_lit1flat_v, _raw_lit4flat_v, _raw_lit1point_v, _raw_lit4point_v,
+//!   _raw_normaltexgen_v): raw PSP vertices, one patched program per
 //!   PSP vertex format;
 //! - the raw sprite programs (nativeres_raw_sprite_v.cg);
 //! - blend programs: GXM bakes blending into the fragment program, so every
@@ -380,6 +381,11 @@ pub enum RawVariant {
     /// colour only, no fixed-colour programs: few vertices, little memory).
     Lit1Point,
     Lit4Point,
+    /// `Plain` with texture coordinates from the vertex's normal (core
+    /// `RawColors::texgen_from_normal`; nativeres_raw_normaltexgen_v.cg:
+    /// uTexgenV, aNormal instead of aTexcoord; generic colour only, no
+    /// PSP-depth twin).
+    NormalTexgen,
 }
 
 impl RawVariant {
@@ -388,13 +394,13 @@ impl RawVariant {
         match self {
             RawVariant::Full => 8,
             RawVariant::Plain4 | RawVariant::Lit4 | RawVariant::Lit4Flat | RawVariant::Lit4Point => 4,
-            RawVariant::Plain | RawVariant::Lit1 | RawVariant::Lit1Flat | RawVariant::Lit1Point => 1,
+            RawVariant::Plain | RawVariant::Lit1 | RawVariant::Lit1Flat | RawVariant::Lit1Point | RawVariant::NormalTexgen => 1,
         }
     }
 
     /// Whether the program lights with directional lights (uLights, aNormal).
     pub fn lights(self) -> bool {
-        !matches!(self, RawVariant::Plain | RawVariant::Plain4)
+        !matches!(self, RawVariant::Plain | RawVariant::Plain4 | RawVariant::NormalTexgen)
     }
 
     /// Whether the program takes only draws lit with directional lights
@@ -415,14 +421,15 @@ impl RawVariant {
             RawVariant::Lit4Flat => " (flat lights, four bones)",
             RawVariant::Lit1Point => " (point lights, one bone)",
             RawVariant::Lit4Point => " (point lights, four bones)",
+            RawVariant::NormalTexgen => " (normal texgen)",
         }
     }
 
     /// The place among the variants with fixed-colour programs
-    /// (`fixed_raw_sets`); None for the full program.
-    fn fixed_index(self) -> Option<usize> {
+    /// (`fixed_raw_sets`); None for those with the generic colour only.
+    pub fn fixed_index(self) -> Option<usize> {
         match self {
-            RawVariant::Full | RawVariant::Lit1Point | RawVariant::Lit4Point => None,
+            RawVariant::Full | RawVariant::Lit1Point | RawVariant::Lit4Point | RawVariant::NormalTexgen => None,
             RawVariant::Plain => Some(0),
             RawVariant::Plain4 => Some(1),
             RawVariant::Lit1 => Some(2),
@@ -543,6 +550,7 @@ fn raw_gxp(variant: RawVariant, color: RawColor) -> *const gxm::Program {
         (Full, _) => gxp(&shaders::nativeres_raw_v),
         (Lit1Point, _) => gxp(&shaders::nativeres_raw_lit1point_v),
         (Lit4Point, _) => gxp(&shaders::nativeres_raw_lit4point_v),
+        (NormalTexgen, _) => gxp(&shaders::nativeres_raw_normaltexgen_v),
         (Plain, Any) => gxp(&shaders::nativeres_raw_plain_v),
         (Plain, Material) => gxp(&shaders::nativeres_raw_plain_none_v),
         (Plain, Bits5650) => gxp(&shaders::nativeres_raw_plain_5650_v),
@@ -641,6 +649,8 @@ pub struct RawSet {
     pub skin: *const ProgramParameter,
     pub bones: *const ProgramParameter,
     pub scale: *const ProgramParameter,
+    /// uTexgenV (`RawVariant::NormalTexgen` only, else null).
+    pub texgen_v: *const ProgramParameter,
     formats: [u32; RAW_PROGRAMS],
     programs: [*mut gxm::VertexProgram; RAW_PROGRAMS],
     count: usize,
@@ -1343,6 +1353,7 @@ pub struct Programs {
     pub raw_lit4_flat: RawSet,
     pub raw_lit1_point: RawSet,
     pub raw_lit4_point: RawSet,
+    pub raw_normal_texgen: RawSet,
     /// The variants with a fixed colour format (`fixed_raw_sets`).
     raw_fixed: [RawSet; FIXED_VARIANTS * FIXED_COLORS],
     pub sprites: SpriteSet,
@@ -1393,6 +1404,7 @@ impl RawSet {
             skin: null(),
             bones: null(),
             scale: null(),
+            texgen_v: null(),
             formats: [0; RAW_PROGRAMS],
             programs: [null_mut(); RAW_PROGRAMS],
             count: 0,
@@ -1427,6 +1439,8 @@ impl RawSet {
         self.skin = parameter(program, b"uSkin\0");
         self.bones = parameter(program, b"uBones\0");
         self.scale = parameter(program, b"uScale\0");
+        self.texgen_v = parameter(program, b"uTexgenV\0");
+        let normal_texgen = self.variant == RawVariant::NormalTexgen;
         self.uniforms = RawUniforms::find(program);
         let bones = self.variant.bones();
         // The lit-only programs have no unlit colour rules: no uAmbient,
@@ -1434,7 +1448,8 @@ impl RawSet {
         let unlit_rules = !self.variant.lights_only();
         // A fixed colour format reads only its own attribute (none without colour).
         if self.position.is_null()
-            || self.texcoord.is_null()
+            || (!normal_texgen && self.texcoord.is_null())
+            || (normal_texgen && (self.normal.is_null() || self.texgen_v.is_null()))
             || (self.color.reads_bytes() && self.color_bytes.is_null())
             || (self.color.reads_32() && self.color32.is_null())
             || (unlit_rules && (self.scale.is_null() || !self.uniforms.unlit_rules_found()))
@@ -1484,7 +1499,12 @@ impl RawSet {
         let weights1_format = if weights > 4 { WEIGHT_FORMATS[weight_type] } else { gxm::ATTRIBUTE_FORMAT_U8 };
         let position = attribute(0, layout.position_offset, POSITION_FORMATS[((format >> 7) & 3) as usize], 3, self.position);
         let mut attributes = [position; 8];
-        attributes[1] = attribute(0, texcoord_offset, texcoord_format, 2, self.texcoord);
+        let normal = attribute(0, normal_offset, POSITION_FORMATS[((format >> 5) & 3) as usize], 3, self.normal);
+        // Texture coordinates from the normal: no attribute of their own.
+        attributes[1] = match self.variant {
+            RawVariant::NormalTexgen => normal,
+            _ => attribute(0, texcoord_offset, texcoord_format, 2, self.texcoord),
+        };
         let mut used = 2;
         if self.color.reads_bytes() {
             attributes[used] = attribute(0, color_offset, gxm::ATTRIBUTE_FORMAT_U8, 2, self.color_bytes);
@@ -1509,7 +1529,7 @@ impl RawSet {
             }
         }
         if self.variant.lights() {
-            attributes[used] = attribute(0, normal_offset, POSITION_FORMATS[((format >> 5) & 3) as usize], 3, self.normal);
+            attributes[used] = normal;
             used += 1;
         }
         let vertices = VertexStream { stride: layout.size as u16, index_source: gxm::INDEX_SOURCE_INDEX_16BIT };
@@ -1715,6 +1735,7 @@ impl Programs {
             raw_lit4_flat: RawSet::new(RawVariant::Lit4Flat, RawColor::Any),
             raw_lit1_point: RawSet::new(RawVariant::Lit1Point, RawColor::Any),
             raw_lit4_point: RawSet::new(RawVariant::Lit4Point, RawColor::Any),
+            raw_normal_texgen: RawSet::new(RawVariant::NormalTexgen, RawColor::Any),
             raw_fixed: fixed_raw_sets(),
             sprites: SpriteSet::new(false),
             factor_sprites: SpriteSet::new(true),
@@ -1751,6 +1772,7 @@ impl Programs {
         addr_of_mut!((*place).raw_lit4_flat).write(RawSet::new(RawVariant::Lit4Flat, RawColor::Any));
         addr_of_mut!((*place).raw_lit1_point).write(RawSet::new(RawVariant::Lit1Point, RawColor::Any));
         addr_of_mut!((*place).raw_lit4_point).write(RawSet::new(RawVariant::Lit4Point, RawColor::Any));
+        addr_of_mut!((*place).raw_normal_texgen).write(RawSet::new(RawVariant::NormalTexgen, RawColor::Any));
         let fixed = addr_of_mut!((*place).raw_fixed) as *mut RawSet;
         for i in 0..FIXED_VARIANTS * FIXED_COLORS {
             fixed.add(i).write(fixed_raw_set(i));
@@ -2058,6 +2080,7 @@ impl Programs {
             RawVariant::Lit4Flat => &mut self.raw_lit4_flat,
             RawVariant::Lit1Point => &mut self.raw_lit1_point,
             RawVariant::Lit4Point => &mut self.raw_lit4_point,
+            RawVariant::NormalTexgen => &mut self.raw_normal_texgen,
         }
     }
 

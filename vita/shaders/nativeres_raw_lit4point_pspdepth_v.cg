@@ -105,6 +105,13 @@
 //   ambient and diffuse parts); no specular for point lights (core
 //   `LightingRegisters::raw_ready`). God of War: ~700 draws a frame
 //   (2026-11-22).
+// - RAW_PLAIN + RAW_TEXGEN_NORMAL (nativeres_raw_normaltexgen_v.cg; generic
+//   colour only, no PSP-depth twin): texture coordinates from the vertex's
+//   normalized normal n (TEXTURE_MAP_MODE 1, source 2, not projective; core
+//   transform.rs `Texgen::raw_rows`): u = uRawUv . (n, 1), v = uTexgenV . (n, 1).
+//   Need for Speed Underground Rivals adds its cars' reflections over the
+//   paint with an equal-depth test: the positions must be the paint's bit for
+//   bit, so this is the same program but for the texture coordinates.
 // - GE_DEPTH (PSP-depth twins God of War takes, psp_depth_twins.txt): the
 //   PSP depth from the GE's integer vertex arithmetic (see GE_DEPTH below).
 // - RAW_COLOR_NONE, _5650, _5551, _4444, _8888 (nativeres_raw_<variant>_<colour>_v.cg,
@@ -442,7 +449,7 @@ void main(
 	float4 aWeights1,
 #endif
 #endif
-#ifndef RAW_NO_LIGHTS
+#if !defined(RAW_NO_LIGHTS) || defined(RAW_TEXGEN_NORMAL)
 	float3 aNormal,
 #endif
 	uniform float4x4 wvp,
@@ -462,6 +469,9 @@ void main(
 	uniform float2 uUvScale,
 	uniform float4 uFormat,
 	uniform float4 uRawUv,
+#ifdef RAW_TEXGEN_NORMAL
+	uniform float4 uTexgenV,
+#endif
 	uniform float4 uMaterial,
 	uniform float4 uAmbient,
 	uniform float4 uEmissive,
@@ -552,7 +562,15 @@ void main(
 	vClip3 = scissorDistance.w;
 #endif
 	vPosition.z = 0.5f * (clipPos.z - clipPos.w);
+#ifdef RAW_TEXGEN_NORMAL
+	// (Selected, not jumped over: "No per-vertex jumps".)
+	float sourceLength2 = dot(aNormal, aNormal);
+	float3 unitSource = aNormal * rsqrt(sourceLength2);
+	float4 source = float4(sourceLength2 > 0.0f ? unitSource : float3(0.0f, 0.0f, 1.0f), 1.0f);
+	vTexcoord = float2(dot(uRawUv, source), dot(uTexgenV, source)) * uUvScale;
+#else
 	vTexcoord = (aTexcoord * uRawUv.xy + uRawUv.zw) * uUvScale;
+#endif
 	// Colour, specular and fog times w (screen-linear, see nativeres_3d_v.cg).
 	vFog = float2(GeFogFactor((view.z * uFog.x + uFog.y) * uFog.z), 1.0f) * clipPos.w;
 	// The PSP depth (nativeres_3d_v.cg vDepth; uDepth: RawCamera::depth). Behind the camera

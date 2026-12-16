@@ -246,7 +246,7 @@ fn fallback_reason(
     // raw_off).
     if format.morph_count() != 1 {
         fallback::MORPH
-    } else if prepared.texgen.is_some_and(|texgen| texgen.raw_form(format).is_none()) {
+    } else if prepared.texgen.is_some_and(|texgen| !texgen.goes_raw(format, inputs.lighting().is_some())) {
         fallback::TEXGEN
     } else if !prepared.gpu_transform {
         fallback::UNTEXTURED
@@ -1967,6 +1967,7 @@ fn prepare_now(
     let format = ge.vertex_format();
     let texel_scale = if format.is_through() { state.texel_scale } else { (1.0, 1.0) };
     let mut ambient_lighting = None;
+    let mut lit_with_lights = false;
     let texgen = if textured && !format.is_through() { Texgen::of(ge, format) } else { None };
     if !format.is_through() && !crate::bench::experiment(crate::bench::SKIP_TRANSFORM_LOOKUP) {
         let transform = draw_states.transforms.get(ge, format);
@@ -1988,9 +1989,10 @@ fn prepare_now(
         // shader adds the specular part after texturing) and for untextured
         // draws (clamped parts added, the same as clamping the sum).
         // Texgen: raw only where the raw program's texture coordinates do
-        // it (`Texgen::raw_form`), else the CPU route (texgen_run.rs); its
+        // it (`Texgen::goes_raw`), else the CPU route (texgen_run.rs); its
         // draws never take the GPU transform runs (`record_3d_run`).
-        let raw_texgen = texgen.is_none_or(|texgen| texgen.raw_form(format).is_some());
+        lit_with_lights = transform.lighting().is_some();
+        let raw_texgen = texgen.is_none_or(|texgen| texgen.goes_raw(format, lit_with_lights));
         let gpu_lit = draw_states.gpu_transform && textured && !format.is_through() && raw_texgen;
         match transform.lighting() {
             Some(lights) if lights.approximated() && textured && !(gpu_lit && lights.raw_ready(format)) => {
@@ -2021,7 +2023,7 @@ fn prepare_now(
         gpu_transform: draw_states.gpu_transform
             && textured
             && !format.is_through()
-            && texgen.is_none_or(|texgen| texgen.raw_form(format).is_some()),
+            && texgen.is_none_or(|texgen| texgen.goes_raw(format, lit_with_lights)),
         ambient_lighting,
         texgen,
     })
@@ -3418,10 +3420,15 @@ fn raw_color_fields(
         return None;
     }
     // Texgen from the texture coordinates: its scale and offset in place of
-    // the camera's (`Texgen::raw_form`).
-    let (texgen, texgen_source) = match prepared.texgen.and_then(|texgen| texgen.raw_form(format)) {
-        Some(uv) => (uv, [1.0, 0.0, 0.0, 0.0]),
-        None => ([0.0; 4], [0.0; 4]),
+    // the camera's (`Texgen::raw_form`); from the normal: its rows
+    // (`Texgen::raw_rows`).
+    let (texgen, texgen_v, texgen_source) = match prepared.texgen {
+        None => ([0.0; 4], [0.0; 4], [0.0; 4]),
+        Some(texgen) => match (texgen.raw_form(format), texgen.raw_rows(format, lights.is_some())) {
+            (Some(uv), _) => (uv, [0.0; 4], [1.0, 0.0, 0.0, 0.0]),
+            (None, Some([u, v])) => (u, v, [2.0, 0.0, 0.0, 0.0]),
+            (None, None) => return None, // can't happen: `may_go_raw`
+        },
     };
     if lights.is_some() {
         let opaque = prepared.gpu_lighting()?;
@@ -3434,6 +3441,7 @@ fn raw_color_fields(
             rules: [lighting::LIGHTS, if opaque { 1.0 } else { 0.0 }, replace::NONE, 0.0],
             scale: [0.0; 4],
             texgen,
+            texgen_v,
             texgen_source,
         });
     }
@@ -3458,7 +3466,7 @@ fn raw_color_fields(
         let [r, g, b, _] = channels(scale);
         [r, g, b, 1.0]
     });
-    Some(RawColors { material, ambient, emissive, rules: [lit, opaque, replacing, doubled], scale, texgen, texgen_source })
+    Some(RawColors { material, ambient, emissive, rules: [lit, opaque, replacing, doubled], scale, texgen, texgen_v, texgen_source })
 }
 
 /// Whether a draw's runs can go raw (`raw_color_fields` gives colour rules),
@@ -3470,9 +3478,9 @@ fn raw_color_fields(
 /// programs can light with them (`LightingRegisters::raw_ready`).
 fn may_go_raw(prepared: &Prepared, lights_gpu_ready: Option<bool>, format: VertexFormat) -> bool {
     // Texgen draws only where the raw program's texture coordinates do it
-    // (`Texgen::raw_form`); the others stay on the CPU route (texgen_run.rs).
+    // (`Texgen::goes_raw`); the others stay on the CPU route (texgen_run.rs).
     // Logic ops' white sources too (their colours are made on the CPU).
-    if format.morph_count() != 1 || prepared.texgen.is_some_and(|texgen| texgen.raw_form(format).is_none()) || prepared.source_white {
+    if format.morph_count() != 1 || prepared.texgen.is_some_and(|texgen| !texgen.goes_raw(format, lights_gpu_ready.is_some())) || prepared.source_white {
         return false;
     }
     match lights_gpu_ready {
@@ -3575,8 +3583,8 @@ fn record_raw_sprites(
     let Some(colors) = raw_colors_if_enabled(prepared, material_color, inputs.lighting(), format) else {
         return false;
     };
-    // The sprite program has neither lights nor FIX A (nativeres_raw_sprite_v.cg).
-    if colors.rules[0] == crate::raw_vertex::lighting::LIGHTS || colors.scale[3] != 0.0 {
+    // The sprite program has neither lights, FIX A nor normals (nativeres_raw_sprite_v.cg).
+    if colors.rules[0] == crate::raw_vertex::lighting::LIGHTS || colors.scale[3] != 0.0 || colors.texgen_from_normal() {
         return false;
     }
     let Some(raw) = cache.and_then(|cache| cache.raw.as_mut()) else {
@@ -7263,5 +7271,66 @@ mod tests {
         assert_eq!(colors.color(Some(0x80FF_FFFF)), crate::blend::scale_color(0x80FF_FFFF, 0x00C8_C8C8));
         let ground = Prepared { source_scale: None, ..water };
         assert_eq!(raw_color_fields(&ground, 0xFFFF_FFFF, inputs.lighting(), format).expect("raw").scale, [0.0; 4]);
+    }
+
+    /// Need for Speed Underground Rivals' cars: the environment map is added
+    /// over the paint with an equal-depth GEQUAL, texgen from the normal.
+    /// Transformed on the CPU, a corner could snap to the next step of the
+    /// GPU's sub-pixel grid than the paint's, which tilts its triangle's
+    /// depth by its slope over that step (up to hundreds of times the depth
+    /// bias, in a model of the grid with 1/16 pixel): the
+    /// whole triangle failed the test for a frame, a dark wedge in the
+    /// window. The overlay must go raw as the paint does, at the same
+    /// position bit for bit, with the texgen's own texture coordinates.
+    #[test]
+    fn texgen_from_the_normal_goes_raw_like_the_paint_it_covers() {
+        let mut ge = ge_for_3d();
+        // 16-bit positions and normals, 16-bit texture coordinates, no colour
+        // (NFS UR's car format).
+        let format = VertexFormat(0x142);
+        ge.set_register(cmd(op::VERTEX_TYPE, format.0));
+        ge.set_register(cmd(op::TEXTURE_MAP_MODE, 1 | 2 << 8));
+        ge.set_register(cmd(op::TEXGEN_MATRIX_NUMBER, 0));
+        // One of the game's matrices (race-start.bin): both coordinates from x and y.
+        for value in [-0.0849f32, -0.0043, 0.0, -0.4923, 0.0205, 0.0, 0.0195, 0.4996, 0.0, 0.5, -0.15, 1.0] {
+            ge.set_register(cmd(op::TEXGEN_MATRIX_DATA, value.to_bits() >> 8));
+        }
+        let inputs = crate::transform::TransformInputs::of(&ge, format);
+        let texgen = Texgen::of(&ge, format).expect("texgen");
+        let paint = Prepared { gpu_transform: true, ..Prepared::EMPTY };
+        let overlay = Prepared { texgen: Some(texgen), blending: true, ..paint };
+        assert!(may_go_raw(&overlay, None, format), "the overlay stays on the CPU route");
+        let colors = |prepared: &Prepared| raw_color_fields(prepared, 0xFF40_8020, inputs.lighting(), format).expect("raw");
+        let (under, over) = (colors(&paint), colors(&overlay));
+
+        let layout = format.layout();
+        let stride = layout.size as usize;
+        let mut seed = 12345u32;
+        let bytes: Vec<u8> = (0..300 * stride)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) as u8
+            })
+            .collect();
+        let mut frame = new_boxed_frame();
+        let (transform, camera) = {
+            let (mut geometry, _) = frame.split();
+            let tables = geometry.raw_tables().expect("tables");
+            let number = crate::raw_blocks::raw_transform(tables, &inputs, None).expect("transform");
+            assert_eq!(number, 1);
+            (frame.raw_transforms[0], frame.raw_cameras[0])
+        };
+        let corners = |colors| -> Vec<FrameVertex> {
+            crate::raw_vertex::RawCorners::new(&frame, 0, format.0, (transform, camera), colors, &[], 0..300u16, false).over(&bytes).collect()
+        };
+        let (under, over) = (corners(under), corners(over));
+        assert_eq!((under.len(), over.len()), (300, 300));
+        for (k, (a, b)) in under.iter().zip(&over).enumerate() {
+            assert_eq!([a.x, a.y, a.z, a.w].map(f32::to_bits), [b.x, b.y, b.z, b.w].map(f32::to_bits), "vertex {k}");
+            let fields = crate::raw_vertex::decode_raw(&bytes, k * stride, format, &layout).unwrap();
+            let raw = crate::vertex::Raw3d { position: fields.position, texcoord: fields.texcoord, color: None, weights: fields.weights };
+            let (u, v) = texgen.uv(&raw, Some(fields.normal));
+            assert!((b.u - u).abs() < 1.0e-6 && (b.v - v).abs() < 1.0e-6, "vertex {k}: {} {} for {u} {v}", b.u, b.v);
+        }
     }
 }
