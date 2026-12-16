@@ -64,6 +64,15 @@ pub static EARLY_DRAW: AtomicU32 = AtomicU32::new(1);
 /// off (decoded at the frame's lookups).
 pub static TEXTURE_PREFETCH: AtomicU32 = AtomicU32::new(1);
 
+/// Debug `texahead`: 1 = in the same waits, the textures the next frame would
+/// re-check are re-checked (`textures::check_ahead`, default): in Need for
+/// Speed's race ~1 ms less between a frame's publish and its picture; 0 = all at
+/// the frame's lookups.
+pub static CHECK_AHEAD: AtomicU32 = AtomicU32::new(1);
+/// Not begun later than this before the wait's end (a 64 KiB texture takes
+/// ~0.8 ms; the pass after the wait has this much slack).
+const CHECK_AHEAD_BEFORE_US: u64 = 1_000;
+
 /// How long a wait with an early scene open is held past its refresh (once):
 /// one PSP refresh. The pass it skips would only show the last frame again
 /// (at 30 fps the frame being recorded is published just after it, MHF's
@@ -185,6 +194,11 @@ pub fn wait_drawing_early(timeout_us: u32) -> i32 {
         }
         if prefetch && state.early.is_none() {
             state.prefetch_step(targets, deadline);
+        }
+        if state.early.is_none() && CHECK_AHEAD.load(Ordering::Relaxed) != 0 && options::renderer_enabled() != 0 && GPU_DRAW.load(Ordering::Relaxed) != 0 {
+            let start = now();
+            while now() + CHECK_AHEAD_BEFORE_US < deadline && !crate::frames::has_new_frame() && textures::check_ahead() {}
+            stats().check_ahead_us += now() - start;
         }
         let time = now();
         if time >= deadline {

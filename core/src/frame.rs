@@ -941,6 +941,23 @@ pub struct RawTransform {
     pub lighting_key: u32,
 }
 
+impl RawTransform {
+    /// Whether a draw with `other` in this one's place is the same: the world
+    /// matrix (its bits), the camera and the lights. (The rest is bookkeeping.)
+    #[inline]
+    pub fn same_object(&self, other: &RawTransform) -> bool {
+        (self.camera, self.light_set) == (other.camera, other.light_set)
+            && self.world.iter().flatten().zip(other.world.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
+    /// The same for two that are the `same_object`.
+    #[inline]
+    pub fn object_hash(&self) -> u32 {
+        let matrix = self.world.iter().flatten().map(|value| value.to_bits());
+        crate::kept::hash(matrix.chain([self.camera as u32 | (self.light_set as u32) << 16]))
+    }
+}
+
 /// How a raw draw's vertices get their colour (`raw_vertex`,
 /// nativeres_raw_v.cg): what the CPU path's `base_color` and `frame_color`
 /// do. Colours as whole numbers 0..255 per channel (RGBA), so the shader's
@@ -2160,10 +2177,15 @@ impl Frame {
         if draw.flags & draw_flags::RAW_VERTICES == 0 {
             return None;
         }
-        let index = (draw.transform as usize).checked_sub(1)?;
-        let transform = self.raw_transforms[..self.raw_transform_count as usize].get(index)?;
+        let transform = self.raw_transform(draw.transform)?;
         let camera = self.raw_cameras[..self.raw_camera_count as usize].get(transform.camera as usize)?;
         Some((transform, camera))
+    }
+
+    /// The raw transform with this `Draw::transform` number.
+    #[inline]
+    pub fn raw_transform(&self, number: u32) -> Option<&RawTransform> {
+        self.raw_transforms[..self.raw_transform_count as usize].get((number as usize).checked_sub(1)?)
     }
 
     /// A draw's triangle corners in screen space, as the GPU draws them

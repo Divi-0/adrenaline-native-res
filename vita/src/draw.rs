@@ -49,6 +49,7 @@ use crate::gxm::{self, ProgramParameter};
 use crate::programs::{AlphaOut, Kind, Programs, RawColor, RawUniforms, RawVariant, SPRITE_CORNERS};
 use crate::render_stats::stats;
 use crate::draw_ahead::{self, Ahead};
+use nativeres_core::kept::Kept;
 use crate::near_pieces::{self, NearPieces};
 use crate::{basic_programs, render_log, sys, SingleThreaded};
 
@@ -88,6 +89,12 @@ pub mod memos {
     pub const TEXTURE: u32 = 4;
     /// The raw program for a format, its colour rules and light set.
     pub const PROGRAM: u32 = 8;
+    /// A raw draw's programs and fragment uniforms: those of an earlier draw
+    /// of the scene in the same state (`KINDS`).
+    pub const KINDS: u32 = 16;
+    /// The triangles next to the camera of an earlier draw of the scene with
+    /// the same triangles and object (`NEAR_FOUND`).
+    pub const NEAR_AGAIN: u32 = 32;
 }
 
 pub(crate) fn draw_memo(bit: u32) -> bool {
@@ -106,6 +113,16 @@ pub static UNIFORM_REUSE: AtomicU8 = AtomicU8::new(1);
 /// Fragment default uniform buffers reserved so far (display thread;
 /// wraps): a read draw's kept buffer must still be the one in use.
 static FRAGMENT_RESERVES: AtomicU32 = AtomicU32::new(0);
+/// The one in use: the last, or the one of a kind of draws (`KINDS`).
+static FRAGMENT_IN_USE: AtomicU32 = AtomicU32::new(0);
+
+/// Display thread: a fragment uniform buffer of its own is in use from now on.
+fn new_fragment_buffer() {
+    stats().fragment_reserves += 1;
+    let number = FRAGMENT_RESERVES.load(Ordering::Relaxed).wrapping_add(1);
+    FRAGMENT_RESERVES.store(number, Ordering::Relaxed);
+    FRAGMENT_IN_USE.store(number, Ordering::Relaxed);
+}
 
 /// The most uniforms a frame-read program gets (`read_fragment_uniforms`:
 /// stencil test 1, cut 9, dither 4, stencil 2, fog, alpha test, slope,
@@ -151,11 +168,13 @@ impl ReadUniforms {
 }
 
 /// The read uniforms as last written: for which fragment program, into the
-/// buffer of which reserve (`FRAGMENT_RESERVES` after it).
+/// buffer of which reserve (`FRAGMENT_RESERVES` after it), and where that is
+/// if it can be set again (null: GXM's ring has it).
 #[derive(Clone, Copy)]
 struct KeptReadUniforms {
     program: *const gxm::FragmentProgram,
     reserve: u32,
+    buffer: *const c_void,
     uniforms: ReadUniforms,
 }
 
@@ -2023,8 +2042,7 @@ pub fn reserve_vertex_uniforms() -> *mut c_void {
 
 fn reserve_fragment_uniforms() -> *mut c_void {
     let mut buffer = null_mut();
-    stats().fragment_reserves += 1;
-    FRAGMENT_RESERVES.store(FRAGMENT_RESERVES.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+    new_fragment_buffer();
     // Safe: the display thread's context.
     if unsafe { gxm::sceGxmReserveFragmentDefaultUniformBuffer(context(), &mut buffer) } < 0 {
         stats().reserve_failures += 1;
@@ -2032,6 +2050,71 @@ fn reserve_fragment_uniforms() -> *mut c_void {
     }
     buffer
 }
+
+/// A fragment default uniform buffer for `program` in the frame pool, in use
+/// from now on: a later draw of the frame can set it again
+/// (`Draws::draw_known_kind`), which a buffer in GXM's ring is not made for.
+/// Null: no room, or no program set (`REDRAW_SKIP` 2 leaves them out, but a
+/// draw in parts still asks for its later parts' uniforms).
+fn pooled_fragment_uniforms(program: *const gxm::FragmentProgram) -> *mut c_void {
+    if program.is_null() {
+        return null_mut();
+    }
+    // Safe: a program made by the patcher; the display thread's context, the
+    // pool's memory as long as the GPU reads this frame's draws.
+    unsafe {
+        let buffer = frame_pool_alloc(gxm::sceGxmProgramGetDefaultUniformBufferSize(gxm::sceGxmFragmentProgramGetProgram(program)), UNIFORM_ALIGN);
+        if buffer.is_null() || gxm::sceGxmSetFragmentDefaultUniformBuffer(context(), buffer) < 0 {
+            return null_mut();
+        }
+        new_fragment_buffer();
+        buffer
+    }
+}
+
+/// A cache line: what one draw's uniforms share with no other's.
+const UNIFORM_ALIGN: u32 = 32;
+
+/// What `near_pieces` answered for a draw of these index words.
+#[derive(Clone, Copy)]
+struct NearFound {
+    stored: *const [u16],
+    pieces: Option<NearPieces>,
+}
+
+/// The scene's answers of `near_pieces`, by all they depend on: the object
+/// (`RawTransform::same_object`), where the vertices lie, their format, the colour rules,
+/// how the index words are meant, and those. Half the draws of a race frame
+/// of Need for Speed repeat an earlier one's triangles with another texture.
+/// Display thread only.
+static NEAR_FOUND: SingleThreaded<Kept<5, 64, NearFound>> = SingleThreaded::new(Kept::new(NearFound { stored: &[], pieces: None }));
+
+/// How draws of one kind are drawn (`Draws::kind_of`).
+#[derive(Clone, Copy)]
+struct DrawKind {
+    set: RawSetChoice,
+    program: *mut c_void,
+    fragment: *const c_void,
+    uniforms: KindUniforms,
+}
+
+/// The fragment uniforms of a `DrawKind`.
+#[derive(Clone, Copy)]
+enum KindUniforms {
+    /// A frame-read program's, in buffer `reserve` (`KeptReadUniforms`).
+    Kept { reserve: u32, buffer: *const c_void },
+    /// What `textured_fragment_uniforms` is asked with.
+    Textured { tested: bool, mask: bool, flat: bool, alpha_range: [f32; 4], stencil_value: Option<u8> },
+}
+
+/// The scene's kinds of raw draws (`Draws::kind_of`; a race frame of Need for
+/// Speed has 26). Display thread only.
+static KINDS: SingleThreaded<Kept<8, 64, DrawKind>> = SingleThreaded::new(Kept::new(DrawKind {
+    set: RawSetChoice::Sprites,
+    program: null_mut(),
+    fragment: null(),
+    uniforms: KindUniforms::Kept { reserve: 0, buffer: null() },
+}));
 
 /// The program's colour scale and fog colour: rgb the fog colour as the
 /// GE's 8-bit values (0..255, as `GeShade` computes with them), a colour
@@ -2105,6 +2188,11 @@ pub static nativeres_plan_optin_psp_depth_programs: u32 = sys::pages(core::mem::
 impl Draws {
     fn forget_state(&mut self) {
         self.state = FORGOTTEN;
+        // Safe: display thread only.
+        unsafe {
+            KINDS.get().forget();
+            NEAR_FOUND.get().forget();
+        }
     }
 
     /// Before anything is drawn in a pass: the program set the running game
@@ -2845,18 +2933,19 @@ impl Draws {
         let program_set = self.state.fragment_program;
         if reuse
             && self.state.read_uniforms.as_ref().is_some_and(|kept| {
-                kept.program == program_set && kept.reserve == FRAGMENT_RESERVES.load(Ordering::Relaxed) && kept.uniforms.same(&list)
+                kept.program == program_set && kept.reserve == FRAGMENT_IN_USE.load(Ordering::Relaxed) && kept.uniforms.same(&list)
             })
         {
             // The buffer in use holds these values for this program.
             stats().fragment_kept += 1;
             return;
         }
-        let buffer = reserve_fragment_uniforms();
+        let pooled = if draw_memo(memos::KINDS) { pooled_fragment_uniforms(program_set) } else { null_mut() };
+        let buffer = if pooled.is_null() { reserve_fragment_uniforms() } else { pooled };
         list.write(buffer);
         // (No buffer: nothing in use holds these values.)
         self.state.read_uniforms =
-            (reuse && !buffer.is_null()).then(|| KeptReadUniforms { program: program_set, reserve: FRAGMENT_RESERVES.load(Ordering::Relaxed), uniforms: list });
+            (reuse && !buffer.is_null()).then(|| KeptReadUniforms { program: program_set, reserve: FRAGMENT_IN_USE.load(Ordering::Relaxed), buffer: pooled, uniforms: list });
     }
 
     /// The 3D program with `transform` (a draw in model space) and
@@ -3438,16 +3527,45 @@ impl Draws {
         if self.state.clip_slot.is_some_and(|slot| slot != 0) || self.programs.textured.vertex.is_null() {
             return None;
         }
+        // What an earlier draw of the scene got, its answer kept for the later ones.
+        let again = match (source.stored, frame.raw_transform(draw.transform)) {
+            (Some(stored), Some(object)) if draw_memo(memos::NEAR_AGAIN) && uv_scale == [1.0, 1.0] && draw.flags & draw_flags::RAW_VERTICES != 0 => {
+                let meant = draw.flags & (draw_flags::INDEX_RUNS | draw_flags::RAW_PSP_RAM | draw_flags::RAW_SPRITES) | Frame::stored_strip(draw) as u32;
+                let words = [draw.transform, draw.first_vertex, draw.vertex_format, draw.raw_colors, meant];
+                Some((object.object_hash() ^ nativeres_core::kept::hash([draw.first_vertex, stored.len() as u32]), words, stored, object))
+            }
+            _ => None,
+        };
+        // Safe: display thread only.
+        let found = unsafe { NEAR_FOUND.get() };
         // Worked out ahead (its corners' coordinates times 1).
         if let Some((pieces, counts)) = ahead.and_then(|entry| entry.near.as_ref()).filter(|_| uv_scale == [1.0, 1.0]) {
             stats().near.add(counts);
+            if let Some((hash, words, stored, _)) = again {
+                found.keep(hash, words, NearFound { stored, pieces: *pieces });
+            }
             return *pieces;
+        }
+        if let Some((hash, words, stored, object)) = &again {
+            let same = |kept: &[u32; 5]| {
+                kept[1..] == words[1..] && (kept[0] == words[0] || frame.raw_transform(kept[0]).is_some_and(|kept| kept.same_object(object)))
+            };
+            // Safe: index words of the frame being drawn, or of the memo they
+            // were taken from, as long as this scene.
+            if let Some(known) = found.find_by(*hash, same).filter(|known| core::ptr::eq(known.stored, *stored) || unsafe { &*known.stored } == *stored) {
+                stats().near_again += 1;
+                return known.pieces;
+            }
         }
         let mut counts = near_pieces::Counts::default();
         let start = draw_clock();
         let pieces = near_pieces::find(frame, draw, source.stored, uv_scale, &mut self.near_view, &mut frame_pool_alloc, &mut counts);
         stats().near.add(&counts);
         stats().near_us += draw_clock().wrapping_sub(start);
+        // (Not what had no room: the next one may have.)
+        if let Some((hash, words, stored, _)) = again.filter(|_| counts.missed == 0) {
+            found.keep(hash, words, NearFound { stored, pieces });
+        }
         pieces
     }
 
@@ -3595,6 +3713,20 @@ impl Draws {
                 (indices, index_count) = (list, count);
             }
         }
+        // A draw in the state of an earlier one: drawn as that was.
+        let plain = near.is_none() && grid.is_none() && black.is_none() && lit_tiles.is_none() && !from_target && uv_scale == [1.0, 1.0];
+        let kind = if plain { self.kind_of(frame, draw, opaque_rows, lowest_alpha) } else { None };
+        if let Some((hash, words)) = &kind {
+            // Safe: display thread only.
+            if let Some(known) = unsafe { KINDS.get() }.find(*hash, words).copied() {
+                self.draw_known_kind(frame, draw, &known, texture, palette, indices, index_count);
+                return;
+            }
+        }
+        // What follows asked the draw's own vertices or object: the answer is
+        // no other draw's.
+        let mut by_vertices = false;
+        let alpha_in_vertices = !matches!(VertexFormat(draw.vertex_format).color_format_bits(), 0..=4);
         // The alpha test in the fragment program where the draw has one.
         let programs_ready = self.programs.textured_ready();
         let mut alpha_range = [0.0f32; 4];
@@ -3664,6 +3796,7 @@ impl Draws {
             && OPAQUE_SOURCES.load(Ordering::Relaxed) != 0;
         let untest = tested && !masked && alpha_test_lets_255_pass(alpha_range) && OPAQUE_UNTESTED.load(Ordering::Relaxed) != 0;
         if opaque_rows != 0 && (unblend || untest) {
+            by_vertices |= alpha_in_vertices;
             let start = draw_clock();
             // Raw draws: the texture first (a flag for them) so that a draw
             // whose texture isn't opaque reads no vertices from PSP RAM;
@@ -3692,6 +3825,7 @@ impl Draws {
         if tested && !masked && OPAQUE_UNTESTED.load(Ordering::Relaxed) != 0 && LOWEST_UNTESTED.load(Ordering::Relaxed) != 0 {
             let start = draw_clock();
             if let Some(vertex_needed) = alpha_test_passes_from(alpha_range).and_then(|needed| vertex_alpha_needed(lowest_alpha, needed)) {
+                by_vertices |= alpha_in_vertices;
                 if vertices_reach(frame, draw, source, vertex_needed) {
                     tested = false;
                     stats().lowest_untested_draws += 1;
@@ -3746,8 +3880,11 @@ impl Draws {
         // `fog_proven`): the program's twin without the fog step, the same
         // pixels.
         if let Some(twin) = choice.and_then(ReadVariant::fogless_twin) {
-            if draw.flags & (draw_flags::FOG | draw_flags::TEXTURED) == draw_flags::FOG | draw_flags::TEXTURED && fog_proven(frame, draw, source) {
-                choice = Some(twin);
+            if draw.flags & (draw_flags::FOG | draw_flags::TEXTURED) == draw_flags::FOG | draw_flags::TEXTURED {
+                by_vertices = true;
+                if fog_proven(frame, draw, source) {
+                    choice = Some(twin);
+                }
             }
         }
         // Alpha-tested raw sprites added onto a 565 target: flat, so the program that
@@ -4206,6 +4343,19 @@ impl Draws {
                     }
                     self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
                 }
+                if let Some((hash, words)) = kind.filter(|_| !by_vertices && !sprites && ge_size.is_none() && const_tint.is_none() && !slope_levels) {
+                    let uniforms = if !read {
+                        Some(KindUniforms::Textured { tested, mask: mask_program, flat, alpha_range, stencil_value })
+                    } else {
+                        let in_use = FRAGMENT_IN_USE.load(Ordering::Relaxed);
+                        let kept = self.state.read_uniforms.as_ref().filter(|kept| kept.reserve == in_use && !kept.buffer.is_null());
+                        kept.map(|kept| KindUniforms::Kept { reserve: kept.reserve, buffer: kept.buffer })
+                    };
+                    if let Some(uniforms) = uniforms {
+                        // Safe: display thread only.
+                        unsafe { KINDS.get() }.keep(hash, words, DrawKind { set, program, fragment, uniforms });
+                    }
+                }
             }
         } else if !fragment.is_null() {
             if let Some((vertices, _, count)) = placed {
@@ -4288,7 +4438,6 @@ impl Draws {
 
         // Filter and wrap mode are per draw on the PSP, so set them on a copy.
         if !skip(4) {
-            let mut gxm_texture = texture.gxm;
             // GE_FILTER programs filter themselves from point samples; their
             // GE_WIDE siblings from the texture unit's 16-bit lerps, their
             // GE_GATHER siblings from the four texels of its footprint, as
@@ -4303,54 +4452,7 @@ impl Draws {
             if wide_texture && !wide_filter && linear {
                 stats().ge_wide_inexact += 1;
             }
-            const KEPT_FLAGS: u32 =
-                draw_flags::CLAMP_U | draw_flags::CLAMP_V | draw_flags::MIPS | draw_flags::MIP_LINEAR | draw_flags::MIP_SLOPE | draw_flags::MIP_BIAS_MASK;
-            let key = TextureKey { words: gxm_texture.control_words, palette: palette as usize, flags: draw.flags & KEPT_FLAGS, sampling: linear as u32 | (slope_levels as u32) << 1 };
-            // Safe: display thread only.
-            let kept = &mut unsafe { KEPT_TEXTURES.get() }[draw.texture as usize % TEXTURE_WORDS];
-            if draw_memo(memos::TEXTURE) && kept.key.same(&key) {
-                gxm_texture = kept.texture;
-            } else {
-                let filter = if linear { gxm::TEXTURE_FILTER_LINEAR } else { gxm::TEXTURE_FILTER_POINT };
-                let address = |clamp: u32| if draw.flags & clamp != 0 { gxm::TEXTURE_ADDR_CLAMP } else { gxm::TEXTURE_ADDR_REPEAT };
-                // Safe: our copy of the texture state.
-                unsafe {
-                    gxm::sceGxmTextureSetMinFilter(&mut gxm_texture, filter);
-                    gxm::sceGxmTextureSetMagFilter(&mut gxm_texture, filter);
-                    gxm::sceGxmTextureSetUAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_U));
-                    gxm::sceGxmTextureSetVAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_V));
-                    // Mip levels (menu "NativeRes Distant Textures"): the GPU picks
-                    // the level; blended between two with the GE's "mip linear"
-                    // filters; the bias from the capture (lod bias field 31 + 8 x
-                    // levels, measured with `draw_mip_test`). Textures without
-                    // levels have a mip count of 0.
-                    if draw.flags & draw_flags::MIPS != 0 && gxm::sceGxmTextureGetMipmapCount(&gxm_texture) > 1 {
-                        let mip_filter = if draw.flags & draw_flags::MIP_LINEAR != 0 {
-                            gxm::TEXTURE_MIP_FILTER_ENABLED
-                        } else {
-                            gxm::TEXTURE_MIP_FILTER_DISABLED
-                        };
-                        gxm::sceGxmTextureSetMipFilter(&mut gxm_texture, mip_filter);
-                        if draw.flags & draw_flags::MIP_SLOPE != 0 {
-                            // Slope mode: the SLOPE_LOD program names the level
-                            // (no bias: its bits hold the slope base); without
-                            // one, level 0 only.
-                            gxm::sceGxmTextureSetLodBias(&mut gxm_texture, 31);
-                            if !slope_levels {
-                                gxm::sceGxmTextureSetMipmapCount(&mut gxm_texture, 1);
-                            }
-                        } else {
-                            let bias = 31 + ((draw.flags & draw_flags::MIP_BIAS_MASK) >> draw_flags::MIP_BIAS_SHIFT) as u8 as i8 as i32;
-                            gxm::sceGxmTextureSetLodBias(&mut gxm_texture, bias.clamp(0, 63) as u32);
-                        }
-                    }
-                    if !palette.is_null() {
-                        gxm::sceGxmTextureSetPalette(&mut gxm_texture, palette);
-                    }
-                }
-                *kept = KeptTexture { key, texture: gxm_texture };
-            }
-            self.use_texture(&gxm_texture);
+            self.use_draw_texture(draw, texture, palette, linear, slope_levels);
         }
 
         if checks && !check_region.is_null() && check_stride != 0 {
@@ -4449,6 +4551,152 @@ impl Draws {
                 gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count);
             }
         }
+    }
+
+    /// Puts `texture` on unit 0 with `draw`'s filter (`linear`), wrap mode, mip
+    /// levels (`slope_levels`: the program names the level) and `palette`.
+    fn use_draw_texture(&mut self, draw: &Draw, texture: &TextureObject, palette: *const c_void, linear: bool, slope_levels: bool) {
+        let mut gxm_texture = texture.gxm;
+        const KEPT_FLAGS: u32 =
+            draw_flags::CLAMP_U | draw_flags::CLAMP_V | draw_flags::MIPS | draw_flags::MIP_LINEAR | draw_flags::MIP_SLOPE | draw_flags::MIP_BIAS_MASK;
+        let key = TextureKey { words: gxm_texture.control_words, palette: palette as usize, flags: draw.flags & KEPT_FLAGS, sampling: linear as u32 | (slope_levels as u32) << 1 };
+        // Safe: display thread only.
+        let kept = &mut unsafe { KEPT_TEXTURES.get() }[draw.texture as usize % TEXTURE_WORDS];
+        if draw_memo(memos::TEXTURE) && kept.key.same(&key) {
+            gxm_texture = kept.texture;
+        } else {
+            let filter = if linear { gxm::TEXTURE_FILTER_LINEAR } else { gxm::TEXTURE_FILTER_POINT };
+            let address = |clamp: u32| if draw.flags & clamp != 0 { gxm::TEXTURE_ADDR_CLAMP } else { gxm::TEXTURE_ADDR_REPEAT };
+            // Safe: our copy of the texture state.
+            unsafe {
+                gxm::sceGxmTextureSetMinFilter(&mut gxm_texture, filter);
+                gxm::sceGxmTextureSetMagFilter(&mut gxm_texture, filter);
+                gxm::sceGxmTextureSetUAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_U));
+                gxm::sceGxmTextureSetVAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_V));
+                // Mip levels (menu "NativeRes Distant Textures"): the GPU picks
+                // the level; blended between two with the GE's "mip linear"
+                // filters; the bias from the capture (lod bias field 31 + 8 x
+                // levels, measured with `draw_mip_test`). Textures without
+                // levels have a mip count of 0.
+                if draw.flags & draw_flags::MIPS != 0 && gxm::sceGxmTextureGetMipmapCount(&gxm_texture) > 1 {
+                    let mip_filter = if draw.flags & draw_flags::MIP_LINEAR != 0 {
+                        gxm::TEXTURE_MIP_FILTER_ENABLED
+                    } else {
+                        gxm::TEXTURE_MIP_FILTER_DISABLED
+                    };
+                    gxm::sceGxmTextureSetMipFilter(&mut gxm_texture, mip_filter);
+                    if draw.flags & draw_flags::MIP_SLOPE != 0 {
+                        // Slope mode: the SLOPE_LOD program names the level
+                        // (no bias: its bits hold the slope base); without
+                        // one, level 0 only.
+                        gxm::sceGxmTextureSetLodBias(&mut gxm_texture, 31);
+                        if !slope_levels {
+                            gxm::sceGxmTextureSetMipmapCount(&mut gxm_texture, 1);
+                        }
+                    } else {
+                        let bias = 31 + ((draw.flags & draw_flags::MIP_BIAS_MASK) >> draw_flags::MIP_BIAS_SHIFT) as u8 as i8 as i32;
+                        gxm::sceGxmTextureSetLodBias(&mut gxm_texture, bias.clamp(0, 63) as u32);
+                    }
+                }
+                if !palette.is_null() {
+                    gxm::sceGxmTextureSetPalette(&mut gxm_texture, palette);
+                }
+            }
+            *kept = KeptTexture { key, texture: gxm_texture };
+        }
+        self.use_texture(&gxm_texture);
+    }
+
+    /// What decides how a raw draw on its own vertices is drawn, apart from its
+    /// object, texture and triangles (`KINDS`): all that `draw_textured` asks
+    /// from the alpha test to the fragment uniforms, where it asks no vertices.
+    /// None: it asks more for this one (a separate program for its region clip,
+    /// the texture's size or level), or something is measured.
+    #[inline(always)]
+    fn kind_of(&self, frame: &Frame, draw: &Draw, opaque_rows: u16, lowest_alpha: u8) -> Option<(u32, [u32; 8])> {
+        // What only the indices, the culling and the texture's words depend on.
+        const FREE: u32 = draw_flags::INDEX_RUNS
+            | draw_flags::CULL
+            | draw_flags::CULL_CCW
+            | draw_flags::RAW_PSP_RAM
+            | draw_flags::CLAMP_U
+            | draw_flags::CLAMP_V
+            | draw_flags::MIPS
+            | draw_flags::MIP_LINEAR
+            | draw_flags::MIP_BIAS_MASK;
+        let flags = draw.flags;
+        if !draw_memo(memos::KINDS)
+            || flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES | draw_flags::MIP_SLOPE) != draw_flags::RAW_VERTICES
+            || self.state.clip_slot != Some(0)
+            || crate::shaders::psp_depth()
+            || REDRAW_SKIP.load(Ordering::Relaxed) & 2 != 0
+            || (DRAW_CHECKS.load(Ordering::Relaxed) | DRAW_REPEAT.load(Ordering::Relaxed)) != 0
+        {
+            return None;
+        }
+        let light_set = frame.raw_transform(draw.transform)?.light_set;
+        let words = [
+            flags & !FREE,
+            draw.blend,
+            draw.tests,
+            if flags & draw_flags::FOG != 0 { draw.fog_color } else { 0 },
+            draw.vertex_format,
+            draw.raw_colors,
+            light_set as u32 | (opaque_rows as u32) << 16,
+            lowest_alpha as u32 | ((draw.framebuffer == shown_framebuffer_of(frame)) as u32) << 8,
+        ];
+        Some((nativeres_core::kept::hash(words), words))
+    }
+
+    /// The rest of `draw_textured` for a draw of a `kind` seen before.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_known_kind(&mut self, frame: &Frame, draw: &Draw, kind: &DrawKind, texture: &TextureObject, palette: *const c_void, indices: *const u16, index_count: u32) {
+        let (Some(blocks), Some(colors)) = (frame.raw_transform_of(draw), frame.raw_colors_of(draw)) else {
+            return; // can't happen (as in `draw_textured`)
+        };
+        let vertices = if draw.flags & draw_flags::RAW_PSP_RAM != 0 {
+            let Some((place, ..)) = arenas::psp_ram_for_gpu(draw.first_vertex) else { return };
+            place as *const c_void
+        } else {
+            let (raw_vertices, length) = raw_vertices_of(frame);
+            if raw_vertices.is_null() || draw.first_vertex >= length {
+                return;
+            }
+            // Safe: inside the raw arena.
+            unsafe { raw_vertices.add(draw.first_vertex as usize) as *const c_void }
+        };
+        self.use_raw_transform(frame, draw, kind.set, kind.program, blocks, colors, [1.0, 1.0], kind.fragment);
+        match kind.uniforms {
+            KindUniforms::Kept { reserve, buffer } => {
+                if FRAGMENT_IN_USE.load(Ordering::Relaxed) != reserve {
+                    // Safe: in the frame pool, filled for this program.
+                    unsafe { gxm::sceGxmSetFragmentDefaultUniformBuffer(context(), buffer) };
+                    FRAGMENT_IN_USE.store(reserve, Ordering::Relaxed);
+                }
+                self.state.tint = None; // the cached default buffer is no longer the one in use
+            }
+            KindUniforms::Textured { tested, mask, flat, alpha_range, stencil_value } => {
+                self.textured_fragment_uniforms(tested, mask, flat, None, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, None, false);
+            }
+        }
+        if !skip(4) {
+            self.use_draw_texture(draw, texture, palette, draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures(), false);
+        }
+        stats().kind_draws += 1;
+        if skip(1) {
+            return;
+        }
+        let primitive = self.index_primitive;
+        // Safe: the vertices and indices the draw was recorded with, for the
+        // programs set above.
+        unsafe {
+            gxm::sceGxmSetVertexStream(context(), 0, vertices);
+            if index_count != 0 {
+                note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
+            }
+        }
+        nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
     }
 
     /// The add of a glow buffer (its state set) over the screen: where the

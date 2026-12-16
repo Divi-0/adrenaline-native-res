@@ -383,6 +383,8 @@ pub struct TextureStats {
     pub top_row_decodes: u32,
     /// Decodes staged straight into the texture (`STAGE_INTO_TEXTURES`).
     pub staged_into_textures: u32,
+    /// Re-checks done between frames (`TextureCache::check_ahead`).
+    pub checked_ahead: u32,
 }
 
 /// Where this frame's texture time went, for the slow-frame log line
@@ -565,6 +567,9 @@ pub struct TextureCache {
     verify_budget: u32,
     frame_hashes: [FrameHash; FRAME_HASHES],
     frame_hash_count: usize,
+    /// The entry `check_ahead` goes on at, and the frame it is checking after.
+    ahead_next: usize,
+    ahead_after: u32,
     times: FrameTimes,
     /// Frames in a row that waited for textures.
     deferred_frames: u32,
@@ -635,6 +640,8 @@ impl TextureCache {
             verify_budget: VERIFY_BYTES_PER_FRAME,
             frame_hashes: [FrameHash { address: 0, size: 0, data_size: 0, hash: 0, quick: 0, top: 0 }; FRAME_HASHES],
             frame_hash_count: 0,
+            ahead_next: 0,
+            ahead_after: 0,
             times: FrameTimes { trim_us: 0, hash_us: 0, allocate_us: 0, decode_us: 0 },
             deferred_frames: 0,
             seen_vram_changes: 0,
@@ -669,6 +676,7 @@ impl TextureCache {
                 top_rows_kept: 0,
                 top_row_decodes: 0,
                 staged_into_textures: 0,
+                checked_ahead: 0,
             },
         }
     }
@@ -853,6 +861,52 @@ impl TextureCache {
             Lookup::Ready(_) => Prefetched::Cached,
             _ => Prefetched::Failed,
         }
+    }
+
+    /// Re-checks one of the textures the next frame's lookups would re-check
+    /// (used by the last frame, `VERIFY_INTERVAL` old by then), while the
+    /// display thread has nothing else to do. Unchanged: it counts as
+    /// re-checked by that frame. Changed: left as it is, so that frame's
+    /// lookup finds out again and decodes it. The data is read a little
+    /// earlier than there; what the game writes in between, that frame's
+    /// capture-time sample shows, as it does for the frames between two
+    /// re-checks. Not the textures the worker re-checks, nor any that may be
+    /// changing. `Some(bytes hashed)`, or None: none left for that frame.
+    pub fn check_ahead<H: Host>(&mut self, host: &mut H, staging: &mut [u8]) -> Option<u32> {
+        if self.ahead_after != self.render_count {
+            self.ahead_after = self.render_count;
+            self.ahead_next = 0;
+            // Nothing hashed for the frame before counts as this re-check.
+            self.frame_hash_count = 0;
+        }
+        let next_frame = self.render_count.wrapping_add(1);
+        let due = |entry: &Entry| {
+            entry.texture.is_some()
+                && entry.last_used == next_frame.wrapping_sub(1)
+                && next_frame.wrapping_sub(entry.verified_at) >= VERIFY_INTERVAL
+                && entry.changes == 0
+                && entry.unhashed == 0
+                && !entry.has_top_rows_only()
+        };
+        while let Some(slot) = (self.ahead_next..self.entries.len()).find(|&slot| due(&self.entries[slot])) {
+            self.ahead_next = slot + 1;
+            let key = self.entries[slot].key;
+            let vram_pending = is_in_vram(&key) && host.vram().copy_pending() && !(OWN_VRAM_COPY.load(Ordering::Relaxed) && host.vram_texture_copied(&key));
+            if vram_pending || self.can_refresh_in_background(host, &key) {
+                continue;
+            }
+            let (mut staged, mut quick, mut top) = (0, 0, 0);
+            let hash = self.data_hash(host, staging, &key, &StagedLayout::of(&key), &mut staged, &mut quick, &mut top);
+            let entry = &mut self.entries[slot];
+            if hash == entry.data_hash {
+                // As `look_up` leaves an unchanged one.
+                entry.verified_at = next_frame;
+                (entry.quick, entry.top_quick) = (quick, top);
+                self.stats.checked_ahead += 1;
+            }
+            return Some(staged);
+        }
+        None
     }
 
     /// How many rows from the top of the last `textures_for_frame`'s

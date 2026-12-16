@@ -36,7 +36,7 @@ use crate::draw::{self, REDRAW_SKIP};
 use crate::frames::{acquire_frame, wait_for_frame};
 
 mod early;
-pub use early::{wait_drawing_early, EARLY_DRAW, TEXTURE_PREFETCH};
+pub use early::{wait_drawing_early, CHECK_AHEAD, EARLY_DRAW, TEXTURE_PREFETCH};
 use crate::gpu_textures::TextureObject;
 use crate::render_stats::stats;
 use crate::targets::{self, Targets, SONY_PICTURE, SONY_PICTURE_STRIDE, TARGET_COUNT, TARGET_HEIGHT, TARGET_WIDTH};

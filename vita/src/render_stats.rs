@@ -165,6 +165,13 @@ pub struct RenderStats {
     /// program switch whose caller reserves its own.
     pub fragment_kept: u32,
     pub vertex_reserves_saved: u32,
+    /// Raw draws drawn as an earlier one of their kind (draw.rs
+    /// `memos::KINDS`; the counts of programs and tests have a kind's first
+    /// draw only).
+    pub kind_draws: u32,
+    /// Draws that got an earlier draw's triangles next to the camera
+    /// (`memos::NEAR_AGAIN`).
+    pub near_again: u32,
     /// Default uniform buffer reserves GXM refused (its ring full).
     pub reserve_failures: u32,
     /// Untextured dithered normal blends of a white source with low alphas
@@ -322,6 +329,9 @@ pub struct RenderStats {
     pub prefetch_cached: u32,
     pub prefetch_skipped: u32,
     pub prefetch_us: u64,
+    /// Time spent re-checking textures between frames (frame_loop/early.rs
+    /// `CHECK_AHEAD`).
+    pub check_ahead_us: u64,
     /// The display thread's time finding them (vertex alphas read).
     pub opaque_us: u64,
     /// Draws whose fog changes nothing (draw.rs `fog_proven`) proven from
@@ -424,6 +434,8 @@ impl RenderStats {
         fragment_reserves: 0,
         fragment_kept: 0,
         vertex_reserves_saved: 0,
+        kind_draws: 0,
+        near_again: 0,
         reserve_failures: 0,
         white_draws: 0,
         nodepth_draws: 0,
@@ -492,6 +504,7 @@ impl RenderStats {
         prefetch_cached: 0,
         prefetch_skipped: 0,
         prefetch_us: 0,
+        check_ahead_us: 0,
         opaque_us: 0,
         fog_proof_format: 0,
         fog_proof_read: 0,
@@ -732,8 +745,8 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     // decodes of only those rows, decodes staged straight into the texture.
     let _ = write!(
         text,
-        " moved_on_frames={} top_rows_kept={} top_row_decodes={} staged_into={}",
-        s.moved_on_frames, t.top_rows_kept, t.top_row_decodes, t.staged_into_textures
+        " moved_on_frames={} top_rows_kept={} top_row_decodes={} staged_into={} checked_ahead={} check_ahead={}us",
+        s.moved_on_frames, t.top_rows_kept, t.top_row_decodes, t.staged_into_textures, t.checked_ahead, s.check_ahead_us / frames as u64
     );
     let _ = write!(
         text,
@@ -749,16 +762,17 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        " vertex_reserves={} fragment_reserves={} fragment_kept={} vertex_reserves_saved={} reserve_failures={}",
+        " vertex_reserves={} fragment_reserves={} fragment_kept={} vertex_reserves_saved={} kind_draws={} reserve_failures={}",
         s.vertex_reserves / frames,
         s.fragment_reserves / frames,
         s.fragment_kept / frames,
         s.vertex_reserves_saved / frames,
+        s.kind_draws / frames,
         s.reserve_failures
     );
     let _ = write!(
         text,
-        " near_draws={} near_bytes={} near_cut={} near_gone={} near_asked={} near_whole={} near_missed={} near_unknown={} near_kept={} near_busy={} near_wrong={} near={}us ahead_begun={} ahead_used={} ahead_late={} ahead_full={}",
+        " near_draws={} near_bytes={} near_cut={} near_gone={} near_asked={} near_whole={} near_missed={} near_unknown={} near_kept={} near_busy={} near_wrong={} near_again={} near={}us ahead_begun={} ahead_used={} ahead_late={} ahead_full={}",
         s.near.draws / frames,
         s.near.bytes / frames,
         s.near.cut / frames,
@@ -770,6 +784,7 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.near.kept / frames,
         crate::near_pieces::KEPT_BUSY.load(core::sync::atomic::Ordering::Relaxed),
         crate::near_pieces::KEPT_WRONG.load(core::sync::atomic::Ordering::Relaxed),
+        s.near_again / frames,
         per_frame(s.near_us),
         s.ahead_begun,
         s.ahead_used / frames,

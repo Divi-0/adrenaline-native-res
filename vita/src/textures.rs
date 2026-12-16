@@ -252,6 +252,20 @@ pub fn prefetch(
     display.cache.prefetch(&mut VitaHost, staging, palette_words, textures, texture, levels, sample, &start)
 }
 
+/// Display thread, while it waits for a frame: re-checks one of the textures
+/// that frame's lookups would re-check (`TextureCache::check_ahead`). False:
+/// none left.
+pub fn check_ahead() -> bool {
+    // Safe: only the display thread calls this; the reference ends here.
+    let display = unsafe { DISPLAY.get() };
+    if display.staging.is_null() {
+        return false;
+    }
+    // Safe: the staging buffer holds STAGING_SIZE bytes, used only here.
+    let staging = unsafe { core::slice::from_raw_parts_mut(display.staging, STAGING_SIZE) };
+    display.cache.check_ahead(&mut VitaHost, staging).is_some()
+}
+
 /// Display thread, after `for_frame`: how many rows from the top of the
 /// frame's texture `index` (from the cache) have only texels of alpha 255
 /// (`TextureCache::opaque_rows`; `texture::ALL_ROWS_OPAQUE`: all).
@@ -321,6 +335,7 @@ pub struct SharedTextureStats {
     top_rows_kept: AtomicU32,
     top_row_decodes: AtomicU32,
     staged_into_textures: AtomicU32,
+    checked_ahead: AtomicU32,
 }
 
 pub static STATS: SharedTextureStats = SharedTextureStats {
@@ -338,6 +353,7 @@ pub static STATS: SharedTextureStats = SharedTextureStats {
     top_rows_kept: AtomicU32::new(0),
     top_row_decodes: AtomicU32::new(0),
     staged_into_textures: AtomicU32::new(0),
+    checked_ahead: AtomicU32::new(0),
 };
 
 impl SharedTextureStats {
@@ -355,6 +371,7 @@ impl SharedTextureStats {
         add(&self.top_rows_kept, stats.top_rows_kept as u64);
         add(&self.top_row_decodes, stats.top_row_decodes as u64);
         add(&self.staged_into_textures, stats.staged_into_textures as u64);
+        add(&self.checked_ahead, stats.checked_ahead as u64);
         self.texture_bytes.store(stats.texture_bytes, Ordering::Relaxed);
         self.arena_bytes.store(stats.arena_bytes, Ordering::Relaxed);
     }
@@ -383,6 +400,8 @@ pub struct Counters {
     pub top_row_decodes: u32,
     /// Decodes staged straight into the texture (core `STAGE_INTO_TEXTURES`).
     pub staged_into_textures: u32,
+    /// Re-checks done between frames (`check_ahead`).
+    pub checked_ahead: u32,
 }
 
 /// The counters since the last call (any thread).
@@ -403,6 +422,7 @@ pub fn take_counters() -> Counters {
         top_rows_kept: take(&STATS.top_rows_kept),
         top_row_decodes: take(&STATS.top_row_decodes),
         staged_into_textures: take(&STATS.staged_into_textures),
+        checked_ahead: take(&STATS.checked_ahead),
     }
 }
 

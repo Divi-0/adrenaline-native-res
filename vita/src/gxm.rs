@@ -398,6 +398,11 @@ extern "C" {
     pub fn sceGxmSetFragmentProgram(context: *mut Context, program: *const FragmentProgram);
     pub fn sceGxmReserveVertexDefaultUniformBuffer(context: *mut Context, buffer: *mut *mut c_void) -> i32;
     pub fn sceGxmReserveFragmentDefaultUniformBuffer(context: *mut Context, buffer: *mut *mut c_void) -> i32;
+    /// Draws from now on read their default uniforms at `buffer` (GPU-mapped
+    /// memory left alone until the GPU is done with them), until the next
+    /// reserve or set.
+    pub fn sceGxmSetFragmentDefaultUniformBuffer(context: *mut Context, buffer: *const c_void) -> i32;
+    pub fn sceGxmFragmentProgramGetProgram(program: *const FragmentProgram) -> *const Program;
     pub fn sceGxmSetUniformDataF(
         buffer: *mut c_void,
         parameter: *const ProgramParameter,

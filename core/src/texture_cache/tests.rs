@@ -1248,6 +1248,80 @@ fn a_refresh_for_an_evicted_entry_is_dropped() {
     assert!(test.host.result.is_none());
 }
 
+/// Re-checks the textures due in the next frame, as the display thread does
+/// while it waits for it; the bytes hashed.
+fn check_ahead(test: &mut Test) -> u32 {
+    let mut staging = vec![0u8; STAGING_SIZE];
+    core::iter::from_fn(|| test.cache.check_ahead(&mut test.host, &mut staging)).sum()
+}
+
+#[test]
+fn textures_are_re_checked_between_frames() {
+    let mut test = Test::new();
+    let wall = texture(RAM_START, 64, 64, format::BGR5650);
+    let shown = test.use_texture(&wall);
+    let bytes = texture::data_size(&wall).unwrap();
+    test.cache.take_stats();
+    // Frame by frame with the wait before each: hashed once in
+    // VERIFY_INTERVAL frames, in the waits only, at the frame it was due.
+    let mut hashed = Vec::new();
+    for frame in 1..=3 * VERIFY_INTERVAL {
+        if check_ahead(&mut test) == bytes {
+            hashed.push(frame);
+        }
+        assert_eq!(test.use_texture(&wall), shown);
+    }
+    assert_eq!(hashed, [VERIFY_INTERVAL, 2 * VERIFY_INTERVAL, 3 * VERIFY_INTERVAL]);
+    let stats = test.cache.take_stats();
+    assert_eq!((stats.checked_ahead, stats.hashed_bytes, stats.decodes), (3, 3 * bytes as u64, 0));
+}
+
+#[test]
+fn a_change_found_between_frames_is_decoded_by_the_frame() {
+    let mut test = Test::new();
+    let wall = texture(RAM_START, 64, 64, format::BGR5650);
+    test.use_texture(&wall);
+    for _ in 1..VERIFY_INTERVAL {
+        test.use_texture(&wall);
+    }
+    test.host.write(RAM_START + 4, 0x1234_5678);
+    test.cache.take_stats();
+    assert!(check_ahead(&mut test) > 0);
+    assert_eq!(test.cache.take_stats().checked_ahead, 0);
+    let shown = test.use_texture(&wall);
+    assert_eq!(test.host.shows(shown), test.host.data_hash(&wall));
+}
+
+#[test]
+fn only_due_textures_of_the_last_frame_are_checked_between_frames() {
+    let mut test = Test::new();
+    test.host.worker = true;
+    let wall = texture(RAM_START, 64, 64, format::BGR5650);
+    // Never looked up: nothing to check.
+    assert_eq!(check_ahead(&mut test), 0);
+    test.use_texture(&wall);
+    assert_eq!(check_ahead(&mut test), 0);
+    // Not drawn by the last frame: its next use re-checks it.
+    test.idle_frames(VERIFY_INTERVAL);
+    assert_eq!(check_ahead(&mut test), 0);
+    // The worker's.
+    let font = big_texture();
+    for _ in 0..VERIFY_INTERVAL {
+        test.use_texture(&font);
+    }
+    assert_eq!(check_ahead(&mut test), 0);
+    // In VRAM with its copy on the way: what is there may be outdated.
+    let sign = texture(VRAM_START, 64, 64, format::BGR5650);
+    for _ in 0..VERIFY_INTERVAL {
+        test.use_texture(&sign);
+    }
+    let vram = test.host.vram;
+    test.host.vram.generation = test.host.vram.copied_generation.wrapping_add(1);
+    assert!(test.host.vram.copy_pending());
+    assert_eq!(check_ahead(&mut test), 0);
+    test.host.vram = vram;
+}
+
 #[test]
 fn big_swizzled_16_bit_textures_are_unswizzled_on_the_gpu() {
     let mut test = Test::new();
