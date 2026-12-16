@@ -44,7 +44,8 @@
 // whose alpha is 0, the target dithered and cut again), READ_SUBTRACT
 // (untextured 565 only, undithered: one, one, reverse subtract, the target
 // minus the colour clamped at 0), READ_ONE (textured 565 only: one,
-// one, add); READ_KEEP_ALPHA: the target's alpha (the PSP's stencil, while a
+// one, add), READ_MAX (textured 565 without fog only: the larger of colour
+// and target); READ_KEEP_ALPHA: the target's alpha (the PSP's stencil, while a
 // game reads it) stays, else the alpha is written as blended (nobody
 // reads it then); READ_TEST (textured only): with the alpha test, whose
 // `discard` costs the GPU even where it passes (the 8-bit path's
@@ -152,7 +153,7 @@
 // Needs the compiler's Vita extensions (shadercompiler: on by a hook).
 // Compiled on the Vita with the shader compiler app (README.md "Shaders").
 
-#if defined(READ_NORMAL) || defined(READ_ADD) || defined(READ_ONE) || defined(READ_OFF) || defined(READ_INVISIBLE) || defined(READ_SUBTRACT) || defined(READ_FIXB) || defined(READ_WHITE)
+#if defined(READ_NORMAL) || defined(READ_ADD) || defined(READ_ONE) || defined(READ_MAX) || defined(READ_OFF) || defined(READ_INVISIBLE) || defined(READ_SUBTRACT) || defined(READ_FIXB) || defined(READ_WHITE)
 #define READ_FAST 1
 #endif
 // The fast ones take no draws with a separate specular colour (draw.rs
@@ -542,7 +543,7 @@ __nativecolor __regformat unsigned char4 main(
 #endif
 #define BIASED (1.0f + 1.0f / 524288.0f)
 	const float3 widen = float3(8.25f, 4.0625f, 8.25f);
-#if defined(READ_OFF) || defined(READ_ONE)
+#if defined(READ_OFF) || defined(READ_ONE) || defined(READ_MAX)
 	// The modulated colour, negated, in steps of the cut, the alpha in whole ones.
 	const float4 step = float4(0.125f, 0.25f, 0.125f, 1.0f);
 	float4 x = q * SAMPLE(tex, vTexcoord) * (float4(uFogAndScale.aaa, 1.0f) * (step * SHARE * BIASED));
@@ -557,6 +558,10 @@ __nativecolor __regformat unsigned char4 main(
 #ifdef READ_ONE
 	// One, one, add: terms with factor 255 are the values themselves.
 	x = (float4)target * (float4(0.125f, 0.25f, 0.125f, 0.0f) * BIASED) + abs(x);
+#endif
+#ifdef READ_MAX
+	// The larger one's cut is the larger cut: one floor for both, below.
+	x = max((float4)target * (step * BIASED), abs(x));
 #endif
 	float4 h = float4(0.46875f / widen, 0.46875f) - WHOLE(x);
 	return (unsigned char4)(abs(h) * float4(widen, 1.0f));

@@ -303,6 +303,12 @@ pub enum ReadWay {
     /// is min(c + d, 255). No alpha test: a tested draw takes the generic
     /// program (vita draw.rs).
     One,
+    /// The larger of colour and target per channel (the GE's MAX, which
+    /// ignores its factors: packed one, one), textured, without fog,
+    /// undithered, into 565. Need for Speed Underground Rivals' speed
+    /// effect smears a small copy of the screen with several layers of
+    /// it. No alpha test, as `One`.
+    Max,
     /// `Normal` for draws lit with a separate specular colour (LIGHTMODE 1),
     /// which the other fast programs leave out: added after texturing, as
     /// the generic program does. Textured, without fog, undithered, into 565
@@ -509,6 +515,8 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
             // One, one, add (565, textured, undithered, no fog: the one
             // program made of it).
             (1, 1, 0) if green6 && !dither && flags & (draw_flags::TEXTURED | draw_flags::FOG) == draw_flags::TEXTURED => ReadWay::One,
+            // The larger of both, under the same conditions.
+            (1, 1, 4) if green6 && !dither && flags & (draw_flags::TEXTURED | draw_flags::FOG) == draw_flags::TEXTURED => ReadWay::Max,
             _ => return ReadVariant::Generic,
         }
     };
@@ -4132,6 +4140,13 @@ mod tests {
         assert_eq!(read_variant(sky | draw_flags::FOG, one, false, true), ReadVariant::Generic);
         assert_eq!(read_variant(sky | draw_flags::DITHER, one, false, true), ReadVariant::Generic);
         assert_eq!(read_variant(sky & !draw_flags::TEXTURED, one, false, true), ReadVariant::Generic);
+        // The larger of both (packed one, one), as one, one, add.
+        let larger = BLEND_ENABLED | 1 | 1 << 4 | 4 << 8;
+        assert_eq!(read_variant(sky, larger | crate::blend::BLEND_WRITES_ALPHA, false, true), fogless(ReadWay::Max, false));
+        assert_eq!(read_variant(sky | draw_flags::FOG, larger, false, true), ReadVariant::Generic);
+        assert_eq!(read_variant(sky | draw_flags::DITHER, larger, false, true), ReadVariant::Generic);
+        assert_eq!(read_variant(sky & !draw_flags::TEXTURED, larger, false, true), ReadVariant::Generic);
+        assert_eq!(read_variant(sky, BLEND_ENABLED | 1 | 1 << 4 | 3 << 8, false, true), ReadVariant::Generic, "the smaller has no program");
         for c in 0..256 {
             assert_eq!(ge_blend_term(c, 255), c);
         }
@@ -4311,6 +4326,10 @@ mod tests {
                             for fraction in [0.0, 255.0 / 256.0] {
                                 let x = (color as f32 + fraction) * step * BIAS;
                                 assert_eq!(widened(d * (255.0 * step * BIAS) + x, widen), cut((target + color).min(255) as i32, bits), "{target} + {color}");
+                                // The larger of both, and its alpha, which isn't cut.
+                                assert_eq!(widened((d * (255.0 * step * BIAS)).max(x), widen), cut(target.max(color) as i32, bits), "max {target} {color}");
+                                let whole = (color as f32 + fraction) * BIAS;
+                                assert_eq!(widened((d * (255.0 * BIAS)).max(whole), 1.0), target.max(color), "max alpha {target} {color}");
                             }
                             let c = color as f32 + 0.5;
                             for alpha in 0..=255u32 {

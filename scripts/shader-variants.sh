@@ -46,6 +46,8 @@
 #                                   the 5551 normal and off ways + TEXEL_SNAP (sprites and triangles on the texel grid)
 #   nativeres_textured_read_one565nofog_f.cg
 #                                   READ_ONE READ_565 NO_FOG (one, one, add)
+#   nativeres_textured_read_max565nofog_f.cg
+#                                   READ_MAX READ_565 NO_FOG (the larger of colour and target)
 #   nativeres_textured_read_{normal,off}spec565nofog[test]_f.cg
 #                                   the 565 normal and off ways + READ_SPECULAR (LIGHTMODE 1's separate specular)
 #   nativeres_textured_read_{normal,off}565nofog[test|dither]centre_f.cg
@@ -138,6 +140,8 @@ for dither in "" dither; do
   # One, one, add: textured 565, undithered, without fog only (ReadWay::One).
   if [ -z "$dither" ]; then
     variant nativeres_textured_read_f "READ_ONE READ_565 NO_FOG" nativeres_textured_read_one565nofog_f
+    # The larger of colour and target, for the same draws (ReadWay::Max).
+    variant nativeres_textured_read_f "READ_MAX READ_565 NO_FOG" nativeres_textured_read_max565nofog_f
     # The normal and off ways with the separate specular colour (ReadWay::NormalSpecular, OffSpecular).
     for way in normal off; do
       WAY=READ_$(echo $way | tr a-z A-Z)

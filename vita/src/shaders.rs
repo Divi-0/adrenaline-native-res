@@ -393,6 +393,8 @@ embed_gxp!(nativeres_color_read_invisible565_f);
 embed_gxp!(nativeres_color_read_invisible565dither_f);
 // One, one, add, textured 565 undithered without fog (ReadWay::One).
 embed_gxp!(nativeres_textured_read_one565nofog_f);
+// The larger of colour and target, for the same draws (ReadWay::Max).
+embed_gxp!(nativeres_textured_read_max565nofog_f);
 // The normal and off ways with the separate specular colour
 // (ReadWay::NormalSpecular, OffSpecular).
 embed_gxp!(nativeres_textured_read_normalspec565nofog_f);

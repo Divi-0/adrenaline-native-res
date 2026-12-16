@@ -347,6 +347,11 @@ pub static SPECULAR_PROGRAM: AtomicU32 = AtomicU32::new(1);
 /// pixels. Debug `oneprogram`.
 pub static ONE_PROGRAM: AtomicU32 = AtomicU32::new(1);
 
+/// Textured draws into a 565 target that keep the larger of colour and
+/// target (core `ReadWay::Max`) by their own program (1, default) or the
+/// generic one (0); the same pixels. Debug `maxprogram`.
+pub static MAX_PROGRAM: AtomicU32 = AtomicU32::new(1);
+
 /// Raw 3D sprites added onto a 565 target by their own program (1, default;
 /// core `ReadWay::SpriteAdd`) or the one every draw takes (0); the same
 /// pixels. Debug `spriteprogram`.
@@ -3611,10 +3616,17 @@ impl Draws {
         if tested && matches!(choice, Some(ReadVariant::Fast { way: ReadWay::FixB, .. })) {
             choice = Some(ReadVariant::Generic);
         }
-        // Nor has the one, one, add program (and the PSP-depth set has none).
-        if matches!(choice, Some(ReadVariant::Fast { way: ReadWay::One, .. }))
-            && (tested || crate::shaders::psp_depth() || ONE_PROGRAM.load(Ordering::Relaxed) == 0)
-        {
+        // Nor have the one, one, add and the MAX program (and the PSP-depth
+        // set has neither).
+        let single = match choice {
+            Some(ReadVariant::Fast { way: ReadWay::One, .. }) => Some(&ONE_PROGRAM),
+            Some(ReadVariant::Fast { way: ReadWay::Max, .. }) => {
+                stats().max_draws += 1;
+                Some(&MAX_PROGRAM)
+            }
+            _ => None,
+        };
+        if single.is_some_and(|program| tested || crate::shaders::psp_depth() || program.load(Ordering::Relaxed) == 0) {
             choice = Some(ReadVariant::Generic);
         }
         // An opaque texture and vertices of alpha 255: every fragment has
