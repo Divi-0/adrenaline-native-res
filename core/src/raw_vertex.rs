@@ -339,7 +339,18 @@ pub struct RawCorners<'a, I: Iterator<Item = u16>> {
     /// it lies in front of the camera (`near_cut`; unreadable ones too): the
     /// GPU may draw it all the same.
     pub left_out: bool,
+    /// How far on the screen (PSP pixels: left, top, right, bottom) the GPU
+    /// may draw what was left out: the box of those triangles cut at the
+    /// near plane alone, as the GPU cuts them (`transform::clip_triangle`),
+    /// without the GE's range. Empty (inverted) while nothing was left out;
+    /// infinite where an unreadable triangle was.
+    pub left_out_box: [f32; 4],
 }
+
+/// `RawCorners::left_out_box` before anything is left out.
+const NO_BOX: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+/// ... and once anything may be anywhere.
+const ANY_BOX: [f32; 4] = [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY];
 
 impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
     // One copy for the replay's, the checks' and the near plane's corners.
@@ -381,6 +392,26 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
             next: 0,
             last: [(u32::MAX, ClipVertex::default()); 3],
             left_out: false,
+            left_out_box: NO_BOX,
+        }
+    }
+
+    /// Widens `left_out_box` by what the GPU may draw of `triangle`: its part
+    /// in front of the near plane (z = -w, the GPU's plane too), on the
+    /// screen. A corner of that part with w <= 0 has no place: anywhere.
+    #[cold]
+    #[inline(never)]
+    fn bound_left_out(&mut self, triangle: &[ClipVertex; 3]) {
+        let mut part = [triangle[0]; 4];
+        let count = crate::transform::clip_triangle(triangle, &mut part);
+        for corner in &part[..count] {
+            let screen = raw_blocks::clip_to_screen(&self.camera, corner);
+            if !(corner.w > 0.0 && screen.x.is_finite() && screen.y.is_finite()) {
+                self.left_out_box = ANY_BOX;
+                return;
+            }
+            let edges = &mut self.left_out_box;
+            *edges = [edges[0].min(screen.x), edges[1].min(screen.y), edges[2].max(screen.x), edges[3].max(screen.y)];
         }
     }
 
@@ -474,6 +505,7 @@ impl<I: Iterator<Item = u16>> Iterator for RawCorners<'_, I> {
             };
             let (Some(a), Some(b), Some(c)) = (vertex(a), vertex(b), vertex(c)) else {
                 self.left_out = true;
+                self.left_out_box = ANY_BOX;
                 continue; // unreadable: left out
             };
             self.last = [(a_index as u32, a), (b_index as u32, b), (c_index as u32, c)];
@@ -481,7 +513,10 @@ impl<I: Iterator<Item = u16>> Iterator for RawCorners<'_, I> {
             let uncut = in_front == 3;
             let mut cut = [a; 6];
             let count = crate::near_cut::cut(&[a, b, c], &crate::near_cut::Viewport::of_raw(&self.camera), &mut cut);
-            self.left_out |= count < [0, 3, 6, 3][in_front];
+            if count < [0, 3, 6, 3][in_front] {
+                self.left_out = true;
+                self.bound_left_out(&[a, b, c]);
+            }
             for (slot, corner) in self.pending.iter_mut().zip(&cut[..count]) {
                 *slot = raw_blocks::clip_to_screen(&self.camera, corner);
             }

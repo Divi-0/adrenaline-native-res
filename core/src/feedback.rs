@@ -255,7 +255,7 @@ fn adds_one_to_one(frame: &Frame, draw: &Draw) -> bool {
             (corner.u * width - corner.x).abs() <= SHIFT && (corner.v * height - corner.y).abs() <= SHIFT && (corner.w - w).abs() <= w.abs() / 1024.0
         };
         triangle.iter().all(in_place).then_some(())
-    }) == Some(true)
+    }) == Some(None)
 }
 
 /// The sprites one frame added, in screen space.
@@ -335,9 +335,12 @@ impl Pass {
         for draw in sprites {
             let (first_vertex, first_index) = (self.vertex_count, self.corner_count);
             match triangles_of(frame, draw, &mut |triangle| self.add_triangle(first_vertex, triangle)) {
-                Some(true) => {}
-                // (The GPU, which draws this frame's own, may show more of them.)
-                Some(false) => self.lit = Tiles::ALL,
+                Some(None) => {}
+                // The GPU, which draws this frame's own, may show more of
+                // them: those next to the camera that the GE throws away, as
+                // far as its own cut at the near plane reaches (a lamp the
+                // camera passes; all tiles until 2026-12-17).
+                Some(Some(more)) => self.lit.add_box(more),
                 None => {
                     self.lit = Tiles::ALL;
                     return;
@@ -400,11 +403,13 @@ impl Pass {
 }
 
 /// Hands `take` the triangles of `draw` in screen space, raw or so already;
-/// whether those are all the GPU may show (`RawCorners::left_out`).
-/// None: another kind, raw vertices left in PSP RAM (big static ones: no
-/// sprites, `raw_arena::ListData`), or `take` gave None.
+/// and whether those are all the GPU may show: Some(None), or else the box
+/// (left, top, right, bottom; PSP pixels) of what more it may show
+/// (`RawCorners::left_out`, `left_out_box`). None: another kind, raw vertices
+/// left in PSP RAM (big static ones: no sprites, `raw_arena::ListData`), or
+/// `take` gave None.
 #[inline(never)]
-fn triangles_of(frame: &Frame, draw: &Draw, take: &mut dyn FnMut(&[FrameVertex; 3]) -> Option<()>) -> Option<bool> {
+fn triangles_of(frame: &Frame, draw: &Draw, take: &mut dyn FnMut(&[FrameVertex; 3]) -> Option<()>) -> Option<Option<[f32; 4]>> {
     if draw.flags & (draw_flags::CACHED_VERTICES | draw_flags::RAW_SPRITES | draw_flags::RAW_PSP_RAM) != 0 {
         return None;
     }
@@ -414,7 +419,7 @@ fn triangles_of(frame: &Frame, draw: &Draw, take: &mut dyn FnMut(&[FrameVertex; 
         while let (Some(a), Some(b), Some(c)) = (indices.next(), indices.next(), indices.next()) {
             take(&[*vertices.get(a as usize)?, *vertices.get(b as usize)?, *vertices.get(c as usize)?])?;
         }
-        return Some(true);
+        return Some(None);
     }
     let (transform, camera) = frame.raw_transform_of(draw)?;
     let colors = frame.raw_colors_of(draw).copied().unwrap_or_default();
@@ -422,7 +427,7 @@ fn triangles_of(frame: &Frame, draw: &Draw, take: &mut dyn FnMut(&[FrameVertex; 
     while let Some(a) = corners.next() {
         take(&[a, corners.next()?, corners.next()?])?;
     }
-    Some(!corners.left_out)
+    Some(corners.left_out.then_some(corners.left_out_box))
 }
 
 /// The last `PASSES` frames' sprites (in `Capture`).
@@ -662,54 +667,73 @@ mod tests {
         assert!(frames[0].missed_draws().is_empty());
     }
 
-    /// The lamps as the race sends them: raw vertices (u, v, colour, x, y, z
-    /// as floats; 24 bytes) in the raw arena. Lamps off the screen or black
-    /// take no room.
+    /// Frame 1 of the race with `lamps` as its sprites, as the race sends
+    /// them: raw vertices (u, v, colour, x, y, z as floats; 24 bytes) in the
+    /// raw arena, strips of four. Clip space = model space (w 1): x -0.5 ..
+    /// 0.5 is the middle of the screen, z < -1 behind the near plane. Then
+    /// frame 2: the corners kept of frame 1's sprites, and their tiles.
+    fn kept_raw_lamps(lamps: &[[[f32; 6]; 4]]) -> (Vec<FrameVertex>, Tiles) {
+        use crate::frame::{RawCamera, RawColors, RawTransform};
+        let bytes: Vec<u8> = [0u8; 2].into_iter().chain(lamps.iter().flatten().flatten().flat_map(|word| word.to_bits().to_le_bytes())).chain([0; 2]).collect();
+        let mut history = History::new();
+        let mut frame = race_frame(1, 0.0);
+        let camera = RawCamera {
+            view: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            projection: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            viewport: [240.0, 136.0, 240.0, -136.0],
+            depth: [0.5, 0.5, 0.0, 0.0],
+            texture: [1.0, 1.0, 0.0, 0.0],
+            fog: [0.0, 1.0, 1.0, 0.0],
+        };
+        frame.raw_cameras[0] = camera;
+        frame.raw_transforms[0] = RawTransform { world: camera.view, ..Default::default() };
+        frame.raw_colors[0] = RawColors::default();
+        (frame.raw_camera_count, frame.raw_transform_count, frame.raw_colors_count) = (1, 1, 1);
+        (frame.raw_vertices, frame.raw_vertices_len) = (bytes.as_ptr(), bytes.len() as u32);
+        // Strips of four.
+        let first_index = frame.index_count;
+        for lamp in 0..lamps.len() {
+            frame.indices[first_index as usize + 3 * lamp..][..3].copy_from_slice(&[4, 4, 4 * lamp as u16]);
+        }
+        let index_count = 3 * lamps.len() as u32;
+        frame.index_count += index_count;
+        let raw = draw_flags::RAW_VERTICES | draw_flags::INDEX_RUNS;
+        let draw = &mut frame.draws[2];
+        *draw = Draw { flags: draw.flags | raw, first_vertex: 2, vertex_count: 0, first_index, index_count, transform: 1, raw_colors: 1, vertex_format: 0x19F, ..*draw };
+        history.frame_done(&mut frame);
+        let mut next = race_frame(2, 0.0);
+        history.frame_done(&mut next);
+        let missed = next.missed_draws().to_vec();
+        assert!(missed.len() <= 1 && missed.iter().all(|draw| draw.flags & raw == 0));
+        (missed.iter().flat_map(|draw| next.draw_corners(draw).copied()).collect(), next.feedback.lit[PASSES - 1])
+    }
+
+    /// Lamps off the screen or black take no room.
     #[test]
     fn raw_sprites_are_kept_as_they_were_drawn() {
-        use crate::frame::{RawCamera, RawColors, RawTransform};
-        // Clip space = model space (w 1): x -0.5 .. 0.5 is the middle of the screen.
         let quad = |x: f32, color: u32| [(x, -0.1), (x, 0.1), (x + 0.1, -0.1), (x + 0.1, 0.1)].map(|(x, y)| [x - 0.2, y + 0.3, f32::from_bits(color), x, y, 0.25]);
-        let lamps = [quad(0.5, 0xFF96_C8DC), quad(7.0, 0xFF96_C8DC), quad(0.1, 0xFF00_0000), quad(-0.5, 0xFF10_2030)];
-        let bytes: Vec<u8> = [0u8; 2].into_iter().chain(lamps.iter().flatten().flatten().flat_map(|word| word.to_bits().to_le_bytes())).chain([0; 2]).collect();
-        let (kept, lit) = {
-            let mut history = History::new();
-            let mut frame = race_frame(1, 0.0);
-            let camera = RawCamera {
-                view: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
-                projection: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
-                viewport: [240.0, 136.0, 240.0, -136.0],
-                depth: [0.5, 0.5, 0.0, 0.0],
-                texture: [1.0, 1.0, 0.0, 0.0],
-                fog: [0.0, 1.0, 1.0, 0.0],
-            };
-            frame.raw_cameras[0] = camera;
-            frame.raw_transforms[0] = RawTransform { world: camera.view, ..Default::default() };
-            frame.raw_colors[0] = RawColors::default();
-            (frame.raw_camera_count, frame.raw_transform_count, frame.raw_colors_count) = (1, 1, 1);
-            (frame.raw_vertices, frame.raw_vertices_len) = (bytes.as_ptr(), bytes.len() as u32);
-            // Four strips of four.
-            let first_index = frame.index_count;
-            for lamp in 0..4u16 {
-                frame.indices[first_index as usize + 3 * lamp as usize..][..3].copy_from_slice(&[4, 4, 4 * lamp]);
-            }
-            frame.index_count += 12;
-            let raw = draw_flags::RAW_VERTICES | draw_flags::INDEX_RUNS;
-            let draw = &mut frame.draws[2];
-            *draw = Draw { flags: draw.flags | raw, first_vertex: 2, vertex_count: 0, first_index, index_count: 12, transform: 1, raw_colors: 1, vertex_format: 0x19F, ..*draw };
-            history.frame_done(&mut frame);
-            let mut next = race_frame(2, 0.0);
-            history.frame_done(&mut next);
-            let missed = next.missed_draws().to_vec();
-            assert_eq!(missed.len(), 1);
-            assert_eq!(missed[0].flags & raw, 0);
-            (next.draw_corners(&missed[0]).copied().collect::<Vec<_>>(), next.feedback.lit[PASSES - 1])
-        };
+        let (kept, lit) = kept_raw_lamps(&[quad(0.5, 0xFF96_C8DC), quad(7.0, 0xFF96_C8DC), quad(0.1, 0xFF00_0000), quad(-0.5, 0xFF10_2030)]);
         assert_eq!(kept.len(), 12, "two lamps of the four show something");
         assert!((kept[0].x - 360.0).abs() < 0.01 && kept[0].color == 0xFF96_C8DC, "{:?}", kept[0]);
         assert_eq!(kept[6].color, 0xFF10_2030);
         // Lamps at x 360 .. 384 and 120 .. 144, y 122 .. 150.
         assert_eq!(lit.rects().map(|rect| (rect.x, rect.width)).collect::<Vec<_>>(), [(7, 3), (22, 3)]);
+    }
+
+    /// A lamp the camera passes: a corner behind the near plane, the others
+    /// in front, one of them far past the GE's screen range, so the GE draws
+    /// none of it. The Vita's GPU cuts such a triangle at the same plane but
+    /// knows no such range: the lamp lights the tiles of what is left in
+    /// front of the plane (x 240 .. 7440 on the screen, y 108.8 .. 136), not
+    /// all of them.
+    #[test]
+    fn a_lamp_through_the_near_plane_lights_the_tiles_it_may_reach() {
+        let corner = |x: f32, y: f32, z: f32| [0.0, 0.0, f32::from_bits(0xFF96_C8DC), x, y, z];
+        let lamp = [corner(0.0, 0.0, 0.25), corner(0.2, 0.0, -3.0), corner(30.0, 0.2, 0.25), corner(0.1, 0.2, 0.25)];
+        let (kept, lit) = kept_raw_lamps(&[lamp]);
+        assert!(kept.is_empty(), "the GE draws none of it: {kept:?}");
+        // Tiles 14 .. 29 across, 6 .. 8 down (the box and the samples' margin).
+        assert_eq!(lit.rects().collect::<Vec<_>>(), [crate::lit_tiles::TileRect { x: 14, y: 6, width: 16, height: 3 }]);
     }
 
     /// Buffers that are cleared, drawn with other blends, read before their
