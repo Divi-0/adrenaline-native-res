@@ -708,6 +708,19 @@ impl TextureCache {
         self.looked_up = [0; MAX_TEXTURES / 32];
     }
 
+    /// The frame begun with `begin_lookups` is complete (published): the
+    /// lookups still to come (`look_up_rest`) count the texture work deadline
+    /// (`TEXTURE_DEADLINE_US`) from `loop_start_us`, the publish's loop start,
+    /// as `begin_frame` counts a frame's from its loop's start. The lookups
+    /// before ran in the display's wait for the publish, which may last
+    /// longer than the deadline: counted from there, a new texture among
+    /// the frame's last draws waited for the next frame.
+    pub fn resume_lookups<H: Host>(&mut self, host: &H, loop_start_us: u32) {
+        let late = (host.now_us() as u32).wrapping_sub(loop_start_us) > TEXTURE_DEADLINE_US;
+        self.loop_start_us = loop_start_us;
+        self.work_start_us = if late && LATE_WORK.load(Ordering::Relaxed) { host.now_us() as u32 } else { loop_start_us };
+    }
+
     /// Every texture of `frame` that `look_up_one` didn't look up since
     /// `begin_lookups`, into `out`, starting at a different texture each
     /// frame (see `textures_for_frame`).

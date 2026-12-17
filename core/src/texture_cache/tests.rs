@@ -1724,6 +1724,43 @@ fn textures_looked_up_early_and_the_rest_later_match_one_pass() {
     }
 }
 
+/// Stage C (early frames): the lookups begin when the early scene opens, and
+/// the capture may record the frame for longer than `TEXTURE_DEADLINE_US`
+/// after that. The rest of the lookups, at the frame's publish
+/// (`resume_lookups`), count the deadline from the publish as any frame's
+/// lookups do from their loop's start: a new texture there is decoded, not
+/// left for the next frame. Monster Hunter Freedom's dragon fight: one new
+/// 128x128 texture among the frame's last draws (~0.2 ms to decode) waited,
+/// the frame was shown a refresh later and its ~750 early draws were drawn
+/// again (2026-12-17).
+#[test]
+fn the_rest_of_an_early_frame_has_its_texture_time_from_the_publish() {
+    let wanted = [small_texture(RAM_START), small_texture(RAM_START + 0x1_0000)];
+    let mut frame = crate::frame::new_boxed_frame();
+    for texture in wanted {
+        frame.add_texture(texture);
+    }
+    let run = |resumed: bool| {
+        let mut test = Test::new();
+        let start = FrameStart { frame_number: 1, render_count: 1, loop_start_us: test.host.now as u32, ..Default::default() };
+        let mut out = [Lookup::Unavailable; MAX_TEXTURES];
+        test.cache.begin_lookups(&mut test.host, start);
+        let textures = frame.textures();
+        out[0] = test.cache.look_up_one(&mut test.host, &mut test.staging, &[], textures, &textures[0], frame.texture_levels(0), (0, 0), 0, &start, None);
+        // The capture records the rest of the frame past the deadline.
+        test.host.now += TEXTURE_DEADLINE_US as u64 + 5_000;
+        if resumed {
+            test.cache.resume_lookups(&test.host, test.host.now as u32);
+        }
+        test.cache.look_up_rest(&mut test.host, &mut test.staging, &frame, &start, &mut out);
+        (out[0] == Lookup::Waiting, out[1] == Lookup::Waiting)
+    };
+    assert_eq!(run(true), (false, false), "decoded at the publish");
+    // Within the early wait the deadline still holds: the early draws stop
+    // there, and the publish draws the rest.
+    assert_eq!(run(false), (false, true));
+}
+
 impl Test {
     /// The display waits for the next frame and looks up `wanted`, a
     /// texture of it the capture has recorded, ahead (`prefetch`), with the

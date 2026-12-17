@@ -806,7 +806,9 @@ impl FrameLoop {
             smooth: SMOOTH_TEXTURES.load(Ordering::Relaxed) != 0,
             wide: false,
             trace_address: TRACE_TEXTURE.load(Ordering::Relaxed),
-            loop_start_us: LOOP_START_US.load(Ordering::Relaxed),
+            // The rest's texture work counts from the publish
+            // (`TextureCache::resume_lookups`): the early scene began a wait ago.
+            loop_start_us: start as u32,
             render_targets: [0; super::MAX_RENDER_TARGETS],
         };
         textures::for_frame(frame, &info, &mut self.textures, &mut self.waiting, true);

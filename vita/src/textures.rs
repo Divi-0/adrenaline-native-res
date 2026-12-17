@@ -147,7 +147,12 @@ pub fn for_frame(
     // Safe: the staging buffer holds STAGING_SIZE bytes, used only here.
     let staging = unsafe { core::slice::from_raw_parts_mut(display.staging, STAGING_SIZE) };
     match display.last_start.filter(|start| continued && start.frame_number == frame.frame_number) {
-        Some(start) => display.cache.look_up_rest(&mut VitaHost, staging, frame, &start, &mut display.lookups),
+        Some(start) => {
+            // The texture work deadline from the publish (`info`), not from
+            // the early scene's start.
+            display.cache.resume_lookups(&VitaHost, info.loop_start_us);
+            display.cache.look_up_rest(&mut VitaHost, staging, frame, &start, &mut display.lookups)
+        }
         None => {
             let start = frame_start(frame.frame_number, info);
             display.cache.textures_for_frame(&mut VitaHost, staging, frame, start, &mut display.lookups);
