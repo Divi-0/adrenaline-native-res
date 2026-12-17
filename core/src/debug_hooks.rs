@@ -33,6 +33,7 @@
 //! | `FrameEnd` | capture thread, a step of a frame's end, flip read to publish: 0 `finish_recording` begins, 1 the stream finished, 8 the builder's direct indices copied into the frame, 2 the builder's `finish_frame` done, 3 palette hashes resolved, 4 before the ring write, 5 after it, 6 `finish_recording` done, 7 just before `frames::publish`, 9 an event's handling begins (`capture.rs`) | the step | step 8: the direct indices copied, else 0 | - |
 //! | `SceneKick` | display thread, the frame's draws just before they are handed to the GPU (`frame_loop`, `display_hooks`): the first scene of a split ended, a mid-scene flush, the frame's last scene ended | 0 the first scene's `sceGxmEndScene`, 1 a `sceGxmMidSceneFlush`, 2 the last scene's `sceGxmEndScene`, 3 the display's scene (`display_hooks`, the pass that shows a frame; used only where vita2d passes no notifications), 4 a scene before the last of a frame drawn in several (`draw_runs`) | for 2: the frame pool's fragment notification value (its segment), else 0 | 0, or the address of two `gxm::Notification`s (vertex, fragment) passed to the call (a flush takes only the vertex one, the last scene only the vertex one: its fragment one is the frame pool's) |
 //! | `GpuDrain` | display thread, a `sceGxmFinish` (all queued GPU work drained) just returned (`gxm::finish`) | the caller, a [`drain`] site | the process time (us) before the call, 0 if the hook was set during it | - |
+//! | `Viewport` | display thread, a frame's draws are about to set the GXM viewport (`draw::set_viewport`); a tool may change its values | address of the six floats (x offset, x scale, y offset, y scale, z offset, z scale) | 0 | - |
 //!
 //! Times are the process time in us (low 32 bits). A hook on `PartStart` /
 //! `PartEnd` takes over the `cycles` parts that are measured
@@ -63,9 +64,10 @@ pub enum Point {
     FrameEnd,
     SceneKick,
     GpuDrain,
+    Viewport,
 }
 
-pub const POINTS: usize = 21;
+pub const POINTS: usize = 22;
 /// The callers of `sceGxmFinish`, `a` of [`Point::GpuDrain`].
 pub mod drain {
     /// Debug `scenefinish 1`: after every scene of our frames.

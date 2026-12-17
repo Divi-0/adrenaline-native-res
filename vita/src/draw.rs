@@ -1981,6 +1981,23 @@ pub fn set_target_size(width: u32, height: u32, surface_width: u32, surface_heig
     draws.state.scissor = None;
 }
 
+/// `sceGxmSetViewport`, its values first shown to the debug hook `Viewport`.
+///
+/// # Safety
+/// Display thread, its context.
+#[inline(always)]
+unsafe fn set_viewport(context: *mut gxm::Context, x_offset: f32, x_scale: f32, y_offset: f32, y_scale: f32, z_offset: f32, z_scale: f32) {
+    use nativeres_core::debug_hooks;
+    if debug_hooks::ENABLED {
+        let mut values = [x_offset, x_scale, y_offset, y_scale, z_offset, z_scale];
+        debug_hooks::call(debug_hooks::Point::Viewport, values.as_mut_ptr() as u32, 0);
+        let [x_offset, x_scale, y_offset, y_scale, z_offset, z_scale] = values;
+        gxm::sceGxmSetViewport(context, x_offset, x_scale, y_offset, y_scale, z_offset, z_scale);
+    } else {
+        gxm::sceGxmSetViewport(context, x_offset, x_scale, y_offset, y_scale, z_offset, z_scale);
+    }
+}
+
 /// The drawing state. Display thread only (every entry point below, and
 /// whatever an extension draws on that thread); no reference kept across
 /// calls into this module.
@@ -2994,7 +3011,7 @@ impl Draws {
         }
         let (half_width, half_height) = (self.target_size.0 as f32 / 2.0, self.target_size.1 as f32 / 2.0);
         // Safe: the display's context.
-        unsafe { gxm::sceGxmSetViewport(context(), half_width + self.origin_x as f32, half_width, half_height, -half_height, offset, scale) };
+        unsafe { set_viewport(context(), half_width + self.origin_x as f32, half_width, half_height, -half_height, offset, scale) };
         self.state.raw_viewport = Some([offset, scale]);
     }
 
@@ -3006,7 +3023,7 @@ impl Draws {
         }
         let (half_width, half_height) = (self.target_size.0 as f32 / 2.0, self.target_size.1 as f32 / 2.0);
         // Safe: the display's context.
-        unsafe { gxm::sceGxmSetViewport(context(), half_width + self.origin_x as f32, half_width, half_height, -half_height, 0.5, 0.5) };
+        unsafe { set_viewport(context(), half_width + self.origin_x as f32, half_width, half_height, -half_height, 0.5, 0.5) };
         self.state.raw_viewport = None;
     }
 
