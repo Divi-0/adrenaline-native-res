@@ -34,6 +34,8 @@
 //! | `SceneKick` | display thread, the frame's draws just before they are handed to the GPU (`frame_loop`, `display_hooks`): the first scene of a split ended, a mid-scene flush, the frame's last scene ended | 0 the first scene's `sceGxmEndScene`, 1 a `sceGxmMidSceneFlush`, 2 the last scene's `sceGxmEndScene`, 3 the display's scene (`display_hooks`, the pass that shows a frame; used only where vita2d passes no notifications), 4 a scene before the last of a frame drawn in several (`draw_runs`) | for 2: the frame pool's fragment notification value (its segment), else 0 | 0, or the address of two `gxm::Notification`s (vertex, fragment) passed to the call (a flush takes only the vertex one, the last scene only the vertex one: its fragment one is the frame pool's) |
 //! | `GpuDrain` | display thread, a `sceGxmFinish` (all queued GPU work drained) just returned (`gxm::finish`) | the caller, a [`drain`] site | the process time (us) before the call, 0 if the hook was set during it | - |
 //! | `Viewport` | display thread, a frame's draws are about to set the GXM viewport (`draw::set_viewport`); a tool may change its values | address of the six floats (x offset, x scale, y offset, y scale, z offset, z scale) | 0 | - |
+//! | `DrawJoined` | capture thread, a memo draw joined to the draw before (`frame::Geometry::finish_raw_memo_draw`); also the memo cleared (`index_memo::IndexMemo::clear`) | the joined draw's first corner in the index memo; `u32::MAX`: the memo was cleared (its places are used anew) | the joining part's first corner \| the words between them (0, or a strip bridge) << 24 | - |
+//! | `DrawIssue` | display thread, a textured frame draw about to be issued (`draw.rs`, before its `sceGxmDraw`) | address of six words: the index address, the index count, the primitive type, `Draw::first_index`, the vertex stream (stream 0, set), `Draw::vertex_format` | 0 | 0, or not 0 if the tool issued the draw itself (the renderer then doesn't) |
 //!
 //! Times are the process time in us (low 32 bits). A hook on `PartStart` /
 //! `PartEnd` takes over the `cycles` parts that are measured
@@ -65,9 +67,11 @@ pub enum Point {
     SceneKick,
     GpuDrain,
     Viewport,
+    DrawJoined,
+    DrawIssue,
 }
 
-pub const POINTS: usize = 22;
+pub const POINTS: usize = 24;
 /// The callers of `sceGxmFinish`, `a` of [`Point::GpuDrain`].
 pub mod drain {
     /// Debug `scenefinish 1`: after every scene of our frames.

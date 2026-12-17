@@ -135,7 +135,7 @@ pub mod draw_flags {
     /// `Draw::vertex_format`, read by the GPU as they are
     /// (nativeres_raw_v.cg). `first_vertex` is the byte offset of the
     /// arena window the indices count vertices from (`vertex_count` 0, but
-    /// see `Draw::listed_span_end`).
+    /// see `Draw::listed_span`).
     /// The indices are index runs (`INDEX_RUNS`: PRIMs whose vertices follow
     /// each other), or, for indexed PRIMs, a plain triangle list
     /// (`recorder::record_raw_converted`: the PSP's indices converted, each
@@ -1221,14 +1221,15 @@ impl Draw {
     /// when `Draw` gets a field (the size check below notices a new one).
     #[inline]
     /// A listed raw draw in PSP RAM (`draw_flags::RAW_PSP_RAM` without
-    /// `INDEX_RUNS`): one past the highest vertex number its indices can
-    /// hold, as the capture bounded them (`Geometry::finish_raw_listed_draw`),
-    /// if known. Every index lies below it (the lowest may be above 0), so
-    /// vertices `0..end` hold every vertex the draw uses.
-    pub fn listed_span_end(&self) -> Option<u32> {
+    /// `INDEX_RUNS`): the vertex numbers its indices can hold, `first..end`,
+    /// as the capture bounded them (`Geometry::finish_raw_listed_draw`,
+    /// `span_words`), if known. Every index lies in it, so those vertices
+    /// hold every vertex the draw uses (`first` may be lower than its lowest
+    /// index, down to 0).
+    pub fn listed_span(&self) -> Option<(u32, u32)> {
         let listed_in_psp_ram = self.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM | draw_flags::INDEX_RUNS)
             == draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM;
-        (listed_in_psp_ram && self.vertex_count != 0).then_some(self.vertex_count)
+        (listed_in_psp_ram && self.vertex_count != 0).then_some((self.vertex_count >> 17, self.vertex_count & 0x1_FFFF))
     }
 
     pub fn same_state(&self, other: &Draw) -> bool {
@@ -2713,6 +2714,27 @@ impl<'a> Geometry<'a> {
     }
 }
 
+/// A listed draw's span `first..end` as kept in `Draw::vertex_count`
+/// (`Draw::listed_span`): `end` (at most 65,536) in bits 0-16, `first` in
+/// bits 17-31; a `first` that doesn't fit is kept as 0 (the span then holds
+/// more vertices than the draw uses). 0: not known (`end` 0, or too large).
+pub fn span_words(first: u32, end: u32) -> u32 {
+    if end == 0 || end > 65_536 {
+        return 0;
+    }
+    let first = if first < end && first < 1 << 15 { first } else { 0 };
+    end | first << 17
+}
+
+/// Two joined draws' spans (`span_words`): the one holding both; one
+/// unknown leaves it unknown.
+fn joined_span(a: u32, b: u32) -> u32 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    span_words((a >> 17).min(b >> 17), (a & 0x1_FFFF).max(b & 0x1_FFFF))
+}
+
 /// The newest of the first `count` draws, the one a new draw may be merged
 /// with, unless it lies below `floor` (`Geometry::seal`).
 fn mergeable(draws: &mut [Draw], floor: u32, count: u32) -> Option<&mut Draw> {
@@ -3054,19 +3076,20 @@ impl Geometry<'_> {
     /// when that one is the same, listed too and counts from the same place
     /// (the indices then go on as they are).
     ///
-    /// `span_end` (with `in_psp_ram`): one past the highest vertex number
-    /// the indices can hold, the producer's bounds (`highest - lowest + 1`:
-    /// the indices count from the span's first vertex, at `place`), kept in
-    /// `vertex_count` for the display (`Draw::listed_span_end`); a join keeps
-    /// the larger. 0: not known (the display scans the indices).
-    pub fn finish_raw_listed_draw(&mut self, mut draw: Draw, place: u32, in_psp_ram: bool, span_end: u32) {
+    /// `span` (with `in_psp_ram`): the vertex numbers the indices can hold,
+    /// the producer's bounds (`span_words`: from the span's first vertex at
+    /// `place`, 0..`highest - lowest + 1`, or from the vertex address,
+    /// `lowest..highest + 1`), kept in `vertex_count` for the display
+    /// (`Draw::listed_span`); a join keeps the span holding both. 0: not
+    /// known (the display scans the indices).
+    pub fn finish_raw_listed_draw(&mut self, mut draw: Draw, place: u32, in_psp_ram: bool, span: u32) {
         draw.flags |= draw_flags::RAW_VERTICES;
         if in_psp_ram {
             draw.flags |= draw_flags::RAW_PSP_RAM;
         }
         draw.flags &= !(draw_flags::CACHED_VERTICES | draw_flags::INDEX_RUNS);
         draw.first_vertex = place;
-        draw.vertex_count = if in_psp_ram { span_end } else { 0 };
+        draw.vertex_count = if in_psp_ram { span } else { 0 };
         draw.index_count = *self.index_count - draw.first_index;
         if draw.index_count == 0 {
             return;
@@ -3077,13 +3100,8 @@ impl Geometry<'_> {
                 && previous.first_index + previous.index_count == draw.first_index
             {
                 previous.index_count += draw.index_count;
-                // Both parts' indices count from `place`: the larger end
-                // bounds them all; one unknown leaves it unknown.
-                previous.vertex_count = if previous.vertex_count == 0 || draw.vertex_count == 0 {
-                    0
-                } else {
-                    previous.vertex_count.max(draw.vertex_count)
-                };
+                // Both parts' indices count from `place`.
+                previous.vertex_count = joined_span(previous.vertex_count, draw.vertex_count);
                 return;
             }
         }
@@ -3094,31 +3112,42 @@ impl Geometry<'_> {
     /// whose triangle list is the index memo's (`Frame::memo_indices`, from
     /// `memo_at`, `corners` long; one triangle strip that long if `strip`,
     /// `MEMO_STRIP`): nothing added to the indices. Joined to the draw
-    /// before as listed draws are (only a memo list whose list ends where
-    /// this one's starts follows on; strips are never joined: two strips one
-    /// after the other are no strip).
-    pub fn finish_raw_memo_draw(&mut self, mut draw: Draw, place: u32, span_end: u32, memo_at: u32, corners: u32, strip: bool) {
+    /// before as listed draws are: a memo list follows on a memo list whose
+    /// list ends where this one's starts; a strip follows on a strip only
+    /// across a bridge (`bridge` words in front of `memo_at`, the memo's
+    /// `Found::bridge`; 0: never joined, two strips one after the other are
+    /// no strip), which continues the strip before into this one with
+    /// triangles of no area and this one's first triangle at an even place:
+    /// the same triangles, each with its winding, in the same order. The
+    /// joined draw counts from the same place, so every corner names the
+    /// same vertex as in its own draw.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_raw_memo_draw(&mut self, mut draw: Draw, place: u32, span: u32, memo_at: u32, corners: u32, strip: bool, bridge: u32) {
         if corners == 0 || memo_at & (MEMO_INDICES | MEMO_STRIP) != 0 {
             return;
         }
         draw.flags |= draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM;
         draw.flags &= !(draw_flags::CACHED_VERTICES | draw_flags::INDEX_RUNS);
         draw.first_vertex = place;
-        draw.vertex_count = span_end;
+        draw.vertex_count = span;
         draw.first_index = memo_at | MEMO_INDICES | if strip { MEMO_STRIP } else { 0 };
         draw.index_count = corners;
         if let Some(previous) = mergeable(self.draws, *self.merge_floor, *self.draw_count) {
-            if previous.same_state(&draw)
-                && (previous.first_index | draw.first_index) & MEMO_STRIP == 0
-                && previous.first_vertex == draw.first_vertex
-                && previous.first_index.wrapping_add(previous.index_count) == draw.first_index
-            {
-                previous.index_count += draw.index_count;
-                previous.vertex_count = if previous.vertex_count == 0 || draw.vertex_count == 0 {
-                    0
-                } else {
-                    previous.vertex_count.max(draw.vertex_count)
-                };
+            // Between the two draws' corners: nothing (lists), the bridge
+            // (strips), else no join (a list and a strip, or no bridge).
+            let gap = match (previous.first_index & MEMO_STRIP != 0, strip) {
+                (false, false) => Some(0),
+                (true, true) if bridge != 0 => Some(bridge),
+                _ => None,
+            };
+            if let Some(gap) = gap.filter(|&gap| {
+                previous.same_state(&draw)
+                    && previous.first_vertex == draw.first_vertex
+                    && previous.first_index.wrapping_add(previous.index_count).wrapping_add(gap) == draw.first_index
+            }) {
+                previous.index_count += gap + draw.index_count;
+                previous.vertex_count = joined_span(previous.vertex_count, draw.vertex_count);
+                crate::debug_hooks::call(crate::debug_hooks::Point::DrawJoined, previous.first_index & !(MEMO_INDICES | MEMO_STRIP), memo_at | gap << 24);
                 return;
             }
         }
@@ -4644,36 +4673,45 @@ mod tests {
         assert_eq!(frame.screen_corners(&frame.draws()[0]).count(), 0, "the CPU never sees them");
     }
 
-    /// Listed draws in PSP RAM keep the capture's span end; a join keeps the
-    /// larger, an unknown one (0) leaves it unknown; the end bounds every
-    /// index, as `raw_vertex_span` finds them; arena windows and index runs
-    /// have none.
+    /// Listed draws in PSP RAM keep the capture's span (`span_words`); a
+    /// join keeps the span holding both, an unknown one (0) leaves it
+    /// unknown; the span bounds every index, as `raw_vertex_span` finds
+    /// them; arena windows and index runs have none.
     #[test]
-    fn listed_psp_ram_draws_keep_their_span_end() {
+    fn listed_psp_ram_draws_keep_their_span() {
         let mut frame = new_boxed_frame();
-        let add_list = |frame: &mut Frame, place: u32, indices: &[u16], in_psp_ram: bool, end: u32| {
+        let add_list = |frame: &mut Frame, place: u32, indices: &[u16], in_psp_ram: bool, span: u32| {
             let draw = Draw { first_index: frame.index_count, ..Draw::default() };
             let mut geometry = frame.split().0;
             geometry.reserve_indices(indices.len()).unwrap().copy_from_slice(indices);
-            geometry.finish_raw_listed_draw(draw, place, in_psp_ram, end);
+            geometry.finish_raw_listed_draw(draw, place, in_psp_ram, span);
         };
-        add_list(&mut frame, 0x0420_0000, &[0, 1, 2, 2, 1, 3], true, 4);
-        assert_eq!(frame.draws()[0].listed_span_end(), Some(4));
-        add_list(&mut frame, 0x0420_0000, &[5, 6, 7], true, 8);
+        add_list(&mut frame, 0x0420_0000, &[0, 1, 2, 2, 1, 3], true, span_words(0, 4));
+        assert_eq!(frame.draws()[0].listed_span(), Some((0, 4)));
+        add_list(&mut frame, 0x0420_0000, &[5, 6, 7], true, span_words(5, 8));
         assert_eq!(frame.draws().len(), 1, "same place: joined");
-        assert_eq!(frame.draws()[0].listed_span_end(), Some(8), "the larger end");
+        assert_eq!(frame.draws()[0].listed_span(), Some((0, 8)), "the span holding both");
         let (first, end) = raw_vertex_span_of(&frame, &frame.draws()[0]);
-        assert!(first == 0 && end <= 8, "every index below the end");
+        assert!(first == 0 && end <= 8, "every index in the span");
         add_list(&mut frame, 0x0420_0000, &[1, 2, 3], true, 0);
-        assert_eq!(frame.draws()[0].listed_span_end(), None, "one part unknown");
-        add_list(&mut frame, 0x0430_0000, &[0, 1, 2], false, 3);
-        assert_eq!(frame.draws()[1].listed_span_end(), None, "an arena window: none");
+        assert_eq!(frame.draws()[0].listed_span(), None, "one part unknown");
+        add_list(&mut frame, 0x0430_0000, &[0, 1, 2], false, span_words(0, 3));
+        assert_eq!(frame.draws()[1].listed_span(), None, "an arena window: none");
         assert_eq!(frame.draws()[1].vertex_count, 0);
         let run = Draw { first_index: frame.index_count, ..Draw::default() };
         let mut geometry = frame.split().0;
         geometry.reserve_indices(3).unwrap().copy_from_slice(&[4, 3, 0]);
         geometry.finish_raw_psp_draw(run, 0x0890_0000, 12);
-        assert_eq!(frame.draws()[2].listed_span_end(), None, "index runs: none");
+        assert_eq!(frame.draws()[2].listed_span(), None, "index runs: none");
+        // Counted from the vertex address: a span starting further in; one
+        // starting too far in for its bits starts at 0 (more vertices).
+        add_list(&mut frame, 0x0440_0000, &[40, 41, 42], true, span_words(40, 43));
+        assert_eq!(frame.draws()[3].listed_span(), Some((40, 43)));
+        add_list(&mut frame, 0x0440_0000, &[20, 21, 22], true, span_words(20, 23));
+        assert_eq!(frame.draws()[3].listed_span(), Some((20, 43)), "joined: from the lower first to the higher end");
+        assert_eq!(span_words(40_000, 40_003), span_words(0, 40_003));
+        assert_eq!(span_words(0, 65_536) & 0x1_FFFF, 65_536);
+        assert_eq!(span_words(0, 65_537), 0, "too large: not known");
     }
 
     fn raw_vertex_span_of(frame: &Frame, draw: &Draw) -> (u32, u32) {
@@ -4798,10 +4836,10 @@ mod tests {
         geometry.finish_raw_listed_draw(first, 0x0880_0000, true, 4);
         let before = geometry.index_count();
         // Not after the listed draw, though its indices end at index 3.
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 5, before, 6, false);
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, before + 6, 3, false); // follows on
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, 100, 3, false); // elsewhere
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0400, 7, 103, 3, false); // another place
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 5, before, 6, false, 0);
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, before + 6, 3, false, 0); // follows on
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, 100, 3, false, 0); // elsewhere
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0400, 7, 103, 3, false, 0); // another place
         assert_eq!(geometry.index_count(), before, "no indices added");
         drop(geometry);
         let draws = frame.draws();
@@ -4812,6 +4850,49 @@ mod tests {
         assert_eq!(draws[3].first_index, MEMO_INDICES | 103);
     }
 
+    /// Memo strips of one state and place join across the bridges the memo
+    /// put between them (`index_memo::bridge_words`): one draw whose strip
+    /// draws the parts' triangles, each with its winding, in their order;
+    /// not across a missing bridge, a gap or another place.
+    #[test]
+    fn memo_strips_join_across_their_bridges() {
+        // Strips [0 1 2 3], [4 5 6 7 8], [9 10 11 12], laid out as the memo
+        // stores them: bridge [3 4] after the even length, [8 9 9] after
+        // the odd one.
+        let memo: Vec<u16> = vec![0, 1, 2, 3, 3, 4, 4, 5, 6, 7, 8, 8, 9, 9, 9, 10, 11, 12];
+        let parts = [(0u32, 4u32, 0u32), (6, 5, 2), (14, 4, 3)];
+        let mut frame = new_boxed_frame();
+        let mut geometry = frame.split().0;
+        let base = Draw { flags: draw_flags::TEXTURED, ..Draw::default() };
+        for &(at, length, bridge) in &parts {
+            geometry.finish_raw_memo_draw(base, 0x0880_0000, 13, at, length, true, bridge);
+        }
+        drop(geometry);
+        let draws = frame.draws();
+        assert_eq!(draws.len(), 1, "joined");
+        assert_eq!((draws[0].first_index, draws[0].index_count), (MEMO_INDICES | MEMO_STRIP, 18));
+        let joined: Vec<u16> = strip_list(&memo[..18]).collect();
+        let own: Vec<u16> = parts.iter().flat_map(|&(at, length, _)| strip_list(&memo[at as usize..(at + length) as usize]).collect::<Vec<_>>()).collect();
+        assert_eq!(joined, own, "the same triangles, windings and order");
+        assert_eq!(joined.len(), 3 * 7);
+
+        // No bridge (0), a gap, another place: three draws each time.
+        let cases = [
+            [(0u32, 4u32, 0u32, 0x0880_0000u32), (6, 5, 0, 0x0880_0000), (14, 4, 0, 0x0880_0000)],
+            [(0, 4, 0, 0x0880_0000), (7, 4, 2, 0x0880_0000), (15, 3, 3, 0x0880_0000)],
+            [(0, 4, 0, 0x0880_0000), (6, 5, 2, 0x0880_0010), (14, 4, 3, 0x0880_0020)],
+        ];
+        for case in cases {
+            let mut frame = new_boxed_frame();
+            let mut geometry = frame.split().0;
+            for (at, length, bridge, place) in case {
+                geometry.finish_raw_memo_draw(base, place, 13, at, length, true, bridge);
+            }
+            drop(geometry);
+            assert_eq!(frame.draws().len(), 3, "{case:?}");
+        }
+    }
+
     /// Memo strips (`MEMO_STRIP`) are never joined, neither to each other
     /// nor to a memo list, though their words follow on.
     #[test]
@@ -4819,10 +4900,10 @@ mod tests {
         let mut frame = new_boxed_frame();
         let mut geometry = frame.split().0;
         let base = Draw { flags: draw_flags::TEXTURED, ..Draw::default() };
-        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 0, 7, true);
-        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 7, 5, true); // follows on
-        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 12, 6, false); // a list after a strip
-        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 18, 5, true); // a strip after a list
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 0, 7, true, 0);
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 7, 5, true, 0); // follows on
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 12, 6, false, 0); // a list after a strip
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 18, 5, true, 0); // a strip after a list
         drop(geometry);
         let draws = frame.draws();
         assert_eq!(draws.len(), 4);

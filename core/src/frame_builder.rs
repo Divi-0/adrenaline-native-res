@@ -1218,9 +1218,21 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         let (number, colors_number, bones) = self.entries(format, inputs, colors)?;
         let place = self.zero_copy(span_start, span_length, format);
         let in_psp_ram = place.is_some();
-        if !in_psp_ram && taken {
-            // The memo's corners are for a span left in place: the indices
-            // are read after all (the same bounds).
+        // In place, counted from the PRIM's vertex address where
+        // `VERTEX_BASE` (the corners then the indices' low 16 bits): the
+        // place moves back to that address, in the span's block (else the
+        // span's first vertex, as without).
+        let base = place
+            .filter(|_| crate::raw_arena::VERTEX_BASE.load(Ordering::Relaxed) && highest < 65_536)
+            .map(|place| place.wrapping_sub(lowest.wrapping_mul(stride)))
+            .filter(|&base| crate::raw_arena::same_gpu_block(base, place.unwrap_or(0)));
+        // A memo entry's corners counted as this draw counts them (both ways
+        // alike when the span starts at vertex 0); else it is neither taken,
+        // compared nor stored again.
+        let counted_alike = found.as_ref().is_none_or(|found| found.from_vertex_address == base.is_some() || found.lowest == 0);
+        if taken && (!in_psp_ram || !counted_alike) {
+            // The memo's corners are for a span left in place: else the
+            // indices are read after all (the same bounds).
             taken = false;
             self.read_indices_again(read_at, skew, count, index_format, words)?;
         }
@@ -1240,7 +1252,8 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         let (place, first, copy) = if let Some(place) = place {
             self.raw.stats.psp_ram += 1;
             self.raw.stats.psp_ram_bytes += span_length;
-            (place, 0, None)
+            // From the vertex address: corners = first + index - lowest.
+            (base.unwrap_or(place), if base.is_some() { lowest } else { 0 }, None)
         } else {
             let (placed, out) = self.raw.reserve(span_length, stride).ok_or(fallback::ARENA_FULL)?;
             (placed.window, placed.first_vertex(stride), Some(out.as_mut_ptr()))
@@ -1255,8 +1268,8 @@ impl<M: PspMemory> Writer<'_, '_, M> {
             // One call either way (the memo's corners, or converted and then
             // compared or remembered): no branch on the memo below this point.
             let memo = (self.memo.as_deref_mut(), &mut *self.stats, &mut *self.memory);
-            let note = memo_mode != 0 && in_psp_ram && (memo_mode == 2 || !strip_copy);
-            Self::write_corners(memo, (taken, note, found.as_ref()), (index_start, count, size), calls, (read_at, read_bytes), (indices, index_format), (lowest, highest), first, out);
+            let note = memo_mode != 0 && in_psp_ram && (memo_mode == 2 || !strip_copy) && counted_alike;
+            Self::write_corners(memo, (taken, note, found.as_ref()), (index_start, count, size), calls, (read_at, read_bytes), (indices, index_format), (lowest, highest), (first, base.is_some()), out);
         }
         if let Some(destination) = copy {
             if let Err(reason) = self.copy(span_start, span_length, destination, Layout::Plain) {
@@ -1271,16 +1284,26 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         draw.raw_colors = colors_number;
         draw.bones = bones;
         // In PSP RAM the indices count from the span's first vertex (`first`
-        // 0): all below `highest - lowest + 1` (their own bounds).
-        let span_end = if in_psp_ram { highest - lowest + 1 } else { 0 };
+        // 0): all in `0..highest - lowest + 1` (their own bounds); from the
+        // vertex address, in `lowest..highest + 1`.
+        let span = if base.is_some() {
+            crate::frame::span_words(lowest, highest + 1)
+        } else if in_psp_ram {
+            crate::frame::span_words(0, highest - lowest + 1)
+        } else {
+            0
+        };
         in_phase(crate::phase::DIRECT_ARENA, || match memo_at {
             // (A strip's own length: `Found::corner_count`.)
             Some(at) => {
                 let found = found.as_ref().filter(|found| found.strip);
                 let length = found.map_or(corners, |found| found.corner_count);
-                self.geometry.finish_raw_memo_draw(draw, place, span_end, at, length, found.is_some())
+                // Strips join across their bridge only where every draw of
+                // a buffer counts from its vertex address.
+                let bridge = found.filter(|_| base.is_some()).map_or(0, |found| found.bridge);
+                self.geometry.finish_raw_memo_draw(draw, place, span, at, length, found.is_some(), bridge)
             }
-            None => self.geometry.finish_raw_listed_draw(draw, place, in_psp_ram, span_end),
+            None => self.geometry.finish_raw_listed_draw(draw, place, in_psp_ram, span),
         });
         Ok(())
     }
@@ -1320,7 +1343,7 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         (read_at, read_bytes): (u32, u32),
         (indices, index_format): (&[u8], IndexFormat),
         bounds: (u32, u32),
-        first: u32,
+        (first, from_vertex_address): (u32, bool),
         out: &mut [u16],
     ) {
         if let (true, Some(found), Some(memo)) = (M::KEEPS_BLOCKS && taken, found, memo.as_deref()) {
@@ -1348,7 +1371,7 @@ impl<M: PspMemory> Writer<'_, '_, M> {
             stats.memo_differed += !same as u32;
         } else if let Some(kept) = memory.kept_fill(read_at, read_bytes) {
             let strips = crate::frame::LIST_STRIPS.load(Ordering::Relaxed) != 0;
-            memo.store(index_start, count, size, calls, kept, bounds, out, strips);
+            memo.store(index_start, count, size, calls, kept, bounds, out, strips, from_vertex_address);
             stats.memo_stores += 1;
         }
     }

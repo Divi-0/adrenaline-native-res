@@ -139,6 +139,39 @@ pub fn note_placed(place: u32, bytes: u32) {
 /// sparse spans). Monster Hunter Freedom draws everything indexed.
 pub static INDEXED_DRAWS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
+/// Indexed draws left in place (zero copy) count their corners from the
+/// PRIM's vertex address, not from the span's first vertex
+/// (`frame_builder`'s `Writer::indexed`): the same vertex for every corner
+/// (the address + index x stride either way), but every draw of one vertex
+/// buffer then counts from one place, so neighbours of the same state join
+/// into one draw (`frame::Geometry::finish_raw_listed_draw`,
+/// `finish_raw_memo_draw`; memo strips across a bridge, `index_memo`).
+/// Monster Hunter Freedom's world models: each PRIM's span starts a few
+/// vertices further into one buffer, ~200 draws a frame that differed only
+/// in that. Debug `vertexbase` (default 1); acts at capture time.
+pub static VERTEX_BASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Whether two places of PSP memory the GPU reads in place lie in one
+/// block mapped for it: main RAM below the plugin's VRAM copy, or that
+/// copy (as the display maps them, `arenas::psp_ram_for_gpu`). A draw that
+/// counts from its vertex address (`VERTEX_BASE`) needs that address in its
+/// span's block.
+pub fn same_gpu_block(a: u32, b: u32) -> bool {
+    let copy = crate::psp_link::VRAM_COPY_PHYSICAL;
+    let block = |address: u32| {
+        let physical = address & 0x1FFF_FFFF;
+        if (copy..copy + crate::vram_requests::VRAM_SIZE).contains(&physical) {
+            1
+        } else if (0x0800_0000..copy).contains(&physical) {
+            2
+        } else {
+            0
+        }
+    };
+    let block_a = block(a);
+    block_a != 0 && block_a == block(b)
+}
+
 /// Whether the display can draw raw sprites (`draw_flags::RAW_SPRITES`):
 /// set once its sprite program exists (nativeres_render.c); without it 3D
 /// rectangles stay on the CPU path.

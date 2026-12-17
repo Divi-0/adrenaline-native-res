@@ -3544,7 +3544,7 @@ fn record_raw_draw(
                 (RawPlace::Arena(window), false) => geometry.finish_raw_draw(draw, window),
                 (RawPlace::PspRam(address), false) => geometry.finish_raw_psp_draw(draw, address, layout.size),
                 (RawPlace::Arena(window), true) => geometry.finish_raw_listed_draw(draw, window, false, 0),
-                (RawPlace::PspRam(address), true) => geometry.finish_raw_listed_draw(draw, address, true, placed.span_end),
+                (RawPlace::PspRam(address), true) => geometry.finish_raw_listed_draw(draw, address, true, crate::frame::span_words(0, placed.span_end)),
             }
             true
         }

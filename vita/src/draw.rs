@@ -189,6 +189,23 @@ pub static LAST_DRAW_ERROR: AtomicU32 = AtomicU32::new(0);
 /// Debug "nodepth 1": every draw without the depth test (diagnosis).
 pub static NO_DEPTH: AtomicI32 = AtomicI32::new(0);
 
+/// A textured frame draw's `sceGxmDraw` (the programs, state and streams
+/// set), unless a debug tool issues it itself (`debug_hooks::Point::DrawIssue`,
+/// e.g. a joined draw drawn as its parts; nothing of it in the release build).
+///
+/// # Safety
+/// As `sceGxmDraw`: `indices` holds `count` indices the GPU may read.
+#[inline(always)]
+unsafe fn issue_draw(primitive: u32, indices: *const u16, count: u32, draw: &Draw, stream: *const c_void) {
+    if nativeres_core::debug_hooks::ENABLED {
+        let words = [indices as u32, count, primitive, draw.first_index, stream as u32, draw.vertex_format];
+        if nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DrawIssue, words.as_ptr() as u32, 0) != 0 {
+            return;
+        }
+    }
+    note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, count));
+}
+
 /// Counts and logs a refused frame draw.
 fn note_draw_result(result: i32) {
     if result >= 0 {
@@ -898,19 +915,19 @@ fn vertices_reach(frame: &Frame, draw: &Draw, indices: DrawIndices, target: u8) 
     let memo_on = draw.flags & draw_flags::RAW_PSP_RAM != 0 && layout.color_offset.is_some() && memo_mode != 0 && stride != 0;
     let mut memo_said_yes = false;
     let mut memo_asked = false;
-    // A listed draw carries its span's end from the capture
-    // (`Draw::listed_span_end`): vertices 0..end hold every vertex it uses,
-    // so their lowest alpha bounds the used ones as the scanned span's does,
-    // without reading the draw's indices (MHF's quest: ~0.5 ms a frame for
-    // ~95 draws). Where it doesn't answer yes, the scanned span and the used
-    // vertices answer as before.
+    // A listed draw carries its span from the capture (`Draw::listed_span`):
+    // vertices first..end hold every vertex it uses, so their lowest alpha
+    // bounds the used ones as the scanned span's does, without reading the
+    // draw's indices (MHF's quest: ~0.5 ms a frame for ~95 draws). Where it
+    // doesn't answer yes, the scanned span and the used vertices answer as
+    // before.
     if memo_on && MEMO_CAPTURE_SPAN.load(Ordering::Relaxed) != 0 {
-        if let Some(end) = draw.listed_span_end() {
-            let stop = base + end as usize * stride;
+        if let Some((first, end)) = draw.listed_span() {
+            let (start, stop) = (base + first as usize * stride, base + end as usize * stride);
             if stop <= region_end {
                 memo_asked = true;
                 stats().opaque_memo_capture_spans += 1;
-                if let Some(lowest) = copy_span_lowest(draw, base, stop, format) {
+                if let Some(lowest) = copy_span_lowest(draw, start, stop, format) {
                     if colors.alpha_reaches_lit(lights, Some(lowest), target) {
                         if memo_mode != 2 {
                             return true;
@@ -1008,7 +1025,7 @@ pub static OPAQUE_MEMO: AtomicI32 = AtomicI32::new(1);
 static SPAN_MEMO: SingleThreaded<nativeres_core::opaque_memo::SpanMemo> =
     SingleThreaded::new(nativeres_core::opaque_memo::SpanMemo::new());
 /// Listed raw draws in PSP RAM ask the memo with the span the capture
-/// bounded (`Draw::listed_span_end`) before any index is read; 1 = on
+/// bounded (`Draw::listed_span`) before any index is read; 1 = on
 /// (default), 0 = the span from the indices (`raw_vertex_span`), as before
 /// (A/B). Debug `memospan`.
 pub static MEMO_CAPTURE_SPAN: AtomicI32 = AtomicI32::new(1);
@@ -4553,7 +4570,7 @@ impl Draws {
                 _ => false,
             };
             if index_count != 0 && !in_tiles {
-                note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
+                issue_draw(primitive, indices, index_count, draw, out as *const c_void);
             }
             nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
             if let Some(near) = near.filter(|near| near.corner_count != 0) {
@@ -4719,7 +4736,7 @@ impl Draws {
         unsafe {
             gxm::sceGxmSetVertexStream(context(), 0, vertices);
             if index_count != 0 {
-                note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
+                issue_draw(primitive, indices, index_count, draw, vertices);
             }
         }
         nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
