@@ -1162,6 +1162,24 @@ pub fn cpu_corner_depth_bias(draw: &Draw, vertices: &[FrameVertex], units: i32) 
     }
 }
 
+/// The whole GXM depth bias of a draw with CPU-made corners: [factor, units],
+/// the units from `cpu_corner_depth_bias` and, where there are any, `slope`
+/// times the triangle's depth slope per pixel the same way.
+///
+/// A corner that lies on a step of the GPU's sub-pixel grid can snap to the
+/// one step as the CPU made it and to the next as the vertex program did:
+/// the positions differ by ~0.0001 pixel. The triangle's depth plane then
+/// tilts by slope x one grid step, on steep triangles past any units, and
+/// the whole triangle fails its test for that frame (measured on the Vita,
+/// 2026-12-17: one paused frame redrawn at random shifts under 1/16 pixel,
+/// Kenka Bancho's bus 13 losses in 1,831 redraws, with slope 1 none). One
+/// whole pixel of slope is GXM's smallest step and more than needed; it
+/// moved 20 pixels of that frame, at the tyre's edge.
+pub fn cpu_corner_bias(draw: &Draw, vertices: &[FrameVertex], units: i32, slope: i32) -> [i32; 2] {
+    let units = cpu_corner_depth_bias(draw, vertices, units);
+    [units.signum() * slope, units]
+}
+
 /// Flat draws that write depth take no CPU-corner depth bias
 /// (`cpu_corner_depth_bias`; true, default since 2026-12-10), or take it as
 /// the others (false, before). Debug `flatwrites`.
@@ -3761,6 +3779,48 @@ mod cpu_corner_depth_bias_tests {
         // No depth test, or the bias switched off.
         assert_eq!(cpu_corner_depth_bias(&Draw { tests: 7 << test_flags::DEPTH_FUNCTION_SHIFT, ..draw(7, 0x487, 0) }, &sloped(), 8), 0);
         assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487, 0), &sloped(), 0), 0);
+    }
+
+    /// The deepest a triangle's plane lies behind its twin's, at the twin's
+    /// corners, when one corner of it snapped `step` pixels away (depth in
+    /// GXM units, ">=": nearer is greater).
+    fn behind_by(corners: [[f32; 3]; 3], step: f32) -> (f32, f32) {
+        let plane = |c: [[f32; 3]; 3]| {
+            let (d1, d2) = ([0, 1, 2].map(|i| c[1][i] - c[0][i]), [0, 1, 2].map(|i| c[2][i] - c[0][i]));
+            let area = d1[0] * d2[1] - d2[0] * d1[1];
+            ((d1[2] * d2[1] - d2[2] * d1[1]) / area, (d2[2] * d1[0] - d1[2] * d2[0]) / area)
+        };
+        let (a, b) = plane(corners);
+        let worst = (0..6)
+            .map(|way| {
+                let mut snapped = corners;
+                snapped[way / 2][0] += if way % 2 == 0 { step } else { -step };
+                let (sa, sb) = plane(snapped);
+                let at = |c: [f32; 3]| snapped[0][2] + sa * (c[0] - snapped[0][0]) + sb * (c[1] - snapped[0][1]);
+                corners.iter().map(|&c| c[2] - at(c)).fold(0.0, f32::max)
+            })
+            .fold(0.0, f32::max);
+        (worst, a.abs().max(b.abs()))
+    }
+
+    /// A corner on a step of the GPU's sub-pixel grid can snap to the one
+    /// step from the CPU and to the next from the GPU. On a steep triangle
+    /// that tilts the depth by more than any units allow (the wheel arch of
+    /// Kenka Bancho's bus: black for a frame at 1 sub-pixel position in
+    /// 150), so the bias takes the triangle's slope along. The way the units
+    /// go: toward passing.
+    #[test]
+    fn a_corner_snapped_one_grid_step_off_still_passes() {
+        let steep = [[0.0, 0.0, 0.0], [6.0, 0.0, 38_000.0], [5.0, 44.0, 31_000.0]];
+        let (behind, slope) = behind_by(steep, 1.0 / 256.0);
+        assert!(behind > 15.0, "{behind}: more than the units field holds");
+        let [factor, units] = cpu_corner_bias(&draw(7, 0x487, 0), &sloped(), 8, 1);
+        assert!(units as f32 + factor as f32 * slope >= behind, "factor {factor}, units {units}, slope {slope}, behind by {behind}");
+        assert_eq!(cpu_corner_bias(&draw(5, 0x487, 0), &sloped(), 8, 1), [-1, -8]);
+        // Off, or no bias for the draw: none.
+        assert_eq!(cpu_corner_bias(&draw(7, 0x487, 0), &sloped(), 8, 0), [0, 8]);
+        assert_eq!(cpu_corner_bias(&draw(7, 0x487 | draw_flags::RAW_VERTICES, 0), &sloped(), 8, 1), [0, 0]);
+        assert_eq!(cpu_corner_bias(&draw(6, 0x487, 0), &sloped(), 8, 1), [0, 0]);
     }
 }
 
