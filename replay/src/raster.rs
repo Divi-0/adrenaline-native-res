@@ -568,7 +568,32 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             // tests the depths the screen's draws left (core
             // `offscreen::shares_screen_depth`; it writes none).
             if shared_depth.contains(&draw.framebuffer) {
-                draw_one(picture, &mut depth, frame, draw_textures, draw);
+                // REPLAY_DEPTH_TILES=<depth>: the glow buffer's draws see
+                // that depth outside the tiles the Vita fills the screen's
+                // into (core `Feedback::depth_tiles`, region-clip blocks):
+                // the same picture with 0 and 1 = no draw tests depth there.
+                let poison = std::env::var("REPLAY_DEPTH_TILES").ok().and_then(|value| value.parse::<f32>().ok());
+                match poison.filter(|_| draw.framebuffer == frame.feedback.framebuffer) {
+                    Some(value) => {
+                        let run = offscreen::runs(frame.draws()).map(|(_, range)| range).find(|range| range.contains(&index)).unwrap_or(index..index + 1);
+                        let tiles = frame.feedback.depth_tiles(frame.draws(), run, 0);
+                        let mut inside = vec![false; WIDTH * HEIGHT];
+                        let side = nativeres_core::lit_tiles::TILE * 2;
+                        for rect in tiles.blocks().rects() {
+                            for y in rect.y * side..((rect.y + rect.height) * side).min(HEIGHT) {
+                                inside[y * WIDTH + rect.x * side..y * WIDTH + ((rect.x + rect.width) * side).min(WIDTH)].fill(true);
+                            }
+                        }
+                        let mut seen: Vec<f32> = depth.iter().zip(&inside).map(|(&depth, &inside)| if inside { depth } else { value }).collect();
+                        draw_one(picture, &mut seen, frame, draw_textures, draw);
+                        for ((depth, seen), inside) in depth.iter_mut().zip(seen).zip(inside) {
+                            if inside {
+                                *depth = seen;
+                            }
+                        }
+                    }
+                    None => draw_one(picture, &mut depth, frame, draw_textures, draw),
+                }
             } else {
                 draw_one(picture, picture_depth, frame, draw_textures, draw);
             }

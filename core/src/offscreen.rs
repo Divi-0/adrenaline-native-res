@@ -302,6 +302,43 @@ pub fn run_ahead(draws: &[Draw], textures: &[TextureDescriptor], shown: u32, dra
     0..0
 }
 
+/// The run drawn first (`run_ahead`) goes into the scene of its
+/// framebuffer's next run instead, at its start (`join_later`; true,
+/// default), false: a scene of its own before the frame's. Debug `joinlater`.
+pub static JOIN_LATER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Where the run `run_ahead` found (`ahead`) can be drawn instead of first:
+/// at the start of its framebuffer's next run, in that run's scene; None if
+/// it has none or must stay first. Need for Speed Underground Rivals' race
+/// fades its glow buffer early in the frame and draws the lamp sprites into
+/// it near the end: as a scene of its own the fade cost a scene's start and
+/// end (~1 ms of GPU each frame for one draw); in the sprites' scene it
+/// shares theirs.
+///
+/// Exact: the run samples no framebuffer of the frame and doesn't read
+/// depth (`run_ahead`), so what it draws doesn't depend on when; it writes
+/// no depth either (checked here: in the later scene the next draws would
+/// test it), and no draw between it and its framebuffer's next run samples
+/// that framebuffer (they would miss what the run drew). Nothing else draws
+/// into that framebuffer between (the next run is the first that does).
+pub fn join_later(draws: &[Draw], textures: &[TextureDescriptor], ahead: Range<usize>) -> Option<usize> {
+    if !JOIN_LATER.load(core::sync::atomic::Ordering::Relaxed) || ahead.is_empty() {
+        return None;
+    }
+    let run = draws.get(ahead.clone())?;
+    let framebuffer = run.first()?.framebuffer;
+    if writes_depth(run) || reads_depth(run) {
+        return None;
+    }
+    let rest = &draws[ahead.end..];
+    let next = rest.iter().position(|draw| draw.framebuffer == framebuffer)?;
+    let samples = |draw: &Draw| {
+        draw.flags & crate::frame::draw_flags::TEXTURED != 0
+            && textures.get(draw.texture as usize).is_some_and(|texture| reads_framebuffer(texture, framebuffer))
+    };
+    (!rest[..next].iter().any(samples)).then_some(ahead.end + next)
+}
+
 /// Whether a run of draws reads the depth it starts with: a draw that tests
 /// depth with a function other than NEVER (0) or ALWAYS (1) (clears write it
 /// with ALWAYS).
@@ -553,6 +590,36 @@ mod tests {
         assert_eq!(ahead(&[road, fade]), 0..0);
         // A framebuffer without a target is no scene of its own.
         assert_eq!(run_ahead(&race, &textures, SHOWN, |framebuffer| framebuffer == QUAD), 0..0);
+    }
+
+    /// NFS UR's race: the glow buffer's fade, drawn first (`run_ahead`),
+    /// goes into the scene of the lamp sprites instead, unless a draw
+    /// between samples the glow buffer, the fade writes depth, or the glow
+    /// buffer has no later run.
+    #[test]
+    fn a_run_drawn_first_joins_its_framebuffers_next_scene() {
+        use crate::frame::draw_flags::TEXTURED;
+        use crate::frame::test_flags::{DEPTH_FUNCTION_SHIFT, DEPTH_TEST, DEPTH_WRITE_DISABLED};
+        let textures = [texture(SHOWN, format::BGR5650), texture(TRAIL, format::BGR5650), texture(0x0415_6000, format::BGR5650)];
+        let road = Draw { tests: DEPTH_TEST | 5 << DEPTH_FUNCTION_SHIFT, ..draw(SHOWN) };
+        let fade = Draw { tests: DEPTH_TEST | DEPTH_WRITE_DISABLED | 1 << DEPTH_FUNCTION_SHIFT, ..draw(TRAIL) };
+        let sprites = Draw { tests: DEPTH_TEST | DEPTH_WRITE_DISABLED | 5 << DEPTH_FUNCTION_SHIFT, flags: TEXTURED, texture: 2, ..draw(TRAIL) };
+        let glow = Draw { flags: TEXTURED, texture: 1, ..draw(SHOWN) };
+        let mirror = Draw { flags: TEXTURED, texture: 0, ..draw(QUAD) };
+        let race = [road, road, fade, road, mirror, road, sprites, glow];
+        assert_eq!(join_later(&race, &textures, 2..3), Some(6));
+        // Nothing to do without a run drawn first.
+        assert_eq!(join_later(&race, &textures, 0..0), None);
+        // A draw between samples the glow buffer: it must see the fade.
+        assert_eq!(join_later(&[road, fade, glow, sprites, glow], &textures, 1..2), None);
+        // The glow buffer drawn only once: it stays first.
+        assert_eq!(join_later(&[road, fade, road, glow], &textures, 1..2), None);
+        // A fade writing depth would hide the sprites behind it.
+        let writing = Draw { tests: DEPTH_TEST | 1 << DEPTH_FUNCTION_SHIFT, ..draw(TRAIL) };
+        assert_eq!(join_later(&[road, writing, road, sprites, glow], &textures, 1..2), None);
+        // Drawn into by a run of another framebuffer between: still the next run of its own.
+        let other = Draw { flags: TEXTURED, texture: 2, ..draw(QUAD) };
+        assert_eq!(join_later(&[road, fade, road, other, road, sprites, glow], &textures, 1..2), Some(5));
     }
 
     /// `shares_screen_depth`: the same depth buffer (ZBP and stride) as the

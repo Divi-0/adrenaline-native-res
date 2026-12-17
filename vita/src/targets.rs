@@ -39,6 +39,7 @@ use crate::basic_programs::{self, TextureVertex};
 use crate::{draw, frame_pool, gxm, movie_memory, render_log, sys, SingleThreaded};
 use nativeres_core::debug_hooks::drain;
 use nativeres_core::frame_pool::RetiredObjects;
+use nativeres_core::lit_tiles::Tiles;
 
 /// Our screen-sized targets hold 16 bits a pixel (565) while the game draws
 /// into framebuffers of that format: the programs' results are cut to it
@@ -996,9 +997,12 @@ impl Targets {
     /// the scene's draws test the depths the screen's draws left, as the
     /// GE's one depth buffer (core `offscreen::shares_screen_depth`; NFS
     /// UR's glow buffer). A full-target quad with nativeres_depthfill_f:
-    /// depth replaced, test ALWAYS, colour masked off. False if it couldn't
-    /// be drawn (no split depth, no program): the scene keeps its own depth.
-    pub fn fill_screen_depth(&mut self) -> bool {
+    /// depth replaced, test ALWAYS, colour masked off; only in `tiles` (16x16
+    /// PSP pixels, by GXM's region clip: core `lit_tiles`) unless all: the
+    /// scene's draws test depth nowhere else (core `Feedback::depth_tiles`).
+    /// False if it couldn't be drawn (no split depth, no program): the scene
+    /// keeps its own depth.
+    pub fn fill_screen_depth(&mut self, tiles: &Tiles) -> bool {
         let base = current_split_depth_base();
         let (quad, indices) = (full_quad(), linear_indices());
         // Safe: display thread only.
@@ -1042,7 +1046,20 @@ impl Targets {
             gxm::sceGxmSetUniformDataF(vertex_uniforms, basic.texture_wvp, 0, 16, basic_programs::ORTHO.as_ptr());
             gxm::sceGxmSetFragmentTexture(context, 0, &texture);
             gxm::sceGxmSetVertexStream(context, 0, quad as *const _);
-            gxm::sceGxmDraw(context, gxm::PRIMITIVE_TRIANGLE_STRIP, gxm::INDEX_FORMAT_U16, indices as *const _, 4);
+            if *tiles == Tiles::ALL {
+                gxm::sceGxmDraw(context, gxm::PRIMITIVE_TRIANGLE_STRIP, gxm::INDEX_FORMAT_U16, indices as *const _, 4);
+            } else {
+                // The target is PSP pixels 1:1: a region-clip tile is a block
+                // of 2x2 of ours (`Tiles::blocks`).
+                const TILE: u32 = nativeres_core::lit_tiles::TILE as u32;
+                for rect in tiles.blocks().rects() {
+                    let (left, top) = (rect.x as u32 * TILE, rect.y as u32 * TILE);
+                    let (right, bottom) = (left + rect.width as u32 * TILE - 1, top + rect.height as u32 * TILE - 1);
+                    gxm::sceGxmSetRegionClip(context, gxm::REGION_CLIP_OUTSIDE, left, top, right, bottom);
+                    gxm::sceGxmDraw(context, gxm::PRIMITIVE_TRIANGLE_STRIP, gxm::INDEX_FORMAT_U16, indices as *const _, 4);
+                }
+                stats().depth_fill_tiles += tiles.blocks().count();
+            }
         }
         draw::forget_gxm_state();
         stats().depth_fills += 1;

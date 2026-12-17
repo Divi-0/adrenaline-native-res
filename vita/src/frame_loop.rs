@@ -22,7 +22,7 @@ use nativeres_core::blend::{self, BLEND_ENABLED};
 use nativeres_core::display_loop::AfterQuit;
 use nativeres_core::copy_back;
 use nativeres_core::feedback::Plan;
-use nativeres_core::lit_tiles::{Lit, LIT_TILES};
+use nativeres_core::lit_tiles::{Lit, Tiles, LIT_TILES};
 use nativeres_core::frame::{draw_flags, texture_flags, Draw, Frame, TextureDescriptor, MAX_TEXTURES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
@@ -1613,9 +1613,9 @@ impl FrameLoop {
         {
             let offscreen_runs = || offscreen::runs(draws).filter(|(framebuffer, _)| has_target(*framebuffer));
             for (framebuffer, range) in offscreen_runs() {
-                end_result = self.draw_scene(targets, frame, target, framebuffer, range, false, (false, false)).min(end_result);
+                end_result = self.draw_scene(targets, frame, target, framebuffer, 0..0, range, false, (false, false)).min(end_result);
             }
-            end_result = self.draw_scene(targets, frame, target, shown, 0..draws.len(), true, (false, false)).min(end_result);
+            end_result = self.draw_scene(targets, frame, target, shown, 0..0, 0..draws.len(), true, (false, false)).min(end_result);
         } else {
             // The shown framebuffer in several scenes: hidden draws are not
             // worked out across them (its depth reaches a later scene only
@@ -1642,15 +1642,21 @@ impl FrameLoop {
             let copy = &frame.copy_back;
             // Without one: a run that needs nothing before it (core
             // `offscreen::run_ahead`), for the same reason.
-            let apart = if copy.address != 0 && has_target(copy.address) {
-                copy.run_start as usize..copy.run_end as usize
+            let (apart, joined) = if copy.address != 0 && has_target(copy.address) {
+                (copy.run_start as usize..copy.run_end as usize, None)
             } else {
                 let ahead = offscreen::run_ahead(draws, textures, shown, has_target);
                 stats().runs_ahead += !ahead.is_empty() as u32;
-                ahead
+                // Better still: at the start of its framebuffer's next
+                // scene (one scene fewer: NFS's glow fade).
+                // (Not a glow buffer run that holds its sprites' place: the
+                // passes of frames not drawn go there, core feedback.)
+                let joined = offscreen::join_later(draws, textures, ahead.clone()).filter(|_| frame.feedback.place_in(&ahead).is_none());
+                stats().runs_joined += joined.is_some() as u32;
+                (ahead, joined)
             };
-            if let Some(first) = draws.get(apart.start).filter(|_| !apart.is_empty()) {
-                end_result = self.draw_scene(targets, frame, target, first.framebuffer, apart.clone(), false, (false, false)).min(end_result);
+            if let Some(first) = draws.get(apart.start).filter(|_| !apart.is_empty() && joined.is_none()) {
+                end_result = self.draw_scene(targets, frame, target, first.framebuffer, 0..0, apart.clone(), false, (false, false)).min(end_result);
             }
             let drawn = |framebuffer: u32| framebuffer == shown || has_target(framebuffer);
             let last = offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).count();
@@ -1686,14 +1692,15 @@ impl FrameLoop {
                 stats().depth_carry_cdram += Targets::split_depth_in_cdram() as u32;
             }
             let mut link_number = 0;
-            for (number, (framebuffer, range)) in offscreen::runs_without(draws, apart).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {
+            for (number, (framebuffer, range)) in offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {
                 let carry = if in_chain(framebuffer, &range) {
                     link_number += 1;
                     carries[link_number - 1]
                 } else {
                     (false, false)
                 };
-                end_result = self.draw_scene(targets, frame, target, framebuffer, range, number + 1 == last, carry).min(end_result);
+                let prefix = if joined == Some(range.start) { apart.clone() } else { 0..0 };
+                end_result = self.draw_scene(targets, frame, target, framebuffer, prefix, range, number + 1 == last, carry).min(end_result);
             }
         }
         stats().offscreen_frames += 1;
@@ -1705,9 +1712,11 @@ impl FrameLoop {
     /// sceGxmEndScene's result. `carry`: the shown framebuffer's depth
     /// (load, store) from and for its other scenes (`SCENE_DEPTH`); for an
     /// off-screen run that shares it, load: the screen's depth filled in
-    /// (`Targets::fill_screen_depth`).
+    /// (`Targets::fill_screen_depth`). `prefix`: a run of the same
+    /// framebuffer from earlier in the frame drawn first (core
+    /// `offscreen::join_later`; else empty).
     #[allow(clippy::too_many_arguments)]
-    fn draw_scene(&mut self, targets: &mut Targets, frame: &Frame, target: usize, framebuffer: u32, range: Range<usize>, is_last: bool, carry: (bool, bool)) -> i32 {
+    fn draw_scene(&mut self, targets: &mut Targets, frame: &Frame, target: usize, framebuffer: u32, prefix: Range<usize>, range: Range<usize>, is_last: bool, carry: (bool, bool)) -> i32 {
         let begin_start = now();
         let (base, origin_x) = offscreen::placement(frame.textures(), framebuffer);
         let offscreen_target = targets.find_offscreen(base).filter(|_| framebuffer != frame.shown_framebuffer);
@@ -1737,7 +1746,14 @@ impl FrameLoop {
                     self.lit_generation = targets.offscreen[k].generation;
                 }
                 if carry.0 {
-                    targets.fill_screen_depth();
+                    // Where this scene's draws test it (the glow buffer's
+                    // sprites: their tiles).
+                    let tiles = if framebuffer == frame.feedback.framebuffer {
+                        frame.feedback.depth_tiles(frame.draws(), range.clone(), self.feedback_plan.missed())
+                    } else {
+                        Tiles::ALL
+                    };
+                    targets.fill_screen_depth(&tiles);
                 }
             }
             // The shown framebuffer's first scene starts with the depth
@@ -1757,6 +1773,15 @@ impl FrameLoop {
         stats().begin_us += loop_start - begin_start;
         let feedback = &frame.feedback;
         let is_feedback = framebuffer == feedback.framebuffer;
+        // The joined run, as its own scene drew it (`None` below): it reads
+        // and writes no depth, so the depth filled in above is no matter.
+        if !prefix.is_empty() && !(is_feedback && self.feedback_plan == Plan::Keep) {
+            let fades = is_feedback && prefix.contains(&(feedback.fade as usize));
+            self.draw_draws(frame, prefix, framebuffer, None, None);
+            if fades {
+                self.lit.fade(feedback.fade_color);
+            }
+        }
         match feedback.place_in(&range).filter(|_| is_feedback) {
             _ if is_feedback && self.feedback_plan == Plan::Keep => {}
             Some(at) => {

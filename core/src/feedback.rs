@@ -139,7 +139,35 @@ impl Feedback {
         let inside = if self.sprites < self.sprites_end { range.contains(&at) } else { range.contains(&(self.fade as usize)) };
         (self.framebuffer != 0 && inside).then_some(at)
     }
+
+    /// Where a scene of the buffer drawing the run `range` of `draws` (and
+    /// the passes of `missed` frames before, drawn with the frame's own
+    /// sprites) may test depth: the tiles of those sprites, if they are the
+    /// only draws of the run that test it (`offscreen::reads_depth`); else
+    /// all. Such a scene starts with the screen's depth filled in (shared
+    /// depth: NFS's lamps hidden behind the car); elsewhere no draw of it
+    /// reads that depth, and the scene keeps none (`depthtiles`).
+    pub fn depth_tiles(&self, draws: &[Draw], range: Range<usize>, missed: usize) -> Tiles {
+        let sprites = self.sprites as usize..self.sprites_end as usize;
+        let Some(run) = draws.get(range.clone()) else {
+            return Tiles::ALL;
+        };
+        let others_test = run.iter().zip(range).any(|(draw, at)| !sprites.contains(&at) && crate::offscreen::reads_depth(core::slice::from_ref(draw)));
+        if self.framebuffer == 0 || others_test || !DEPTH_TILES.load(Ordering::Relaxed) {
+            return Tiles::ALL;
+        }
+        let mut tiles = *self.own_lit();
+        for (_, lit) in self.passes(missed) {
+            tiles.add(lit);
+        }
+        tiles
+    }
 }
+
+/// Debug `depthtiles` (1, the default): a scene of the glow buffer gets the
+/// screen's depth only in the tiles its sprites may reach
+/// (`Feedback::depth_tiles`); 0: in the whole buffer.
+pub static DEPTH_TILES: AtomicBool = AtomicBool::new(true);
 
 /// A blend without scales or fixed factors.
 fn is_blend(packed: u32, equation: Equation, source: Option<Factor>, destination: Factor) -> bool {
@@ -559,6 +587,41 @@ mod tests {
                 frame
             })
             .collect()
+    }
+
+    /// The screen's depth in a scene of the glow buffer is read only by the
+    /// sprites (test "less or equal": the car hides lamps behind it), so it
+    /// is needed only in their tiles and those of the passes drawn with
+    /// them; any other draw of the run that tests depth needs all.
+    #[test]
+    fn the_screens_depth_is_needed_only_where_the_sprites_reach() {
+        use crate::frame::test_flags::{DEPTH_FUNCTION_SHIFT, DEPTH_TEST, DEPTH_WRITE_DISABLED};
+        let frames = race(8.0);
+        let frame = &frames[5];
+        let feedback = &frame.feedback;
+        assert_eq!((feedback.framebuffer, feedback.sprites, feedback.sprites_end), (GLOW, 2, 3));
+        let tested = DEPTH_TEST | DEPTH_WRITE_DISABLED | 5 << DEPTH_FUNCTION_SHIFT;
+        let mut draws = frame.draws().to_vec();
+        draws[2].tests = tested;
+        let own = *feedback.own_lit();
+        assert!(own != Tiles::ALL && own.count() > 0);
+        assert_eq!(feedback.depth_tiles(&draws, 2..3, 0), own);
+        // With the passes of two frames not drawn: their tiles too.
+        let mut with_passes = own;
+        feedback.passes(2).for_each(|(_, lit)| with_passes.add(lit));
+        assert!(with_passes != own);
+        assert_eq!(feedback.depth_tiles(&draws, 2..3, 2), with_passes);
+        // The fade before them tests nothing: still the sprites' tiles.
+        draws[0].tests = DEPTH_TEST | DEPTH_WRITE_DISABLED | 1 << DEPTH_FUNCTION_SHIFT;
+        assert_eq!(feedback.depth_tiles(&draws, 0..3, 0), own);
+        // Another draw that tests depth: everywhere.
+        draws[0].tests = tested;
+        assert_eq!(feedback.depth_tiles(&draws, 0..3, 0), Tiles::ALL);
+        // Off.
+        DEPTH_TILES.store(false, Ordering::Relaxed);
+        let off = feedback.depth_tiles(&draws, 2..3, 0);
+        DEPTH_TILES.store(true, Ordering::Relaxed);
+        assert_eq!(off, Tiles::ALL);
     }
 
     /// Our display draws every third frame of the race: the glow buffer must
