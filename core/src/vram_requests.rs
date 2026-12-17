@@ -47,8 +47,14 @@ pub const KEEP_FRAMES: u32 = 120;
 /// thread (up to 600 KiB, ~1.6 ms) made Final Fantasy's battle-start rays
 /// miss every third vblank.
 pub const RECENT_FRAMES: u32 = 2;
-/// Blocks after an unready one that are requested with it.
-pub const LOOKAHEAD_BLOCKS: usize = 64;
+/// Blocks after an unready one that are requested with it. A model's lists
+/// and vertices often lie together: Monster Hunter Freedom's dragon reads
+/// from 0x0414E000 to past 0x0415E000, and with 64 blocks its vertices
+/// beyond them missed after the walk's first wait, so its arrival frame was
+/// held back (2026-12-18). The copy of 64 KiB more adds ~0.7 ms to such a
+/// wait (MHF's quest, a list block missed every 15-25 s: 2.7-3.0 -> 3.4-3.9
+/// ms).
+pub const LOOKAHEAD_BLOCKS: usize = 128;
 /// A ready block read again after this many frames without reads is
 /// distrusted for [`DISTRUST_FRAMES`] frames. The plugin keeps only the
 /// recently read ranges current at each enqueue (copied whole, or checked in
@@ -1452,8 +1458,8 @@ mod tests {
         // The plugin copied generation 1: ready from the next plan on.
         frame(&mut requests, 1, 1);
         assert!(requests.block_ready(list));
-        assert!(requests.block_ready(list + 63 * BLOCK_SIZE), "the look-ahead blocks too");
-        assert!(!requests.block_ready(list + 64 * BLOCK_SIZE));
+        assert!(requests.block_ready(list + (LOOKAHEAD_BLOCKS as u32 - 1) * BLOCK_SIZE), "the look-ahead blocks too");
+        assert!(!requests.block_ready(list + LOOKAHEAD_BLOCKS as u32 * BLOCK_SIZE));
         assert_eq!(requests.take_missing(), 1);
     }
 
@@ -1469,11 +1475,12 @@ mod tests {
         assert!(requests.block_ready(known));
         let frame_number = requests.frame;
 
-        let sublist = block_address(0x153);
+        // (19 blocks past the known block's look-ahead, as in the field.)
+        let sublist = block_address(0x100 + LOOKAHEAD_BLOCKS as u32 + 0x13);
         assert!(!requests.block_ready(sublist));
         let plan = requests.plan_mid_frame(1);
         assert_eq!(requests.frame, frame_number, "the frame doesn't move on");
-        assert!(plan.ranges().iter().any(|range| range.offset == 0x153 * BLOCK_SIZE), "{:?}", plan.ranges());
+        assert!(plan.ranges().iter().any(|range| range.offset == sublist - VRAM_START), "{:?}", plan.ranges());
         assert!(plan.ranges().iter().any(|range| range.offset <= 0x100 * BLOCK_SIZE
             && range.offset + range.size > 0x100 * BLOCK_SIZE), "the frame's other blocks stay requested");
         requests.published(2);
@@ -1729,6 +1736,27 @@ mod tests {
         assert!(!requests.distrusted(sublist), "copied again in full: trusted");
     }
 
+    /// Monster Hunter Freedom's dragon (2026-12-18): the walk stops at its
+    /// first list block (0x0414E000, never copied) and waits for the plan's
+    /// copy; the draws it then reads take vertices from 0x0415DC40 into
+    /// the block 64 on (0x0415E000, a list there too). With a look-ahead of
+    /// 64 blocks those reads missed before the second wait: four draws
+    /// without vertices, the frame held back (the arrival frame never shown,
+    /// three times a fight).
+    #[test]
+    fn one_wait_brings_the_dragons_lists_and_vertices() {
+        let mut requests = Box::new(VramRequests::new());
+        let first = 0x538;
+        assert!(!requests.block_ready(block_address(first)), "never copied");
+        requests.plan_mid_frame(0);
+        requests.published(1);
+        assert!(requests.note_copied(1));
+        for block in first..=first + 0x40 {
+            assert!(requests.block_ready(block_address(block)), "block {block:x} in the first copy");
+        }
+        assert_eq!(requests.take_missing(), 1, "only the first read missed");
+    }
+
     /// Run 2 in MHF's village (2026-11-20): the walk's waits went on, but
     /// draws then read vertices or indices in other blocks back after the
     /// pause, distrusted too (no wait for those): 1-2 frames still held. The
@@ -1841,17 +1869,17 @@ mod tests {
     #[test]
     fn nearby_runs_are_joined_and_distant_ones_kept_apart() {
         let mut requests = Box::new(VramRequests::new());
-        // Mark single blocks as used without the look-ahead: make them ready first.
-        for block in [0u32, 70, 200] {
+        // Each read misses and asks for the look-ahead too (128 blocks).
+        for block in [0u32, 134, 400] {
             requests.block_ready(block_address(block));
         }
         let plan = frame(&mut requests, 0, 1);
-        // 0..64 and 70..134 are 6 blocks apart: one run; 200.. separate.
+        // 0..128 and 134..262 are 6 blocks apart: one run; 400.. separate.
         assert_eq!(
             plan.ranges(),
             &[
-                VramRange { offset: 0, size: 134 * BLOCK_SIZE },
-                VramRange { offset: 200 * BLOCK_SIZE, size: 64 * BLOCK_SIZE },
+                VramRange { offset: 0, size: 262 * BLOCK_SIZE },
+                VramRange { offset: 400 * BLOCK_SIZE, size: 128 * BLOCK_SIZE },
             ]
         );
     }
