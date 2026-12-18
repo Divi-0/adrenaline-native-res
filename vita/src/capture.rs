@@ -13,7 +13,7 @@
 use core::ffi::c_void;
 use core::fmt::Write;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use nativeres_core::block_cache::{BlockCache, BlockSource, BlockStore, KeepClocks, BLOCK_SIZE, BLOCK_WORDS, CAPTURE_BLOCKS};
 use nativeres_core::capture::{Capture, Event};
@@ -1337,6 +1337,9 @@ struct DataWait<'a> {
     /// When the event's first wait began (0: none yet): all its waits share
     /// `VRAM_WAIT_LIMIT_US`.
     first_stop: u64,
+    /// Blocks never copied are waited for too (`VRAM_DATA_WAIT` 2), not
+    /// only distrusted ones.
+    never_copied: bool,
 }
 
 impl VitaBlocks<'_> {
@@ -1347,24 +1350,26 @@ impl VitaBlocks<'_> {
     /// and waited, data reads didn't), and each of those frames was held
     /// back: Kenka Bancho's Menchi Beam start, 2 frames (100 ms) twice per
     /// beam; with the wait one ~8 ms wait each, every frame shown. Blocks
-    /// never copied are not waited for here: at a scene start (MHF's intro,
-    /// 80 blocks) their copy often missed the wait's limit, the frame was
-    /// held back anyway and the game held up to 18 ms longer.
+    /// never copied are waited for only with `VRAM_DATA_WAIT` 2: before the
+    /// plugin raised its copy thread at the flip (`FLIP_COPY`), at a scene
+    /// start (MHF's intro, 80 blocks) their copy often missed the wait's
+    /// limit, the frame was held back anyway and the game held up to 18 ms
+    /// longer.
     fn vram_ready(&mut self, block: u32) -> bool {
         if self.vram.block_ready(block) {
             return true;
         }
-        if !self.vram.distrusted(block) {
-            return false;
-        }
         let Some(wait) = self.wait.as_mut() else {
             return false;
         };
+        if !self.vram.wait_helps(block, wait.never_copied) {
+            return false;
+        }
         let started = sys::now_us();
         if wait.first_stop == 0 {
             wait.first_stop = started;
         }
-        let copied = wait_for_vram_copy(self.vram, wait.ring, wait.first_stop, wait.timeouts);
+        let copied = wait_for_vram_copy(self.vram, wait.ring, wait.first_stop, wait.timeouts, wait.never_copied);
         VRAM_DATA_WAITS.fetch_add(1, Ordering::Relaxed);
         VRAM_DATA_WAIT_US.fetch_add((sys::now_us() - started) as u32, Ordering::Relaxed);
         if copied && self.vram.block_ready(block) {
@@ -1396,7 +1401,7 @@ impl VitaBlocks<'_> {
         if wait.first_stop == 0 {
             wait.first_stop = started;
         }
-        let copied = wait_for_vram_copy(self.vram, wait.ring, wait.first_stop, wait.timeouts);
+        let copied = wait_for_vram_copy(self.vram, wait.ring, wait.first_stop, wait.timeouts, false);
         VRAM_DATA_WAITS.fetch_add(1, Ordering::Relaxed);
         VRAM_DATA_WAIT_US.fetch_add((sys::now_us() - started) as u32, Ordering::Relaxed);
         if copied && self.vram.span_ready(address, bytes) == Some(true) {
@@ -1626,7 +1631,7 @@ impl BlockSource for VitaBlocks<'_> {
         use nativeres_core::raw_arena::ADDED_BLOCKS;
         let record = nativeres_core::raw_arena::STABILITY_RECORD.load(Ordering::Relaxed);
         let stamps = match walk_stamps() {
-            Some(stamps) if record != 0 && self.vram.block_ready(address) => stamps,
+            Some(stamps) if record != 0 && self.vram.ready_now(address) => stamps,
             Some(stamps) => {
                 stamps.kept_stale += 1;
                 return false;
@@ -1719,9 +1724,13 @@ impl CaptureState {
             self.dump.record_event(event.event_type, &event.args);
         }
         let CaptureState { capture, last_frame, dump, vram, copies, frame_walk, .. } = self;
-        let wait = ring
-            .filter(|_| capture.vram_waits && VRAM_DATA_WAIT.load(Ordering::Relaxed))
-            .map(|ring| DataWait { ring, timeouts: ring.header().sync_timeouts, first_stop: 0 });
+        let data_wait = VRAM_DATA_WAIT.load(Ordering::Relaxed);
+        let wait = ring.filter(|_| capture.vram_waits && data_wait != 0).map(|ring| DataWait {
+            ring,
+            timeouts: ring.header().sync_timeouts,
+            first_stop: 0,
+            never_copied: data_wait >= 2,
+        });
         let moved_on = walk_stop(ring, frame_walk);
         let (capture, store) = capture.with_store();
         let mut memory = BlockCache::new(store, VitaBlocks { dump, vram, copies, check_vram: true, wait, moved_on });
@@ -1846,7 +1855,7 @@ impl CaptureState {
     /// gets a range of its own, which the plugin copies in full
     /// (`VramRequests::block_ready`, `DISTRUST_FRAMES`).
     fn wait_for_new_vram(&mut self, ring: &SharedRing, first_stop: u64, timeouts: u32) -> bool {
-        wait_for_vram_copy(&mut self.vram, ring, first_stop, timeouts)
+        wait_for_vram_copy(&mut self.vram, ring, first_stop, timeouts, false)
     }
 
     fn send_vram_plan(&mut self, plan: &Plan) {
@@ -1877,16 +1886,20 @@ fn walk_stop<'a>(ring: Option<&'a SharedRing>, frame: &FrameWalk) -> Option<Move
 
 /// Publishes the table with the blocks the walk just missed and waits until
 /// the plugin has copied it (`CaptureState::wait_for_new_vram`, `DataWait`).
-fn wait_for_vram_copy(vram: &mut VramRequests, ring: &SharedRing, first_stop: u64, timeouts: u32) -> bool {
+/// `pending_too`: an unchanged table is waited for as well while a copy
+/// asked for earlier is still out (a data read of a block the frame's last
+/// plan requested).
+fn wait_for_vram_copy(vram: &mut VramRequests, ring: &SharedRing, first_stop: u64, timeouts: u32, pending_too: bool) -> bool {
     let table = vram_table();
     // Safe: as in request_vram.
     let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
     let plan = vram.plan_mid_frame(copied);
     // Safe: the table is mapped PSP memory the plugin also uses.
-    let Some(generation) = (unsafe { publish_vram_plan(table, &plan, vram.spans()) }) else {
-        return false;
-    };
-    vram.published(generation);
+    match unsafe { publish_vram_plan(table, &plan, vram.spans()) } {
+        Some(generation) => vram.published(generation),
+        None if pending_too && vram.copy_pending() => {}
+        None => return false,
+    }
     // The plugin raises its copy thread after the game's next flip while
     // this is set (`VramRequestTable::walk_waits`, debug `flipcopy`).
     let mode = FLIP_COPY.load(Ordering::Relaxed);
@@ -2159,12 +2172,13 @@ const VRAM_WAIT_LIMIT_US: u64 = 30_000;
 /// default) or stop there as before (0).
 pub static VRAM_WAIT_WANTED: AtomicBool = AtomicBool::new(true);
 
-/// Debug `vramdatawait 0|1`: every capture read that finds its VRAM block
-/// distrusted after a pause (vertices, indices, palettes too, not only
-/// lists) waits for its copy in full where it reads (1, default), or fails
-/// as before (0: the frame counts as missing VRAM and is held back).
-/// Capture log `vdata=<waits>/<us>`.
-pub static VRAM_DATA_WAIT: AtomicBool = AtomicBool::new(true);
+/// Debug `vramdatawait 0|1|2`: every capture read that finds its VRAM block
+/// not ready (vertices, indices, palettes too, not only lists) waits for its
+/// copy where it reads: 2, default = a block never copied (a new scene's
+/// first frames) and one distrusted after a pause; 1 = distrusted blocks
+/// only; 0 = the read fails (the frame counts as missing VRAM and is held
+/// back). Capture log `vdata=<waits>/<us>`.
+pub static VRAM_DATA_WAIT: AtomicU8 = AtomicU8::new(2);
 /// Reads that waited (`VRAM_DATA_WAIT`) and their time since the last log line.
 static VRAM_DATA_WAITS: AtomicU32 = AtomicU32::new(0);
 static VRAM_DATA_WAIT_US: AtomicU32 = AtomicU32::new(0);

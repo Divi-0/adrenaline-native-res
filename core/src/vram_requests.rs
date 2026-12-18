@@ -685,6 +685,39 @@ impl VramRequests {
             && (self.distrusted_until[block].wrapping_sub(self.frame) as i32) > 0
     }
 
+    /// `block_ready` for a check that reads nothing itself (the walk's kept
+    /// blocks, `kept_unchanged`): a no requests the block but is not a
+    /// missing read, the read that follows counts its own. Counted twice,
+    /// a block that the read then waited for still left the frame incomplete
+    /// (Monster Hunter Freedom's quest, a list block back every 8-60 s:
+    /// its frame held back although the copy had come).
+    pub fn ready_now(&mut self, address: u32) -> bool {
+        let (missing, first_missing) = (self.missing, self.first_missing);
+        let ready = self.block_ready(address);
+        if !ready {
+            self.missing = missing;
+            self.first_missing = first_missing;
+        }
+        ready
+    }
+
+    /// After `block_ready` said no to a data read (vertices, indices,
+    /// palettes) at `address`: waiting for the plugin's copy right there can
+    /// make the block ready within the frame. Always so for a block only
+    /// distrusted; with `never_copied` also for a block that is not in the
+    /// copy yet (its run was requested by the failed read, so the mid-frame
+    /// plan carries it). Monster Hunter Freedom entering a quest
+    /// (2026-12-18): the new map's lists were waited for, its index and
+    /// vertex blocks were not, and the map's first two frames were held back.
+    pub fn wait_helps(&self, address: u32, never_copied: bool) -> bool {
+        self.distrusted(address) || (never_copied && (VRAM_START..VRAM_START + VRAM_SIZE).contains(&address))
+    }
+
+    /// A published plan's copy is still out (`note_copied`).
+    pub fn copy_pending(&self) -> bool {
+        self.any_pending
+    }
+
     /// Neither read nor copied again in full for STALE_FRAMES frames or
     /// more (but read before).
     fn stale(&self, block: usize) -> bool {
@@ -1734,6 +1767,48 @@ mod tests {
         assert!(requests.note_copied(2));
         assert!(requests.block_ready(sublist));
         assert!(!requests.distrusted(sublist), "copied again in full: trusted");
+    }
+
+    /// The walk's check of a kept block asks before the read does: the
+    /// block's miss is counted once, by the read, whose wait makes it good.
+    #[test]
+    fn a_check_of_an_unready_block_is_not_a_missing_read() {
+        let mut requests = Box::new(VramRequests::new());
+        let list = block_address(0x5fc);
+        assert!(!requests.ready_now(list));
+        assert_eq!(requests.missing(), 0);
+        assert_eq!(requests.first_missing(), 0);
+        assert!(!requests.block_ready(list));
+        assert_eq!(requests.missing(), 1);
+        assert_eq!(requests.first_missing(), list);
+        let plan = requests.plan_mid_frame(0);
+        assert!(plan.ranges().iter().any(|range| range.offset == list - VRAM_START), "the check requested it: {:?}", plan.ranges());
+        requests.published(1);
+        assert!(requests.note_copied(1));
+        assert!(requests.ready_now(list));
+        assert_eq!(requests.missing(), 1, "a yes changes nothing");
+    }
+
+    /// Monster Hunter Freedom entering a quest (2026-12-18): the new map's
+    /// index and vertex blocks were never copied; a data read that waits for
+    /// the mid-frame plan's copy has them within the frame.
+    #[test]
+    fn a_data_read_of_a_block_never_copied_can_wait_for_it() {
+        let mut requests = Box::new(VramRequests::new());
+        let vertices = block_address(0x6fc);
+        assert!(!requests.block_ready(vertices));
+        assert!(!requests.wait_helps(vertices, false), "distrusted blocks only");
+        assert!(requests.wait_helps(vertices, true));
+        assert!(!requests.wait_helps(0x0880_0000, true), "outside VRAM");
+        assert!(!requests.copy_pending());
+        let plan = requests.plan_mid_frame(0);
+        assert!(plan.ranges().iter().any(|range| range.offset == vertices - VRAM_START), "{:?}", plan.ranges());
+        requests.published(1);
+        assert!(requests.copy_pending());
+        assert!(!requests.block_ready(vertices), "generation 1 isn't copied yet");
+        assert!(requests.note_copied(1));
+        assert!(!requests.copy_pending());
+        assert!(requests.block_ready(vertices), "ready within the same frame");
     }
 
     /// Monster Hunter Freedom's dragon (2026-12-18): the walk stops at its
