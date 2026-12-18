@@ -227,6 +227,7 @@ mod tests {
     /// filled, the display thread never gets another frame's results.
     #[test]
     fn nobody_reads_a_frame_being_filled() {
+        const FRAMES: u32 = 40_000;
         struct Shared {
             job: AheadJob,
             buffer: TripleBuffer,
@@ -234,6 +235,11 @@ mod tests {
             frames: [Number; SLOTS],
             /// What the helper found: the frame's number (0: nothing yet).
             result: Number,
+            /// How often the display thread found the job begun and a result,
+            /// and the helper read a frame to its end.
+            begun: Number,
+            found: Number,
+            read: Number,
             over: AtomicBool,
         }
         let shared = Arc::new(Shared {
@@ -241,6 +247,9 @@ mod tests {
             buffer: TripleBuffer::new(),
             frames: Default::default(),
             result: Number::new(0),
+            begun: Number::new(0),
+            found: Number::new(0),
+            read: Number::new(0),
             over: AtomicBool::new(false),
         });
         // Slot k's "address" is k + 1.
@@ -248,7 +257,6 @@ mod tests {
         let helper = {
             let shared = shared.clone();
             std::thread::spawn(move || {
-                let mut read = 0;
                 while !shared.over.load(Ordering::Relaxed) {
                     shared.job.run(|frame, _| {
                         let number = shared.frames[frame - 1].load(Ordering::SeqCst);
@@ -260,34 +268,39 @@ mod tests {
                             assert_eq!(shared.frames[frame - 1].load(Ordering::SeqCst), number, "filled anew under the helper");
                         }
                         shared.result.store(number, Ordering::SeqCst);
-                        read += 1;
+                        shared.read.fetch_add(1, Ordering::Relaxed);
                     });
                 }
-                read
             })
         };
         let display = {
             let shared = shared.clone();
             std::thread::spawn(move || {
                 let forget = || shared.result.store(0, Ordering::SeqCst);
-                let (mut begun, mut found) = (0, 0);
                 while !shared.over.load(Ordering::Relaxed) {
                     let Some((slot, _)) = shared.buffer.take(&mut consumer) else { continue };
-                    begun += (shared.job.take(slot + 1, || 9, &forget, &WAIT) == Taken::Begun) as u32;
+                    let begun = shared.job.take(slot + 1, || 9, &forget, &WAIT) == Taken::Begun;
+                    shared.begun.fetch_add(begun as u32, Ordering::Relaxed);
                     let number = shared.frames[slot].load(Ordering::SeqCst);
                     for _ in 0..20 {
                         let result = shared.result.load(Ordering::SeqCst);
                         assert!(result == 0 || result == number, "frame {number}, results of {result}");
-                        found += (result != 0) as u32;
+                        shared.found.fetch_add((result != 0) as u32, Ordering::Relaxed);
                     }
                     shared.job.finish(&forget, &WAIT);
                     shared.job.arm(9, || shared.buffer.newest().map_or(0, |slot| slot + 1), &forget, &WAIT);
                     std::thread::yield_now();
                 }
-                (begun, found)
             })
         };
-        for number in 1..=40_000u32 {
+        // On a busy machine the other two threads hardly get a turn in that many
+        // frames: more of them, until each was seen at work.
+        let counts = || [&shared.begun, &shared.found, &shared.read].map(|count| count.load(Ordering::Relaxed));
+        let all_worked = || counts().iter().all(|&count| count > 20);
+        let start = std::time::Instant::now();
+        let mut number = 0;
+        while number < FRAMES || (!all_worked() && start.elapsed().as_secs() < 60) {
+            number += 1;
             let filled = producer.building();
             shared.frames[filled].store(number, Ordering::SeqCst);
             let swap = || {
@@ -302,7 +315,8 @@ mod tests {
             }
         }
         shared.over.store(true, Ordering::Relaxed);
-        let ((begun, found), read) = (display.join().unwrap(), helper.join().unwrap());
-        assert!(begun > 20 && found > 20 && read > 20, "{begun} {found} {read}");
+        display.join().unwrap();
+        helper.join().unwrap();
+        assert!(all_worked(), "begun, found, read: {:?}", counts());
     }
 }
