@@ -328,6 +328,10 @@ pub struct RenderStats {
     /// waits held over their refresh with an early scene open.
     pub early_splits: u32,
     pub early_held: u32,
+    /// Early scenes not opened because the frame's end began while the
+    /// start waited for the GPU (`frame_pool::fence_frame`, early.rs
+    /// `EARLY_RECHECK`).
+    pub early_closed: u32,
     /// Textures of frames being recorded looked up while the display waited
     /// (frame_loop/early.rs `prefetch_step`): decoded then, found in the
     /// cache, left to their frame; and the display's time doing it.
@@ -508,6 +512,7 @@ impl RenderStats {
         early_refused: [0; 8],
         early_splits: 0,
         early_held: 0,
+        early_closed: 0,
         prefetch_decodes: 0,
         prefetch_cached: 0,
         prefetch_skipped: 0,
@@ -605,7 +610,7 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        "begin={}us loop={}us convert={}us indices={}us pool_kb={} pool_waits={} alpha_tested={} alpha_test_skipped={} ring_draws={} plain_draws={} lit_variant_draws={} flat_light_draws={} point_light_draws={} fixed_color_draws={} fix_b_draws={} cut_draws={} cut_fast_draws={} cut_off_draws={} wide_draws={} opaque_draws={} opaque_untested_draws={} opaque_rows_draws={} opaque_checked_draws={} opaque_memo_hits={} opaque_memo_reads={} opaque_memo_low={} opaque_memo_flushes={} opaque_memo_stale={} opaque_memo_outside={} opaque_memo_wide={} opaque_memo_mismatches={} opaque_memo_snapshots={} opaque_memo_capture_spans={} lowest_untested_draws={} hidden_draws={} depth_only_draws={} hidden={}us flat_draws={} const_draws={} white_draws={} nodepth_draws={} slope_draws={} slope_missed={} ge_filter_draws={} texel_grid_draws={} texel_snap_draws={} texel_snap_parts={} texel_snap_missed={} uv_centre_draws={} uv_centre_generic={} pixel_edge_draws={} texel_grid_memo_hits={} scissor_clips={} scissor_clip_missed={} ge_wide_draws={} ge_wide_missed={} ge_wide_inexact={} ge_gather_draws={} ge_gather_missed={} wide_target_textures={} wide_copies={} wide_copy_scenes={} black_draws={} black_culled={} black_kept={} black_skipped={} alpha0_draws={} alpha0_culled={} alpha0_kept={} alpha0_skipped={} alpha0_read={} alpha0={}us alpha0_fills={} alpha0_fill_bytes={} texel0_draws={} texel0_culled={} alpha0_as_list={} strip_draws={} strip_indices={} strip_corners={} list_strip_draws={} list_strip_indices={} list_strip_lists={} mid_flushes={} split_scenes={} fade_tiles={} depth_carry_frames={} depth_carry_cdram={} depth_fills={} depth_fill_tiles={} runs_ahead={} runs_joined={} split_missed={} early_frames={} early_draws={} early_abandons={} early_refused={}/{}/{}/{}/{}/{}/{}/{} early_splits={} early_held={} prefetch_decodes={} prefetch_cached={} prefetch_skipped={} prefetch={}us opaque={}us ",
+        "begin={}us loop={}us convert={}us indices={}us pool_kb={} pool_waits={} alpha_tested={} alpha_test_skipped={} ring_draws={} plain_draws={} lit_variant_draws={} flat_light_draws={} point_light_draws={} fixed_color_draws={} fix_b_draws={} cut_draws={} cut_fast_draws={} cut_off_draws={} wide_draws={} opaque_draws={} opaque_untested_draws={} opaque_rows_draws={} opaque_checked_draws={} opaque_memo_hits={} opaque_memo_reads={} opaque_memo_low={} opaque_memo_flushes={} opaque_memo_stale={} opaque_memo_outside={} opaque_memo_wide={} opaque_memo_mismatches={} opaque_memo_snapshots={} opaque_memo_capture_spans={} lowest_untested_draws={} hidden_draws={} depth_only_draws={} hidden={}us flat_draws={} const_draws={} white_draws={} nodepth_draws={} slope_draws={} slope_missed={} ge_filter_draws={} texel_grid_draws={} texel_snap_draws={} texel_snap_parts={} texel_snap_missed={} uv_centre_draws={} uv_centre_generic={} pixel_edge_draws={} texel_grid_memo_hits={} scissor_clips={} scissor_clip_missed={} ge_wide_draws={} ge_wide_missed={} ge_wide_inexact={} ge_gather_draws={} ge_gather_missed={} wide_target_textures={} wide_copies={} wide_copy_scenes={} black_draws={} black_culled={} black_kept={} black_skipped={} alpha0_draws={} alpha0_culled={} alpha0_kept={} alpha0_skipped={} alpha0_read={} alpha0={}us alpha0_fills={} alpha0_fill_bytes={} texel0_draws={} texel0_culled={} alpha0_as_list={} strip_draws={} strip_indices={} strip_corners={} list_strip_draws={} list_strip_indices={} list_strip_lists={} mid_flushes={} split_scenes={} fade_tiles={} depth_carry_frames={} depth_carry_cdram={} depth_fills={} depth_fill_tiles={} runs_ahead={} runs_joined={} split_missed={} early_frames={} early_draws={} early_abandons={} early_refused={}/{}/{}/{}/{}/{}/{}/{} early_splits={} early_held={} early_closed={} prefetch_decodes={} prefetch_cached={} prefetch_skipped={} prefetch={}us opaque={}us ",
         per_frame(s.begin_us),
         per_frame(s.loop_us),
         per_frame(s.convert_us),
@@ -712,6 +717,7 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.early_refused[7],
         s.early_splits,
         s.early_held,
+        s.early_closed,
         s.prefetch_decodes,
         s.prefetch_cached,
         s.prefetch_skipped,

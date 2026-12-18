@@ -73,6 +73,11 @@ pub static CHECK_AHEAD: AtomicU32 = AtomicU32::new(1);
 /// ~0.8 ms; the pass after the wait has this much slack).
 const CHECK_AHEAD_BEFORE_US: u64 = 1_000;
 
+/// Debug `earlyrecheck`: 1 = an early scene opens only if the frame's end
+/// hasn't begun while its start waited for the GPU (`start_early`, default);
+/// 0 = opened all the same (before 2026-12-18).
+pub static EARLY_RECHECK: AtomicU32 = AtomicU32::new(1);
+
 /// How long a wait with an early scene open is held past its refresh (once):
 /// one PSP refresh. The pass it skips would only show the last frame again
 /// (at 30 fps the frame being recorded is published just after it, MHF's
@@ -604,6 +609,19 @@ impl FrameLoop {
         };
         // As `render_frame` and `draw_frame` begin a frame.
         frame_pool::fence_frame(render_count);
+        // The fence waits for the GPU's frame before last: in a GPU-bound
+        // scene for a long time (MHF's dragon landing in its dust cloud,
+        // 18-26 ms), in which the capture may end the frame. A scene opened
+        // then draws nothing (its first draw finds the board closed) and is
+        // given up at the deadline with its render count used: the frame's
+        // own render then waits for one GPU frame more, and the display fell
+        // a frame behind (the dust's three early scenes given up empty were
+        // its three PSP frames never shown, 2026-12-18). Not opened then:
+        // the frame's render finds the fence met.
+        if EARLY_RECHECK.load(Ordering::Relaxed) != 0 && !cursor.still_open(board) {
+            stats().early_closed += 1;
+            return false;
+        }
         self.render_count = render_count;
         let start = now();
         LOOP_START_US.store(start as u32, Ordering::Relaxed);
