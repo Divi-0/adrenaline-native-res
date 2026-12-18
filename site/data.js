@@ -6,6 +6,7 @@
 //   scene; null while nobody has read them (the page shows a dash). img: the 640x363 tile in img/;
 //   beside it <name>-native.jpg and <name>-sony.jpg, the 960x544 pair a click on the tile opens.
 //   note: a few words on where the game stands.
+//   A game known only from a report: id and region "", of null, no img, until it is tested here.
 //
 // RELEASES: newest first. title: two to five words. summary: one sentence.
 //   games: the games the release changed. id: a title ID from GAMES. was / now: a status,
@@ -21,6 +22,12 @@ window.NR = {
     { title: "Monster Hunter Freedom", id: "ULES00318", region: "Europe", status: "optimized", fps: 30, of: 30, low: 22, img: "img/mhf.jpg", note: "Village and first quests" },
     { title: "God of War: Chains of Olympus", id: "UCES00842", region: "Europe", status: "broken", fps: 6, of: 30, low: 3, img: "img/gow.jpg", note: "Too slow to play" },
     { title: "Need for Speed: Underground Rivals", id: "ULES00025", region: "Europe", status: "tested", fps: 30, of: 30, low: 18, img: "img/nfs.jpg", note: "Races on all ten tracks" },
+    { title: "Persona 2", id: "", region: "", status: "broken", fps: null, of: null, low: null, note: "Cutscenes flicker" },
+    { title: "Phantasy Star Portable 2", id: "", region: "", status: "broken", fps: null, of: null, low: null, note: "Black screen after the opening" },
+    { title: "MediEvil Resurrection", id: "", region: "", status: "broken", fps: null, of: null, low: null, note: "Black screen when a game starts" },
+    { title: "Gran Turismo", id: "", region: "", status: "broken", fps: null, of: null, low: null, note: "Garbled text, picture stands still in races" },
+    { title: "LocoRoco", id: "", region: "", status: "broken", fps: null, of: null, low: null, note: "Most of the LocoRoco is not drawn" },
+    { title: "Darkstalkers Chronicle: The Chaos Tower", id: "", region: "", status: "broken", fps: null, of: null, low: null, note: "Black screen when a fight starts" },
   ],
   releases: [
     { tag: "v0.4.0", date: "2026-12-18", title: "Need for Speed and optimizations",

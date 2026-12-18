@@ -30,7 +30,7 @@
           <p class="gcard__top"><span class="state" data-state="${esc(g.status)}">${LABEL[g.status]}</span><span class="id">${esc(g.id)}</span></p>
           <h2 class="gcard__name">${esc(g.title)}</h2>
           ${bar(g)}
-          <p class="fpsrow"><span>Avg FPS <b>${g.fps == null ? "–" : esc(g.fps)}</b> of ${esc(g.of)}</span><span>1% low ${g.low == null ? dash : `<b>${esc(g.low)}</b>`}</span></p>
+          <p class="fpsrow"><span>Avg FPS <b>${g.fps == null ? dash : esc(g.fps)}</b>${g.of == null ? "" : ` of ${esc(g.of)}`}</span><span>1% low ${g.low == null ? dash : `<b>${esc(g.low)}</b>`}</span></p>
           <p class="gcard__note">${esc(g.note)}</p>
         </article>`).join("")}</div>`;
       empty.hidden = rows.length > 0;
