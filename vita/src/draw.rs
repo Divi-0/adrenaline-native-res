@@ -389,8 +389,9 @@ pub static ONE_PROGRAM: AtomicU32 = AtomicU32::new(1);
 pub static MAX_PROGRAM: AtomicU32 = AtomicU32::new(1);
 
 /// Raw 3D sprites added onto a 565 target by their own program (1, default;
-/// core `ReadWay::SpriteAdd`) or the one every draw takes (0); the same
-/// pixels. Debug `spriteprogram`.
+/// core `ReadWay::SpriteAdd`) or the one every draw takes (0: the sprites'
+/// alpha without core `SPRITE_FILTER_LOSS`, a hair too bright). Debug
+/// `spriteprogram`.
 pub static SPRITE_PROGRAM: AtomicU32 = AtomicU32::new(1);
 
 /// Whether textured `draw` may take the flat program: no fog, no specular
@@ -3934,11 +3935,10 @@ impl Draws {
         if tested
             && snap.is_none()
             && programs_ready
-            && draw.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES | draw_flags::DOUBLE_COLOR) == draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES
             && SPRITE_PROGRAM.load(Ordering::Relaxed) != 0
             && !crate::shaders::psp_depth()
         {
-            if let Some(sprites) = choice.and_then(ReadVariant::for_sprites) {
+            if let Some(sprites) = choice.and_then(|variant| nativeres_core::frame::sprite_program(draw.flags, variant)) {
                 if self.programs.factor_sprites.ready() && self.programs.read_program(true, tested, sprites).is_some() {
                     choice = Some(sprites);
                     stats().sprite_add_draws += 1;

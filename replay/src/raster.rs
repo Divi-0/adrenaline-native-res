@@ -469,6 +469,14 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             ),
         };
         GE_FILTER_DRAW.store(ge_filter, std::sync::atomic::Ordering::Relaxed);
+        // The Vita's program for added sprites takes the GE filter's loss off
+        // their alpha (core `SPRITE_FILTER_LOSS`; not where the GE's filter
+        // itself is modelled).
+        let sprite = SPRITE_LOSS.load(std::sync::atomic::Ordering::Relaxed)
+            && !ge_filter
+            && draw.tests & test_flags::ALPHA_TEST != 0
+            && nativeres_core::frame::sprite_program(draw.flags, nativeres_core::frame::read_variant(draw.flags, draw.blend, reads_target_alpha, true)).is_some();
+        ALPHA_LOSS.store(if sprite { nativeres_core::frame::SPRITE_FILTER_LOSS } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         // On the PSP's pixel grid one texel per pixel: the nearest texel, as
         // the Vita draws it (core texel_grid; replay --no-texel-grid: off).
         // Per triangle the GE's offset from the texel's centre (core
@@ -1382,7 +1390,7 @@ fn ge_shade(texel: Color, vertex: Color, specular: Option<Color>, fog: f32, draw
         modulate(vertex.r, texel.r, scale, specular[0]),
         modulate(vertex.g, texel.g, scale, specular[1]),
         modulate(vertex.b, texel.b, scale, specular[2]),
-        modulate(vertex.a, texel.a, 1, 0),
+        (modulate(vertex.a, texel.a, 1, 0) - ALPHA_LOSS.load(std::sync::atomic::Ordering::Relaxed) as i32).max(0),
     ];
     if draw.flags & draw_flags::FOG != 0 {
         let f8 = ((fog.clamp(0.0, 1.0) * 256.0 + 0.01).floor() as i32).min(255);
@@ -1557,6 +1565,10 @@ fn native_mode() -> u8 {
     *MODE.get_or_init(|| std::env::var("REPLAY_NATIVE").ok().and_then(|value| value.parse().ok()).unwrap_or(0))
 }
 
+/// Added sprites with the Vita program's alpha (`--no-sprite-loss`: off).
+pub static SPRITE_LOSS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// What the draw being drawn loses of its alpha after the texture function.
+static ALPHA_LOSS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Whether the draw being drawn filters as the GE does (`Filter::Ge`).
 static GE_FILTER_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The draw being drawn takes the nearest texel whatever its filter (core

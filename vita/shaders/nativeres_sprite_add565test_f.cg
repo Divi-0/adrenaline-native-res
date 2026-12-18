@@ -4,7 +4,9 @@
 // sparks, a hundred sprites over each other.
 //
 // The same pixels as nativeres_textured_read_f.cg's READ_ADD + READ_565 +
-// NO_FOG + READ_TEST, whose comments say why each step is the GE's. A
+// NO_FOG + READ_TEST, whose comments say why each step is the GE's, but for
+// the alpha: a level less, what the GE's filter loses against the texture
+// unit's (core `SPRITE_FILTER_LOSS`). A
 // sprite is flat (nativeres_raw_sprite_v.cg: w 1, B's colour at all four
 // corners), so what that program works out per pixel and is the same all
 // over the sprite comes from the vertex program (SPRITE_FACTORS): vColor =
@@ -28,7 +30,8 @@ __nativecolor __regformat unsigned char4 main(
 {
 	// (p + 1) t >> 8: the texel arrives as t / 255 within a few ulp, the
 	// product is a multiple of 1/256 (TEXEL_WHOLE there).
-	float4 x = vColor * tex2D(tex, vTexcoord) + (1.0f / 512.0f);
+	// The alpha less the filter's loss: above -1, so |x| below is its 0.
+	float4 x = vColor * tex2D(tex, vTexcoord) + float4((float3)(1.0f / 512.0f), 1.0f / 512.0f - 1.0f);
 	// alpha < lo (uAlphaTest.x = lo - 0.5), the same before the floor.
 	if (x.a < uAlphaTest.x + 0.5f)
 		discard;

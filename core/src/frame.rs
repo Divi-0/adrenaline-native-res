@@ -323,7 +323,8 @@ pub enum ReadWay {
     /// (nativeres_sprite_add565test_f.cg: 23 instructions a pixel instead of 34,
     /// 8 instead of 14 where the alpha test kills it). Textured, alpha-tested, without
     /// fog, undithered, into 565: the tyre smoke and sparks of Need for Speed
-    /// Underground Rivals, up to 4.5 million pixels a frame.
+    /// Underground Rivals, up to 4.5 million pixels a frame. Its texels' alpha
+    /// is `SPRITE_FILTER_LOSS` lower than the texture unit's.
     SpriteAdd,
     /// Normal alpha blending of an untextured white source whose vertex
     /// alphas are all at most `WHITE_SOURCE_MAX_ALPHA`, dithered, into
@@ -506,6 +507,29 @@ pub fn white_source(vertices: &[FrameVertex]) -> bool {
 /// normal and off ways, `ReadWay::AddWhite`), the same picture. Debug
 /// `short5551`; off: the programs with fog, whose fog step changes nothing.
 pub static SHORT_5551: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// What `ReadWay::SpriteAdd` takes off a sprite's alpha, in levels. The GE's
+/// bilinear filter cuts twice, after the lerp along the row and after the one
+/// between the rows (ppsspp-ref GPU/Software/Sampler.cpp SampleLinearLevelT),
+/// so a texel between different ones comes out about a level below the exact
+/// mix; the Vita's texture unit rounds it once, about half a level above and
+/// below. One layer hardly shows it, but Need for Speed Underground Rivals
+/// adds a hundred smoke sprites over each other, all soft in their alpha: 3 to
+/// 14 levels too bright. A whole level off gives the GE's picture on the
+/// average, without the cost of its filter. Not off the colour as well: that
+/// came out 3 levels too dark against the PSP's picture.
+pub const SPRITE_FILTER_LOSS: u32 = 1;
+
+/// The sprite program (`ReadWay::SpriteAdd`) for an alpha-tested draw that
+/// would take `variant`, if it is one of raw 3D sprites without colour
+/// doubling, filtered (a nearest texel loses nothing).
+pub fn sprite_program(flags: u32, variant: ReadVariant) -> Option<ReadVariant> {
+    let raw = draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES | draw_flags::LINEAR_FILTER;
+    if flags & (raw | draw_flags::DOUBLE_COLOR) != raw {
+        return None;
+    }
+    variant.for_sprites()
+}
 
 /// The frame-read program for a draw into a 16-bit target with `flags`
 /// and packed `blend` (`Draw::blend`), `keep_target_alpha` while a game
@@ -4361,6 +4385,68 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// nativeres_sprite_add565test_f.cg's alpha, the filter's loss taken off in
+    /// the constant before its floor, for every vertex and texel alpha: one
+    /// level below the texture function's, 0 stays 0 (|x| there), and the test
+    /// before the floor keeps what the whole alpha would pass.
+    #[test]
+    fn a_sprites_alpha_is_the_texture_functions_less_the_filters_loss() {
+        for p in 0..256u32 {
+            let factor = p as f32 * (255.0 / 256.0) + 255.0 / 256.0;
+            for t in 0..256u32 {
+                for off in [0, 1, 2, u32::MAX, u32::MAX - 1] {
+                    let texel = f32::from_bits((t as f32 / 255.0).to_bits().wrapping_add(if t == 0 { 0 } else { off }));
+                    let x = factor * texel + (1.0 / 512.0 - SPRITE_FILTER_LOSS as f32);
+                    let wanted = (((p + 1) * t) >> 8).saturating_sub(SPRITE_FILTER_LOSS);
+                    assert_eq!(x.abs().floor() as u32, wanted, "{p} {t}");
+                    for lo in 1..=255u32 {
+                        assert_eq!(x < lo as f32, wanted < lo, "{p} {t} test {lo}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The loss against the GE's filter itself: over a set of soft edges (two
+    /// rows of two texels up to 64 levels apart, every 1/16 position between
+    /// them) the GE is on the average 0.6 to 1.1 levels below the texture
+    /// unit's rounded mix, a whole level when rounded.
+    #[test]
+    fn the_ges_filter_is_about_a_level_below_the_texture_units() {
+        let (mut sum, mut count) = (0.0f64, 0.0f64);
+        for base in [16u32, 90, 180] {
+            for (b, c, d) in [(7, 13, 29), (21, 3, 40), (1, 2, 3), (64, 33, 50), (11, 0, 11), (5, 60, 17)] {
+                let texels = [base, base + b, base + c, base + d];
+                for fx in 1..16u32 {
+                    for fy in 1..16u32 {
+                        let lerp = |a: u32, b: u32, f: u32| (a * (16 - f) + b * f) >> 4;
+                        let ge = lerp(lerp(texels[0], texels[1], fx), lerp(texels[2], texels[3], fx), fy);
+                        let [a, b, c, d] = texels.map(f64::from);
+                        let (x, y) = (fx as f64 / 16.0, fy as f64 / 16.0);
+                        let exact = (a * (1.0 - x) + b * x) * (1.0 - y) + (c * (1.0 - x) + d * x) * y;
+                        sum += (exact + 0.5).floor() - ge as f64;
+                        count += 1.0;
+                    }
+                }
+            }
+        }
+        let loss = sum / count;
+        assert!((0.6..1.1).contains(&loss), "{loss}");
+        assert_eq!(loss.round() as u32, SPRITE_FILTER_LOSS);
+    }
+
+    #[test]
+    fn the_sprite_program_is_for_raw_sprites_without_colour_doubling() {
+        let f565 = draw_flags::TEXTURED | draw_flags::BLEND | draw_flags::TARGET_565 << draw_flags::TARGET_FORMAT_SHIFT;
+        let add = crate::blend::BLEND_ENABLED | crate::blend::BLEND_WRITES_ALPHA | 0x14;
+        let variant = read_variant(f565, add, false, true);
+        let raw = f565 | draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES | draw_flags::LINEAR_FILTER;
+        assert_eq!(sprite_program(raw, variant), variant.for_sprites());
+        for flags in [f565, f565 | draw_flags::RAW_VERTICES, raw | draw_flags::DOUBLE_COLOR, raw & !draw_flags::LINEAR_FILTER] {
+            assert_eq!(sprite_program(flags, variant), None);
         }
     }
 

@@ -235,6 +235,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-near-cut") {
         nativeres_core::near_cut::NEAR_CUT.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-sprite-loss`: added sprites keep the texture unit's alpha, as before
+    // 2026-12-18 (core `SPRITE_FILTER_LOSS`, debug `spriteprogram 0`).
+    if args.iter().any(|arg| arg == "--no-sprite-loss") {
+        raster::SPRITE_LOSS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_LIGHTS=0: lit draws with their vertex colours as they are
     // (`lighting::LIGHTS_ON` off), for comparing costs.
     if std::env::var("NATIVERES_LIGHTS").is_ok_and(|value| value == "0") {
