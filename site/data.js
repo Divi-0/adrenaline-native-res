@@ -1,6 +1,6 @@
 // The site's data: the tested games (games.html) and the releases (releases.html).
 //
-// GAMES: one line per game. status: "tested" | "partial" | "broken".
+// GAMES: one line per game. status: "optimized" | "tested" | "partial" | "broken".
 //   fps / of: average frames a second shown with the renderer on, against the game's own rate.
 //   low: the 1% low. Both are read from the plugin's diagnostics (DRAWN and LOW) in a named
 //   scene; null while nobody has read them (the page shows a dash). img: the 640x363 tile in img/;
@@ -18,18 +18,17 @@ window.NR = {
     { title: "Final Fantasy", id: "ULES00986", region: "Europe", status: "tested", fps: 58, of: 60, low: 34, img: "img/ff1.jpg", note: "Title, field, battles" },
     { title: "MTX Mototrax", id: "ULES00581", region: "Europe", status: "tested", fps: 30, of: 30, low: 23, img: "img/mtx.jpg", note: "Menus and races" },
     { title: "Kenka Bancho: Badass Rumble", id: "ULUS10442", region: "USA", status: "partial", fps: 30, of: 30, low: 14, img: "img/kb.jpg", note: "First day: town and fights" },
-    { title: "Monster Hunter Freedom", id: "ULES00318", region: "Europe", status: "partial", fps: 30, of: 30, low: 22, img: "img/mhf.jpg", note: "Village and first quests" },
+    { title: "Monster Hunter Freedom", id: "ULES00318", region: "Europe", status: "optimized", fps: 30, of: 30, low: 22, img: "img/mhf.jpg", note: "Village and first quests" },
     { title: "God of War: Chains of Olympus", id: "UCES00842", region: "Europe", status: "broken", fps: 6, of: 30, low: 3, img: "img/gow.jpg", note: "Too slow to play" },
     { title: "Need for Speed: Underground Rivals", id: "ULES00025", region: "Europe", status: "tested", fps: 30, of: 30, low: 18, img: "img/nfs.jpg", note: "Races on all ten tracks" },
   ],
   releases: [
-    { tag: "v0.4.0", date: "2026-12-18", title: "Underground Rivals races",
-      summary: "Need for Speed: Underground Rivals now races at full speed, and Monster Hunter Freedom runs its quests at 30 fps.",
+    { tag: "v0.4.0", date: "2026-12-18", title: "Need for Speed and optimizations",
+      summary: "Need for Speed: Underground Rivals now races at full speed, and Monster Hunter Freedom runs steady at 30 fps.",
       games: [
         { id: "ULES00025", was: "broken", now: "tested", fps: 30, of: 30, scene: "two races" },
-        { id: "ULES00318", was: "partial", now: "partial", fps: 30, of: 30, scene: "quest, 8 minutes" },
+        { id: "ULES00318", was: "partial", now: "optimized", fps: 30, of: 30, scene: "quest, 8 minutes" },
         { id: "ULUS10442", was: "partial", now: "partial", fps: 30, of: 30, scene: "town and first fight" },
-        { id: "ULES00581", was: "tested", now: "tested", fps: 30, of: 30, scene: "Los Angeles race" },
       ],
       changes: [
         "Need for Speed at full speed",

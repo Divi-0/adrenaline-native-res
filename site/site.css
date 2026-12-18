@@ -29,7 +29,7 @@
 /* a game's state: a word and a dot */
 .state { display: inline-flex; align-items: center; gap: var(--s-2); }
 .state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--st, var(--muted)); }
-.state[data-state=tested] { --st: #4cc673; } .state[data-state=partial] { --st: #e0ae3a; } .state[data-state=broken] { --st: #f07070; }
+.state[data-state=optimized] { --st: #5ab4ff; } .state[data-state=tested] { --st: #4cc673; } .state[data-state=partial] { --st: #e0ae3a; } .state[data-state=broken] { --st: #f07070; }
 
 /* a frame-rate bar: filled to the average, a tick at the 1% low */
 .fpsbar { position: relative; height: 8px; border-radius: 4px; background: var(--line); margin-top: var(--s-3); }

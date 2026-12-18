@@ -3,7 +3,7 @@
 (function () {
   const NR = window.NR, main = document.querySelector("main[data-page]");
   if (!NR || !main) return;
-  const LABEL = { tested: "Tested", partial: "Partial", broken: "Broken" }, RANK = { tested: 0, partial: 1, broken: 2 };
+  const LABEL = { optimized: "Optimized", tested: "Tested", partial: "Partial", broken: "Broken" }, RANK = { optimized: 0, tested: 1, partial: 2, broken: 3 };
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const dash = '<span aria-hidden="true">–</span><span class="sr-only">not measured</span>';
   const share = (v, of) => v == null ? 0 : Math.min(1, v / of);
@@ -43,7 +43,7 @@
   // a timeline: version, date and download in a rail on the left, the release beside it, its changes as points
   function releases() {
     const host = document.getElementById("releases");
-    const word = r => r.was ? (r.was === r.now ? LABEL[r.now] : `${LABEL[r.was]}, now ${LABEL[r.now].toLowerCase()}`)
+    const word = r => r.was ? LABEL[r.now]
       : (r.now === "broken" ? "New, not playable yet" : `New, ${LABEL[r.now].toLowerCase()}`);
     // a game's pictures: img/<x>.jpg is its tile; img/<x>-native.jpg and img/<x>-sony.jpg the full-size pair
     const pair = (img, side) => img.replace(/\.jpg$/, `-${side}.jpg`);
