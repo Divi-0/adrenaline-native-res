@@ -339,6 +339,14 @@ pub enum ReadWay {
     /// would still read the colour, but stays out until a lab says which
     /// shape hangs).
     NormalWhite,
+    /// `Add` of a textured draw without fog whose vertices are all white
+    /// with one alpha and whose texels are all opaque, dithered, into 5551,
+    /// untested (`ReadVariant::for_white_add`): the texel is the source
+    /// colour, so its term is a multiply-add of it (`add_white_uniform`), no
+    /// vertex colour, no perspective divide. Monster Hunter Freedom lays such
+    /// a light over the whole screen in its forest camp: 54 -> 17
+    /// instructions for every pixel.
+    AddWhite,
     /// 8-bit targets only (`wide_variant`): source factor one, destination
     /// FIX B (through the alpha, `BLEND_FIX_B_ALPHA`), add, the source
     /// premultiplied as its BLEND_FIX says; with the stencil test, no
@@ -346,6 +354,14 @@ pub enum ReadWay {
     /// full-screen stencil-tested pass (~27 ms of its gameplay frame with
     /// the generic program) and its bloom downsampling.
     FixB,
+}
+
+/// `ReadWay::AddWhite`'s uniform for source alpha `alpha`: the source's term
+/// ((2t + 1)(2a + 1)) / 1024 as texel share x [0] + [1]. Never whole (odd
+/// numerator), so adding it to the target needs no floor before the cut's.
+pub fn add_white_uniform(alpha: u32) -> [f32; 2] {
+    let factor = (2 * alpha + 1) as f32;
+    [factor * (255.0 / 512.0), factor / 1024.0]
 }
 
 /// One term of the GE's blend: colour `c` times factor `f` (both 0..255)
@@ -368,7 +384,9 @@ pub enum ReadVariant {
     /// the alpha written uncut as the generic program writes it (565 has no
     /// alpha; never `keep_alpha`); `fogless` = a textured 565 draw without
     /// fog: the program leaves the fog part out (exact: without fog the GE's
-    /// fog formula gives the colour back).
+    /// fog formula gives the colour back); 5551 draws too, the normal and off
+    /// ways undithered (`SHORT_5551`; with the alpha test they take the
+    /// program with fog).
     ///
     /// `wide`: an 8-bit target (`wide_variant`): no cut, the alpha kept,
     /// never dithered or `green6`; `fogless` as for 565. `wide` without
@@ -394,6 +412,19 @@ impl ReadVariant {
                 ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, dither: true, green6: false, fogless, wide: false, stencil_test: false }
             }
             other => other,
+        }
+    }
+
+    /// The variant for a textured draw without fog and alpha test whose
+    /// vertices are white with one alpha and whose texels are all opaque: a
+    /// dithered add into 5551 becomes `ReadWay::AddWhite` (the same picture);
+    /// None for any other.
+    pub fn for_white_add(self) -> Option<ReadVariant> {
+        match self {
+            ReadVariant::Fast { way: ReadWay::Add, keep_alpha: false, dither: true, green6: false, fogless: false, wide: false, stencil_test: false } => {
+                Some(ReadVariant::Fast { way: ReadWay::AddWhite, keep_alpha: false, dither: true, green6: false, fogless: true, wide: false, stencil_test: false })
+            }
+            _ => None,
         }
     }
 
@@ -471,6 +502,11 @@ pub fn white_source(vertices: &[FrameVertex]) -> bool {
         && vertices.iter().all(|vertex| vertex.color & 0x00FF_FFFF == 0x00FF_FFFF && vertex.color >> 24 <= WHITE_SOURCE_MAX_ALPHA)
 }
 
+/// 5551 draws without fog take their own shorter programs (`fogless` of the
+/// normal and off ways, `ReadWay::AddWhite`), the same picture. Debug
+/// `short5551`; off: the programs with fog, whose fog step changes nothing.
+pub static SHORT_5551: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 /// The frame-read program for a draw into a 16-bit target with `flags`
 /// and packed `blend` (`Draw::blend`), `keep_target_alpha` while a game
 /// reads its targets' alpha (the PSP's stencil). As the Vita's 8-bit
@@ -523,8 +559,13 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
     if green6 && !writes_alpha {
         return ReadVariant::Generic; // no 565 programs keep the alpha
     }
-    // Textured 565 draws without fog: the fog-free programs.
-    let fogless = green6 && flags & draw_flags::TEXTURED != 0 && flags & draw_flags::FOG == 0;
+    // Textured draws without fog: the fog-free programs (565: every way;
+    // 5551: the normal and off ways undithered, writing the alpha).
+    let short_5551 = !dither
+        && writes_alpha
+        && matches!(way, ReadWay::Normal | ReadWay::Off)
+        && SHORT_5551.load(core::sync::atomic::Ordering::Relaxed);
+    let fogless = (green6 || short_5551) && flags & draw_flags::TEXTURED != 0 && flags & draw_flags::FOG == 0;
     ReadVariant::Fast { way, keep_alpha: !writes_alpha, dither, green6, fogless, wide: false, stencil_test: false }
 }
 
@@ -4464,6 +4505,132 @@ mod tests {
         }
     }
 
+    /// The 5551 programs (nativeres_textured_read_f.cg, ONE_CUT without
+    /// READ_565) in their own arithmetic, for every input: as `one_cut`, with
+    /// the fog worked out from "fog colour - colour" (one floor gives it) and
+    /// the dither added before the cut's floor.
+    mod one_cut_5551 {
+        use super::*;
+
+        const BIAS: f32 = 1.0 + 1.0 / 524288.0;
+        /// What the target's and the texel's shares may be off.
+        const ULPS: [f32; 3] = [1.0 - 2.0e-7, 1.0, 1.0 + 2.0e-7];
+        /// How far from a whole number every blended value stays, at least.
+        const MARGIN: f32 = 1.0 / 4096.0;
+
+        /// The conversion to a byte, which takes a share of 1 (nearest, ties to even, saturating).
+        fn to_byte(value: f32) -> u32 {
+            (value * 255.0).round_ties_even().clamp(0.0, 255.0) as u32
+        }
+
+        /// The programs' end: y in steps of the cut.
+        fn widened(y: f32) -> u32 {
+            to_byte((0.46875 / 8.25 - y.abs().floor()).abs() * (8.25 / 255.0))
+        }
+
+        /// The same with the dither texture's value (its byte is the dither + 8).
+        fn dithered(y: f32, dither: i32, error: f32) -> u32 {
+            let sample = (dither + 8) as f32 / 255.0 * error;
+            widened((y + (sample * (255.0 / 8.0) - 1.0)).max(0.0))
+        }
+
+        /// `value` is the whole number `wanted` and a fraction well inside 0..1.
+        fn lies_in(value: f32, wanted: u32) -> bool {
+            value > wanted as f32 + MARGIN && value < wanted as f32 + 1.0 - MARGIN
+        }
+
+        /// The GE's fog on a colour 0..255.
+        fn fogged(color: u32, fog: u32, factor: u32) -> u32 {
+            (color * factor + fog * (255 - factor) + 255) >> 8
+        }
+
+        #[test]
+        fn the_fog_is_cut_once() {
+            for fog in 0..=255u32 {
+                for factor in 0..=255u32 {
+                    // Doubled colours reach 510 and are clamped first.
+                    for color in (0..=256u32).chain([510]) {
+                        let wanted = fogged(color.min(255), fog, factor);
+                        let below = (fog as f32 - color as f32).max(fog as f32 - 255.0);
+                        let y = below * (-(factor as f32) / 2048.0) + (fog as f32 * 255.0 + 255.0) / 2048.0;
+                        assert_eq!(widened(y), quantize_like_the_ge(wanted as i32, 0, 5), "{color} fog {fog} x {factor}");
+                        // Whole, for the blends: -(c + 1/2).
+                        let y = below * (-(factor as f32) / 256.0) + (fog as f32 * 255.0 + 255.0) / 256.0;
+                        assert_eq!((-0.5 - y.abs().floor()).abs(), wanted as f32 + 0.5);
+                        // Opaque and dithered: a multiple of 1/256 (+ 1/512), so each dither is checked by its own.
+                        if factor % 5 == 0 && fog % 3 == 0 {
+                            for dither in -8..=7 {
+                                let y = below * (-(factor as f32) / 2048.0) + (fog as f32 * 255.0 + 255.0) / 2048.0 + 1.0 / 4096.0;
+                                assert_eq!(dithered(y, dither, 1.0), quantize_like_the_ge(wanted as i32, dither, 5), "{color} fog {fog} x {factor}, dither {dither}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_fog_factor_is_the_ges() {
+            for step in -2048..=20480i32 {
+                let fog = step as f32 / 8192.0;
+                let old = ((fog.clamp(0.0, 1.0) * 256.0 + 0.01).floor()).min(255.0);
+                assert_eq!((fog * 256.0 + 0.01).clamp(0.0, 255.5).floor(), old, "{fog}");
+            }
+        }
+
+        #[test]
+        fn the_alpha_test_is_the_whole_alphas() {
+            for alpha in 0..=255u32 {
+                for lo in 0..=256u32 {
+                    for offset in [0.46875f32, -0.5] {
+                        // uAlphaTest.x = lo - 0.5.
+                        let m = offset - alpha as f32;
+                        assert_eq!(m > offset - (lo as f32 - 0.5), alpha < lo, "{alpha} {lo}");
+                    }
+                }
+                assert_eq!(to_byte((0.46875 - alpha as f32).abs() / 255.0), alpha, "the alpha of an opaque draw");
+            }
+        }
+
+        #[test]
+        fn blends_stay_inside_their_whole_number() {
+            for target in 0..=255u32 {
+                for error in ULPS {
+                    let d = target as f32 / 255.0 * error;
+                    for alpha in 0..=255u32 {
+                        let a = -(alpha as f32) - 0.5;
+                        let [x, y, z, w] = [a * (1.0 / 256.0), a * (255.0 / 256.0) + 255.0, a * (1.0 / 512.0) - 0.5, a * (1.0 / 1048576.0)];
+                        for color in 0..=255u32 {
+                            let c = color as f32 + 0.5;
+                            let value = (d * y + z) - (c * x + w).floor();
+                            assert!(lies_in(value, ge_blend_term(color, alpha) + ge_blend_term(target, 255 - alpha)), "normal {color} {alpha} {target}: {value}");
+                            let value = (c * -a * (1.0 / 256.0) + d * (255.0 * BIAS)).min(255.5);
+                            assert!(lies_in(value, (ge_blend_term(color, alpha) + target).min(255)), "add {color} {alpha} {target}: {value}");
+                            // `ReadWay::AddWhite`: `color` is the texel.
+                            let value = (color as f32 / 255.0 * error * add_white_uniform(alpha)[0] + add_white_uniform(alpha)[1] + d * (255.0 * BIAS)).min(255.5);
+                            assert!(lies_in(value, (ge_blend_term(color, alpha) + target).min(255)), "white add {color} {alpha} {target}: {value}");
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn blended_values_are_cut_as_the_ges() {
+            for value in 0..=255u32 {
+                for inside in [MARGIN, 0.5, 1.0 - MARGIN] {
+                    let y = (value as f32 + inside) * 0.125;
+                    assert_eq!(widened(y), quantize_like_the_ge(value as i32, 0, 5));
+                    for dither in -8..=7 {
+                        for error in ULPS {
+                            assert_eq!(dithered(y, dither, error), quantize_like_the_ge(value as i32, dither, 5), "{value} + {inside}, dither {dither}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_normal_blend_of_alpha_0_leaves_the_target_as_it_is() {
         // ReadWay::Invisible's reason: source term 0 for every colour, the
@@ -4475,6 +4642,30 @@ mod tests {
         }
         // Not so for alpha 1: a target of 255 comes back as 254.
         assert_eq!(ge_blend_term(0, 1) + ge_blend_term(255, 254), 254);
+    }
+
+    #[test]
+    fn textured_5551_draws_without_fog_take_the_short_programs() {
+        let fast = |way, dither, fogless| ReadVariant::Fast { way, keep_alpha: false, dither, green6: false, fogless, wide: false, stencil_test: false };
+        let textured = draw_flags::TARGET_5551 << draw_flags::TARGET_FORMAT_SHIFT | draw_flags::TEXTURED;
+        let (normal, add) = (crate::blend::BLEND_ENABLED | 4 | 5 << 4, crate::blend::BLEND_ENABLED | 4 | 1 << 4);
+        let variant = |flags, blend| read_variant(flags, blend, false, true);
+        // MHF's sky and HUD.
+        assert_eq!(variant(textured, 0), fast(ReadWay::Off, false, true));
+        assert_eq!(variant(textured, normal), fast(ReadWay::Normal, false, true));
+        assert_eq!(crate::opaque_source::for_opaque_source(variant(textured, normal)), fast(ReadWay::Off, false, true));
+        // With fog, dithered, untextured, or keeping the alpha: as before.
+        assert_eq!(variant(textured | draw_flags::FOG, normal), fast(ReadWay::Normal, false, false));
+        assert_eq!(variant(textured | draw_flags::DITHER, normal), fast(ReadWay::Normal, true, false));
+        assert_eq!(variant(textured & !draw_flags::TEXTURED, normal), fast(ReadWay::Normal, false, false));
+        assert!(matches!(read_variant(textured, normal, true, true), ReadVariant::Fast { keep_alpha: true, fogless: false, .. }));
+        // The camp's light: only the dithered add has a white program.
+        let light = variant(textured | draw_flags::DITHER, add);
+        assert_eq!(light, fast(ReadWay::Add, true, false));
+        assert_eq!(light.for_white_add(), Some(fast(ReadWay::AddWhite, true, true)));
+        for other in [variant(textured, add), variant(textured | draw_flags::DITHER, normal), ReadVariant::Generic] {
+            assert_eq!(other.for_white_add(), None);
+        }
     }
 
     #[test]

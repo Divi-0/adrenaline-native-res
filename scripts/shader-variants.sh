@@ -44,6 +44,10 @@
 #   nativeres_color_read_normalwhite[keep]dither_f.cg
 #                                   UNTEXTURED READ_WHITE READ_DITHER (5551 dithered normal blends of
 #                                   a white source with vertex alphas <= 15)
+#   nativeres_textured_read_{normal,off}nofog_f.cg
+#                                   the 5551 normal and off ways + NO_FOG (draws without fog, undithered, untested)
+#   nativeres_textured_read_addwhitedither_f.cg
+#                                   READ_ADD_WHITE READ_DITHER (5551 dithered adds of a white source of one alpha)
 #   nativeres_textured_read_{normal[keep],off}[test][dither]snap_f.cg
 #                                   the 5551 normal and off ways + TEXEL_SNAP (sprites and triangles on the texel grid)
 #   nativeres_textured_read_one565nofog_f.cg
@@ -159,6 +163,12 @@ for dither in "" dither; do
   if [ -n "$dither" ]; then
     variant nativeres_textured_read_f "UNTEXTURED READ_WHITE $DITHER" nativeres_color_read_normalwhite${dither}_f
     variant nativeres_textured_read_f "UNTEXTURED READ_WHITE READ_KEEP_ALPHA $DITHER" nativeres_color_read_normalwhitekeep${dither}_f
+    # Textured 5551: adds of a white source of one alpha (ReadWay::AddWhite).
+    variant nativeres_textured_read_f "READ_ADD_WHITE $DITHER" nativeres_textured_read_addwhite${dither}_f
+  else
+    # 5551 draws without fog (ReadVariant::Fast `fogless`), undithered and untested only.
+    variant nativeres_textured_read_f "READ_NORMAL NO_FOG" nativeres_textured_read_normalnofog_f
+    variant nativeres_textured_read_f "READ_OFF NO_FOG" nativeres_textured_read_offnofog_f
   fi
 done
 # PSP-depth twins last (they copy the variants above): each program in

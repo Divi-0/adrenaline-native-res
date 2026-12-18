@@ -458,6 +458,10 @@ embed_gxp!(nativeres_color_read_invisiblekeepdither_f);
 // (core frame.rs `ReadWay::NormalWhite`).
 embed_gxp!(nativeres_color_read_normalwhitedither_f);
 embed_gxp!(nativeres_color_read_normalwhitekeepdither_f);
+// Textured 5551 draws without fog (core frame.rs `SHORT_5551`).
+embed_gxp!(nativeres_textured_read_normalnofog_f);
+embed_gxp!(nativeres_textured_read_offnofog_f);
+embed_gxp!(nativeres_textured_read_addwhitedither_f);
 // 8-bit targets (core frame.rs `wide_variant`): the GE's normal / additive
 // blend without a cut, the target's alpha kept.
 embed_twin!(nativeres_textured_read_normalwidekeep_f, nativeres_textured_read_normalwidekeep_pspdepth_f);

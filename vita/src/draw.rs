@@ -714,6 +714,25 @@ fn const_color(frame: &Frame, draw: &Draw) -> Option<u32> {
     nativeres_core::opaque_source::constant_color(vertices)
 }
 
+/// The alpha of raw `draw`'s vertices if they are all white with that one
+/// alpha, without fog and colour doubling: vertices without a colour of their
+/// own, coloured by the draw's rules (`RawColors::color`), not lit by the
+/// GPU's lights. For `ReadWay::AddWhite` (debug `short5551`).
+fn white_of_one_alpha(frame: &Frame, draw: &Draw) -> Option<u32> {
+    if !nativeres_core::frame::SHORT_5551.load(Ordering::Relaxed)
+        || draw.flags & (draw_flags::RAW_VERTICES | draw_flags::FOG | draw_flags::DOUBLE_COLOR) != draw_flags::RAW_VERTICES
+        || VertexFormat(draw.vertex_format).color_format_bits() != 0
+    {
+        return None;
+    }
+    let colors = frame.raw_colors_of(draw)?;
+    if colors.rules[0] == nativeres_core::raw_vertex::lighting::LIGHTS {
+        return None;
+    }
+    let color = colors.color(None);
+    (color & 0x00FF_FFFF == 0x00FF_FFFF).then_some(color >> 24)
+}
+
 /// True if textured `draw` samples only the first `rows` rows of its
 /// texture (the opaque ones, `texture::opaque_rows`): any draw when all
 /// are; else screen-space vertices with V clamped, by their largest v (core
@@ -3926,6 +3945,19 @@ impl Draws {
                 }
             }
         }
+        // A light laid over the picture: white of one alpha times an opaque
+        // texture, added with dither (`ReadWay::AddWhite`).
+        let mut read_fog = fog_and_scale(draw);
+        if !tested && snap.is_none() && programs_ready && opaque_rows == ALL_ROWS_OPAQUE && !crate::shaders::psp_depth() {
+            if let Some((white, alpha)) = choice.and_then(ReadVariant::for_white_add).zip(white_of_one_alpha(frame, draw)) {
+                if self.programs.read_program(true, false, white).is_some() {
+                    choice = Some(white);
+                    let [factor, offset] = nativeres_core::frame::add_white_uniform(alpha);
+                    read_fog = [factor, offset, 0.0, 0.0];
+                    stats().add_white_draws += 1;
+                }
+            }
+        }
         let read_variant = choice.unwrap_or(ReadVariant::Generic);
         let (read_program, read_tex_size) = match choice {
             Some(variant) if programs_ready => match self.programs.read_program(true, tested, variant) {
@@ -4359,7 +4391,7 @@ impl Draws {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
                     }
-                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
+                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
                 } else {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
@@ -4443,7 +4475,7 @@ impl Draws {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
                     }
-                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
+                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
                 } else {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
@@ -4532,7 +4564,7 @@ impl Draws {
                     if first != 0 {
                         self.slope_uniform = Some((parameter, snap_size(size, offset)));
                         if read {
-                            self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
+                            self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
                         } else {
                             self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
                         }
@@ -4562,7 +4594,7 @@ impl Draws {
                 self.set_textured_depth_far(draw);
                 self.slope_uniform = slope_uniform;
                 if read {
-                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
+                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
                 } else {
                     self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
                 }
@@ -4960,6 +4992,23 @@ impl Draws {
         self.test_block
     }
 
+    /// The GPU tests asked for (debug `indextest`, `miptest`, `shadetest`, `depthtest`).
+    fn run_gpu_tests(&mut self) {
+        let due = |frames: &AtomicI32| frames.load(Ordering::Relaxed) > 0 && frames.fetch_sub(1, Ordering::Relaxed) > 0;
+        if due(&INDEX_TEST_FRAMES) {
+            self.draw_index_test();
+        }
+        if due(&MIP_TEST_FRAMES) {
+            self.draw_mip_test();
+        }
+        if due(&SHADE_TEST_FRAMES) {
+            self.draw_shade_test();
+        }
+        if due(&DEPTH_ONLY_TEST_FRAMES) {
+            self.draw_depth_only_test();
+        }
+    }
+
     /// Are 16-bit index values from 64000 on
     /// drawn? gxm.h says SCE_GXM_INDEX_SOURCE_INDEX_16BIT values "must be
     /// lower than 64000", but the vertex cache's windows are 65536 vertices,
@@ -5198,6 +5247,11 @@ impl Draws {
                     }
                     for parameter in &generic.dither {
                         set_uniform(buffer, *parameter, 4, [0.0f32; 4].as_ptr());
+                    }
+                    // No stencil state: everything passes, the alpha as blended
+                    // (left unset, what the buffer held before decided).
+                    for (parameter, values) in generic.stencil.iter().zip(&blend::stencil_uniforms(None)) {
+                        set_uniform(buffer, *parameter, 4, values.as_ptr());
                     }
                     set_uniform(buffer, read.blend_fix, 4, [1.0f32, 0.0, 0.0, 0.0].as_ptr());
                 }
@@ -5736,25 +5790,12 @@ pub fn draw_depth_only(frame: &Frame, draw: &Draw, indices: DrawIndices) {
     draws().draw_depth_only(frame, draw, indices);
 }
 
-/// After a frame's draws: the GPU tests (index, mip) and the
-/// alpha log.
+/// After a frame's draws: the GPU tests (index, mip, shade, depth only;
+/// profiling builds only, they are ~6 KiB) and the alpha log.
 pub fn draw_tests() {
     let draws = draws();
-    if INDEX_TEST_FRAMES.load(Ordering::Relaxed) > 0 {
-        INDEX_TEST_FRAMES.fetch_sub(1, Ordering::Relaxed);
-        draws.draw_index_test();
-    }
-    if MIP_TEST_FRAMES.load(Ordering::Relaxed) > 0 {
-        MIP_TEST_FRAMES.fetch_sub(1, Ordering::Relaxed);
-        draws.draw_mip_test();
-    }
-    if SHADE_TEST_FRAMES.load(Ordering::Relaxed) > 0 {
-        SHADE_TEST_FRAMES.fetch_sub(1, Ordering::Relaxed);
-        draws.draw_shade_test();
-    }
-    if DEPTH_ONLY_TEST_FRAMES.load(Ordering::Relaxed) > 0 {
-        DEPTH_ONLY_TEST_FRAMES.fetch_sub(1, Ordering::Relaxed);
-        draws.draw_depth_only_test();
+    if nativeres_core::bench::INSTRUMENTED {
+        draws.run_gpu_tests();
     }
     if ALPHA_LOG.load(Ordering::Relaxed) != 0 {
         draws.write_alpha_log();

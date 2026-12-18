@@ -144,10 +144,16 @@
 // (see there). Every step a multiple of 1/1024 below 2^9: exact. Core test
 // `the_white_normal_blend_is_the_ges_blend`.
 //
+// READ_ADD_WHITE (textured, 5551, dithered, no fog, no alpha test only:
+// nativeres_textured_read_addwhitedither_f.cg; core frame.rs
+// `ReadWay::AddWhite`): the additive blend of a white source of one alpha with
+// an opaque texture (Monster Hunter Freedom's light over the forest camp):
+// 17 instructions in place of 54.
+//
 // Needs the compiler's Vita extensions (shadercompiler: on by a hook).
 // Compiled on the Vita with the shader compiler app (README.md "Shaders").
 
-#if defined(READ_NORMAL) || defined(READ_ADD) || defined(READ_ONE) || defined(READ_MAX) || defined(READ_OFF) || defined(READ_INVISIBLE) || defined(READ_SUBTRACT) || defined(READ_FIXB) || defined(READ_WHITE)
+#if defined(READ_ADD_WHITE) || defined(READ_NORMAL) || defined(READ_ADD) || defined(READ_ONE) || defined(READ_MAX) || defined(READ_OFF) || defined(READ_INVISIBLE) || defined(READ_SUBTRACT) || defined(READ_FIXB) || defined(READ_WHITE)
 #define READ_FAST 1
 #endif
 // The fast ones take no draws with a separate specular colour (draw.rs
@@ -201,6 +207,22 @@
 // - The written alpha means nothing (565 has none), but for the "off"
 //   programs': whole, for GXM's blending (`ReadWay::Precut`).
 #if defined(READ_565) && defined(NO_FOG) && !defined(UNTEXTURED) && !defined(READ_DITHER) && !defined(PSP_DEPTH) && !defined(GE_FILTER)
+#define ONE_CUT 1
+#endif
+// The textured 5551 ways too, with and without fog and dither (2026-12-18;
+// Monster Hunter Freedom draws its whole world with them: with the alpha test
+// 48 -> 34, that one dithered 59 -> 41, the normal blend 43 -> 28, opaque
+// 31 -> 23, without fog 10). The same results for every input (core frame.rs
+// tests `one_cut_5551`); beyond the above:
+// - "fog colour - floor(c)" is one instruction too, and all the fog needs of
+//   the colour: f (c - fog) + 255 fog + 255 = -f (fog - c) + ...
+// - The target's and the blends' values keep away from whole numbers, so the
+//   dither (its texture's byte less 8) goes in before the cut's one floor,
+//   behind the clamp to 255 where the sum can pass it (add). Below 0 a max
+//   (READ_WHITE: why).
+// - The alpha written without READ_KEEP_ALPHA means nothing (nobody reads
+//   the targets' alpha then), but for the "off" programs': whole.
+#if defined(READ_FAST) && !defined(READ_565) && !defined(READ_WIDE) && !defined(UNTEXTURED) && !defined(PSP_DEPTH) && !defined(GE_FILTER)
 #define ONE_CUT 1
 #endif
 
@@ -525,7 +547,108 @@ __nativecolor __regformat unsigned char4 main(
 	: COLOR
 #endif
 {
-#ifdef ONE_CUT
+#if defined(READ_ADD_WHITE)
+	// A white source of one alpha A, an opaque texture: c is the texel t,
+	// a = A. T = (2t + 1)(2A + 1) / 1024 = t (2A + 1) / 512 + (2A + 1) / 1024,
+	// per draw in uFogAndScale.xy (core frame.rs `add_white_uniform`), is
+	// never whole: no floor before the cut's.
+	float3 v = min(tex2D(tex, vTexcoord).rgb * uFogAndScale.x + uFogAndScale.y + (float3)target.rgb * (1.0f / 255.0f) * (255.0f * (1.0f + 1.0f / 524288.0f)), 255.5f);
+	float3 y = max(v * 0.125f + (tex2D(uDitherTexture, vPosition.xy * (1.0f / 16.0f)).x * (255.0f / 8.0f) - 1.0f), 0.0f);
+	float3 h = 0.46875f / 8.25f - (y - frac(y));
+	return (unsigned char4)(abs(h).rgbb * 8.25f);
+#elif defined(ONE_CUT) && !defined(READ_565)
+	// 5551 (ONE_CUT above). Colour and fog came times w (screen-linear).
+#define WHOLE(x) (abs(x) - frac(abs(x)))
+#ifdef TEXEL_SNAP
+#define SHARE (1.0f / 256.0f) // SnapTexel's whole values
+#else
+#define SHARE (255.0f / 256.0f)
+#endif
+#define BIASED (1.0f + 1.0f / 524288.0f)
+	float overW = 1.0f / vFog.y;
+	float4 q = 0.0f - WHOLE(vColor * overW * 255.0f + 1.01f); // -(p + 1)
+	// Taken from the whole alpha: the "off" programs' rounding, else a half.
+#ifdef READ_OFF
+#define ALPHA_OFFSET 0.46875f
+#else
+#define ALPHA_OFFSET (-0.5f)
+#endif
+#if defined(NO_FOG) && defined(READ_OFF)
+	float4 x = q * SAMPLE(tex, vTexcoord) * (float4(uFogAndScale.aaa, 1.0f) * (float4(0.125f, 0.125f, 0.125f, 1.0f) * SHARE * BIASED));
+#ifdef READ_TEST
+	if (abs(x.a) < uAlphaTest.x + 0.5f)
+		discard;
+#endif
+	float4 h = float4((0.46875f / 8.25f).xxx, 0.46875f) - WHOLE(x);
+	return (unsigned char4)(abs(h) * float4((8.25f).xxx, 1.0f));
+#else
+	float4 x = q * SAMPLE(tex, vTexcoord) * (float4(uFogAndScale.aaa, 1.0f) * (SHARE * BIASED));
+#ifdef NO_FOG
+	float4 m = float4((-0.5f).xxx, ALPHA_OFFSET) - WHOLE(x);
+#else
+	float4 m = float4(uFogAndScale.rgb, ALPHA_OFFSET) - WHOLE(x); // fog colour - c
+#endif
+#ifdef READ_TEST
+	// alpha < lo (uAlphaTest.x = lo - 0.5), as offset - alpha above offset - x.
+	if (m.a > ALPHA_OFFSET - uAlphaTest.x)
+		discard;
+#endif
+#ifdef NO_FOG
+	float3 c = min(-m.rgb, 255.5f); // c + 1/2
+#else
+	// f (c - fog) + 255 fog + 255, over 256 (READ_OFF: over 2048, the cut's step).
+#if defined(READ_OFF)
+#define FOG_SHARE (1.0f / 2048.0f)
+#else
+#define FOG_SHARE (1.0f / 256.0f)
+#endif
+	float f = clamp(vFog.x * overW * 256.0f + 0.01f, 0.0f, 255.5f);
+	float nf = 0.0f - WHOLE(f);
+	float3 fogged = max(m.rgb, uFogAndScale.rgb - 255.0f) * (nf * FOG_SHARE) + (uFogAndScale.rgb * 255.0f + 255.0f) * FOG_SHARE;
+#ifndef READ_OFF
+	float3 c = abs(-0.5f - WHOLE(fogged)); // c + 1/2
+#endif
+#endif
+#endif
+#ifdef READ_DITHER
+	float dither = tex2D(uDitherTexture, vPosition.xy * (1.0f / 16.0f)).x * (255.0f / 8.0f);
+#define CUT(y, offset) max((y) + (dither + (offset) - 1.0f), 0.0f) // - 8, in steps of the cut
+#else
+#define CUT(y, offset) ((y) + (offset))
+#endif
+#if defined(READ_OFF)
+#ifndef NO_FOG
+#ifdef READ_DITHER
+	// A multiple of 1/2048: half a one against the dither sample's error.
+	float3 y = CUT(fogged, 1.0f / 4096.0f);
+#else
+	float3 y = fogged;
+#endif
+	float3 h = 0.46875f / 8.25f - WHOLE(y);
+	return (unsigned char4)float4(abs(h) * 8.25f, abs(m.a));
+#endif
+#else
+#ifdef READ_KEEP_ALPHA
+	float4 d = (float4)target * (1.0f / 255.0f);
+#else
+	float4 d = (float4)target.rgbb * (1.0f / 255.0f);
+#endif
+#ifdef READ_ADD
+	float3 y = CUT(min(c * -m.a * (1.0f / 256.0f) + d.rgb * (255.0f * BIASED), 255.5f) * 0.125f, 0.0f);
+#else
+	// As the 565 programs' normal blend below.
+	float4 k = m.a * float4(1.0f / 256.0f, 255.0f / 256.0f, 1.0f / 512.0f, 1.0f / 1048576.0f) + float4(0.0f, 255.0f, -0.5f, 0.0f);
+	float3 negated = c * k.x + k.w;
+	float3 y = CUT(((d.rgb * k.y + k.z) - floor(negated)) * 0.125f, 0.0f);
+#endif
+	float3 h = 0.46875f / 8.25f - WHOLE(y);
+#ifdef READ_KEEP_ALPHA
+	return (unsigned char4)(float4(abs(h), d.a) * float4((8.25f).xxx, 255.0f));
+#else
+	return (unsigned char4)(abs(h).rgbb * 8.25f);
+#endif
+#endif
+#elif defined(ONE_CUT)
 	// ONE_CUT above. Colour and specular came times w (screen-linear).
 #define WHOLE(x) (abs(x) - frac(abs(x)))
 	float overW = 1.0f / vFog.y;
