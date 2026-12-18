@@ -235,6 +235,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-near-cut") {
         nativeres_core::near_cut::NEAR_CUT.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--plane-flat-depth`: a triangle with one depth at its corners takes
+    // its plane's depth per pixel, as before 2026-12-18 (`raster::FLAT_DEPTH`).
+    if args.iter().any(|arg| arg == "--plane-flat-depth") {
+        raster::FLAT_DEPTH.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-sprite-loss`: added sprites keep the texture unit's alpha, as before
     // 2026-12-18 (core `SPRITE_FILTER_LOSS`, debug `spriteprogram 0`).
     if args.iter().any(|arg| arg == "--no-sprite-loss") {

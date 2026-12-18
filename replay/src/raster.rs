@@ -228,6 +228,25 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
         }
     }
 
+    // Debugging: REPLAY_TIE_LEVELS=1 prints the draws whose depth bias on
+    // the Vita is a level's (core `tie_levels`) and not the plain rule's.
+    if std::env::var_os("REPLAY_TIE_LEVELS").is_some() {
+        let mut levels = nativeres_core::tie_levels::TieLevels::new();
+        let (mut levelled, mut turned) = (0, 0);
+        for (index, draw) in frame.draws().iter().enumerate() {
+            let stored = frame.stored_indices(draw);
+            let bias = levels.bias(draw, frame.vertices(), stored, 8, 1);
+            let plain = nativeres_core::frame::cpu_corner_bias(draw, frame.vertices(), 8, 1);
+            if bias != plain {
+                let shape = stored.and_then(|stored| nativeres_core::tie_levels::flat_shape(draw, frame.vertices(), stored));
+                levelled += 1;
+                turned += shape.is_some_and(|shape| shape.turned) as u32;
+                println!("tie level: draw {index} bias {bias:?} plain {plain:?} tests {:x} {shape:?}", draw.tests);
+            }
+        }
+        println!("tie levels: {levelled} draws, {turned} of them turned");
+    }
+
     // Debugging: REPLAY_WINDING=1 prints per draw its triangles' screen
     // windings (signed area > 0 / < 0 / 0) and their x, y extent.
     if std::env::var_os("REPLAY_WINDING").is_some() {
@@ -1377,6 +1396,10 @@ fn draw_triangle(
 /// (`ge_math::GE_EXACT_DEPTH`), 9 the same with float clip coordinates and
 /// the GE's viewport steps, 10 the GE's clip coordinates and a float
 /// viewport; 3 (default) as above.
+/// A triangle with one depth at its corners has it at every pixel (true),
+/// or its plane's (false: `--plane-flat-depth`, before 2026-12-18).
+pub static FLAT_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 fn psp_depth(linear: [f32; 3], corners: &[FrameVertex; 3]) -> f32 {
     let mode = DEPTH_MODE.with(|mode| *mode);
     let vertex = |corner: &FrameVertex| {
@@ -1387,7 +1410,21 @@ fn psp_depth(linear: [f32; 3], corners: &[FrameVertex; 3]) -> f32 {
             _ => z,
         }
     };
-    let plane = linear[0] * vertex(&corners[0]) + linear[1] * vertex(&corners[1]) + linear[2] * vertex(&corners[2]);
+    // Corners at one depth: that depth at every pixel, as on the GE (whole
+    // numbers) and, by its bias levels, on the Vita (core `tie_levels`).
+    // The plane's float weights don't add up to 1 everywhere: far from
+    // off-screen corners it came out a whole unit nearer, and the next
+    // draw at that depth failed there (NFS UR's race settings: five pixels
+    // of the needle under the panel).
+    let [a, b, c] = [vertex(&corners[0]), vertex(&corners[1]), vertex(&corners[2])];
+    if a == b && b == c && FLAT_DEPTH.load(std::sync::atomic::Ordering::Relaxed) {
+        return match mode {
+            2 | 5 | 7 => a,
+            1 | 3 | 8..=10 => a.floor(),
+            _ => a.round(),
+        } / 65535.0;
+    }
+    let plane = linear[0] * a + linear[1] * b + linear[2] * c;
     // + 0.01: a flat draw's plane lands on its whole value, give or take the
     // float weights' rounding (PPSSPP's fragment rounding does the same).
     (match mode {

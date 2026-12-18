@@ -1923,6 +1923,9 @@ pub struct Draws {
     /// This frame's decision: draws keep the target's alpha (the PSP's
     /// stencil) unless they write it.
     pub keep_target_alpha: bool,
+    /// The depth bias levels of the frame's flat draws so far (core
+    /// `tie_levels`; `begin_frame_ties` starts them anew).
+    ties: nativeres_core::tie_levels::TieLevels,
     /// The alpha-test program's range uniform as last set (bits).
     alpha_test_cache: [u32; 4],
     /// The draw's SLOPE_LOD sibling (setting `slopemip`): its uTexSize and
@@ -1973,6 +1976,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     programs_psp_depth: false,
     state: FORGOTTEN,
     keep_target_alpha: false,
+    ties: nativeres_core::tie_levels::TieLevels::new(),
     alpha_test_cache: [0; 4],
     slope_uniform: None,
     alpha_log: [(0, 0, 0); ALPHA_LOG_KINDS],
@@ -2200,6 +2204,9 @@ pub(crate) fn run_triangles(primitive: u16, count: u16) -> u32 {
 /// passes, none draws through what is in front (2026-11-29); GXM's field
 /// wraps at 16.
 pub static CPU_DEPTH_BIAS: AtomicI32 = AtomicI32::new(8);
+/// Draws whose bias is a level's are counted (renderstats `tie_draws=`; the
+/// plain rule worked out a second time for it). Debug `tiestats`.
+pub static TIE_STATS: AtomicBool = AtomicBool::new(false);
 /// The slope factor that goes with those units (core
 /// `frame::cpu_corner_bias`; debug `cpudepthslope`, 0: none, before
 /// 2026-12-17).
@@ -2418,7 +2425,7 @@ impl Draws {
 
     /// A draw's depth test and depth writes. Like on the PSP, depth is
     /// written only by draws with the depth test on (clears: "always").
-    fn use_depth(&mut self, vertices: &[FrameVertex], draw: &Draw) {
+    fn use_depth(&mut self, vertices: &[FrameVertex], draw: &Draw, stored: Option<&[u16]>) {
         if draw.tests & test_flags::DEPTH_TEST == 0 || NO_DEPTH.load(Ordering::Relaxed) != 0 {
             self.set_depth(gxm::DEPTH_FUNC_ALWAYS, gxm::DEPTH_WRITE_DISABLED);
             self.set_depth_bias([0, 0]);
@@ -2430,9 +2437,14 @@ impl Draws {
             if write { gxm::DEPTH_WRITE_ENABLED } else { gxm::DEPTH_WRITE_DISABLED },
         );
         // CPU-made corners drawn "or equal" over the GPU's: a few units and
-        // the slope toward passing (core `cpu_corner_bias`).
+        // the slope toward passing (core `cpu_corner_bias`); flat ones over
+        // a turned flat one, and that one, by levels (core `tie_levels`).
         let (units, slope) = (CPU_DEPTH_BIAS.load(Ordering::Relaxed), CPU_DEPTH_SLOPE.load(Ordering::Relaxed));
-        self.set_depth_bias(nativeres_core::frame::cpu_corner_bias(draw, vertices, units, slope));
+        let bias = self.ties.bias(draw, vertices, stored, units, slope);
+        if TIE_STATS.load(Ordering::Relaxed) && bias != nativeres_core::frame::cpu_corner_bias(draw, vertices, units, slope) {
+            stats().tie_draws += 1;
+        }
+        self.set_depth_bias(bias);
     }
 
     fn set_depth_bias(&mut self, bias: [i32; 2]) {
@@ -5761,6 +5773,12 @@ fn keep_filter_inside_sprites(vertices: &mut [FrameVertex], texture: &gxm::Textu
 // targets.rs, unswizzle.rs, benches.rs), all on the display thread
 // ------------------------------------------------------------------------
 
+/// A frame's drawing begins: no flat draw of it has a depth bias level yet
+/// (core `tie_levels`).
+pub fn begin_frame_ties() {
+    draws().ties.clear();
+}
+
 /// A scene began (other code drew in between): the GXM state is unknown.
 pub fn forget_gxm_state() {
     draws().forget_state();
@@ -5780,11 +5798,12 @@ pub fn set_keep_target_alpha(keep: bool) {
 }
 
 /// A draw's scissor, depth test and culling; `vertices`: its frame's
-/// (`Frame::vertices`, for the depth bias; empty: corners not known).
-pub fn draw_state(vertices: &[FrameVertex], draw: &Draw) {
+/// (`Frame::vertices`, for the depth bias; empty: corners not known),
+/// `indices`: the draw's.
+pub fn draw_state(vertices: &[FrameVertex], draw: &Draw, indices: DrawIndices) {
     let draws = draws();
     draws.set_scissor(draw);
-    draws.use_depth(vertices, draw);
+    draws.use_depth(vertices, draw, indices.stored);
     draws.use_cull(draw);
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
 }

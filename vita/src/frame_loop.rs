@@ -743,6 +743,7 @@ impl FrameLoop {
         // (Stopped when this returns, before the frame is handed back.)
         let _ahead = crate::draw_ahead::start(frame);
         DRAWN_DRAW_COUNT.store(frame.draw_count, Ordering::Relaxed);
+        draw::begin_frame_ties();
 
         ext::frame_draw_started(frame);
         crate::capture::note_drawn_hash(frame);
@@ -1530,7 +1531,7 @@ impl FrameLoop {
             if draw.tests & (always | 7 << test_flags::DEPTH_FUNCTION_SHIFT | test_flags::DEPTH_WRITE_DISABLED) == always {
                 barrier = false;
             }
-            draw::draw_state(frame.vertices(), draw); // scissor, depth, cull
+            draw::draw_state(frame.vertices(), draw, draw::DrawIndices::of_frame(frame, draw, i)); // scissor, depth, cull
             if skip & 16 != 0 {
                 continue;
             }

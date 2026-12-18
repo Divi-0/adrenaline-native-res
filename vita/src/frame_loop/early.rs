@@ -572,6 +572,7 @@ impl FrameLoop {
         let Some(mut cursor) = EarlyCursor::start(board) else {
             return refuse(1);
         };
+        draw::begin_frame_ties();
         // Its draw 0 must be ready: a recorded draw painting the whole
         // screen (the clear).
         let Poll::Run(run) = cursor.poll(board) else {
@@ -718,7 +719,7 @@ impl FrameLoop {
         {
             early.alpha_read = true;
         }
-        draw::draw_state(frame.vertices(), draw);
+        draw::draw_state(frame.vertices(), draw, indices);
         if HIDE_DRAWS.load(Ordering::Relaxed) == 1 && hidden_draws::colourless_depth_only(draw) {
             stats().depth_only_draws += 1;
             draw::draw_depth_only(frame, draw, indices);
