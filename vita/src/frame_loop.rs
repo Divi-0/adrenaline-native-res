@@ -23,7 +23,8 @@ use nativeres_core::display_loop::AfterQuit;
 use nativeres_core::copy_back;
 use nativeres_core::feedback::Plan;
 use nativeres_core::lit_tiles::{Lit, Tiles, LIT_TILES};
-use nativeres_core::frame::{draw_flags, texture_flags, Draw, Frame, TextureDescriptor, MAX_TEXTURES};
+use nativeres_core::frame::{draw_flags, test_flags, texture_flags, Draw, Frame, TextureDescriptor, MAX_TEXTURES};
+use nativeres_core::covered_tiles::{self, Cover, COVERED_TILES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
 use nativeres_core::opaque_source::{palette_texture_lowest_alpha, palette_texture_opaque};
@@ -372,6 +373,9 @@ pub struct FrameLoop {
     hidden: HiddenDraws,
     hiding: bool,
     depth_only: bool,
+    /// The draw that covers part of the screen: those before it are kept out
+    /// (core `covered_tiles`; in any frame).
+    cover: Option<Cover>,
     /// The game was quit: its frames still in the handover are never shown.
     after_quit: AfterQuit,
     /// This frame reads the shown framebuffer only from runs into other
@@ -471,6 +475,7 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     hidden: HiddenDraws::new(),
     hiding: false,
     depth_only: false,
+    cover: None,
     after_quit: AfterQuit::new(),
     screen_from_target: false,
     wide_frame: false,
@@ -1226,13 +1231,21 @@ impl FrameLoop {
         let hide = HIDE_DRAWS.load(Ordering::Relaxed);
         self.hiding = hide != 0 && DRAW_ONLY_COUNT.load(Ordering::Relaxed) == 0;
         self.depth_only = hide == 1;
+        self.cover = None;
         if !self.hiding {
             return;
         }
         // Timed only with per-draw timing on (two clock reads cost ~10 us).
         let start = draw::draw_clock();
         let rows = &self.opaque_rows;
-        hidden_draws::find(frame, &|texture| rows.get(texture).copied().unwrap_or(0), &mut self.hidden);
+        let texture_rows = |texture: usize| rows.get(texture).copied().unwrap_or(0);
+        hidden_draws::find(frame, &texture_rows, &mut self.hidden);
+        if COVERED_TILES.load(Ordering::Relaxed) {
+            self.cover = covered_tiles::find(frame, &texture_rows, &textures::opaque_box);
+            if let Some(cover) = &self.cover {
+                stats().covered_tiles += (cover.hole.width * cover.hole.height) as u32;
+            }
+        }
         stats().hidden_us += draw::draw_clock().wrapping_sub(start);
     }
 
@@ -1435,6 +1448,10 @@ impl FrameLoop {
         let mut part_left = part_draws;
         let mut split = split;
         let mut was_split = false;
+        // The draw that covers part of the screen, and whether its barrier
+        // stands in this scene's depth (core `covered_tiles`).
+        let cover = self.cover.filter(|_| framebuffer == frame.shown_framebuffer);
+        let mut barrier = false;
         for (i, draw) in frame.with_missed_draws().iter().enumerate().take(range.end).skip(range.start) {
             if draw.framebuffer == framebuffer {
                 if let Some(window) = split.filter(|window| i >= window.first) {
@@ -1454,6 +1471,7 @@ impl FrameLoop {
                                     render_log::line(format_args!("sceGxmEndScene (first of a split) failed: {:08x}\n", result));
                                 }
                                 targets.begin_split_scene(window.target, true, None);
+                                barrier = false;
                                 stats().split_scenes += 1;
                                 was_split = true;
                             }
@@ -1491,12 +1509,26 @@ impl FrameLoop {
             if draw.framebuffer != framebuffer || skip & 32 != 0 {
                 continue;
             }
+            // The cover is tested against the reset's depth, not the barrier.
+            // (Without room for it, against whichever is there.)
+            if let Some(cover) = cover.filter(|cover| cover.draw == i) {
+                draw::fill_depth(&cover.hole, cover.reset_depth);
+            }
             if self.hiding && self.hidden.is_hidden(i) {
                 stats().hidden_draws += 1;
                 continue;
             }
             if only_count != 0 && (i < only_first as usize || i - only_first as usize >= only_count as usize) {
                 continue;
+            }
+            if let Some(cover) = cover.filter(|cover| cover.covers(i)) {
+                barrier = barrier || draw::fill_depth(&cover.hole, cover.barrier);
+                stats().covered_draws += barrier as u32;
+            }
+            // An "always" depth write goes over the barrier: anew for the next.
+            let always = test_flags::DEPTH_TEST | 1 << test_flags::DEPTH_FUNCTION_SHIFT;
+            if draw.tests & (always | 7 << test_flags::DEPTH_FUNCTION_SHIFT | test_flags::DEPTH_WRITE_DISABLED) == always {
+                barrier = false;
             }
             draw::draw_state(frame.vertices(), draw); // scissor, depth, cull
             if skip & 16 != 0 {

@@ -779,27 +779,8 @@ pub fn opaque_rows(data: &[u8], texture: &TextureDescriptor) -> u16 {
         // Bit r: the block row's texel row r has a transparent texel.
         let mut transparent = 0u8;
         for index in first..first + layout.row_blocks as usize {
-            let block = &data[index * block_bytes..(index + 1) * block_bytes];
-            if texture.format == format::DXT1 {
-                let (c1, c2) = (u16::from_le_bytes([block[4], block[5]]), u16::from_le_bytes([block[6], block[7]]));
-                // 3-colour mode: index 3 is transparent black.
-                if c1 <= c2 {
-                    for (r, &line) in block[..4].iter().enumerate() {
-                        if (0..4).any(|texel| (line >> (2 * texel)) & 3 == 3) {
-                            transparent |= 1 << r;
-                        }
-                    }
-                }
-            } else {
-                let alphas = dxt5_alphas(block[14], block[15]);
-                let all = u64::from(u32::from_le_bytes([block[8], block[9], block[10], block[11]]))
-                    | u64::from(u16::from_le_bytes([block[12], block[13]])) << 32;
-                for r in 0..4 {
-                    if (0..4).any(|texel| alphas[((all >> (3 * (4 * r + texel))) & 7) as usize] != 255) {
-                        transparent |= 1 << r;
-                    }
-                }
-            }
+            let texels = transparent_texels(&data[index * block_bytes..(index + 1) * block_bytes], texture.format);
+            (0..4).filter(|row| texels >> (4 * row) & 0xF != 0).for_each(|row| transparent |= 1 << row);
         }
         if transparent != 0 {
             let rows = 4 * row as u32 + transparent.trailing_zeros();
@@ -810,6 +791,100 @@ pub fn opaque_rows(data: &[u8], texture: &TextureDescriptor) -> u16 {
         }
     }
     ALL_ROWS_OPAQUE
+}
+
+/// The texels of a DXT1 or DXT5 block whose alpha is not 255: bit 4 y + x.
+fn transparent_texels(block: &[u8], format: u8) -> u16 {
+    let mut texels = 0;
+    if format == format::DXT1 {
+        let (c1, c2) = (u16::from_le_bytes([block[4], block[5]]), u16::from_le_bytes([block[6], block[7]]));
+        // 3-colour mode: index 3 is transparent black.
+        if c1 <= c2 {
+            let indices = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+            for texel in 0..16 {
+                texels |= u16::from(indices >> (2 * texel) & 3 == 3) << texel;
+            }
+        }
+    } else {
+        let alphas = dxt5_alphas(block[14], block[15]);
+        let indices = u64::from(u32::from_le_bytes([block[8], block[9], block[10], block[11]]))
+            | u64::from(u16::from_le_bytes([block[12], block[13]])) << 32;
+        for texel in 0..16 {
+            texels |= u16::from(alphas[(indices >> (3 * texel) & 7) as usize] != 255) << texel;
+        }
+    }
+    texels
+}
+
+/// Columns from the left and rows from the top of a texture, in pairs of
+/// texels, inside which every texel has alpha 255 (`opaque_box`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpaqueBox {
+    column_pairs: u8,
+    row_pairs: u8,
+}
+
+impl OpaqueBox {
+    pub const NONE: OpaqueBox = OpaqueBox { column_pairs: 0, row_pairs: 0 };
+
+    /// The largest box from the top left of rows with `opaque_texels` opaque
+    /// texels each before their first other one; None as soon as no box a
+    /// quarter of `width` wide is left (a sprite, at its first rows).
+    pub fn from_rows(width: u32, opaque_texels: impl Iterator<Item = u32>) -> OpaqueBox {
+        let (mut columns, mut best) = (width, (0, 0));
+        for (rows, texels) in (1..).zip(opaque_texels) {
+            columns = columns.min(texels);
+            if columns < width / 4 {
+                break;
+            }
+            if columns * rows > best.0 * best.1 {
+                best = (columns, rows);
+            }
+        }
+        let pairs = |texels: u32| (texels / 2).min(255) as u8;
+        OpaqueBox { column_pairs: pairs(best.0), row_pairs: pairs(best.1) }
+    }
+
+    pub fn columns(&self) -> u32 {
+        2 * self.column_pairs as u32
+    }
+
+    pub fn rows(&self) -> u32 {
+        2 * self.row_pairs as u32
+    }
+}
+
+/// The `OpaqueBox` of a DXT1 or DXT5 texture decoded from `data` (others:
+/// none), for one with transparent texels somewhere (`opaque_rows`). Need for
+/// Speed Underground Rivals' settings panel is a 231x126 picture in a 256x128
+/// DXT1: a transparent rim, then what lies behind it in memory.
+pub fn opaque_box(data: &[u8], texture: &TextureDescriptor) -> OpaqueBox {
+    let Some(layout) = DxtLayout::of(texture).filter(|_| texture.format != format::DXT3) else {
+        return OpaqueBox::NONE;
+    };
+    if (data.len() as u64) < layout.bytes() as u64 {
+        return OpaqueBox::NONE;
+    }
+    let width = texture.width as u32;
+    let block_bytes = layout.block_bytes as usize;
+    let rows = (0..layout.rows).flat_map(|block_row| {
+        let mut opaque = [width; 4];
+        for column in 0..layout.row_blocks {
+            let at = (block_row * layout.per_row + column) as usize * block_bytes;
+            let texels = transparent_texels(&data[at..at + block_bytes], texture.format);
+            for (y, opaque) in opaque.iter_mut().enumerate() {
+                let line = texels >> (4 * y) & 0xF;
+                if line != 0 {
+                    *opaque = (*opaque).min(4 * column + line.trailing_zeros());
+                }
+            }
+            if opaque.iter().all(|&opaque| opaque < width) {
+                break; // every row has its first one
+            }
+        }
+        opaque
+    });
+    OpaqueBox::from_rows(width, rows.take(texture.height as usize))
 }
 
 /// Where a texture's texels may show: per cell of texels, which raw values
@@ -1912,6 +1987,63 @@ mod dxt_tests {
         assert!(all_texels_opaque(&[], &TextureDescriptor { format: format::BGR5650, ..dxt(format::DXT1, 4, 4, 4) }));
         assert!(all_texels_opaque(&three_used, &TextureDescriptor { flags: texture_flags::IGNORE_ALPHA, ..dxt(format::DXT1, 4, 4, 4) }));
         assert!(!all_texels_opaque(&[0xFF; 64], &TextureDescriptor { format: format::ABGR8888, ..dxt(format::DXT1, 4, 4, 4) }));
+    }
+
+    #[test]
+    fn opaque_box_is_the_decoded_one() {
+        // Blocks of random words, a few of them transparent somewhere, against
+        // the texels decoded.
+        let mut seed = 0x1234_5678u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut found = 0;
+        for round in 0..400 {
+            let format = if round % 2 == 0 { format::DXT1 } else { format::DXT5 };
+            let (width, height) = (1 << (3 + random() % 4), 1 << (3 + random() % 4));
+            let texture = dxt(format, width, height, width as u32);
+            let layout = DxtLayout::of(&texture).unwrap();
+            let blocks = (layout.per_row * layout.rows) as usize;
+            let block_bytes = layout.block_bytes as usize;
+            let mut data: Vec<u8> = (0..blocks * block_bytes).map(|_| random() as u8).collect();
+            // Most opaque: 4-colour mode; alphas 255, 255.
+            for block in data.chunks_mut(block_bytes) {
+                if random() % 16 != 0 {
+                    block[5] |= 0x80;
+                    block[7] &= 0x7F;
+                    if format == format::DXT5 {
+                        block[8..14].fill(0);
+                        block[14..].fill(0xFF);
+                    }
+                }
+            }
+            let texels = decode(&data, &texture);
+            let rows = texels.chunks(width as usize).map(|row| row.iter().take_while(|&&texel| texel >> 24 == 0xFF).count() as u32);
+            let expected = OpaqueBox::from_rows(width as u32, rows);
+            assert_eq!(opaque_box(&data, &texture), expected, "round {round}");
+            found += (expected != OpaqueBox::NONE && opaque_rows(&data, &texture) != ALL_ROWS_OPAQUE) as u32;
+        }
+        assert!(found > 50, "{found}");
+    }
+
+    #[test]
+    fn the_largest_box_from_the_top_left() {
+        let of = |rows: &[u32]| {
+            let found = OpaqueBox::from_rows(256, rows.iter().copied());
+            (found.columns(), found.rows())
+        };
+        // NFS's panel: 231 columns, 126 rows, then a transparent one.
+        assert_eq!(of(&[&[231; 126][..], &[0, 0]].concat()), (230, 126));
+        assert_eq!(of(&[0, 256, 256]), (0, 0));
+        // Wide for two rows or narrower for six.
+        assert_eq!(of(&[256, 256, 100, 100, 100, 100]), (100, 6));
+        assert_eq!(of(&[512; 4]), (256, 4));
+        assert_eq!(OpaqueBox::from_rows(512, [512u32; 512].into_iter()).columns(), 510);
+        assert_eq!(opaque_box(&[0xFF; 16], &dxt(format::DXT3, 4, 4, 4)), OpaqueBox::NONE);
+        assert_eq!(opaque_box(&[0xFF; 4], &dxt(format::DXT1, 4, 4, 4)), OpaqueBox::NONE);
     }
 
     #[test]

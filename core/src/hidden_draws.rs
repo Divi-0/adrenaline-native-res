@@ -180,7 +180,7 @@ const DEPTH_MARGIN: f32 = 1.0 / 65536.0;
 /// ALWAYS, EQUAL, NOT EQUAL, LESS, LEQUAL, GREATER, GEQUAL) against
 /// `stored`: equal values compare equal, others only when apart by more
 /// than `DEPTH_MARGIN`.
-fn surely_passes(function: u32, z: f32, stored: f32) -> bool {
+pub fn surely_passes(function: u32, z: f32, stored: f32) -> bool {
     let same = z.to_bits() == stored.to_bits();
     match function & 7 {
         0 => false,
@@ -215,7 +215,7 @@ fn alpha_test_passes_255(tests: u32) -> bool {
 /// How far inside the screen's edge a covering draw's edge may lie, in PSP
 /// pixels: our targets have two pixels per PSP pixel, so the first and last
 /// pixel centres are 0.25 inside (NFS UR's layers start at 0.009).
-const EDGE_SLACK: f32 = 0.125;
+pub const EDGE_SLACK: f32 = 0.125;
 
 /// True if `corners` (three per triangle) cover the whole screen,
 /// 0..480 x 0..272 PSP pixels, every pixel centre of our 960x544 targets
@@ -293,7 +293,7 @@ fn single_depth(corners: &[FrameVertex]) -> Option<f32> {
     corners.iter().all(|corner| corner.z.to_bits() == z.to_bits()).then_some(z)
 }
 
-fn writes_depth(draw: &Draw) -> bool {
+pub fn writes_depth(draw: &Draw) -> bool {
     draw.tests & test_flags::DEPTH_TEST != 0 && draw.tests & test_flags::DEPTH_WRITE_DISABLED == 0
 }
 
@@ -306,7 +306,7 @@ fn depth_always(draw: &Draw) -> bool {
 /// True if a draw writes every depth of the screen whatever was there:
 /// depth "always" written, no fragment discarded (`keeps_every_fragment`),
 /// the full scissor, no culling, `corners` covering the screen.
-fn overwrites_every_depth(draw: &Draw, corners: Option<&[FrameVertex]>, keeps_every_fragment: bool) -> bool {
+pub fn overwrites_every_depth(draw: &Draw, corners: Option<&[FrameVertex]>, keeps_every_fragment: bool) -> bool {
     writes_depth(draw)
         && depth_always(draw)
         && keeps_every_fragment
@@ -332,10 +332,17 @@ fn depth_only_way(frame: &Frame, draw: &Draw, texture_rows: &dyn Fn(usize) -> u1
     let mut corners = [FrameVertex::default(); MAX_CORNERS];
     let count = screen_space_corners(frame, draw, &mut corners);
     let corners = count.map(|count| &corners[..count]);
-    let keeps_every_fragment = draw.tests & test_flags::ALPHA_TEST == 0
-        || alpha_test_passes_always(draw.tests)
-        || (alpha_test_passes_255(draw.tests) && corners.is_some_and(|corners| every_fragment_opaque(frame, draw, corners, texture_rows)));
-    keeps_every_fragment.then(|| overwrites_every_depth(draw, corners, keeps_every_fragment))
+    let keeps = keeps_every_fragment(frame, draw, corners, texture_rows);
+    keeps.then(|| overwrites_every_depth(draw, corners, keeps))
+}
+
+/// True if no fragment of `draw` (its screen-space `corners`, if known) is
+/// dropped by its alpha or colour test.
+pub fn keeps_every_fragment(frame: &Frame, draw: &Draw, corners: Option<&[FrameVertex]>, texture_rows: &dyn Fn(usize) -> u16) -> bool {
+    draw.tests & test_flags::COLOR_TEST == 0
+        && (draw.tests & test_flags::ALPHA_TEST == 0
+            || alpha_test_passes_always(draw.tests)
+            || (alpha_test_passes_255(draw.tests) && corners.is_some_and(|corners| every_fragment_opaque(frame, draw, corners, texture_rows))))
 }
 
 /// True if a draw at one depth `z` (None: varying) surely passes its depth
@@ -357,7 +364,7 @@ fn depth_passes_everywhere(draw: &Draw, z: Option<f32>, depths: &Depths) -> bool
 /// True if every fragment of `draw` (screen-space `corners`) has alpha
 /// 255: vertex alphas 255 and, textured, only opaque texel rows sampled
 /// (`texture_rows`: `texture::opaque_rows` of a frame texture).
-fn every_fragment_opaque(frame: &Frame, draw: &Draw, corners: &[FrameVertex], texture_rows: &dyn Fn(usize) -> u16) -> bool {
+pub fn every_fragment_opaque(frame: &Frame, draw: &Draw, corners: &[FrameVertex], texture_rows: &dyn Fn(usize) -> u16) -> bool {
     if corners.is_empty() || !corners.iter().all(|corner| corner.color >> 24 == 0xFF) {
         return false;
     }
@@ -390,6 +397,12 @@ fn occluder(frame: &Frame, draw: &Draw, corners: &[FrameVertex], depths: &Depths
 /// its corners, opacity and depth test then): a few compares, so that most
 /// draws cost nothing more.
 fn may_occlude(frame: &Frame, draw: &Draw) -> bool {
+    replaces_pixels(draw) && frame.draw_index_count(draw) as usize <= MAX_CORNERS
+}
+
+/// True if `draw`'s state lets a fragment of alpha 255 replace its pixel,
+/// colour and alpha, whatever was there, anywhere on the screen.
+pub fn replaces_pixels(draw: &Draw) -> bool {
     let blend = draw.blend;
     draw.flags & draw_flags::CULL == 0
         && draw.scissor_left == 0
@@ -402,36 +415,45 @@ fn may_occlude(frame: &Frame, draw: &Draw) -> bool {
         // Only a normal alpha blend (of an opaque source) gives the source.
         && (blend & BLEND_ENABLED == 0 || (blend & 0xF, (blend >> 4) & 0xF, (blend >> 8) & 7) == (4, 5, 0))
         && (draw.tests & test_flags::ALPHA_TEST == 0 || alpha_test_passes_255(draw.tests))
-        && frame.draw_index_count(draw) as usize <= MAX_CORNERS
 }
 
 /// True if `draw` (finished: its own vertices and index count, before any
-/// merge) may occlude the screen: `may_occlude`'s state, screen-space
+/// merge) may occlude the screen: `replaces_pixels`' state, screen-space
 /// vertices around the whole screen, few corners in a plain list, and
-/// vertex alphas 255 where the alpha counts. Noted in
-/// `Frame::occluders_end` while recording; a draw that isn't is never an
+/// vertex alphas 255 where the alpha counts. A draw that isn't is never an
 /// occluder (one that is may still not occlude: `find` checks).
 pub fn maybe_occluder(draw: &Draw, vertices: &[FrameVertex]) -> bool {
-    let blend = draw.blend;
-    let alpha_counts = blend & BLEND_ENABLED != 0 || draw.tests & test_flags::ALPHA_TEST != 0;
-    draw.flags & (draw_flags::CULL | draw_flags::RAW_VERTICES | draw_flags::CACHED_VERTICES | draw_flags::INDEX_RUNS) == 0
+    may_replace(draw, vertices, MAX_CORNERS) && around_screen(vertices)
+}
+
+/// `maybe_occluder`, or a draw that may cover a good part of the screen (core
+/// `covered_tiles`). Noted in `Frame::occluders_end` while recording.
+pub fn maybe_cover(draw: &Draw, vertices: &[FrameVertex]) -> bool {
+    may_replace(draw, vertices, crate::covered_tiles::MAX_CORNERS) && {
+        let [left, top, right, bottom] = bounds(vertices);
+        // (A hole is a fifth of the screen or more.)
+        (right.min(480.0) - left.max(0.0)).max(0.0) * (bottom.min(272.0) - top.max(0.0)).max(0.0) >= 480.0 * 272.0 / 5.0
+    }
+}
+
+fn may_replace(draw: &Draw, vertices: &[FrameVertex], most_corners: usize) -> bool {
+    let alpha_counts = draw.blend & BLEND_ENABLED != 0 || draw.tests & test_flags::ALPHA_TEST != 0;
+    draw.flags & (draw_flags::RAW_VERTICES | draw_flags::CACHED_VERTICES | draw_flags::INDEX_RUNS) == 0
         && draw.transform == 0
-        && draw.index_count as usize <= MAX_CORNERS
-        && draw.scissor_left == 0
-        && draw.scissor_top == 0
-        && draw.scissor_right >= 479
-        && draw.scissor_bottom >= 271
-        && draw.tests & (test_flags::STENCIL_TEST | test_flags::LOGIC_OP | test_flags::COLOR_TEST) == 0
-        && blend & BLEND_WRITES_ALPHA != 0
-        && blend & (BLEND_ALPHA_ONLY | BLEND_FIX_B_ALPHA) == 0
-        && (blend & BLEND_ENABLED == 0 || (blend & 0xF, (blend >> 4) & 0xF, (blend >> 8) & 7) == (4, 5, 0))
+        && draw.index_count as usize <= most_corners
+        && replaces_pixels(draw)
         && (!alpha_counts || vertices.iter().all(|vertex| vertex.color >> 24 == 0xFF))
-        && around_screen(vertices)
 }
 
 /// True if the bounding box of `vertices` contains every pixel centre of
 /// the screen (`EDGE_SLACK`).
 fn around_screen(vertices: &[FrameVertex]) -> bool {
+    let [x0, y0, x1, y1] = bounds(vertices);
+    x0 <= EDGE_SLACK && y0 <= EDGE_SLACK && x1 >= 480.0 - EDGE_SLACK && y1 >= 272.0 - EDGE_SLACK
+}
+
+/// Left, top, right and bottom of `vertices`.
+fn bounds(vertices: &[FrameVertex]) -> [f32; 4] {
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for vertex in vertices {
         x0 = x0.min(vertex.x);
@@ -439,7 +461,7 @@ fn around_screen(vertices: &[FrameVertex]) -> bool {
         x1 = x1.max(vertex.x);
         y1 = y1.max(vertex.y);
     }
-    x0 <= EDGE_SLACK && y0 <= EDGE_SLACK && x1 >= 480.0 - EDGE_SLACK && y1 >= 272.0 - EDGE_SLACK
+    [x0, y0, x1, y1]
 }
 
 /// Marks in `out` the draws of `frame` that a later draw paints over

@@ -35,6 +35,7 @@ pub mod capture;
 pub mod class_heap;
 pub mod color;
 pub mod copy_back;
+pub mod covered_tiles;
 pub mod copy_tasks;
 pub mod copy_watch;
 pub mod cycles;

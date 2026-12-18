@@ -48,7 +48,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::frame::{Frame, TextureDescriptor, MAX_TEXTURES};
 use crate::opaque_source::{opaque_table_entries, palette_texture_opaque, texels_use_only_opaque_entries, USED_ENTRIES};
-use crate::texture::{self, format, DecodeError};
+use crate::texture::{self, format, DecodeError, OpaqueBox};
 use crate::vram_requests::{VRAM_SIZE, VRAM_START};
 
 use gpu::{can_unswizzle_on_gpu, GpuFormat, GpuTexture, TextureShape};
@@ -434,6 +434,9 @@ struct Entry {
     /// (`texture::opaque_rows`; with mip levels `ALL_ROWS_OPAQUE` or 0):
     /// `TextureCache::opaque_rows`.
     opaque_rows: u16,
+    /// Where not all are: the box from its top left whose texels have
+    /// (`texture::opaque_box`; one level only).
+    opaque_box: OpaqueBox,
     /// A palette texture whose palette has transparent entries none of its
     /// texels use (core opaque_source `texels_use_only_opaque_entries`): the
     /// palette that was found with (`palette_mark`); 0: none.
@@ -518,6 +521,7 @@ const FREE_ENTRY: Entry = Entry {
     quick: 0,
     top_quick: 0,
     opaque_rows: 0,
+    opaque_box: OpaqueBox::NONE,
     opaque_with: 0,
     rows: 0,
     mask: NO_MASK,
@@ -597,9 +601,13 @@ pub struct TextureCache {
     looked_up: [u32; MAX_TEXTURES / 32],
     /// Per texture of the last `textures_for_frame`: `opaque_rows`.
     frame_opaque_rows: [u16; MAX_TEXTURES],
+    /// The same: `opaque_box`.
+    frame_opaque_boxes: [OpaqueBox; MAX_TEXTURES],
     /// The `opaque_rows` of the entry the last `look_up` returned
     /// `Lookup::Ready` from (`ready`).
     last_opaque_rows: u16,
+    /// Its `opaque_box`.
+    last_opaque_box: OpaqueBox,
     /// Its `opaque_with`.
     last_opaque_with: u32,
     /// Texel masks of entries (`Entry::mask`).
@@ -653,7 +661,9 @@ impl TextureCache {
             top_rows_same: [0; MAX_TEXTURES / 32],
             looked_up: [0; MAX_TEXTURES / 32],
             frame_opaque_rows: [0; MAX_TEXTURES],
+            frame_opaque_boxes: [OpaqueBox::NONE; MAX_TEXTURES],
             last_opaque_rows: 0,
+            last_opaque_box: OpaqueBox::NONE,
             last_opaque_with: 0,
             masks: [MaskSlot { owner: 0, texture: None, mask: texture::TexelMask::EMPTY }; MASK_SLOTS],
             frame_masks: [NO_MASK; MAX_TEXTURES],
@@ -767,6 +777,7 @@ impl TextureCache {
             return Lookup::Unavailable;
         }
         self.last_opaque_rows = 0;
+        self.last_opaque_box = OpaqueBox::NONE;
         self.last_opaque_with = 0;
         self.last_mask = NO_MASK;
         let lookup = if is_render_target(start, textures, texture) {
@@ -795,6 +806,7 @@ impl TextureCache {
             self.last_opaque_rows = texture::ALL_ROWS_OPAQUE;
         }
         self.frame_opaque_rows[index] = if ready { self.last_opaque_rows } else { 0 };
+        self.frame_opaque_boxes[index] = if ready { self.last_opaque_box } else { OpaqueBox::NONE };
         self.frame_masks[index] = if ready { self.last_mask } else { NO_MASK };
         // Done for the frame; one that isn't ready is asked again by
         // `look_up_rest` (a VRAM copy may have come meanwhile).
@@ -930,6 +942,12 @@ impl TextureCache {
         self.frame_opaque_rows.get(index).copied().unwrap_or(0)
     }
 
+    /// Where not all rows are opaque: the box from the texture's top left
+    /// that is (`texture::opaque_box`).
+    pub fn opaque_box(&self, index: usize) -> OpaqueBox {
+        self.frame_opaque_boxes.get(index).copied().unwrap_or_default()
+    }
+
     /// The `texture::TexelMask` of the last `textures_for_frame`'s texture
     /// `index` (ready, decoded on the CPU from 4-bit indices or 4444 / 5551 /
     /// 8888 texels, without mip levels), made from the bytes its texture was
@@ -966,6 +984,7 @@ impl TextureCache {
         self.last_mask = self.mask_of(slot);
         let entry = &self.entries[slot];
         self.last_opaque_rows = entry.opaque_rows;
+        self.last_opaque_box = entry.opaque_box;
         self.last_opaque_with = entry.opaque_with;
         Lookup::Ready(entry.texture.unwrap())
     }
@@ -1594,6 +1613,7 @@ impl TextureCache {
         let mut result = Ok(());
         // Unswizzled on the GPU: not looked at (16-bit with alpha: rarely opaque).
         let mut opaque_rows = 0;
+        let mut opaque_box = OpaqueBox::NONE;
         let mut opaque_with = 0;
         let mut texel_mask = None;
         // Rows decoded (`Entry::rows`).
@@ -1653,6 +1673,9 @@ impl TextureCache {
                 top_quick = hashed_top;
             }
             opaque_rows = texture::opaque_rows(data, &decoded.as_texture);
+            if opaque_rows != texture::ALL_ROWS_OPAQUE && crate::frame::texture_level_count(wanted) == 1 && !top_only {
+                opaque_box = texture::opaque_box(data, &decoded.as_texture);
+            }
             // Palette textures drawn with a palette table: opaque if no texel
             // uses a transparent entry of this palette.
             if format == GpuFormat::Palette8
@@ -1779,6 +1802,7 @@ impl TextureCache {
             quick,
             top_quick,
             opaque_rows,
+            opaque_box,
             opaque_with,
             rows,
             mask: NO_MASK,

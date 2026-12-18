@@ -1501,8 +1501,8 @@ pub struct Frame {
     /// of the catalog.
     pub stencil_state_count: u32,
     pub stencil_states: [crate::blend::StencilState; MAX_STENCIL_STATES],
-    /// 1 + the last draw index a draw that may paint over everything before
-    /// it can have (core `hidden_draws::maybe_occluder`, checked when each
+    /// 1 + the last draw index a draw that may paint over what is before it
+    /// can have (core `hidden_draws::maybe_cover`, checked when each
     /// draw is finished, while its state and vertices are at hand; 0: none):
     /// `hidden_draws::find` looks no further (MHF: only the clear at draw
     /// 0; looking through all draws cost its intro ~0.25 ms on the display
@@ -3346,7 +3346,7 @@ impl Geometry<'_> {
             return;
         }
         let vertices = &self.vertices[draw.first_vertex as usize..*self.vertex_count as usize];
-        if crate::hidden_draws::maybe_occluder(&draw, vertices) {
+        if crate::hidden_draws::maybe_cover(&draw, vertices) {
             // Its index if it stays a draw of its own (merged: one less).
             *self.occluders_end = *self.draw_count + 1;
         }

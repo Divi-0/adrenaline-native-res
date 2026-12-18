@@ -279,6 +279,13 @@ pub fn opaque_rows(index: usize) -> u16 {
     unsafe { DISPLAY.get() }.cache.opaque_rows(index)
 }
 
+/// Where not all are: the box from its top left that has
+/// (`TextureCache::opaque_box`).
+pub fn opaque_box(index: usize) -> nativeres_core::texture::OpaqueBox {
+    // Safe: only the display thread calls this.
+    unsafe { DISPLAY.get() }.cache.opaque_box(index)
+}
+
 /// Display thread, after `for_frame`: where the frame's texture `index`
 /// (from the cache) has texels that show (`TextureCache::texel_mask`), for
 /// the zero-alpha cull. None if it has no mask. Valid until the next

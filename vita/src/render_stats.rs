@@ -152,6 +152,10 @@ pub struct RenderStats {
     /// Draws drawn for their depths alone (core `hidden_draws`).
     pub depth_only_draws: u32,
     pub hidden_us: u64,
+    /// Draws kept out of the tiles a later draw covers, and those tiles,
+    /// summed over the frames (core `covered_tiles`).
+    pub covered_draws: u32,
+    pub covered_tiles: u32,
     /// Textured draws through the flat program (draw.rs `FLAT_SHADING`).
     pub flat_draws: u32,
     /// Flat draws of one vertex colour through the constant-colour program
@@ -440,6 +444,8 @@ impl RenderStats {
         hidden_draws: 0,
         depth_only_draws: 0,
         hidden_us: 0,
+        covered_draws: 0,
+        covered_tiles: 0,
         flat_draws: 0,
         const_draws: 0,
         add_white_draws: 0,
@@ -740,13 +746,15 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        "stale_targets={} stale_copies={} missed_passes={} glow_tile_draws={} glow_tiles={} sprite_add_draws={} max_draws={} seeded={} offscreen_frames={} lookup={}us tex_begin={}us tex_hash={}us palette={}us tex_finds={} tex_scans={} end={}us",
+        "stale_targets={} stale_copies={} missed_passes={} glow_tile_draws={} glow_tiles={} sprite_add_draws={} covered_draws={} covered_tiles={} max_draws={} seeded={} offscreen_frames={} lookup={}us tex_begin={}us tex_hash={}us palette={}us tex_finds={} tex_scans={} end={}us",
         s.stale_targets,
         s.stale_copies,
         s.missed_passes,
         s.glow_tile_draws,
         s.glow_tiles,
         s.sprite_add_draws,
+        s.covered_draws / frames,
+        s.covered_tiles / frames,
         s.max_draws,
         s.seeded_targets,
         s.offscreen_frames,

@@ -84,6 +84,49 @@ impl Tiles {
         self.0.iter_mut().zip(&other.0).for_each(|(word, other)| *word |= other);
     }
 
+    /// Marks the tiles whose every pixel lies inside the box `left..right` x
+    /// `top..bottom` (PSP pixels), a pixel away from its sides; a side on the
+    /// screen's edge (as `hidden_draws::covers_screen` takes it) has nothing
+    /// beyond it.
+    pub fn add_inside(&mut self, [left, top, right, bottom]: [f32; 4]) {
+        use crate::hidden_draws::EDGE_SLACK;
+        let inside = |tile: usize, count: usize, from: f32, to: f32| {
+            let (start, end) = ((tile * TILE) as f32, ((tile + 1) * TILE) as f32);
+            (start >= from + 1.0 || (tile == 0 && from <= EDGE_SLACK)) && (end <= to - 1.0 || (tile == count - 1 && to >= end - EDGE_SLACK))
+        };
+        let row = (0..COLUMNS).filter(|&x| inside(x, COLUMNS, left, right)).fold(0, |row, x| row | 1 << x);
+        for (y, word) in self.0.iter_mut().enumerate() {
+            if inside(y, ROWS, top, bottom) {
+                *word |= row;
+            }
+        }
+    }
+
+    pub fn without(&self, other: &Tiles) -> Tiles {
+        Tiles(core::array::from_fn(|y| self.0[y] & !other.0[y]))
+    }
+
+    /// The largest rectangle of marked tiles.
+    pub fn largest_rect(&self) -> Option<TileRect> {
+        let mut best: Option<TileRect> = None;
+        for y in 0..ROWS {
+            let mut columns = Self::ROW;
+            for (height, word) in (1..).zip(&self.0[y..]) {
+                columns &= word;
+                let mut left = columns;
+                while left != 0 {
+                    let x = left.trailing_zeros();
+                    let width = (left >> x).trailing_ones();
+                    if width as usize * height > best.map_or(0, |best| best.width * best.height) {
+                        best = Some(TileRect { x: x as usize, y, width: width as usize, height });
+                    }
+                    left &= !(((1u32 << width) - 1) << x);
+                }
+            }
+        }
+        best
+    }
+
     pub fn others(&self) -> Tiles {
         Tiles(self.0.map(|word| !word & Self::ROW))
     }
@@ -222,6 +265,28 @@ mod tests {
 
     fn marked(tiles: &Tiles, x: usize, y: usize) -> bool {
         tiles.0[y / TILE] >> (x / TILE) & 1 != 0
+    }
+
+    #[test]
+    fn tiles_inside_a_box_and_their_largest_rectangle() {
+        let inside = |bounds| {
+            let mut tiles = Tiles::NONE;
+            tiles.add_inside(bounds);
+            tiles
+        };
+        assert_eq!(inside([0.0, 0.0, 480.0, 272.0]), Tiles::ALL);
+        assert_eq!(inside([0.01, 0.01, 480.9, 272.9]), Tiles::ALL);
+        // A pixel of room at each side.
+        assert_eq!(inside([15.0, 0.0, 480.0, 272.0]).count(), 29 * 17);
+        assert_eq!(inside([15.5, 0.0, 480.0, 272.0]).count(), 28 * 17);
+        assert_eq!(inside([0.0, 0.0, 480.0, 256.5]).count(), 30 * 15);
+        assert_eq!(inside([10.0, 10.0, 20.0, 20.0]), Tiles::NONE);
+        assert_eq!(Tiles::NONE.largest_rect(), None);
+        let mut hole = Tiles::NONE;
+        hole.add_box([104.0, 104.0, 105.0, 105.0]); // tile 6, 6
+        assert_eq!(hole.count(), 1);
+        // Right of it: 23 x 17 tiles.
+        assert_eq!(Tiles::ALL.without(&hole).largest_rect(), Some(TileRect { x: 7, y: 0, width: 23, height: 17 }));
     }
 
     #[test]

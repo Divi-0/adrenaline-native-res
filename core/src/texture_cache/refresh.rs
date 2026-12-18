@@ -72,6 +72,8 @@ pub struct RefreshResult {
     /// Decoded: rows from the top whose texels all have alpha 255
     /// (`texture::opaque_rows`).
     pub opaque_rows: u16,
+    /// Its `texture::opaque_box`.
+    pub opaque_box: texture::OpaqueBox,
 }
 
 /// The job as the display thread remembers it.
@@ -90,7 +92,7 @@ pub(super) struct PendingRefresh {
 pub fn run_refresh<H: Host>(host: &mut H, job: &RefreshJob, staging: &mut [u8]) -> RefreshResult {
     let start = host.now_us();
     let mut result =
-        RefreshResult { outcome: RefreshOutcome::Unreadable, data_hash: 0, work_us: 0, newer_than_frame: 0, opaque_rows: 0 };
+        RefreshResult { outcome: RefreshOutcome::Unreadable, data_hash: 0, work_us: 0, newer_than_frame: 0, opaque_rows: 0, opaque_box: texture::OpaqueBox::NONE };
     let layout = StagedLayout::whole(&job.key);
     let size = stage(host, &job.key, &layout, staging) as usize;
     if size == 0 {
@@ -107,6 +109,9 @@ pub fn run_refresh<H: Host>(host: &mut H, job: &RefreshJob, staging: &mut [u8]) 
         }
     }
     result.opaque_rows = texture::opaque_rows(data, &job.key);
+    if result.opaque_rows != texture::ALL_ROWS_OPAQUE && crate::frame::texture_level_count(&job.key) == 1 {
+        result.opaque_box = texture::opaque_box(data, &job.key);
+    }
     result.outcome = match host.decode(job.texture, job.format, &job.key, data, &[], job.smooth, 0) {
         Ok(()) => RefreshOutcome::Decoded,
         Err(error) => RefreshOutcome::DecodeFailed(error),
@@ -191,6 +196,7 @@ impl TextureCache {
             entry.texture = Some(job.texture);
             entry.shape = job.shape();
             entry.opaque_rows = result.opaque_rows;
+            entry.opaque_box = result.opaque_box;
             entry.opaque_with = 0; // the worker doesn't look at the palette
             entry.mask = NO_MASK; // made from the old pixels
             entry.quick = 0; // copied at some point: its sample isn't known

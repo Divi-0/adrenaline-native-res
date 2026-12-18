@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use nativeres_core::black_texels::BlackOutside;
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
-use nativeres_core::lit_tiles::{Tiles, COLUMNS, ROWS};
+use nativeres_core::lit_tiles::{TileRect, Tiles, COLUMNS, ROWS};
 use nativeres_core::texel_grid::{GridSampling, KeptCorners};
 use nativeres_core::frame::{
     draw_flags, read_variant, test_flags, Draw, Frame, DIRECTIONAL_LIGHT_FLOATS, FrameVertex, GpuLights, GpuTransform, RawCamera, RawColors, RawTransform, ReadVariant,
@@ -4961,6 +4961,40 @@ impl Draws {
         }
     }
 
+    /// Writes depth `depth` (0..1) into the tiles `tiles` of the screen's
+    /// target, whatever is there; no colour. False: the frame pool is full.
+    fn fill_depth(&mut self, tiles: &TileRect, depth: f32) -> bool {
+        const TILE: usize = nativeres_core::scissor::TILE as usize;
+        let [left, top, right, bottom] =
+            [tiles.x * TILE, tiles.y * TILE, (tiles.x + tiles.width) * TILE, (tiles.y + tiles.height) * TILE];
+        let vertices = frame_pool_alloc(4 * core::mem::size_of::<basic_programs::ColorVertex>() as u32, 16) as *mut [basic_programs::ColorVertex; 4];
+        let indices = frame_pool_alloc(4 * core::mem::size_of::<u16>() as u32, 16) as *mut [u16; 4];
+        let Some(basic) = basic_programs::get().filter(|_| !vertices.is_null() && !indices.is_null()) else {
+            return false;
+        };
+        // As `draw_depth_only` makes a draw's.
+        let z = gpu_depth(if crate::shaders::psp_depth() { floored_depth(depth) } else { depth });
+        let corner = |x: usize, y: usize| basic_programs::ColorVertex { x: x as f32, y: y as f32, z, color: 0 };
+        self.set_depth(gxm::DEPTH_FUNC_ALWAYS, gxm::DEPTH_WRITE_ENABLED);
+        self.set_depth_bias([0, 0]);
+        self.set_cull(gxm::CULL_NONE);
+        self.use_default_viewport();
+        self.use_programs(basic.color_vertex, basic.color_wvp, basic_programs::ORTHO.as_ptr(), basic.color_fragment);
+        // Safe: room from the pool for both; the display's context, inside the
+        // scene, the programs set.
+        unsafe {
+            vertices.write([corner(left, top), corner(right, top), corner(left, bottom), corner(right, bottom)]);
+            indices.write([0, 1, 2, 3]);
+            gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_OUTSIDE, left as u32, top as u32, right as u32 - 1, bottom as u32 - 1);
+            gxm::sceGxmSetFrontFragmentProgramEnable(context(), gxm::FRAGMENT_PROGRAM_DISABLED);
+            gxm::sceGxmSetVertexStream(context(), 0, vertices as *const c_void);
+            note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLE_STRIP, gxm::INDEX_FORMAT_U16, indices as *const c_void, 4));
+            gxm::sceGxmSetFrontFragmentProgramEnable(context(), gxm::FRAGMENT_PROGRAM_ENABLED);
+        }
+        self.state.scissor = None; // the next draw sets its own
+        true
+    }
+
     /// The GPU-readable block of the GPU tests (index, mip): 1 MiB
     /// phycont, non-cached (no stale CPU cache lines for the GPU), made at
     /// the first test and kept. Null if there is no memory.
@@ -5788,6 +5822,13 @@ pub fn draw_colored(frame: &Frame, draw: &Draw, indices: DrawIndices) {
 /// depth-only), after `draw_state`. Inside a target scene.
 pub fn draw_depth_only(frame: &Frame, draw: &Draw, indices: DrawIndices) {
     draws().draw_depth_only(frame, draw, indices);
+}
+
+/// Writes depth `depth` into the tiles `tiles` of the screen's target, before
+/// a draw's `draw_state` (core `covered_tiles`). Inside its scene. False: no
+/// room, nothing written.
+pub fn fill_depth(tiles: &TileRect, depth: f32) -> bool {
+    draws().fill_depth(tiles, depth)
 }
 
 /// After a frame's draws: the GPU tests (index, mip, shade, depth only;
