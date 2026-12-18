@@ -759,6 +759,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     }
     let image = raster::render_frame(&frame, &mut dump.memory, dump.original.as_ref());
     raster::print_blend_stats();
+    raster::print_zero_test();
     {
         // What debug skinwatch / dump-glitch measure on the Vita.
         let (edge, draw, triangles) = frame.longest_skinned_edge();

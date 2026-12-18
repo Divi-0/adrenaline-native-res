@@ -2196,26 +2196,6 @@ const DEPTH_FUNCTIONS: [u32; 8] = [
     gxm::DEPTH_FUNC_GREATER_EQUAL,
 ];
 
-/// True if a fragment with alpha 0 leaves the target as it was: no depth
-/// (or stencil) write, and blending that weights the source by its alpha
-/// and keeps the destination (factor 1 - source alpha or 1, added; alpha
-/// blends the same way). A test that only rejects alpha 0 then needs no
-/// discard: the fragments it throws away change nothing. Worth it: the
-/// discard program costs the GPU (2026-11-10, MTX race, `ALPHA_SHADER` 0:
-/// ~30 ms per frame with it, ~14-18 without); a discarding draw can't
-/// use the PowerVR GPU's early hidden-surface removal.
-fn alpha_zero_changes_nothing(draw: &Draw) -> bool {
-    let writes_depth = draw.tests & test_flags::DEPTH_TEST != 0 && draw.tests & test_flags::DEPTH_WRITE_DISABLED == 0;
-    let blend = draw.blend;
-    let destination = (blend >> 4) & 0xF;
-    !writes_depth
-        && draw.tests & test_flags::STENCIL_TEST == 0
-        && blend & BLEND_ENABLED != 0
-        && (blend >> 8) & 7 == 0 // add
-        && blend & 0xF == 4 // source alpha
-        && (destination == 5 || destination == 1) // one minus source alpha, one
-}
-
 /// Main memory the second program set takes, made only when a game needs
 /// the PSP-depth programs (`Draws::choose_programs`; memcheck: opt-in).
 #[no_mangle]
@@ -2687,7 +2667,7 @@ impl Draws {
         stats.alpha_tested += 1;
         let passes_all = !outside && lo <= 0.0 && hi >= 255.0;
         let rejects_only_zero = !outside && lo == 1.0 && hi >= 255.0; // greater 0, not equal 0
-        if passes_all || (rejects_only_zero && alpha_zero_changes_nothing(draw)) {
+        if passes_all || (rejects_only_zero && zero_alpha::rejecting_zero_changes_nothing(draw)) {
             stats.alpha_test_skipped += 1;
             return None;
         }

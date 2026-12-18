@@ -54,6 +54,31 @@ pub fn keeps_target(frame: &Frame, draw: &Draw) -> bool {
         && frame.stencil_state_of(draw).is_none_or(|state| state.write().is_none())
 }
 
+/// True if a fragment with alpha 0 leaves the target as it was: no depth
+/// (or stencil) write, and blending that weights the source by its alpha
+/// and keeps the destination (factor 1 - source alpha or 1, added; alpha
+/// blends the same way). Not a dithered draw (16-bit targets): the blend
+/// gives the target's colour, but the GE adds the dither value before it
+/// cuts, which moves many values by a step; a rejected fragment isn't
+/// written at all (Monster Hunter Freedom's character select: the
+/// texels around the letters of its text). A test that only rejects alpha 0 then needs no
+/// discard: the fragments it throws away change nothing. Worth it: the
+/// discard program costs the GPU (2026-11-10, MTX race, `ALPHA_SHADER` 0:
+/// ~30 ms per frame with it, ~14-18 without); a discarding draw can't
+/// use the PowerVR GPU's early hidden-surface removal.
+pub fn rejecting_zero_changes_nothing(draw: &Draw) -> bool {
+    let writes_depth = draw.tests & test_flags::DEPTH_TEST != 0 && draw.tests & test_flags::DEPTH_WRITE_DISABLED == 0;
+    let blend = draw.blend;
+    let destination = (blend >> 4) & 0xF;
+    !writes_depth
+        && draw.flags & draw_flags::DITHER == 0
+        && draw.tests & test_flags::STENCIL_TEST == 0
+        && blend & BLEND_ENABLED != 0
+        && (blend >> 8) & 7 == 0 // add
+        && blend & 0xF == 4 // source alpha
+        && (destination == 5 || destination == 1) // one minus source alpha, one
+}
+
 /// True if a raw vertex whose own alpha is 0 ends up with alpha 0 under
 /// colour rules `colors` (`RawColors::color`: lit without lights
 /// ((2 x 0 + 1)(2a + 1)) >> 10 = 0, doubled 0; not the texture function
@@ -588,6 +613,29 @@ mod tests {
         assert!(!keeps_target(&frame, &Draw { tests: normal.tests | test_flags::LOGIC_OP, ..normal }));
         // No depth test at all: nothing written either.
         assert!(keeps_target(&frame, &Draw { tests: 0, ..normal }));
+    }
+
+    #[test]
+    fn a_dithered_draw_keeps_its_test_against_alpha_0() {
+        use crate::frame::quantize_like_the_ge;
+        // Blended with alpha 0 the target's colour comes out, but the GE adds
+        // the dither value before it cuts: 10 of 31 under -4 becomes 9, 20
+        // under +3 becomes 21. Without dither the cut leaves it.
+        let widened = |value: i32| value << 3 | value >> 2;
+        assert_ne!(quantize_like_the_ge(widened(10), -4, 5) as i32, widened(10));
+        assert_ne!(quantize_like_the_ge(widened(20), 3, 5) as i32, widened(20));
+        for value in 0..32 {
+            assert_eq!(quantize_like_the_ge(widened(value), 0, 5) as i32, widened(value));
+        }
+        for destination in [Factor::OneMinusSourceAlpha, Factor::One] {
+            let draw = blended(Factor::SourceAlpha, destination, Equation::Add);
+            assert!(rejecting_zero_changes_nothing(&draw));
+            for format in [draw_flags::TARGET_565, draw_flags::TARGET_5551, draw_flags::TARGET_4444] {
+                let cut = Draw { flags: draw.flags | format << draw_flags::TARGET_FORMAT_SHIFT, ..draw };
+                assert!(rejecting_zero_changes_nothing(&cut));
+                assert!(!rejecting_zero_changes_nothing(&Draw { flags: cut.flags | draw_flags::DITHER, ..cut }));
+            }
+        }
     }
 
     #[test]

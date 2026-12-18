@@ -1242,6 +1242,9 @@ fn draw_triangle(
             if alpha_test {
                 let alpha = (source.a.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
                 if !passes(alpha_function, alpha & alpha_mask, alpha_reference & alpha_mask) {
+                    if lab_zero_test() {
+                        note_zero_test(draw, alpha, target_bits, dither_matrix, index, screen[index]);
+                    }
                     if counting {
                         frag_stats::alpha_killed();
                     }
@@ -1428,6 +1431,53 @@ fn blend(packed: u32, source: Color, destination: Color) -> Color {
 thread_local! {
     /// Lab: REPLAY_BLEND_STATS=1 counts the pixels of blends the Vita leaves to GXM, per kind.
     static BLEND_STATS: std::cell::RefCell<std::collections::BTreeMap<String, (u64, std::collections::BTreeSet<usize>)>> = Default::default();
+}
+
+thread_local! {
+    /// Lab: REPLAY_ZERO_TEST=1, per draw: alpha-test rejects of alpha 0 and
+    /// the ones that would change the pixel if drawn (`note_zero_test`).
+    static ZERO_TEST: std::cell::RefCell<std::collections::BTreeMap<usize, (u64, u64)>> = Default::default();
+}
+
+fn lab_zero_test() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("REPLAY_ZERO_TEST").is_some())
+}
+
+/// A fragment of alpha 0 that `draw`'s alpha test rejected, where the test
+/// rejects only alpha 0 and the Vita may draw without it
+/// (`zero_alpha::rejecting_zero_changes_nothing`, 16-bit dithered targets):
+/// would the dither and cut change the pixel?
+fn note_zero_test(draw: &Draw, alpha: u32, target_bits: Option<[u32; 4]>, dither_matrix: u64, index: usize, pixel: u32) {
+    let function = draw.tests >> test_flags::ALPHA_FUNCTION_SHIFT & 7;
+    let reference = draw.tests >> test_flags::ALPHA_REFERENCE_SHIFT & 0xFF;
+    let mask = draw.tests >> test_flags::ALPHA_MASK_SHIFT & 0xFF;
+    let only_zero = mask == 0xFF && matches!((function, reference), (3, 0) | (6, 0) | (7, 1));
+    let undithered = Draw { flags: draw.flags & !draw_flags::DITHER, ..*draw };
+    if alpha != 0 || !only_zero || draw.flags & draw_flags::DITHER == 0 || !zero_alpha::rejecting_zero_changes_nothing(&undithered) {
+        return;
+    }
+    let Some(bits) = target_bits else { return };
+    let dither = nativeres_core::frame::dither_value(dither_matrix, (index % WIDTH) / 2, (index / WIDTH) / 2);
+    let changed = [0, 8, 16].iter().zip(bits).any(|(&shift, bits)| {
+        let value = (pixel >> shift) & 0xFF;
+        nativeres_core::frame::quantize_like_the_ge(value as i32, dither, bits) as u32 != value
+    });
+    ZERO_TEST.with(|stats| {
+        let mut stats = stats.borrow_mut();
+        let entry = stats.entry(CURRENT_DRAW.with(|d| d.get())).or_default();
+        entry.0 += 1;
+        entry.1 += changed as u64;
+    });
+}
+
+/// Prints `ZERO_TEST` (REPLAY_ZERO_TEST).
+pub fn print_zero_test() {
+    ZERO_TEST.with(|stats| {
+        for (draw, (rejected, changed)) in stats.borrow().iter() {
+            println!("zerotest draw {draw}: rejected {rejected} changed {changed}");
+        }
+    });
 }
 
 fn lab_blend_stats() -> bool {
