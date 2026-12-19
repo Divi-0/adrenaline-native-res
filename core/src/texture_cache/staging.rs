@@ -7,6 +7,7 @@
 
 use crate::frame::TextureDescriptor;
 use crate::texture;
+use core::sync::atomic::Ordering;
 
 use super::{Host, TextureCache, FRAME_HASHES};
 
@@ -128,11 +129,89 @@ fn fold_samples(size: u32, read: &mut dyn FnMut(&[usize], &mut [u32]) -> bool) -
     hash
 }
 
-/// `sample_hash` as the capture takes it of a big VRAM texture at its first
-/// use in a frame (`Frame::texture_samples`): the words read by
-/// `read(positions, out)`. 0, which means "not sampled", if the texture
-/// isn't compared this way or a word can't be read; else never 0.
+/// Words sampled of a small VRAM texture (`small_positions`), at most: runs
+/// of neighbours, because one load of a burst costs about what one word does
+/// (Need for Speed's race draws 90 such textures a frame).
+const SMALL_SAMPLES: usize = 64;
+const SMALL_RUN: usize = 8;
+
+/// Where a small texture is sampled, as word positions in its staged data
+/// (its own texels, without the rest of a wider sheet): all of it up to
+/// `SMALL_SAMPLES` words, else eight runs spread over it, each starting at
+/// another column. Returns how many.
+fn small_positions(layout: &StagedLayout, positions: &mut [usize; SMALL_SAMPLES]) -> usize {
+    let words = (layout.size / 4) as usize;
+    if words <= SMALL_SAMPLES {
+        positions.iter_mut().enumerate().for_each(|(k, position)| *position = k);
+        return words;
+    }
+    let runs = words / SMALL_RUN;
+    for (k, position) in positions.iter_mut().enumerate() {
+        let part = k / SMALL_RUN;
+        let (from, to) = (part * runs / SMALL_RUN, (part + 1) * runs / SMALL_RUN);
+        *position = (from + (3 * part) % (to - from)) * SMALL_RUN + k % SMALL_RUN;
+    }
+    SMALL_SAMPLES
+}
+
+/// The sample of a VRAM texture under `BACKGROUND_MIN_BYTES`, its words read
+/// by `read(positions, out)`. 0 if it can't be sampled; else never 0.
+fn small_sample(layout: &StagedLayout, read: &mut dyn FnMut(&[usize], &mut [u32]) -> bool) -> u32 {
+    let (mut positions, mut words) = ([0usize; SMALL_SAMPLES], [0u32; SMALL_SAMPLES]);
+    let count = small_positions(layout, &mut positions);
+    if count == 0 || layout.piece_bytes % 4 != 0 || layout.source_step % 4 != 0 {
+        return 0;
+    }
+    let (piece, step) = ((layout.piece_bytes / 4) as usize, (layout.source_step / 4) as usize);
+    for position in &mut positions[..count] {
+        *position = *position / piece * step + *position % piece;
+    }
+    if !read(&positions[..count], &mut words[..count]) {
+        return 0;
+    }
+    fold(&words[..count]) | 1
+}
+
+fn fold(words: &[u32]) -> u32 {
+    words.iter().fold(0x811C_9DC5u32, |hash, &word| (hash ^ word).wrapping_mul(0x0100_0193))
+}
+
+/// `drawn_sample` of small VRAM `texture` as the plugin's copy is now.
+pub fn small_vram_sample<H: Host>(host: &H, texture: &TextureDescriptor) -> u32 {
+    let layout = StagedLayout::of(texture);
+    let Some(source) = (layout.size != 0).then(|| host.psp_words(texture.address & 0x0FFF_FFFF, layout.span())).flatten() else {
+        return 0;
+    };
+    small_sample(&layout, &mut |positions, out| {
+        out.iter_mut().zip(positions).for_each(|(out, &position)| *out = source.get(position).copied().unwrap_or(0));
+        true
+    })
+}
+
+/// The same of the bytes staged for it with `layout`: of the very pixels
+/// decoded, whatever the copy holds by now.
+pub fn staged_small_sample(layout: &StagedLayout, staged: &[u8]) -> u32 {
+    if (staged.len() as u32) < layout.size {
+        return 0;
+    }
+    let mut positions = [0usize; SMALL_SAMPLES];
+    let count = small_positions(layout, &mut positions);
+    if count == 0 || layout.piece_bytes % 4 != 0 || layout.source_step % 4 != 0 {
+        return 0;
+    }
+    let word = |position: usize| u32::from_le_bytes([staged[4 * position], staged[4 * position + 1], staged[4 * position + 2], staged[4 * position + 3]]);
+    fold(&positions.map(|position| if position < staged.len() / 4 { word(position) } else { 0 })[..count]) | 1
+}
+
+/// The sample the capture takes of a VRAM texture at its first use in a
+/// frame (`Frame::texture_samples`), the words read by `read(positions,
+/// out)`: a big one's is `sample_hash`, a small one's `small_sample`. 0,
+/// which means "not sampled", if the texture isn't compared this way or a
+/// word can't be read; else never 0.
 pub fn drawn_sample(texture: &TextureDescriptor, read: &mut dyn FnMut(&[usize], &mut [u32]) -> bool) -> u32 {
+    if super::is_small(texture) {
+        return if super::KEEP_DRAWN_SMALL.load(Ordering::Relaxed) { small_sample(&StagedLayout::of(texture), read) } else { 0 };
+    }
     if !super::is_sampled_at_every_use(texture) {
         return 0;
     }

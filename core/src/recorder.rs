@@ -77,7 +77,7 @@ pub mod approx {
 /// (`Frame::texture_samples`, `texture::quick_sample`): 8 words straight from
 /// PSP RAM, while the GE sync holds the game at this frame. VRAM textures
 /// (read from the plugin's copy, which has its own update rules:
-/// `vram_requests`) only if they are big: `sample_vram_texture`.
+/// `vram_requests`): `sample_vram_texture`.
 ///
 /// The copier reads them (a sample task, `copy_tasks::Layout::Sample`)
 /// where it can read the memory now: 8 uncached reads for each of ~400
@@ -184,8 +184,8 @@ pub(crate) fn sample_texture_at(catalog: &mut Catalog, stats: &mut FrameStats, m
     }
 }
 
-/// The frame's texture `index` in VRAM, if it is big: the words the display
-/// compares at every use (`texture_cache::drawn_sample`), from the plugin's
+/// The frame's texture `index` in VRAM: the words the display compares
+/// (`texture_cache::drawn_sample`), from the plugin's
 /// copy as this frame's enqueue left it. The display keeps the texture it
 /// has if these are its pixels, even when the game has loaded others there
 /// since (`TextureCache::moved_on_from`).
@@ -6765,11 +6765,11 @@ mod tests {
         })
     }
 
-    /// A big VRAM texture's sample is the display's every-use one, read past
+    /// A VRAM texture's sample is the one the display compares, read past
     /// the capture's memory where there is a copier's reader (read through
     /// it, its blocks would count as read by the capture).
     #[test]
-    fn a_big_vram_texture_is_sampled_past_the_captures_memory() {
+    fn a_vram_texture_is_sampled_past_the_captures_memory() {
         use crate::draw_stream::DeferredReader;
         const TILES: u32 = 0x0417_4000;
         fn word(address: u32) -> u32 {
@@ -6798,12 +6798,11 @@ mod tests {
         for index in [big_at, small_at] {
             sample_texture_at(&mut catalog, &mut stats, &mut memory, &mut stream, index);
         }
-        let wanted = crate::texture_cache::drawn_sample(&big, &mut |positions, out| sample(TILES, positions, out));
+        let wanted = [big, small].map(|texture| crate::texture_cache::drawn_sample(&texture, &mut |positions, out| sample(TILES, positions, out)));
         // Safe: as above.
         let frame = unsafe { &*frame };
-        assert_ne!(wanted, 0);
-        assert_eq!(frame.texture_sample(big_at as usize), wanted);
-        assert_eq!(frame.texture_sample(small_at as usize), 0);
+        assert!(!wanted.contains(&0));
+        assert_eq!([big_at, small_at].map(|index| frame.texture_sample(index as usize)), wanted);
     }
 
     /// `copy_rewritten_texture`: a watched sheet drawn with two palettes is

@@ -57,7 +57,7 @@ use arena::PageArena;
 use memory::Retired;
 use refresh::{PendingRefresh, RefreshJob, RefreshResult};
 pub use staging::drawn_sample;
-use staging::{quick_hash, sample_hash, stage, staged_quick_hash, staged_top_hash, top_hash, FrameHash, StagedLayout};
+use staging::{quick_hash, sample_hash, small_vram_sample, stage, staged_quick_hash, staged_small_sample, staged_top_hash, top_hash, FrameHash, StagedLayout};
 
 /// The frame being looked up and the texture's index in it, if all its
 /// draws are known (`TextureCache::look_up_one`'s `complete`).
@@ -147,6 +147,10 @@ pub const BACKGROUND_MIN_BYTES: u32 = 64 * 1024;
 /// pixels it drew (`TextureCache::moved_on_from`; debug `keepdrawn`, default
 /// on). Off: decoded from the new ones, as before 2026-12-19.
 pub static KEEP_DRAWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// The same for VRAM textures under `BACKGROUND_MIN_BYTES` (debug
+/// `keepdrawnsmall`, default on; needs `KEEP_DRAWN` too). Off: the capture
+/// takes no sample of them.
+pub static KEEP_DRAWN_SMALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// Texture work per frame: once this long has passed since the display loop
 /// started, new textures wait for the next frame and re-checks are skipped.
 /// Final Fantasy's battle start brings ~25 new textures at once (a 50 ms
@@ -437,6 +441,7 @@ struct Entry {
     /// Decodes in a row without hashing.
     unhashed: u8,
     /// Big (`is_sampled_at_every_use`): `sample_hash` of the data it was decoded from.
+    /// Small and in VRAM: `staged_small_sample` of it.
     sample_hash: u32,
     /// `quick_hash` of the data it was decoded from (0 = unknown: swapped
     /// in by the worker), compared with the frame's capture-time sample
@@ -1394,10 +1399,11 @@ impl TextureCache {
         self.failed_next = (self.failed_next + 1) % FAILED_TEXTURES;
     }
 
-    /// Whether the frame drew entry `slot`'s pixels, a big VRAM texture's,
-    /// and the game has written others there since (`now`: `sample_hash` of
-    /// the plugin's copy as it is). The capture took the same sample at the
-    /// texture's first use in the frame (`lookup_sample`).
+    /// Whether the frame drew entry `slot`'s pixels, a VRAM texture's, and
+    /// the game has written others there since (`now`: `sample_hash`, for a
+    /// small one `small_vram_sample`, of the plugin's copy as it is). The
+    /// capture took the same sample at the texture's first use in the frame
+    /// (`lookup_sample`).
     ///
     /// Final Fantasy loads the light rays of a battle start over the map's
     /// tiles right after the last field frame, which is still on its way to
@@ -1409,6 +1415,10 @@ impl TextureCache {
     /// Asked only for a texture the last frames used: its range was checked
     /// at this frame's enqueue (`vram_requests::RECENT_FRAMES`), so the
     /// copy the capture sampled was what the GE read.
+    ///
+    /// A change the sample misses can't keep old pixels for long: they stay
+    /// only while the copy's sample is another one than the frame's, so the
+    /// next frame (drawn from what is there now) is hashed and decoded.
     fn moved_on_from(&self, slot: usize, wanted: &TextureDescriptor, now: u32) -> bool {
         let entry = &self.entries[slot];
         KEEP_DRAWN.load(Ordering::Relaxed)
@@ -1590,6 +1600,15 @@ impl TextureCache {
                 }
                 self.verify_budget = self.verify_budget.saturating_sub(size);
             }
+            if used_lately
+                && self.lookup_sample != 0
+                && is_in_vram(wanted)
+                && is_small(wanted)
+                && self.moved_on_from(slot, wanted, small_vram_sample(host, wanted))
+            {
+                self.stats.kept_drawn += 1;
+                return self.ready(slot);
+            }
             if self.rewritten_since(host, slot, wanted) {
                 self.stats.kept_drawn += 1;
                 crate::texture_copies::watch(wanted);
@@ -1712,6 +1731,8 @@ impl TextureCache {
         let mut opaque_box = OpaqueBox::NONE;
         let mut opaque_with = 0;
         let mut texel_mask = None;
+        // `Entry::sample_hash` of a small VRAM texture.
+        let mut small = 0;
         // Rows decoded (`Entry::rows`).
         let mut rows = wanted.height;
         if !on_gpu || !self.unswizzle_on_gpu(host, wanted, texture, shape) {
@@ -1767,6 +1788,9 @@ impl TextureCache {
                 // The bytes hashed are the ones decoded.
                 quick = if top_only { 0 } else { hashed_quick };
                 top_quick = hashed_top;
+            }
+            if is_in_vram(wanted) && is_small(wanted) && !top_only {
+                small = staged_small_sample(&decoded, data);
             }
             opaque_rows = texture::opaque_rows(data, &decoded.as_texture);
             if opaque_rows != texture::ALL_ROWS_OPAQUE && crate::frame::texture_level_count(wanted) == 1 && !top_only {
@@ -1835,7 +1859,7 @@ impl TextureCache {
         }
         let decode_us = host.now_us() - decode_start;
         if !big {
-            new_sample_hash = quick;
+            new_sample_hash = if is_in_vram(wanted) { small } else { quick };
         }
         // (Top rows only: their samples.)
         // (VRAM: no such sample.)
@@ -2240,6 +2264,11 @@ fn is_big_direct_colour(texture: &TextureDescriptor) -> bool {
 pub(crate) fn is_sampled_at_every_use(texture: &TextureDescriptor) -> bool {
     (texture.format < format::CLUT4 || SAMPLE_PALETTE_TEXTURES.load(Ordering::Relaxed))
         && texture::data_size(texture).unwrap_or(0) >= BACKGROUND_MIN_BYTES
+}
+
+/// Too small for that (`BACKGROUND_MIN_BYTES`); its data size is known.
+pub(crate) fn is_small(texture: &TextureDescriptor) -> bool {
+    texture::data_size(texture).is_some_and(|bytes| bytes < BACKGROUND_MIN_BYTES)
 }
 
 /// The texture's own part of the frame's palette words.

@@ -1463,8 +1463,8 @@ pub struct Frame {
     pub memo_indices: *const u16,
     /// Per texture: `texture::quick_sample` of its data, taken by the
     /// capture at the texture's first use in the frame, while the GE sync
-    /// holds the game at this frame; 0 = not sampled (unreadable). A big
-    /// VRAM texture's: `texture_cache::drawn_sample`; a small one's: 0.
+    /// holds the game at this frame; 0 = not sampled (unreadable). A
+    /// VRAM texture's: `texture_cache::drawn_sample`.
     /// The texture cache compares it with the data it decoded. Part of the
     /// catalog; entries of textures not in the frame are stale.
     ///
