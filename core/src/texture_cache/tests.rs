@@ -2387,6 +2387,52 @@ fn a_draw_on_the_texel_grid_reads_no_row_below_its_own() {
     assert!(!reads_top_rows(272.0, 273.0), "row 272 itself");
 }
 
+/// Final Fantasy's battle start (2026-12-19): the light rays are drawn over a
+/// copy of the last frame, 510 sprites of 16x16 pixels, one texel to a pixel,
+/// bilinear, from a 512x512 5551 texture whose rows from 272 on lie in the
+/// next copy (0x44040 bytes further), which the game fills meanwhile. 2-3
+/// frames of each start were left out for those rows, which no pixel shows.
+/// A copy rewritten in its drawn rows still leaves the frame out.
+#[test]
+fn a_ray_frame_is_shown_while_the_game_fills_the_next_frame_copy() {
+    use crate::frame::{draw_flags, Draw, FrameVertex};
+    let copy = TextureDescriptor { swizzled: 1, ..texture(RAM_START, 512, 512, format::ABGR5551) };
+    let next_copy = RAM_START + 0x44040;
+    let fill = |test: &mut Test, start: u32, value: u32| {
+        for word in 0..512 * 272 / 2 {
+            test.host.write(start + 4 * word, value ^ word);
+        }
+    };
+    let mut frame = crate::frame::new_boxed_frame();
+    let index = frame.add_texture(copy).unwrap();
+    let (first_vertex, first_index) = (frame.vertices().len() as u32, frame.indices().len() as u32);
+    let corner = |x: u32, y: u32| FrameVertex { x: x as f32, y: y as f32, u: x as f32 / 512.0, v: y as f32 / 512.0, w: 1.0, color: !0, ..Default::default() };
+    for (x, y) in (0..272).step_by(16).flat_map(|y| (0..480).step_by(16).map(move |x| (x, y))) {
+        let (right, bottom) = (x + 16, y + 16);
+        for at in [corner(x, y), corner(right, y), corner(x, bottom), corner(right, y), corner(right, bottom), corner(x, bottom)] {
+            frame.add_corner(first_vertex, at).unwrap();
+        }
+    }
+    let flags = draw_flags::TEXTURED | draw_flags::LINEAR_FILTER | draw_flags::CLAMP_U | draw_flags::CLAMP_V | draw_flags::RECTANGLES;
+    frame.finish_draw(Draw { first_vertex, first_index, texture: index, flags, scissor_right: 479, scissor_bottom: 271, ..Default::default() });
+    assert_eq!(frame.draws()[0].vertex_count, 510 * 6);
+    let mut moved_on = |rewrite: u32| {
+        let mut test = Test::new();
+        fill(&mut test, RAM_START, 0x1111_1111);
+        fill(&mut test, next_copy, 0x3333_3333);
+        frame.texture_samples[0] = staging::quick_hash(&test.host, &copy);
+        frame.texture_samples[MAX_TEXTURES] = staging::top_hash(&test.host, &copy);
+        fill(&mut test, rewrite, 0x2222_2222);
+        let start = FrameStart { frame_number: 1, render_count: 1, loop_start_us: test.host.now as u32, ..Default::default() };
+        let mut out = [Lookup::Unavailable; MAX_TEXTURES];
+        test.cache.textures_for_frame(&mut test.host, &mut test.staging, &frame, start, &mut out);
+        assert!(matches!(out[0], Lookup::Ready(_)));
+        (test.cache.moved_on(&frame), test.cache.take_stats().top_rows_kept)
+    };
+    assert_eq!(moved_on(next_copy), (0, 1), "the next copy filled: the frame drew none of it, shown");
+    assert_eq!(moved_on(RAM_START), (1, 0), "the rows it drew rewritten: left out");
+}
+
 /// A decode of a texture's first 272 rows (`TOP_ROW_DECODES`) gives the
 /// same texels in those rows as the whole decode, for every format the
 /// cache decodes on the CPU, swizzled or not, staged whole or compact (a
