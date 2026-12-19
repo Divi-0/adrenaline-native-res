@@ -832,6 +832,58 @@ fn target_texture(texture: &TextureDescriptor, picture: &[u32]) -> Texture {
     Texture { width, height, pixels, mask: None, levels: Vec::new() }
 }
 
+/// `--moved=<draw[-draw][:triangle-triangle]=dx,dy[,alpha[,scale]];...>`: those
+/// draws' triangles moved by PSP pixels, their corners' alpha raised by `alpha`,
+/// scaled about the screen's centre. For scenes whose stored picture is another
+/// frame than the dumped list: a layer that scrolls (clouds, fog, the camera) is
+/// put where that frame has it, and the rest of the error is ours.
+#[derive(Clone, Debug, PartialEq)]
+struct Move {
+    draws: std::ops::RangeInclusive<usize>,
+    triangles: std::ops::RangeInclusive<usize>,
+    by: [f32; 4],
+}
+
+impl Move {
+    fn apply(&self, corner: &mut FrameVertex) {
+        let [dx, dy, alpha, scale] = self.by;
+        let (centre_x, centre_y) = ((WIDTH / 4) as f32, (HEIGHT / 4) as f32);
+        corner.x = (corner.x - centre_x) * scale + centre_x + dx;
+        corner.y = (corner.y - centre_y) * scale + centre_y + dy;
+        let moved = ((corner.color >> 24) as f32 + alpha).clamp(0.0, 255.0) as u32;
+        corner.color = (corner.color & 0x00FF_FFFF) | (moved << 24);
+    }
+}
+
+thread_local!(static MOVES: std::cell::RefCell<Vec<Move>> = const { std::cell::RefCell::new(Vec::new()) });
+
+fn parse_moves(text: &str) -> Option<Vec<Move>> {
+    let range = |text: &str| {
+        let (first, last) = text.split_once('-').unwrap_or((text, text));
+        Some(first.parse::<usize>().ok()?..=last.parse::<usize>().ok()?)
+    };
+    let one = |part: &str| {
+        let (place, by) = part.split_once('=')?;
+        let (draws, triangles) = match place.split_once(':') {
+            Some((draws, triangles)) => (range(draws)?, range(triangles)?),
+            None => (range(place)?, 0..=usize::MAX),
+        };
+        let given: Vec<f32> = by.split(',').map(|value| value.parse().ok()).collect::<Option<_>>()?;
+        if !(2..=4).contains(&given.len()) {
+            return None;
+        }
+        let mut by = [0.0, 0.0, 0.0, 1.0];
+        by[..given.len()].copy_from_slice(&given);
+        Some(Move { draws, triangles, by })
+    };
+    text.split(';').map(one).collect()
+}
+
+/// Takes `--moved=`'s text for the frames rendered from here on; false if it is malformed.
+pub fn set_moves(text: &str) -> bool {
+    parse_moves(text).map(|moves| MOVES.with(|cell| *cell.borrow_mut() = moves)).is_some()
+}
+
 /// Draws one of the frame's draws into `screen` (the shown framebuffer's
 /// picture or an off-screen one).
 fn draw_one(screen: &mut [u32], depth: &mut [f32], frame: &Frame, textures: &[Option<Texture>], draw: &Draw) {
@@ -882,8 +934,14 @@ fn draw_one_black(
         let corner = corners.next()?;
         Some(placed.next().map_or(corner, |placed| FrameVertex { color: corner.color, ..placed }))
     });
+    let moves = MOVES.with(|moves| moves.borrow().iter().filter(|m| m.draws.contains(&index)).cloned().collect::<Vec<_>>());
     let mut triangle = 0;
-    while let (Some(a), Some(b), Some(c)) = (corners.next(), corners.next(), corners.next()) {
+    while let (Some(mut a), Some(mut b), Some(mut c)) = (corners.next(), corners.next(), corners.next()) {
+        for m in moves.iter().filter(|m| m.triangles.contains(&triangle)) {
+            m.apply(&mut a);
+            m.apply(&mut b);
+            m.apply(&mut c);
+        }
         let specular = speculars.as_mut().and_then(|s| Some([s.next()?.color, s.next()?.color, s.next()?.color]));
         TRIANGLE_SPECULAR.with(|cell| cell.set(specular));
         SNAP_OFFSET.with(|cell| cell.set(grid.map_or([0, 0], |grid| grid.offset(triangle))));
@@ -1949,6 +2007,21 @@ mod tests {
         assert_eq!(red(0.53125), 143);
         // 16.96 truncated to 16: fraction 8, where the exact mix is 142.8.
         assert_eq!(red(0.53), 127);
+    }
+
+    /// FF1's prologue (2026-12-19): its cloud layers scroll at their own speeds,
+    /// so each layer's triangles of the one draw are moved on their own.
+    #[test]
+    fn moved_layers_are_parsed_and_moved() {
+        let moves = parse_moves("1:0-3=-1,0;10-14=8,0.5,-4").unwrap();
+        assert_eq!(moves[0], Move { draws: 1..=1, triangles: 0..=3, by: [-1.0, 0.0, 0.0, 1.0] });
+        assert_eq!(moves[1], Move { draws: 10..=14, triangles: 0..=usize::MAX, by: [8.0, 0.5, -4.0, 1.0] });
+        for bad in ["", "1", "1=2", "a=1,2", "1:0=x,2", "1=1,2,3,4,5"] {
+            assert_eq!(parse_moves(bad), None, "{bad}");
+        }
+        let mut corner = FrameVertex { x: 340.0, y: 136.0, color: 0x0312_3456, ..FrameVertex::default() };
+        Move { draws: 0..=0, triangles: 0..=0, by: [2.0, -1.0, -4.0, 1.5] }.apply(&mut corner);
+        assert_eq!((corner.x, corner.y, corner.color), (392.0, 135.0, 0x0012_3456));
     }
 
     /// MHF (2026-11-18): rounding the texture function and fog in float left

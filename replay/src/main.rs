@@ -795,6 +795,12 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     for _ in 1..repeats {
         raster::render_frame(&frame, &mut dump.memory, dump.original.as_ref());
     }
+    // `--moved=`: layers of another frame put at the stored picture's (raster `Move`).
+    if let Some(moves) = std::env::args().find_map(|arg| arg.strip_prefix("--moved=").map(str::to_string)) {
+        if !raster::set_moves(&moves) {
+            return Err(format!("--moved={moves}: expected draw[-draw][:triangle-triangle]=dx,dy[,alpha[,scale]];..."));
+        }
+    }
     let image = raster::render_frame(&frame, &mut dump.memory, dump.original.as_ref());
     raster::print_blend_stats();
     raster::print_zero_test();

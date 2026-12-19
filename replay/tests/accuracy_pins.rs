@@ -12,6 +12,9 @@
 //! line: the mean absolute difference (0..255, over the three channels)
 //! between our picture, averaged 2x2, and the dump's picture (Sony's; the
 //! scene's flags as in regression.rs, e.g. God of War's `--reference-vram`).
+//! `moved=<...>` after the region puts scrolling layers where the stored
+//! picture's frame has them (the replay's `--moved=`), for scenes whose stored
+//! picture is another frame than the dumped list.
 //! `best` is the plain replay, `best-raw` the way the Vita draws
 //! (`--raw --twice`).
 //!
@@ -44,6 +47,8 @@ struct Pin {
     scene: String,
     /// `None` = the whole screen.
     area: Option<[usize; 4]>,
+    /// The replay's `--moved=`: layers at the stored picture's frame.
+    moved: Option<String>,
     /// Per mode (index into `MODES`).
     best: [Option<f64>; 2],
     comment: String,
@@ -83,8 +88,12 @@ fn read_pins(text: &str) -> std::result::Result<Vec<std::result::Result<Pin, Str
             "all" => None,
             _ => Some(region.strip_prefix("box=").and_then(parse_box).ok_or_else(|| bad("bad region"))?),
         };
-        let mut best = [None; 2];
+        let (mut best, mut moved) = ([None; 2], None);
         for field in fields {
+            if let Some(text) = field.strip_prefix("moved=") {
+                moved = Some(text.to_string());
+                continue;
+            }
             let (index, value) = BEST_KEYS
                 .iter()
                 .enumerate()
@@ -92,7 +101,7 @@ fn read_pins(text: &str) -> std::result::Result<Vec<std::result::Result<Pin, Str
                 .ok_or_else(|| bad("unknown field"))?;
             best[index] = Some(value.parse().map_err(|_| bad("bad score"))?);
         }
-        lines.push(Ok(Pin { scene: scene.to_string(), area, best, comment }));
+        lines.push(Ok(Pin { scene: scene.to_string(), area, moved, best, comment }));
     }
     Ok(lines)
 }
@@ -110,6 +119,9 @@ fn write_pins(path: &Path, lines: &[std::result::Result<Pin, String>]) {
             Err(line) => text += line,
             Ok(pin) => {
                 text += &format!("{} {}", pin.scene, pin.region());
+                if let Some(moved) = &pin.moved {
+                    text += &format!(" moved={moved}");
+                }
                 for (key, best) in BEST_KEYS.iter().zip(pin.best) {
                     if let Some(best) = best {
                         text += &format!(" {key}{best:.2}");
@@ -126,7 +138,7 @@ fn write_pins(path: &Path, lines: &[std::result::Result<Pin, String>]) {
 }
 
 /// (abs, signed bias r g b) per box, in the order given.
-fn replay_boxes(scene: &str, dump: &Path, mode: usize, areas: &[[usize; 4]]) -> std::result::Result<Vec<(f64, String)>, String> {
+fn replay_boxes(scene: &str, dump: &Path, moved: Option<&str>, mode: usize, areas: &[[usize; 4]]) -> std::result::Result<Vec<(f64, String)>, String> {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
     std::fs::create_dir_all(&out).unwrap();
     let picture = out.join(format!("pin-{}{}.png", scene.replace('/', "-"), MODES[mode].suffix));
@@ -135,6 +147,7 @@ fn replay_boxes(scene: &str, dump: &Path, mode: usize, areas: &[[usize; 4]]) -> 
         .arg(&picture)
         .args(MODES[mode].flags)
         .args(scene_flags(scene))
+        .args(moved.map(|moved| format!("--moved={moved}")))
         .args(areas.iter().map(|[x, y, w, h]| format!("--box={x},{y},{w},{h}")))
         .output()
         .map_err(|error| format!("can't run replay: {error}"))?;
@@ -169,16 +182,16 @@ fn pinned_scores_never_get_worse() {
     let mut lines = read_pins(&text).unwrap_or_else(|error| panic!("{error}"));
     let update = std::env::var_os("NATIVERES_UPDATE_EXPECTED").is_some();
 
-    // The pins per scene, so every scene is replayed once per mode.
-    let mut scenes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // The pins per scene (and its moved layers), so each is replayed once per mode.
+    let mut scenes: BTreeMap<(String, Option<String>), Vec<usize>> = BTreeMap::new();
     for (index, line) in lines.iter().enumerate() {
         if let Ok(pin) = line {
-            scenes.entry(pin.scene.clone()).or_default().push(index);
+            scenes.entry((pin.scene.clone(), pin.moved.clone())).or_default().push(index);
         }
     }
 
     let mut problems = Vec::new();
-    for (scene, indices) in &scenes {
+    for ((scene, moved), indices) in &scenes {
         let dump = tests.join(format!("dumps/{scene}.bin"));
         if !dump.exists() {
             problems.push(format!("{scene}: pinned, but {} is missing", dump.display()));
@@ -186,7 +199,7 @@ fn pinned_scores_never_get_worse() {
         }
         let areas: Vec<[usize; 4]> = indices.iter().map(|&index| lines[index].as_ref().unwrap().area()).collect();
         for mode in 0..MODES.len() {
-            let scores = match replay_boxes(scene, &dump, mode, &areas) {
+            let scores = match replay_boxes(scene, &dump, moved.as_deref(), mode, &areas) {
                 Ok(scores) => scores,
                 Err(error) => {
                     problems.push(format!("{scene}{}: {error}", MODES[mode].suffix));
@@ -195,7 +208,7 @@ fn pinned_scores_never_get_worse() {
             };
             for (&index, (score, bias)) in indices.iter().zip(scores) {
                 let pin = lines[index].as_mut().unwrap();
-                let name = format!("{scene} {}{}", pin.region(), MODES[mode].suffix);
+                let name = format!("{scene} {}{}{}", pin.region(), if pin.moved.is_some() { " moved" } else { "" }, MODES[mode].suffix);
                 let verdict = match pin.best[mode] {
                     None => {
                         if update {
