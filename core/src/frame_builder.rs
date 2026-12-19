@@ -704,6 +704,9 @@ impl FrameBuilder {
             self.stats.repeated -= 1;
             return None;
         }
+        if crate::raw_arena::zero_copy_possible(address, length, format) {
+            crate::raw_arena::light_frames::note(length);
+        }
         let task = CopyTask { source: address, length, destination, layout: Layout::Plain };
         if !in_phase(crate::phase::DIRECT_COPY, || timed(crate::cycles::DIRECT_COPY, || stream.copy_task(memory, task))) {
             raw.undo_last();
@@ -1071,7 +1074,7 @@ impl<M: PspMemory> Writer<'_, '_, M> {
     /// Where the GPU reads `bytes` at `address` straight from PSP RAM (zero
     /// copy), if they stay there (`zero_copy_place`).
     fn zero_copy(&mut self, address: u32, bytes: u32, format: VertexFormat) -> Option<u32> {
-        let plain = crate::raw_arena::zero_copy_wanted(address, bytes, format);
+        let plain = crate::raw_arena::zero_copy_taken(address, bytes, format);
         let memory = &mut *self.memory;
         in_phase(crate::phase::DIRECT_COPY, || {
             zero_copy_place(memory, address, bytes, plain, crate::raw_arena::zero_copy_upload_wanted)

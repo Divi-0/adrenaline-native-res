@@ -846,6 +846,7 @@ impl Capture {
         self.restart_builder(true);
         self.draw_states.forget();
         self.palette.next_frame();
+        crate::raw_arena::light_frames::frame_end();
         crate::debug_hooks::call(crate::debug_hooks::Point::FrameEnd, 6, 0);
     }
 }

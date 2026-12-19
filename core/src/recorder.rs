@@ -837,7 +837,7 @@ fn queue_batch(
         transform: Some(transform),
         memory: [(calls[0].vertex_address, vertices), (0, 0)],
         hash_vertices: !raw,
-        zero_copy_vertices: raw && crate::raw_arena::zero_copy_wanted(calls[0].vertex_address, vertices, format),
+        zero_copy_vertices: raw && crate::raw_arena::zero_copy_taken(calls[0].vertex_address, vertices, format),
         index_bounds: None,
         palette: palette.take_unstored_in(frame, stats),
         given_palette: palette.given_words(),
@@ -962,7 +962,7 @@ fn queue_draw(
                 && crate::raw_arena::INDEXED_DRAWS.load(core::sync::atomic::Ordering::Relaxed)
                 && goes_raw(&prepared, inputs.lighting(), format)
                 && calls.iter().all(|call| (primitive::TRIANGLES..=primitive::TRIANGLE_FAN).contains(&call.primitive_type))
-                && crate::raw_arena::zero_copy_wanted(memory_ranges[1].0, memory_ranges[1].1, format)
+                && crate::raw_arena::zero_copy_taken(memory_ranges[1].0, memory_ranges[1].1, format)
         }),
         index_bounds: producer_bounds,
         palette: palette.take_unstored_in(frame, stats),

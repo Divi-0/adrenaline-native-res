@@ -188,8 +188,25 @@ pub const ZERO_COPY_MIN_BYTES: u32 = 1024;
 /// `raw_blocks`.)
 ///
 /// Not vertices in the display list's own memory (`ListData`), whatever
-/// their size, nor those the game works out itself (`worked_out_by_the_game`).
+/// their size, nor those the game works out itself (`worked_out_by_the_game`),
+/// nor any of a light frame (`LightFrames`). Capture thread only; whoever
+/// acts on it counts the run (`light_frames::note`).
 pub fn zero_copy_wanted(address: u32, bytes: u32, format: crate::vertex::VertexFormat) -> bool {
+    zero_copy_possible(address, bytes, format) && !light_frames::copies(bytes)
+}
+
+/// `zero_copy_wanted` for a run being placed now, which is counted.
+pub fn zero_copy_taken(address: u32, bytes: u32, format: crate::vertex::VertexFormat) -> bool {
+    let possible = zero_copy_possible(address, bytes, format);
+    let wanted = possible && !light_frames::copies(bytes);
+    if possible {
+        light_frames::note(bytes);
+    }
+    wanted
+}
+
+/// `zero_copy_wanted` in a heavy frame.
+pub fn zero_copy_possible(address: u32, bytes: u32, format: crate::vertex::VertexFormat) -> bool {
     ZERO_COPY.load(Relaxed)
         && zero_copy_suits(address, bytes)
         && !(LIST_DATA_COPIED.load(Relaxed) && list_data::holds(address, bytes))
@@ -216,6 +233,105 @@ const MOST_WORKED_OUT: u32 = 64 * 1024;
 /// copying them costs a few KiB a frame.
 fn worked_out_by_the_game(format: crate::vertex::VertexFormat, bytes: u32) -> bool {
     format.position_format() == 3 && format.normal_format() == 0 && format.weight_format() == 0 && bytes <= MOST_WORKED_OUT
+}
+
+/// Debug `lightcopy` (1, the default): a light frame's vertices are all
+/// copied. 0: zero copy for them by their size, as before 2026-12-19.
+pub static LIGHT_COPIED: AtomicBool = AtomicBool::new(true);
+
+/// The most a frame may leave in PSP RAM to count as light: about 2 ms of
+/// the copier's time (10 us a KiB).
+const MOST_LIGHT: u32 = 192 * 1024;
+
+/// How many bytes of vertices this frame and the one before could leave in
+/// PSP RAM for the GPU. A frame with few of them is light: they are copied,
+/// so nothing the game does to them afterwards shows.
+///
+/// Zero copy is right only for memory the game leaves alone until the GPU
+/// has read it, a few frames later. A model is replaced at some point, often
+/// by loading the next one over it, and the last frame drawn with the old one
+/// then reads the new one's bytes. Neither its format nor its age tells (it
+/// is the last frame that breaks). What tells is what there is to lose: the
+/// menus that swap models are light (Kenka Bancho's shop: 153 KiB, the
+/// product stretched across its window at every change of it), while the
+/// scenes zero copy was made for draw 426 KiB (God of War's title) to 20 MiB
+/// (Kenka Bancho's streets) from models that stay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LightFrames {
+    last: u32,
+    now: u32,
+}
+
+impl LightFrames {
+    pub const NONE: LightFrames = LightFrames { last: 0, now: 0 };
+
+    /// Whether a run of `bytes` is copied: the frame before was light, and
+    /// this one still is with it (a heavy scene's first frame copies no more
+    /// than a light one).
+    pub fn copies(&self, bytes: u32) -> bool {
+        self.last <= MOST_LIGHT && self.now.saturating_add(bytes) <= MOST_LIGHT
+    }
+
+    /// The frame has a run of `bytes` that could stay in PSP RAM.
+    pub fn note(&mut self, bytes: u32) {
+        self.now = self.now.saturating_add(bytes);
+    }
+
+    pub fn frame_end(&mut self) {
+        *self = LightFrames { last: self.now, now: 0 };
+    }
+}
+
+/// The capture's `LightFrames` (capture thread; per thread in tests).
+pub mod light_frames {
+    use super::{LightFrames, Relaxed, LIGHT_COPIED};
+    #[cfg(not(test))]
+    use super::AtomicU32;
+
+    #[cfg(not(test))]
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    #[cfg(not(test))]
+    static NOW: AtomicU32 = AtomicU32::new(0);
+
+    #[cfg(not(test))]
+    fn get() -> LightFrames {
+        LightFrames { last: LAST.load(Relaxed), now: NOW.load(Relaxed) }
+    }
+    #[cfg(not(test))]
+    fn set(frames: LightFrames) {
+        LAST.store(frames.last, Relaxed);
+        NOW.store(frames.now, Relaxed);
+    }
+
+    #[cfg(test)]
+    std::thread_local!(static FRAMES: core::cell::Cell<LightFrames> = const { core::cell::Cell::new(LightFrames::NONE) });
+    #[cfg(test)]
+    fn get() -> LightFrames {
+        FRAMES.get()
+    }
+    #[cfg(test)]
+    fn set(frames: LightFrames) {
+        FRAMES.set(frames);
+    }
+
+    /// `LightFrames::copies` for the frame being recorded.
+    pub fn copies(bytes: u32) -> bool {
+        LIGHT_COPIED.load(Relaxed) && get().copies(bytes)
+    }
+
+    /// `LightFrames::note` for it.
+    pub fn note(bytes: u32) {
+        let mut frames = get();
+        frames.note(bytes);
+        set(frames);
+    }
+
+    /// The frame's recording ends.
+    pub fn frame_end() {
+        let mut frames = get();
+        frames.frame_end();
+        set(frames);
+    }
 }
 
 /// Debug `listcopy` (1, the default): vertices in the display list's own
@@ -848,6 +964,35 @@ mod tests {
             assert!(!worked_out_by_the_game(VertexFormat(model), 120 * 24), "{what}");
         }
         assert!(!worked_out_by_the_game(shadows, MOST_WORKED_OUT + 1), "a world in floats");
+    }
+
+    /// Kenka Bancho's shop: 30 runs, 153 KiB; the product's (0x08FF48E8) is
+    /// overwritten by the next product's while the GPU still has to draw it.
+    /// Its streets leave 20 MiB in place.
+    #[test]
+    fn a_light_frames_models_are_copied() {
+        let frame = |frames: &mut LightFrames, runs: u32, bytes: u32| {
+            let copied = (0..runs)
+                .filter(|_| {
+                    let copied = frames.copies(bytes);
+                    frames.note(bytes);
+                    copied
+                })
+                .count();
+            frames.frame_end();
+            copied
+        };
+        let mut frames = LightFrames::NONE;
+        for _ in 0..3 {
+            assert_eq!(frame(&mut frames, 30, 5_222), 30, "the shop: every run copied");
+        }
+        // Into the street: no more than a light frame's bytes, then none.
+        let first = frame(&mut frames, 400, 52_000);
+        assert!(first as u32 * 52_000 <= MOST_LIGHT, "a heavy frame after a light one: {first} runs");
+        assert_eq!(frame(&mut frames, 400, 52_000), 0, "the street stays in place");
+        // Back in the shop: the second frame knows.
+        frame(&mut frames, 30, 5_222);
+        assert_eq!(frame(&mut frames, 30, 5_222), 30);
     }
 
     /// NFS UR's race list (tests/dumps/nfs_ULES00025/race-driving.bin): 28 KiB
