@@ -1,9 +1,20 @@
+// shacc: precise
+// shacc: exact-math
+// (fp32 colours: a whole value must stay whole within 0.01, see
+// nativeres_textured_f.cg.)
 // NativeRes: fragment program for untextured draws: the interpolated vertex
-// colour (basic_programs.rs; vita2d's colour program until stage 2).
+// colour (basic_programs.rs; vita2d's colour program until stage 2), its
+// whole part as the GE takes it from the colour's plane (ppsspp-ref
+// GPU/Software/Rasterizer.cpp, (int)color0Walk). Handed on as it is, the
+// output rounded it: gradients half a level bright (Persona 2's title bar,
+// 2026-12-19). Not `vColor - 0.49 / 255` and the output's rounding: the
+// compiler subtracts in fp16, up to 0.06 levels off, and a flat colour would
+// lose a level.
 //
 // Compiled on the Vita with the shader compiler app (README.md "Shaders").
 
 float4 main(float4 vColor : COLOR) : COLOR
 {
-	return vColor;
+	float4 level = vColor * 255.0f + 0.01f;
+	return (level - frac(level)) * (1.0f / 255.0f);
 }

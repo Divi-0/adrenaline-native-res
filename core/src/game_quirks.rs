@@ -126,9 +126,35 @@ pub fn palette_pool(title_id: &[u8]) -> Option<crate::vram_requests::VramRange> 
     near_cut(title_id).then_some(VramRange { offset: NFS_POOL, size: VRAM_SIZE - NFS_POOL })
 }
 
+/// Games whose normal and additive blends into 8-bit targets are worked out
+/// as the GE does in every frame (`frame::wide_variant`: each term cut to its
+/// whole part, where GXM rounds the whole blend once). Every other game has
+/// them only while it reads its targets' alpha: MTX's paused race paid 4 ms
+/// of GPU time for them, past its 30 pictures a second (2026-11-23).
+///
+/// - Persona 2: Eternal Punishment (ULJM06081): dark panels and shadows laid
+///   over each other, every layer half a level brighter than the GE's: its
+///   Arcana list 0.27 levels too bright, with them 0.01. Battle 7.1 -> 12.3 ms
+///   of GPU time, still 30 pictures a second (2026-12-19).
+const EXACT_BLEND_GAMES: &[&[u8]] = &[b"ULJM06081"];
+
+/// Whether the game `title_id` (NUL-terminated or not) is one of them.
+pub fn exact_blends(title_id: &[u8]) -> bool {
+    let length = title_id.iter().position(|&byte| byte == 0).unwrap_or(title_id.len());
+    EXACT_BLEND_GAMES.contains(&&title_id[..length])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_listed_games_blend_as_the_ge_in_every_frame() {
+        assert!(exact_blends(b"ULJM06081\0") && exact_blends(b"ULJM06081"));
+        for other in [&b"ULES00318\0"[..], b"ULES00581", b"ULES00986", b"UCES00842", b"ULUS10442", b"ULES00025", b"\0", b""] {
+            assert!(!exact_blends(other), "{:?}", other);
+        }
+    }
 
     #[test]
     fn only_listed_games_are_looked_through_for_near_triangles() {

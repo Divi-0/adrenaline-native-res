@@ -313,7 +313,7 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     // (draw.rs `BLEND_8888` 1; its display notes the reads, frame_loop
     // `target_alpha_read`: a target sampled with its alpha, a blend with
     // the destination alpha, a stencil test). REPLAY_BLEND8888=0: never,
-    // 2: in every frame (the Vita's `blend8888 0|2`).
+    // 2 (`--exact-blends`): in every frame (the Vita's `blend8888 0|2`).
     // (A constant one is no read: the factors become ZERO / ONE, core target_alpha.)
     let constant_alpha = nativeres_core::target_alpha::constant(frame);
     let reads_target_alpha = frame.draws().iter().any(|draw| {
@@ -326,7 +326,8 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 || other_framebuffer(texture, frame)
                 || offscreen_framebuffers.iter().any(|&framebuffer| framebuffer != 0 && offscreen::reads_framebuffer(texture, framebuffer)))
     });
-    let blend_mode = std::env::var("REPLAY_BLEND8888").ok().and_then(|value| value.parse::<u8>().ok()).unwrap_or(1);
+    let blend_mode = std::env::var("REPLAY_BLEND8888").ok().and_then(|value| value.parse::<u8>().ok())
+        .unwrap_or(if EXACT_BLENDS.load(std::sync::atomic::Ordering::Relaxed) { 2 } else { 1 });
     GE_BLEND_FRAME.store(blend_mode == 2 || (blend_mode == 1 && reads_target_alpha), std::sync::atomic::Ordering::Relaxed);
     // The screen read only by draws into other framebuffers (God of War's
     // bloom chain): they sample the screen as drawn so far, as the Vita
@@ -1295,7 +1296,7 @@ fn draw_triangle(
                     ge_shade(texel, Color::weighted(colors, linear), specular, fog_at(linear, &corners), draw, color_scale)
                 }
                 None => {
-                    let color = Color::weighted(colors, linear);
+                    let color = plain_color(Color::weighted(colors, linear));
                     // Untextured: the specular's whole part added, undoubled
                     // (ppsspp-ref Rasterizer.cpp DoubleSecondaryColor needs
                     // textures).
@@ -1640,6 +1641,26 @@ fn ge_blend(packed: u32, source: Color, destination: Color) -> Color {
 /// Whether this frame's normal and additive blends into 8-bit targets blend
 /// as the GE does (`render_frame`, as the Vita's `blend8888`).
 static GE_BLEND_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Untextured pixels keep the whole part of their interpolated colour
+/// (`plain_color`); off (`--round-plain`): rounded, as before 2026-12-19.
+pub static WHOLE_PLAIN_COLORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// 8-bit targets blend as the GE in every frame (`--exact-blends`): the games
+/// of core `game_quirks::exact_blends`.
+pub static EXACT_BLENDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An untextured pixel's interpolated colour: its whole part, as the GE takes
+/// it from the colour's plane (ppsspp-ref Rasterizer.cpp `(int)color0Walk`)
+/// and as textured pixels do (`ge_shade`); the Vita's nativeres_color_f.cg and
+/// the untextured frame-read programs.
+fn plain_color(color: Color) -> Color {
+    if !WHOLE_PLAIN_COLORS.load(std::sync::atomic::Ordering::Relaxed) {
+        return color;
+    }
+    let whole = |value: f32| (value.clamp(0.0, 1.0) * 255.0 + 0.01).floor() / 255.0;
+    Color { r: whole(color.r), g: whole(color.g), b: whole(color.b), a: whole(color.a) }
+}
 
 /// `REPLAY_NATIVE` (see the draw loop), read once.
 fn native_mode() -> u8 {
@@ -1996,6 +2017,27 @@ mod tests {
         assert!((pixel(&screen) as i32 - 126).abs() <= 1, "fogged {}", pixel(&screen));
     }
     const TARGET: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 0.0 };
+
+    /// An untextured gradient keeps its whole part, as the GE's colour plane:
+    /// Persona 2's title bar (a black to purple gradient over the world) was
+    /// one level too bright in half of its pixels while it was rounded.
+    #[test]
+    fn an_untextured_gradient_keeps_its_whole_part() {
+        let corner = |x: f32, y: f32, color: u32| FrameVertex { x, y, z: 0.5, w: 1.0, color, ..FrameVertex::default() };
+        // Red 100 and 103: 100.76 at PSP (25.25, 25.25), a quarter of the way.
+        let corners = [corner(0.0, 0.0, 0xFF00_0064), corner(100.0, 0.0, 0xFF00_0067), corner(0.0, 100.0, 0xFF00_0064)];
+        let draw = Draw { scissor_right: 479, scissor_bottom: 271, ..Draw::default() };
+        let mut screen = vec![0u32; WIDTH * HEIGHT];
+        let mut depth = vec![1.0f32; WIDTH * HEIGHT];
+        draw_triangle(&mut screen, &mut depth, &draw, None, corners, 0, None);
+        assert_eq!(screen[50 * WIDTH + 50] & 0xFF, 100);
+        // A flat colour stays what it is, every value of it.
+        for value in 0..=255u32 {
+            let flat = corners.map(|corner| FrameVertex { color: 0xFF00_0000 | value, ..corner });
+            draw_triangle(&mut screen, &mut depth, &draw, None, flat, 0, None);
+            assert_eq!(screen[50 * WIDTH + 50] & 0xFF, value);
+        }
+    }
 
     /// The target's alpha is the PSP's stencil: blended or not, a draw
     /// without BLEND_WRITES_ALPHA leaves it (MTX's blur weights the sampled

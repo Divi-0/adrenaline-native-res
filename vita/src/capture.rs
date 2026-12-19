@@ -87,8 +87,10 @@ pub fn vram_probe(out: *mut u32) {
 /// draws looked through for triangles next to the camera
 /// (`near_cut::RAW_DRAWS`) in the games that need it, 565 screen targets
 /// (`targets::NARROW_TARGETS`), lists called again taken from their first
-/// call (`list_memo::WANTED`), the game's palette pool (`GAME_POOL`). A debug `vramdirect`, `nearcut 2` or
-/// `target565` holds until the next game.
+/// call (`list_memo::WANTED`), the game's palette pool (`GAME_POOL`), 8-bit
+/// blends as the GE's in every frame (`draw::BLEND_8888`). A debug
+/// `vramdirect`, `nearcut 2`, `target565` or `blend8888` holds until the next
+/// game.
 fn apply_game_quirks(title_words: [u32; 2]) {
     let Some(title) = event_ring::unpack_title_id(title_words) else {
         return;
@@ -97,6 +99,7 @@ fn apply_game_quirks(title_words: [u32; 2]) {
     nativeres_core::near_cut::RAW_DRAWS.store(nativeres_core::game_quirks::near_cut(&title), Ordering::Relaxed);
     crate::targets::NARROW_TARGETS.store(nativeres_core::game_quirks::narrow_targets(&title), Ordering::Relaxed);
     nativeres_core::list_memo::WANTED.store(nativeres_core::game_quirks::repeated_lists(&title), Ordering::Relaxed);
+    crate::draw::BLEND_8888.store(if nativeres_core::game_quirks::exact_blends(&title) { 2 } else { 1 }, Ordering::Relaxed);
     let pool = nativeres_core::game_quirks::palette_pool(&title).unwrap_or_default();
     GAME_POOL[0].store(pool.offset, Ordering::Relaxed);
     GAME_POOL[1].store(pool.size, Ordering::Relaxed);

@@ -42,10 +42,13 @@ pub const MODES: [Mode; 2] = [
 ///   title animates (the fire glow behind the fence, the menu highlight).
 ///   gow_UCES00842/game keeps its stored picture: its
 ///   VRAM screen holds pieces of the next frame's HUD.
+/// - Persona 2: 8-bit blends as the GE's in every frame (core game_quirks.rs
+///   `EXACT_BLEND_GAMES`): `--exact-blends`.
 pub fn scene_flags(name: &str) -> &'static [&'static str] {
     match name {
         "gow_UCES00842/title" | "gow_UCES00842/upgrade-menu" => &["--ge-filter", "--ge-light", "--ge-depth", "--reference-vram"],
         _ if name.starts_with("gow_UCES00842/") => &["--ge-filter", "--ge-light", "--ge-depth"],
+        _ if name.starts_with("p2_ULJM06081/") => &["--exact-blends"],
         _ => &[],
     }
 }

@@ -288,7 +288,8 @@ pub static TARGET_CUT: AtomicI32 = AtomicI32::new(1);
 /// Normal and additive blends into 8-bit targets read the frame and blend
 /// as the GE does (core frame.rs `wide_variant`): 1 = while the game reads
 /// its targets' alpha (`keep_target_alpha`: God of War's stencil, every
-/// frame; default), 2 = in every game, 0 = never (GXM's blending, rounded
+/// frame; default), 2 = in every frame (the games of core
+/// `game_quirks::exact_blends`), 0 = never (GXM's blending, rounded
 /// once: every normal blend ~0.5 levels brighter than the GE's truncated
 /// terms, piling up under overdraw). GoW's picture vs Sony: title 7.42 ->
 /// 5.88, gameplay 5.90 -> 5.49 at +19.5 / +7.0 ms GPU per frame; MTX's

@@ -387,6 +387,16 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
     // `--float-blend16` (or REPLAY_FLOAT_BLEND16=1): blends into 16-bit
     // targets in floats, as the replay did before 2026-12-11 (the Vita's
     // frame-read programs blend them with the GE's terms).
+    // `--round-plain`: untextured gradients rounded, as before 2026-12-19
+    // (raster `WHOLE_PLAIN_COLORS`).
+    if std::env::args().any(|arg| arg == "--round-plain") {
+        raster::WHOLE_PLAIN_COLORS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    // `--exact-blends`: 8-bit targets blend as the GE in every frame (core
+    // `game_quirks::exact_blends`; raster `EXACT_BLENDS`).
+    if std::env::args().any(|arg| arg == "--exact-blends") {
+        raster::EXACT_BLENDS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if std::env::args().any(|arg| arg == "--float-blend16") || std::env::var_os("REPLAY_FLOAT_BLEND16").is_some() {
         raster::SIXTEEN_BIT_GE_BLEND.store(false, std::sync::atomic::Ordering::Relaxed);
     }
