@@ -326,7 +326,10 @@ impl CommandVisitor for DrawTracer {
             );
         }
         if enabled(op::STENCIL_TEST_ENABLE) {
-            line += " | stencil";
+            line += &format!(
+                " | stencil test {:06x} ops {:06x} alpha mask {:02x}",
+                register(op::STENCIL_TEST) & 0xFF_FFFF, register(op::STENCIL_OP) & 0xFF_FFFF, register(op::ALPHA_MASK) & 0xFF
+            );
         }
         if register(op::COLOR_MASK) & 0xFF_FFFF != 0 {
             line += &format!(" | colour mask {:06x}", register(op::COLOR_MASK) & 0xFF_FFFF);

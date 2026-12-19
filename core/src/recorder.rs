@@ -961,8 +961,9 @@ fn queue_draw(
     // depth, typically to build a mask for later draws. Drawing them would
     // be wrong (Final Fantasy's load screen: white rectangles that only mark
     // the stencil buffer). Those that write depth are kept, drawn so that
-    // they keep the colour (MTX Mototrax: depth-only shapes).
-    if writes_no_color(ge) && !writes_depth(ge) {
+    // they keep the colour (MTX Mototrax: depth-only shapes), and so are
+    // marks the target's alpha can take (`blend::stencil_mark`).
+    if writes_no_color(ge) && !writes_depth(ge) && !(ge.vertex_format().is_through() && blend::stencil_mark(ge).is_some()) {
         stats.color_masked_draws += 1;
         return;
     }
@@ -1836,8 +1837,12 @@ pub(crate) struct Prepared {
     source_scale: Option<u32>,
     /// Doubled source alpha factors: the vertex alpha is doubled instead.
     double_source_alpha: bool,
-    /// The colours' RGB made 255 (`blend::Blend::source_white`: logic ops).
+    /// The colours' RGB made 255 (`blend::Blend::source_white`: logic ops),
+    /// or with `mark` the mark's colour.
     source_white: bool,
+    /// The draw only marks the stencil (`source_white` is set too: the one
+    /// check in `frame_color`).
+    mark: Option<blend::StencilMark>,
     /// The colours' RGB times 2 x their alpha (`blend::Blend::source_doubled`).
     source_doubled: bool,
     /// TEXTURE_FUNCTION bits 0..3, and whether the texture alpha is used.
@@ -1923,6 +1928,7 @@ impl Prepared {
         source_scale: None,
         double_source_alpha: false,
         source_white: false,
+        mark: None,
         source_doubled: false,
         function: 0,
         uses_texture_alpha: false,
@@ -1986,7 +1992,11 @@ impl Prepared {
             None => color,
         };
         let color = if self.source_doubled { times_double_alpha(color) } else { color };
-        if self.source_white { color | 0x00FF_FFFF } else { color }
+        match self.mark {
+            _ if !self.source_white => color,
+            None => color | 0x00FF_FFFF,
+            Some(mark) => mark.color(color),
+        }
     }
 }
 
@@ -2098,6 +2108,7 @@ fn prepare_now(
         source_scale: state.source_scale,
         double_source_alpha: state.double_source_alpha,
         source_white: state.source_white,
+        mark: state.mark,
         source_doubled: state.source_doubled,
         function,
         uses_texture_alpha,
@@ -4821,8 +4832,10 @@ struct DrawState {
     source_scale: Option<u32>,
     /// Doubled source alpha factors: the vertex alpha is doubled instead.
     double_source_alpha: bool,
-    /// The colours' RGB made 255 (`blend::Blend::source_white`).
+    /// The colours' RGB made 255 (`blend::Blend::source_white`), or `mark`'s.
     source_white: bool,
+    /// The draw only marks the stencil (`Prepared::mark`).
+    mark: Option<blend::StencilMark>,
     /// The colours' RGB times 2 x their alpha (`blend::Blend::source_doubled`).
     source_doubled: bool,
     /// Approximations to count for every draw with this state (`approx` mask).
@@ -5021,19 +5034,34 @@ fn work_out_draw_state(catalog: &mut Catalog, stats: &mut FrameStats, palette: &
     // stencil value, so it isn't made opaque (`blending` below).
     let alpha_write = blend::alpha_write(ge);
     draw.blend = blend::alpha_write_bits(alpha_write, ge.clear_writes_color());
+    // A draw that only marks the stencil: the alpha written or added, its
+    // alpha test in the vertex alpha (`blend::StencilMark`).
+    let mark = if writes_no_color(ge) && !writes_depth(ge) { blend::stencil_mark(ge) } else { None };
     // A stencil test and a constant written, done exactly on the target's
     // alpha (`blend::stencil`): named by its index in the frame's table.
-    let exact_stencil = match blend::stencil(ge) {
-        blend::Stencil::Exact(state) => catalog
+    let stencil = if mark.is_some() { blend::Stencil::Off } else { blend::stencil(ge) };
+    let exact_stencil = match stencil {
+        blend::Stencil::Exact(state) | blend::Stencil::Tested(state) => catalog
             .add_stencil_state(state)
-            .map(|index| draw.blend |= (index as u32 + 1) << blend::BLEND_STENCIL_SHIFT)
+            .map(|index| {
+                if stencil == blend::Stencil::Tested(state) {
+                    draw.blend &= !blend::BLEND_WRITES_ALPHA; // its value isn't done: kept
+                }
+                draw.blend |= (index as u32 + 1) << blend::BLEND_STENCIL_SHIFT
+            })
             .is_some(),
-        _ => false,
+        _ => mark.is_some(),
     };
-    if alpha_write == (blend::AlphaWrite::Fragment { approximated: true }) && !exact_stencil {
+    let unwritten = exact_stencil && matches!(stencil, blend::Stencil::Tested(_));
+    if alpha_write == (blend::AlphaWrite::Fragment { approximated: true }) && (!exact_stencil || unwritten) {
         approximations |= approx::STENCIL_ALPHA;
     }
-    let blend = blend::translate(ge);
+    let blend = if mark.is_some() { None } else { blend::translate(ge) };
+    if let Some(mark) = mark {
+        draw.flags |= draw_flags::BLEND;
+        draw.blend = mark.blend();
+        draw.tests &= !test_flags::ALPHA_TEST;
+    }
     if let Some(blend) = blend {
         draw.flags |= draw_flags::BLEND;
         draw.blend |= blend.pack();
@@ -5052,10 +5080,11 @@ fn work_out_draw_state(catalog: &mut Catalog, stats: &mut FrameStats, palette: &
         stencil,
         texture,
         texel_scale,
-        blending: blend.is_some() || alpha_write == blend::AlphaWrite::StencilClear,
+        blending: blend.is_some() || mark.is_some() || alpha_write == blend::AlphaWrite::StencilClear,
         source_scale: blend.and_then(|blend| blend.source_scale),
         double_source_alpha: blend.is_some_and(|blend| blend.double_source_alpha),
-        source_white: blend.is_some_and(|blend| blend.source_white),
+        source_white: mark.is_some() || blend.is_some_and(|blend| blend.source_white),
+        mark,
         source_doubled: blend.is_some_and(|blend| blend.source_doubled),
         approximations,
         uses_palette,
@@ -5660,6 +5689,57 @@ mod tests {
         assert_eq!(frame.draws().len(), 1);
     }
 
+    /// Final Fantasy's menu: a colour-keeping rectangle (alpha test == ff)
+    /// counts the stencil up over the right-hand windows, the big window is
+    /// drawn where it isn't 1. The mark was left out and the test skipped:
+    /// the windows lay on top of the big one, two blue layers for one.
+    #[test]
+    fn a_colour_keeping_draw_that_counts_the_stencil_up_is_a_mark() {
+        use crate::blend::{adds_alpha, channel_mask, stencil_index, ChannelMask};
+        let mut memory = TestMemory::default();
+        let mut ge = ge_for_sprites();
+        ge.set_register(cmd(op::FRAMEBUFFER_PIXEL_FORMAT, 3)); // 8888
+        ge.set_register(cmd(op::BLEND_MODE, 0x0AA)); // FIX A black, FIX B white
+        ge.set_register(cmd(op::BLEND_FIXED_A, 0));
+        ge.set_register(cmd(op::BLEND_FIXED_B, 0xFF_FFFF));
+        ge.set_register(cmd(op::ALPHA_TEST_ENABLE, 1));
+        ge.set_register(cmd(op::ALPHA_TEST, 0xFF_FF02));
+        ge.set_register(cmd(op::STENCIL_TEST_ENABLE, 1));
+        ge.set_register(cmd(op::STENCIL_TEST, 0xFF_0001));
+        ge.set_register(cmd(op::STENCIL_OP, 0x04_0404));
+        let record = |ge: &GeState, memory: &mut TestMemory, alpha: u32| {
+            vertex(memory, VERTICES, 306, 22, 0, 0, alpha << 24 | 0xFF_FFFF);
+            vertex(memory, VERTICES + 16, 442, 250, 0, 0, alpha << 24 | 0xFF_FFFF);
+            let mut frame = new_boxed_frame();
+            let mut stats = FrameStats::new();
+            record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), ge, memory, (primitive::RECTANGLES << 16) | 2);
+            (frame, stats)
+        };
+        // 1 added to the alpha alone; a vertex alpha the test fails adds 0.
+        let (frame, stats) = record(&ge, &mut memory, 0xFF);
+        let draw = *frame.draws().first().expect("the mark is drawn");
+        assert_eq!((channel_mask(draw.blend), adds_alpha(draw.blend)), (ChannelMask { rgb: false, alpha: true }, true));
+        assert!(frame.vertices().iter().all(|vertex| vertex.color == 0x0100_0000));
+        assert_eq!((draw.tests & test_flags::ALPHA_TEST, stats.approximated_draws, stats.color_masked_draws), (0, 0, 0));
+        assert!(record(&ge, &mut memory, 0xFE).0.vertices().iter().all(|vertex| vertex.color == 0));
+
+        // In 3D: left out as before.
+        ge.set_register(cmd(op::VERTEX_TYPE, SPRITE_FORMAT & !0x80_0000));
+        assert!(record(&ge, &mut memory, 0xFF).0.draws().is_empty());
+        ge.set_register(cmd(op::VERTEX_TYPE, SPRITE_FORMAT));
+
+        // The window: tested exactly, the alpha kept (its own count isn't done: counted).
+        ge.set_register(cmd(op::ALPHA_TEST_ENABLE, 0));
+        ge.set_register(cmd(op::BLEND_MODE, 0x032));
+        ge.set_register(cmd(op::STENCIL_TEST, 0x0F_0103));
+        let (frame, stats) = record(&ge, &mut memory, 0xCF);
+        let draw = frame.draws()[0];
+        let state = stencil_index(draw.blend).and_then(|index| frame.stencil_states.get(index).copied()).expect("a stencil state");
+        assert_eq!((state.test(), state.write()), (Some((3, 1, 0x0F)), None));
+        assert!(!state.passes(1) && state.passes(0) && state.passes(2));
+        assert_eq!((draw.blend & crate::blend::BLEND_WRITES_ALPHA, stats.approximated_by_reason[8]), (0, 1));
+    }
+
     /// The framebuffer's alpha is the PSP's stencil. MTX Mototrax clears it
     /// to 0 with each frame (CLEAR 701, material alpha 0) and writes it
     /// nowhere else; its blur quad weights the previous frame by it. We made
@@ -5715,6 +5795,7 @@ mod tests {
         let (blend, _, approximated) = record(&ge, &mut memory);
         assert_eq!((blend.map(|blend| blend & BLEND_WRITES_ALPHA), approximated), (Some(BLEND_WRITES_ALPHA), 0));
         assert_eq!(blend.and_then(crate::blend::stencil_index), Some(0));
+        ge.set_register(cmd(op::STENCIL_TEST, 1)); // always
         ge.set_register(cmd(op::STENCIL_OP, 0x04_0000)); // INCR on pass
         let (blend, _, approximated) = record(&ge, &mut memory);
         assert_eq!((blend.map(|blend| blend & BLEND_WRITES_ALPHA), approximated), (Some(BLEND_WRITES_ALPHA), 1));

@@ -648,7 +648,7 @@ impl FrameLoop {
         self.screen_from_target = false;
         let alpha_mask = ALPHA_MASK.load(Ordering::Relaxed);
         let keep_target_alpha = alpha_mask == 2 || (alpha_mask == 1 && blend::keep_target_alpha(self.target_alpha_read, render_count));
-        draw::set_keep_target_alpha(keep_target_alpha);
+        draw::set_keep_target_alpha(keep_target_alpha, keep_target_alpha);
         self.contents.iter_mut().for_each(nativeres_core::black_texels::TargetContents::forget);
         self.scene_offscreen = None;
         targets.targets[target].last_used = render_count;
@@ -715,9 +715,14 @@ impl FrameLoop {
         }
         early.part_left -= 1;
         if (draw.blend & BLEND_ENABLED != 0 && blend::reads_destination_alpha(draw.blend))
-            || frame.stencil_state_of(draw).is_some_and(|state| state.test().is_some())
+            || frame.stencil_state_of(draw).is_some_and(|state| state.asks_for_exact_blends())
         {
             early.alpha_read = true;
+        }
+        // Kept from the first stencil test on: the clears and marks before
+        // it write the alpha alone, whether it is kept or not.
+        if frame.tests_stencil_in(draw) && ALPHA_MASK.load(Ordering::Relaxed) != 0 {
+            draw::keep_target_alpha_from_here();
         }
         draw::draw_state(frame.vertices(), draw, indices);
         if HIDE_DRAWS.load(Ordering::Relaxed) == 1 && hidden_draws::colourless_depth_only(draw) {

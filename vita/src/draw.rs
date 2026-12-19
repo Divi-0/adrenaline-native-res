@@ -1529,14 +1529,16 @@ fn read_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool) -> Option<Re
 /// draws with a separate specular colour (the fast programs leave it out)
 /// or a stencil state (done exactly by the generic program or GXM's alpha
 /// factors, `stencil_way`).
-fn wide_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool) -> Option<ReadVariant> {
+///
+/// `exact_blends`: `Draws::exact_blends`.
+fn wide_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool, exact_blends: bool) -> Option<ReadVariant> {
     // Whatever the game reads: GXM can't blend these at all.
     if blend::doubles_source_alpha(draw.blend) {
         return nativeres_core::frame::wide_variant(draw.flags, draw.blend, keep_target_alpha);
     }
     match BLEND_8888.load(Ordering::Relaxed) {
         0 => return None,
-        1 if !keep_target_alpha => return None,
+        1 if !exact_blends => return None,
         _ => {}
     }
     // A stencil value written without a test (Kenka Bancho's world): a
@@ -1936,6 +1938,9 @@ pub struct Draws {
     /// This frame's decision: draws keep the target's alpha (the PSP's
     /// stencil) unless they write it.
     pub keep_target_alpha: bool,
+    /// The game reads that alpha so that `BLEND_8888` 1 blends as the GE
+    /// does (core `StencilState::asks_for_exact_blends`).
+    exact_blends: bool,
     /// The depth bias levels of the frame's flat draws so far (core
     /// `tie_levels`; `begin_frame_ties` starts them anew).
     ties: nativeres_core::tie_levels::TieLevels,
@@ -1989,6 +1994,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     programs_psp_depth: false,
     state: FORGOTTEN,
     keep_target_alpha: false,
+    exact_blends: false,
     ties: nativeres_core::tie_levels::TieLevels::new(),
     alpha_test_cache: [0; 4],
     slope_uniform: None,
@@ -3816,7 +3822,7 @@ impl Draws {
         let mut choice = read_choice(frame, draw, keep);
         // An 8-bit one: blended as the GE does (`BLEND_8888`).
         if choice.is_none() && programs_ready {
-            choice = wide_choice(frame, draw, keep);
+            choice = wide_choice(frame, draw, keep, self.exact_blends);
         }
         // 2 x source alpha: the flat program's sibling where the draw needs
         // no more than the flat one and the game reads no target alpha (then
@@ -4891,7 +4897,7 @@ impl Draws {
         let mut choice = read_choice(frame, draw, self.keep_target_alpha);
         // An 8-bit target: blended as the GE does (`BLEND_8888`).
         if choice.is_none() {
-            choice = wide_choice(frame, draw, self.keep_target_alpha);
+            choice = wide_choice(frame, draw, self.keep_target_alpha, self.exact_blends);
         }
         // Alpha 0 at every vertex: a normal blend leaves the target as it
         // is (`ReadWay::Invisible`, MHF's full-screen fade quad).
@@ -5833,8 +5839,14 @@ pub fn copy_program() -> *mut c_void {
 
 /// This frame's decision: draws keep the target's alpha (the PSP's
 /// stencil), see frame_loop.rs.
-pub fn set_keep_target_alpha(keep: bool) {
+pub fn set_keep_target_alpha(keep: bool, exact_blends: bool) {
     draws().keep_target_alpha = keep;
+    draws().exact_blends = exact_blends;
+}
+
+/// The alpha kept by the frame's draws from now on: one tests the stencil.
+pub fn keep_target_alpha_from_here() {
+    draws().keep_target_alpha = true;
 }
 
 /// A draw's scissor, depth test and culling; `vertices`: its frame's
