@@ -3639,9 +3639,9 @@ impl Draws {
         pieces
     }
 
-    /// The corners of a draw sampled at the PSP pixel's centre where the GE
-    /// draws them (core `texel_grid::placed_corners`), in the frame pool with
-    /// a list counting them. None (the draw's own vertices): not such a draw,
+    /// The corners of a draw sampled at the PSP pixel's centre, or of a nearest one
+    /// put on the texel grid, where the GE draws them (core
+    /// `texel_grid::placed_corners`), in the frame pool with a list counting them. None (the draw's own vertices): not such a draw,
     /// a separate specular colour or clip distances (the raw programs' only),
     /// or the pool is full.
     #[inline(never)]
@@ -3753,8 +3753,12 @@ impl Draws {
         // with the same offset (below), from a triangle list in the core's
         // order (no strip; no culls, which would drop triangles from it).
         let snap = grid.filter(|grid| !grid.is_nearest());
-        let black = black.filter(|_| snap.is_none());
-        let Some((indices, index_count)) = self.draw_indices(frame, draw, source, snap.is_none()) else {
+        // A nearest draw's quads on whole pixels and texels (core
+        // `GridSampling::turns`): its own program, our corners. (Not over a
+        // target texture's scale, nor where nearest draws are filtered.)
+        let turns = grid.filter(|grid| grid.turns && uv_scale == [1.0, 1.0] && !smooth_textures());
+        let black = black.filter(|_| snap.is_none() && turns.is_none());
+        let Some((indices, index_count)) = self.draw_indices(frame, draw, source, snap.is_none() && turns.is_none()) else {
             return; // the frame pool is full
         };
         let snap = snap.filter(|grid| index_count == 3 * grid.triangles as u32 && self.index_primitive == gxm::PRIMITIVE_TRIANGLES);
@@ -3775,7 +3779,7 @@ impl Draws {
         // Triangles whose corners all have alpha 0 in a blend that then
         // keeps the target: left out (core zero_alpha). (Not next to the
         // black-texel cull below, which reads the draw's own index list.)
-        if black.is_none() && snap.is_none() && near.is_none() {
+        if black.is_none() && snap.is_none() && turns.is_none() && near.is_none() {
             if let Some((list, count)) = self.cull_zero_alpha(frame, draw, source, indices, index_count) {
                 if count == 0 {
                     return; // nothing of the draw is left
@@ -4327,7 +4331,9 @@ impl Draws {
         // drawn as screen-space vertices of ours whatever the draw's own are.
         let placed = match &snap {
             Some((grid, ..)) if grid.is_centre() => self.placed_vertices(frame, draw, grid, ahead.entry()),
-            _ => None,
+            // (Without our programs, or cut at the near plane: its own.)
+            _ if fragment.is_null() || near.is_some() || self.index_primitive != gxm::PRIMITIVE_TRIANGLES => None,
+            _ => turns.as_ref().and_then(|grid| self.placed_vertices(frame, draw, grid, ahead.entry())),
         };
         if let Some((_, list, count)) = placed {
             (indices, index_count) = (list, count);

@@ -229,6 +229,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-whole-sprites") {
         nativeres_core::texel_grid::WHOLE_SPRITES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-texel-turns`: nearest quads that show one texel after the other
+    // keep their own corners, as before 2026-12-19 (core
+    // `texel_grid::TEXEL_TURNS`, debug `texelturns 0`).
+    if args.iter().any(|arg| arg == "--no-texel-turns") {
+        nativeres_core::texel_grid::TEXEL_TURNS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-pixel-edges`: their triangles cover the 2x pixels of their own
     // edges, as before 2026-12-11 (core `texel_grid::PIXEL_EDGES`, debug
     // `pixeledges 0`).

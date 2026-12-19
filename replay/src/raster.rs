@@ -536,14 +536,14 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             }
             println!(
                 "grid draw {index}: {} {:?} from_target {} blend {:08x} tests {:08x} tex {} flags {:x} offsets {:?} box {:.2},{:.2}-{:.2},{:.2} first {:?}",
-                if grid.is_centre() { "centre" } else { "grid" },
+                if grid.is_centre() { "centre" } else if grid.turns { "turns" } else { "grid" },
                 nativeres_core::frame::read_variant(draw.flags, draw.blend, reads_target_alpha, true),
                 from_target.is_some(),
                 draw.blend,
                 draw.tests,
                 draw.texture,
                 draw.flags,
-                (0..grid.triangles).map(|i| grid.offset(i)).collect::<Vec<_>>(),
+                (0..grid.triangles.min(32)).map(|i| grid.offset(i)).collect::<Vec<_>>(),
                 lo.0,
                 lo.1,
                 hi.0,
@@ -869,7 +869,7 @@ fn draw_one_black(
     // Sampled at the PSP pixel's centre: the PSP's pixels covered, on the GE's
     // planes (core texel_grid `placed_corners`; `--no-pixel-edges`: as before).
     let mut placed = Vec::new();
-    if let Some(grid) = grid.filter(|grid| grid.is_centre()) {
+    if let Some(grid) = grid.filter(|grid| grid.is_placed()) {
         placed = vec![FrameVertex::default(); 3 * grid.triangles];
         if !nativeres_core::texel_grid::placed_corners(frame, draw, &grid, None, &mut placed) {
             placed.clear();

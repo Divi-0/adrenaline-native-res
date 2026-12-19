@@ -406,14 +406,15 @@ unsafe fn go_through(frame: &Frame, range: core::ops::Range<usize>, stretch: &St
     }
 }
 
-/// `draw` on the texel grid, and its corners if it is sampled at the pixel's
-/// centre: read and transformed once for both.
+/// `draw` on the texel grid, and its corners if they are placed (sampled at
+/// the pixel's centre, or a nearest draw put on the grid): read and
+/// transformed once for both.
 /// (Not inlined: the corners kept, 12 KiB, are on the stack only here.)
 #[inline(never)]
 fn on_grid(frame: &Frame, draw: &Draw, alloc: &mut dyn FnMut(u32, u32) -> *mut c_void) -> (Option<GridSampling>, Option<Placed>) {
     let mut kept = KeptCorners::new();
     let grid = texel_grid::grid_sampling_keeping(frame, draw, &mut kept);
-    let placed = grid.as_ref().filter(|grid| grid.is_centre()).and_then(|grid| placed_vertices(frame, draw, grid, Some(&kept), alloc));
+    let placed = grid.as_ref().filter(|grid| grid.is_placed()).and_then(|grid| placed_vertices(frame, draw, grid, Some(&kept), alloc));
     (grid, placed)
 }
 
