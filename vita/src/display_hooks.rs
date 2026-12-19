@@ -561,6 +561,7 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
     if !on_display_thread() {
         return next();
     }
+    crate::texture_leftovers::display_pass();
     COPIED_EARLY.store(false, Relaxed);
     let last = LAST_LCD_SYNC_US.load(Relaxed);
     let before = now();

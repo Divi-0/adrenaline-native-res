@@ -101,6 +101,7 @@ pub mod tie_levels;
 pub mod texgen_run;
 pub mod texture;
 pub mod texture_cache;
+pub mod texture_leftovers;
 pub mod transform;
 pub mod triple_buffer;
 pub mod uniform_layout;

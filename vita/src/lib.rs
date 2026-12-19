@@ -40,6 +40,9 @@
 //! - `platform`: where PSP memory is mapped, fast copies out of it.
 //! - `textures`: the display thread's texture cache (decoding, re-checks,
 //!   the worker thread for big textures).
+//! - `texture_leftovers`: frees the depth buffers and render targets
+//!   Adrenaline's vita2d leaves of the textures it frees (its menu's
+//!   savestate pictures).
 //! - `sys`: the Vita system functions we call.
 //! - `adrenaline`: the few things that need Adrenaline's own state.
 //! - `menu`, `options_screen`: our entry in Adrenaline's Settings and our
@@ -94,6 +97,7 @@ pub mod shaders;
 pub mod sys;
 pub mod taihen;
 pub mod targets;
+pub mod texture_leftovers;
 pub mod textures;
 pub mod threads;
 pub mod uniforms;

@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use nativeres_core::options::start_skip;
 use nativeres_core::report::TextBuffer;
 
-use crate::{adrenaline, capture, display_hooks, ext, io_hooks, log, movie_memory, options, psp_plugin, render_log, sys, user_log};
+use crate::{adrenaline, capture, display_hooks, ext, io_hooks, log, movie_memory, options, psp_plugin, render_log, sys, texture_leftovers, user_log};
 
 /// Process time (us) of module_start (the start's timeline goes into the
 /// capture log, which the PC keeps even when the start crashes).
@@ -126,6 +126,11 @@ unsafe extern "C" fn start_thread(_args: u32, _argp: *mut c_void) -> i32 {
     if skip & start_skip::DISPLAY_HOOKS == 0 {
         // Not counted: without them nothing is lent, all else works.
         for (name, id) in movie_memory::install() {
+            render_log::line(format_args!("hook {}: {:08x}\n", name, id));
+        }
+        // Not counted either: without them Adrenaline's menu leaks as it
+        // does alone.
+        for (name, id) in texture_leftovers::install() {
             render_log::line(format_args!("hook {}: {:08x}\n", name, id));
         }
     }
