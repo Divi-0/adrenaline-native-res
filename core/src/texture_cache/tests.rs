@@ -1274,6 +1274,105 @@ fn a_vram_texture_back_after_a_pause_is_decoded() {
     assert_eq!(test.host.shows(shown), test.host.data_hash(&tiles));
 }
 
+/// Final Fantasy's field draws its fog and light from small VRAM textures
+/// (64x64 and 128x128 CLUT4 at 041dc000 and after it), its menu's four
+/// crystals are 256x64 CLUT8 ones at 04174000: when the menu closes, the
+/// field's tiles are loaded over them once the GE drew its last frame, which
+/// then could show without crystals. All are under `BACKGROUND_MIN_BYTES`.
+fn small_vram_textures() -> [TextureDescriptor; 4] {
+    [
+        texture(VRAM_START + 0x1D_C000, 64, 64, format::CLUT4),
+        TextureDescriptor { swizzled: 1, ..texture(VRAM_START + 0x17_4000, 256, 64, format::CLUT8) },
+        texture(VRAM_START + 0x15_4000, 16, 1, format::CLUT4), // (two words)
+        TextureDescriptor { buffer_width: 512, ..texture(VRAM_START + 0x10_0000, 32, 32, format::CLUT8) }, // a window into a sheet
+    ]
+}
+
+/// The game loads another picture over all the texture's bytes.
+fn load_over(test: &mut Test, wanted: &TextureDescriptor, seed: u32) {
+    for word in 0..texture::data_size(wanted).unwrap() / 4 {
+        test.host.write(wanted.address + 4 * word, seed.wrapping_mul(0x9E37_79B9) ^ word.wrapping_mul(0x0101_0107));
+    }
+    test.host.vram.changes += 1;
+}
+
+/// As `vram_tiles_rewritten_after_the_frame_was_drawn_stay_as_drawn`, for
+/// textures under 64 KiB, which had no capture sample.
+#[test]
+fn small_vram_textures_rewritten_after_the_frame_was_drawn_stay_as_drawn() {
+    for wanted in small_vram_textures() {
+        let mut test = Test::new();
+        load_over(&mut test, &wanted, 1);
+        let (before, drawn) = (test.host.data_hash(&wanted), drawn_now(&test, &wanted));
+        for _ in 0..3 {
+            use_drawn(&mut test, &wanted, drawn);
+        }
+        load_over(&mut test, &wanted, 2);
+        let last = use_drawn(&mut test, &wanted, drawn);
+        assert_eq!(test.host.shows(last), before, "{}x{}: as the GE drew it", wanted.width, wanted.height);
+        // Drawn with the new pixels: shown at once.
+        let drawn = drawn_now(&test, &wanted);
+        let next = use_drawn(&mut test, &wanted, drawn);
+        assert_eq!(test.host.shows(next), test.host.data_hash(&wanted));
+    }
+}
+
+/// Rewritten every frame before the GE draws it: never drawn stale.
+#[test]
+fn a_small_vram_texture_rewritten_before_the_frame_is_decoded() {
+    for wanted in small_vram_textures() {
+        let mut test = Test::new();
+        for frame in 0..40 {
+            load_over(&mut test, &wanted, frame);
+            let drawn = drawn_now(&test, &wanted);
+            let shown = use_drawn(&mut test, &wanted, drawn);
+            assert_eq!(test.host.shows(shown), test.host.data_hash(&wanted), "frame {frame}");
+        }
+    }
+}
+
+/// A change of one word, sampled or not, is drawn at once: the sample only
+/// ever keeps a texture whose memory holds other sampled words by now. If a
+/// missed change is followed by one the sample sees, the frame between shows
+/// the pixels before it (as late as it was early without the sample); the
+/// next frame is right again.
+#[test]
+fn a_change_the_small_sample_misses_is_drawn_at_once() {
+    let wanted = small_vram_textures()[0];
+    for word in 0..texture::data_size(&wanted).unwrap() / 4 {
+        let mut test = Test::new();
+        load_over(&mut test, &wanted, 1);
+        let drawn = drawn_now(&test, &wanted);
+        use_drawn(&mut test, &wanted, drawn);
+        test.host.write(wanted.address + 4 * word, 0x5555_0000 + word);
+        test.host.vram.changes += 1;
+        let drawn = drawn_now(&test, &wanted);
+        let shown = use_drawn(&mut test, &wanted, drawn);
+        assert_eq!(test.host.shows(shown), test.host.data_hash(&wanted), "word {word}");
+        load_over(&mut test, &wanted, 2); // (after this frame was drawn)
+        use_drawn(&mut test, &wanted, drawn);
+        let drawn = drawn_now(&test, &wanted);
+        let next = use_drawn(&mut test, &wanted, drawn);
+        assert_eq!(test.host.shows(next), test.host.data_hash(&wanted), "word {word}, the next frame");
+    }
+}
+
+/// Water moving elsewhere in a tile's sheet doesn't change the tile's sample.
+#[test]
+fn a_small_sample_reads_only_the_textures_own_texels() {
+    let mut test = Test::new();
+    let tile = small_vram_textures()[3];
+    load_over(&mut test, &tile, 1);
+    let drawn = drawn_now(&test, &tile);
+    assert_ne!(drawn, 0);
+    for row in 0..32 {
+        for word in 32 / 4..512 / 4 {
+            test.host.write(tile.address + 512 * row + 4 * word, 0xDEAD_BEEF);
+        }
+    }
+    assert_eq!(drawn_now(&test, &tile), drawn);
+}
+
 /// The capture's sample and the display's read the same words.
 #[test]
 fn the_captures_sample_is_the_displays() {
@@ -1282,7 +1381,17 @@ fn the_captures_sample_is_the_displays() {
     let tiles = vram_tiles();
     assert_eq!(drawn_now(&test, &tiles), staging::sample_hash(&test.host, &tiles) | 1);
     assert_eq!(staging::drawn_sample(&tiles, &mut |_, _| false), 0, "unreadable: not sampled");
-    assert_eq!(staging::drawn_sample(&texture(VRAM_START, 64, 64, format::CLUT8), &mut |_, _| true), 0, "small: not compared this way");
+    for small in small_vram_textures() {
+        load_over(&mut test, &small, 7);
+        let drawn = drawn_now(&test, &small);
+        assert_ne!(drawn, 0);
+        assert_eq!(drawn, staging::small_vram_sample(&test.host, &small));
+        let layout = StagedLayout::of(&small);
+        let mut staged = vec![0u8; STAGING_SIZE];
+        let size = stage(&test.host, &small, &layout, &mut staged);
+        assert_eq!(drawn, staging::staged_small_sample(&layout, &staged[..size as usize]), "of the bytes decoded");
+        assert_eq!(staging::drawn_sample(&small, &mut |_, _| false), 0, "unreadable: not sampled");
+    }
 }
 
 /// FF1 reuses its font texture for the field right after the menu's last
