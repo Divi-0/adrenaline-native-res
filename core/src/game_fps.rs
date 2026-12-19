@@ -98,6 +98,8 @@ pub struct DrawStats {
     held: u32,
     skipped: u32,
     last_frame: Option<u32>,
+    /// `repeats` at the last new picture.
+    last_repeats: u32,
     last_new_us: u64,
     gap_us: u64,
     cpu_sum_us: u64,
@@ -126,6 +128,7 @@ impl DrawStats {
             held: 0,
             skipped: 0,
             last_frame: None,
+            last_repeats: 0,
             last_new_us: 0,
             gap_us: 0,
             cpu_sum_us: 0,
@@ -189,9 +192,12 @@ impl DrawStats {
     /// One display pass that showed our picture of PSP frame `shown_frame`
     /// at `now_us`: `cpu_us` our frame's time on the display thread,
     /// `swap_us` the previous pass's wait to queue its picture, `game` the
-    /// capture's completed frame count. True when a new second's values
+    /// capture's completed frame count, `repeats` those of them that showed
+    /// the picture before again (`frame_gate::RepeatedFlips`): no pictures,
+    /// so neither counted as game frames nor as skipped. True when a new second's values
     /// are there (the label must be drawn again).
-    pub fn pass(&mut self, now_us: u64, shown_frame: u32, cpu_us: u64, swap_us: u64, game: u32) -> bool {
+    pub fn pass(&mut self, now_us: u64, shown_frame: u32, cpu_us: u64, swap_us: u64, game: u32, repeats: u32) -> bool {
+        let game = game.wrapping_sub(repeats);
         if self.since_us == 0 || now_us.wrapping_sub(self.since_us) > RESTART_US {
             // A first pass, or back after a long gap (renderer off, game
             // paused): start over, old gaps included.
@@ -200,6 +206,7 @@ impl DrawStats {
             self.values = values;
             self.new_second(now_us, game);
             self.last_frame = Some(shown_frame);
+            self.last_repeats = repeats;
             self.last_new_us = now_us;
             return false;
         }
@@ -209,8 +216,10 @@ impl DrawStats {
             _ => {
                 self.drawn += 1;
                 if let Some(last) = self.last_frame {
-                    self.skipped += shown_frame.wrapping_sub(last).saturating_sub(1).min(1000);
+                    let passed = shown_frame.wrapping_sub(last).saturating_sub(1).min(1000);
+                    self.skipped += passed.saturating_sub(repeats.wrapping_sub(self.last_repeats));
                 }
+                self.last_repeats = repeats;
                 // In whole refreshes: the pass's CPU time jitters by a few
                 // ms, the screen changes only at a refresh (20 ms read as
                 // 1 refresh, a held frame as 2).
@@ -347,7 +356,7 @@ mod tests {
     fn stats_count_new_held_and_skipped_frames_over_a_second() {
         let mut stats = DrawStats::new();
         // The first pass only starts counting.
-        assert!(!stats.pass(10_000_000, 100, 1000, 0, 500));
+        assert!(!stats.pass(10_000_000, 100, 1000, 0, 500, 0));
         // 60 passes 1/60 s apart: frame steps 1, except pass 11 showing
         // the same frame again and pass 21 jumping two frames.
         let mut frame = 100;
@@ -361,7 +370,7 @@ mod tests {
             }
             let cpu = if pass == 30 { 3400 } else { 1000 };
             let swap = if pass == 5 { 200 } else { 0 };
-            changed = stats.pass(10_000_000 + pass * 16_667, frame, cpu, swap, 500 + pass as u32);
+            changed = stats.pass(10_000_000 + pass * 16_667, frame, cpu, swap, 500 + pass as u32, 0);
         }
         assert!(changed);
         let values = stats.values().unwrap();
@@ -381,7 +390,7 @@ mod tests {
     #[test]
     fn the_one_percent_low_takes_the_worst_gaps_of_ten_seconds() {
         let mut stats = DrawStats::new();
-        stats.pass(0 + 1, 0, 0, 0, 0);
+        stats.pass(0 + 1, 0, 0, 0, 0, 0);
         // 10 s of steady frames with 6 held ones (a 1% low of 30) ...
         let mut now = 1u64;
         let mut frame = 0;
@@ -390,14 +399,14 @@ mod tests {
             if pass % 100 != 50 {
                 frame += 1;
             }
-            stats.pass(now, frame, 0, 0, pass as u32);
+            stats.pass(now, frame, 0, 0, pass as u32, 0);
         }
         assert_eq!(stats.values().unwrap().low, 30);
         // ... then 10 s without: the old gaps leave the ring, back to 60.
         for pass in 601..=1200u64 {
             now += 16_667;
             frame += 1;
-            stats.pass(now, frame, 0, 0, pass as u32);
+            stats.pass(now, frame, 0, 0, pass as u32, 0);
         }
         assert_eq!(stats.values().unwrap().low, 60);
     }
@@ -405,12 +414,12 @@ mod tests {
     #[test]
     fn pass_time_jitter_is_not_a_held_frame() {
         let mut stats = DrawStats::new();
-        stats.pass(1, 0, 0, 0, 0);
+        stats.pass(1, 0, 0, 0, 0, 0);
         // New pictures every refresh, the passes' CPU times 13 .. 20 ms apart.
         let mut now = 1u64;
         for pass in 1..=120u64 {
             now += if pass % 2 == 0 { 20_000 } else { 13_366 };
-            stats.pass(now, pass as u32, 0, 0, pass as u32);
+            stats.pass(now, pass as u32, 0, 0, pass as u32, 0);
         }
         let values = stats.values().unwrap();
         assert_eq!(values.gap_ms, 17);
@@ -438,5 +447,20 @@ mod tests {
         // Big values are cut at the width, no panic.
         let big = DrawStatsValues { game: 999, drawn: 999, low: 999, held: 9999, skipped: 9999, gap_ms: 999, cpu_avg: 9999, cpu_max: 9999, swap_max: 9999 };
         assert!(draw_stats_label(&big, &mut pixels) <= STATS_WIDTH);
+    }
+
+    /// Persona 2: 60 flips a second, every second one the same picture again.
+    #[test]
+    fn repeated_flips_are_neither_game_frames_nor_skipped_ones() {
+        let mut stats = DrawStats::new();
+        let mut changed = false;
+        for pass in 0..=61u32 {
+            let picture = pass / 2;
+            changed |= stats.pass(1 + pass as u64 * 16_683, 2 * picture, 0, 0, 1 + pass, pass.div_ceil(2));
+        }
+        assert!(changed);
+        let values = stats.values().unwrap();
+        assert!((29..=31).contains(&values.game) && (29..=31).contains(&values.drawn), "{values:?}");
+        assert_eq!(values.skipped, 0);
     }
 }

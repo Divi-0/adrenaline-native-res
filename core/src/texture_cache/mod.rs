@@ -1919,7 +1919,9 @@ pub enum WrapTap {
 /// its vertices on the CPU or in the raw arena (not raw in PSP RAM: the CPU
 /// never saw those), the largest v its fragments can have
 /// (`largest_sampled_v`) gives a last sampled row above
-/// (`opaque_source::last_sampled_row`, nearest or bilinear), and V clamped
+/// (`opaque_source::last_sampled_row`, nearest or bilinear; nearest too for
+/// bilinear draws on the texel grid that mix no row below in,
+/// `GridSampling::reads_no_row_below`), and V clamped
 /// or a first sampled row of at least -1 by its smallest corner v
 /// (`opaque_source::first_sampled_row`; V repeating, row -1 is the last
 /// row: the tap next to row 0, which counts as `wrap_tap` says; rows above
@@ -1956,7 +1958,11 @@ pub fn reads_only_top_rows(frame: &Frame, index: usize, smooth: bool, wrap_tap: 
             }
         }
         let v = largest_sampled_v(frame, draw, largest);
-        crate::opaque_source::last_sampled_row(v, texture.height, linear) < texture::TOP_SAMPLE_ROWS
+        let above = |linear: bool| crate::opaque_source::last_sampled_row(v, texture.height, linear) < texture::TOP_SAMPLE_ROWS;
+        // (A bilinear draw one texel to a pixel takes the nearest texel, or
+        // with it 1/16 of a neighbour: its last row mixes the next one in
+        // only if that is the one below. Asked only where that decides.)
+        above(linear) || linear && above(false) && crate::texel_grid::grid_sampling(frame, draw).is_some_and(|grid| grid.reads_no_row_below())
     })
 }
 

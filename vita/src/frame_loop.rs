@@ -32,7 +32,7 @@ use nativeres_core::texture::ALL_ROWS_OPAQUE;
 use nativeres_core::texture::format as texture_format;
 use nativeres_core::texture_cache::MAX_RENDER_TARGETS;
 
-use crate::capture::{COMPLETED_FRAME_COUNT, GPU_TRANSFORM_READY, set_mip_mode};
+use crate::capture::{GPU_TRANSFORM_READY, PICTURE_FRAME_COUNT, set_mip_mode};
 use crate::draw::{self, REDRAW_SKIP};
 use crate::frames::{acquire_frame, wait_for_frame};
 
@@ -645,7 +645,7 @@ impl FrameLoop {
         // frame we have even if it isn't new, if the game hasn't shown
         // another since (it is paused: we would otherwise only ever show
         // the game's own picture).
-        let newest = frame.frame_number.wrapping_add(1) == COMPLETED_FRAME_COUNT.load(Ordering::Acquire);
+        let newest = frame.frame_number.wrapping_add(1) == PICTURE_FRAME_COUNT.load(Ordering::Acquire);
         self.frame_pending |= is_new || (targets.shown.is_none() && newest);
         if FORCE_REDRAW.swap(0, Ordering::Relaxed) != 0 {
             self.frame_pending = true;

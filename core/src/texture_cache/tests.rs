@@ -2242,6 +2242,31 @@ fn a_repeating_movie_frame_whose_drawn_rows_are_unchanged_is_shown() {
     assert!(reads_only_top_rows(&frame, 0, false, WrapTap::Counts));
 }
 
+/// Persona 2's movies (2026-12-19): columns over the whole screen, one texel
+/// to a pixel, bilinear, the texture's rows from 272 on the other movie
+/// buffer. The last pixel row at 2x would mix row 272 in, but such a draw
+/// takes the GE's own samples (core texel_grid): the texel, or with it 1/16
+/// of the one above. Up to a third of the movie's frames were left out for it.
+#[test]
+fn a_draw_on_the_texel_grid_reads_no_row_below_its_own() {
+    use crate::frame::{draw_flags, Draw, FrameVertex};
+    let reads_top_rows = |bottom: f32, v: f32| {
+        let mut frame = crate::frame::new_boxed_frame();
+        let index = frame.add_texture(texture(RAM_START, 512, 512, format::ABGR8888)).unwrap();
+        let corner = |x: f32, y: f32| FrameVertex { x, y, u: x / 512.0, v: y / bottom * v / 512.0, w: 1.0, color: !0, ..Default::default() };
+        let (first_vertex, first_index) = (frame.vertices().len() as u32, frame.indices().len() as u32);
+        for at in [corner(0.0, 0.0), corner(64.0, 0.0), corner(0.0, bottom), corner(0.0, bottom), corner(64.0, 0.0), corner(64.0, bottom)] {
+            frame.add_corner(first_vertex, at).unwrap();
+        }
+        let flags = draw_flags::TEXTURED | draw_flags::LINEAR_FILTER | draw_flags::CLAMP_U | draw_flags::CLAMP_V;
+        frame.finish_draw(Draw { first_vertex, first_index, texture: index, flags, scissor_right: 479, scissor_bottom: 271, ..Default::default() });
+        reads_only_top_rows(&frame, 0, false, WrapTap::Counts)
+    };
+    assert!(reads_top_rows(272.0, 272.0), "one texel to a pixel: rows 0-271");
+    assert!(!reads_top_rows(271.0, 272.0), "stretched: the filter mixes row 272 in");
+    assert!(!reads_top_rows(272.0, 273.0), "row 272 itself");
+}
+
 /// A decode of a texture's first 272 rows (`TOP_ROW_DECODES`) gives the
 /// same texels in those rows as the whole decode, for every format the
 /// cache decodes on the CPU, swizzled or not, staged whole or compact (a

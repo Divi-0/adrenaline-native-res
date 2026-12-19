@@ -157,6 +157,12 @@ pub static CAPTURED_FRAME_NUMBER: AtomicU32 = AtomicU32::new(0);
 /// recorded frame's `frame_number` is the count before it ended). Equal to
 /// `frame_number + 1` of a frame while the game hasn't shown another since.
 pub static COMPLETED_FRAME_COUNT: AtomicU32 = AtomicU32::new(0);
+/// `COMPLETED_FRAME_COUNT` without the flips since that showed the same
+/// picture again (core `frame_gate::RepeatedFlips`): `frame_number + 1` of
+/// the frame on the PSP's screen.
+pub static PICTURE_FRAME_COUNT: AtomicU32 = AtomicU32::new(0);
+/// How many flips showed the picture before again and were left out.
+pub static REPEATED_FLIPS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether textured 3D draws are left to the
 /// GPU's transform (`Capture::set_gpu_transform`; on by default). Only
@@ -2500,6 +2506,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut skipping = false;
     // Whether each recorded frame is shown (core frame_gate).
     let mut gate = nativeres_core::frame_gate::FrameGate::new();
+    let mut repeats = nativeres_core::frame_gate::RepeatedFlips::new();
     // The plugin's given-up GE sync waits when the frame being recorded
     // started (set where `recording` is).
     let mut timeouts_at_start = 0u32;
@@ -2741,6 +2748,13 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             }
 
             COMPLETED_FRAME_COUNT.store(state.capture.frames_completed(), Ordering::Relaxed);
+            // The same picture again: the last frame stays the newest one.
+            let repeated = repeats.repeats(state.last_frame.commands, state.last_frame.displayed);
+            if repeated {
+                REPEATED_FLIPS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                PICTURE_FRAME_COUNT.store(state.capture.frames_completed(), Ordering::Release);
+            }
             if state.capture.waiting_for_ge_state() {
                 ge_state_frames += 1;
             }
@@ -2796,7 +2810,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     without_ge_state,
                     sync_timeouts: (timeouts_at_start, ring.header().sync_timeouts),
                 };
-                if gate.should_show(&checks) {
+                if gate.should_show(&checks) && !repeated {
                     // Published first, the bookkeeping after it (the next
                     // VRAM plan, a dump, the log line: ~0.45 ms in MHF's
                     // quest), so the display has the frame that much sooner.

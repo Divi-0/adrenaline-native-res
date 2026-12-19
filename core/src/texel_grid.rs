@@ -174,6 +174,12 @@ impl GridSampling {
         !self.centre && self.offsets[..self.triangles.min(MAX_TRIANGLES)].iter().all(|&offset| offset == [0, 0])
     }
 
+    /// No triangle mixes the texel row below its nearest one in (an offset
+    /// above the centre mixes the one above).
+    pub fn reads_no_row_below(&self) -> bool {
+        !self.centre && self.offsets[..self.triangles.min(MAX_TRIANGLES)].iter().all(|offset| offset[1] <= 0)
+    }
+
     /// Triangle `i`'s offset ([0, 0] past the end; `CENTRE_OFFSET` for
     /// every triangle of a draw sampled at the centre).
     pub fn offset(&self, i: usize) -> [i8; 2] {

@@ -46,7 +46,7 @@ use nativeres_core::display_loop;
 use nativeres_core::game_fps::{self, DrawStats, STATS_HEIGHT, STATS_WIDTH};
 
 use crate::basic_programs::TextureVertex;
-use crate::capture::COMPLETED_FRAME_COUNT;
+use crate::capture::{COMPLETED_FRAME_COUNT, REPEATED_FLIPS};
 use crate::gxm::{self, Context};
 use crate::sys::{self, SceUID};
 use crate::taihen::Hook;
@@ -984,7 +984,7 @@ fn draw_stats() {
     // The last finished pass's wait in sceGxmDisplayQueueAddEntry.
     let swap_us = if profile.swapped >= profile.drawn { profile.swapped - profile.drawn } else { 0 };
     let shown = targets::SHOWN_FRAME_NUMBER.load(Relaxed);
-    if label.stats.pass(now(), shown, cpu_us, swap_us, COMPLETED_FRAME_COUNT.load(Relaxed)) {
+    if label.stats.pass(now(), shown, cpu_us, swap_us, COMPLETED_FRAME_COUNT.load(Relaxed), REPEATED_FLIPS.load(Relaxed)) {
         if let Some(values) = label.stats.values() {
             label.write_stats(&values);
         }

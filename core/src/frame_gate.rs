@@ -9,6 +9,13 @@
 //! plugin gave up while the frame was walked (the game went on rewriting
 //! what the walk read: stretched triangles from MHF's people when the
 //! capture was too slow).
+//!
+//! A flip that only shows the last picture again is left out too
+//! (`RepeatedFlips`).
+
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::stats::DisplayedFramebuffer;
 
 /// Recorded frames held back in a row for a reason that may never go away
 /// (a walk that always stops early) before one is shown anyway, so such a
@@ -62,9 +69,87 @@ impl FrameGate {
     }
 }
 
+/// Debug `repeatflips` (1, the default): a flip that shows the last drawn
+/// picture again is no frame of its own (`RepeatedFlips`). 0: drawn again.
+pub static REPEATS_LEFT_OUT: AtomicBool = AtomicBool::new(true);
+
+/// Finds flips that show the picture of the flip before again.
+///
+/// A game that draws 30 pictures a second may still flip at 60: Persona 2
+/// shows each framebuffer twice, the second time without a GE command in
+/// between. As a frame of its own such a flip cost a redraw of the same
+/// picture (its shrine: 25 ms of GPU, so 10 of 30 new pictures came late),
+/// and as a frame without draws it was judged by the CPU-picture rule
+/// (display_loop.rs `shows_cpu_written_picture`), against a target that may
+/// not have the newest picture yet: Sony's picture for a frame, a flicker.
+///
+/// Only the first such flip after a drawn frame: a game that goes on showing
+/// the buffer without the GE may be writing it with the CPU (loading
+/// screens, movies), which that rule must see.
+#[derive(Default)]
+pub struct RepeatedFlips {
+    /// What the frame before showed, if the GE ran commands for it.
+    drawn: Option<DisplayedFramebuffer>,
+}
+
+impl RepeatedFlips {
+    pub const fn new() -> RepeatedFlips {
+        RepeatedFlips { drawn: None }
+    }
+
+    /// For every frame that ended, in order, recorded or not. `commands`:
+    /// the GE commands walked for it; `shown`: the framebuffer its flip
+    /// shows. True: it shows the picture of the frame before again.
+    pub fn repeats(&mut self, commands: u32, shown: Option<DisplayedFramebuffer>) -> bool {
+        let before = self.drawn.take();
+        if commands != 0 {
+            self.drawn = shown;
+            return false;
+        }
+        before.is_some() && before == shown && REPEATS_LEFT_OUT.load(Ordering::Relaxed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const A: Option<DisplayedFramebuffer> = Some(DisplayedFramebuffer { address: 0x0400_0000, stride: 512, pixel_format: 3 });
+    const B: Option<DisplayedFramebuffer> = Some(DisplayedFramebuffer { address: 0x0408_8000, stride: 512, pixel_format: 3 });
+
+    /// Persona 2 (2026-12-19): draws, nothing, draws, nothing; each
+    /// framebuffer shown for two flips.
+    #[test]
+    fn a_flip_that_shows_the_drawn_picture_again_is_a_repeat() {
+        let mut flips = RepeatedFlips::new();
+        for _ in 0..3 {
+            assert!(!flips.repeats(16_043, A));
+            assert!(flips.repeats(0, A));
+            assert!(!flips.repeats(16_043, B));
+            assert!(flips.repeats(0, B));
+        }
+    }
+
+    /// The CPU may be writing the buffer by then.
+    #[test]
+    fn only_the_first_flip_without_the_ge_is_a_repeat() {
+        let mut flips = RepeatedFlips::new();
+        assert!(!flips.repeats(100, A));
+        assert!(flips.repeats(0, A));
+        for _ in 0..5 {
+            assert!(!flips.repeats(0, A));
+        }
+    }
+
+    #[test]
+    fn another_framebuffer_or_none_is_no_repeat() {
+        let mut flips = RepeatedFlips::new();
+        assert!(!flips.repeats(0, A), "nothing drawn before");
+        assert!(!flips.repeats(100, A));
+        assert!(!flips.repeats(0, B), "a movie's other buffer");
+        assert!(!flips.repeats(100, None));
+        assert!(!flips.repeats(0, None));
+    }
 
     #[test]
     fn a_frame_without_trouble_is_shown() {
