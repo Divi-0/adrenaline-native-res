@@ -12,9 +12,9 @@
 //! - the texture arena (see `arena`), first choice: pages of one big
 //!   phycont block. When it gets nearly full (`ARENA_SLACK`), the least
 //!   recently used textures leave it.
-//! - a memory block of its own in main memory: render-target textures
-//!   (their memory must be GPU-writable), and others when the arena is full
-//!   or doesn't exist. The PSP emulator leaves the app little main memory
+//!   Render-target textures too (the GPU may write the arena).
+//! - a memory block of its own in main memory: when the arena is full or
+//!   doesn't exist. The PSP emulator leaves the app little main memory
 //!   (~29 MiB at the start, ~3 MiB in MTX's race), and a fixed texture
 //!   budget ran it out of memory in battles (enemies invisible, flicker).
 //!   So for these the cache follows the real free memory: keep
@@ -227,11 +227,11 @@ impl TextureCache {
     pub(super) fn trim<H: Host>(&mut self, host: &mut H) {
         for slot in 0..CACHE_SIZE {
             let spare = self.retired[slot];
-            // Render-target textures are kept until memory is short (below):
-            // making one (uncached memory) takes ~6 ms, and Final Fantasy's
-            // battle start needs several at once, every battle.
+            // Render-target textures in blocks of their own are kept until
+            // memory is short (below): making one takes ~6 ms. In the arena
+            // it costs no system call, and their pages are needed.
             if self.is_ready(&spare)
-                && !spare.shape.render_target
+                && !(spare.shape.render_target && Memory::OwnBlock.holds(spare.texture.unwrap()))
                 && self.render_count >= spare.ready_at + SPARE_FRAMES
             {
                 self.free_retired(host, slot);
@@ -259,9 +259,15 @@ impl TextureCache {
     }
 
     /// A texture of this shape: a retired one if the GPU is done with it,
-    /// otherwise a new one, in the arena if there is room (render targets:
-    /// never), else in a block of its own. None if there is no memory for
-    /// it even after freeing all ready retired textures.
+    /// otherwise a new one, in the arena if there is room, else in a block of
+    /// its own. None if there is no memory for it even after freeing all
+    /// ready retired textures.
+    ///
+    /// Render targets (the GPU unswizzle's) had only blocks of their own
+    /// until 2026-12-19: with less than `MEMORY_RESERVE` of main memory free
+    /// `trim` gave them up every frame and the next ones didn't fit, so the
+    /// CPU unswizzled every second frame copy of Final Fantasy's battle
+    /// start (5 to 8 ms each).
     pub(super) fn acquire<H: Host>(&mut self, host: &mut H, shape: TextureShape) -> Option<GpuTexture> {
         if let Some(slot) = (0..CACHE_SIZE).find(|&slot| {
             let spare = &self.retired[slot];
@@ -271,7 +277,7 @@ impl TextureCache {
             return self.retired[slot].texture.take();
         }
         let bytes = shape.bytes();
-        if !shape.render_target && self.arena.exists() {
+        if self.arena.exists() {
             loop {
                 if let Some(offset) = self.arena.allocate(bytes) {
                     let texture = host.create_texture(&shape, Some(offset));

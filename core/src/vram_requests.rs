@@ -105,6 +105,21 @@ const POOL_PIECE_BYTES: u32 = crate::psp_copy::COPY_PIECE_BYTES;
 /// past that, their reads ask for the blocks.
 const SPAN_WAIT_BLOCKS: usize = 16;
 
+/// A game's frame longer than this missed a refresh (PSP time, us).
+const LATE_FRAME_US: u32 = 25_000;
+/// How long after the game last fell behind its 60 frames a second its
+/// thread checks only the textures in use (`VramRequests::narrow`).
+const HURRY_FRAMES: u32 = 75;
+/// Bytes of a recent range no recent texture uses, from which on it is cut.
+const NARROW_FROM: u32 = 128 * 1024;
+/// Frames the cut stays where it is, at least: each new one is a new table,
+/// whose ranges the plugin copies in full.
+const NARROW_KEEP: u32 = 16;
+
+/// Cut the recent texture ranges while the game misses refreshes (debug
+/// `narrowranges`, default on).
+pub static NARROW_RANGES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 /// One table entry: bytes from the start of VRAM (NativeResVramRange).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -120,10 +135,14 @@ pub struct Plan {
     pub count: usize,
     /// Bit i: `ranges[i]` is recent (see [`RECENT_FRAMES`]).
     pub recent_mask: u32,
+    /// The recent ranges checked by samples at the enqueue, not copied whole
+    /// (`VramRequests::narrow`: the range they were cut from was too big for
+    /// that, and the whole copy costs more than the samples).
+    pub samples_only: bool,
 }
 
 impl Plan {
-    const EMPTY: Plan = Plan { ranges: [VramRange { offset: 0, size: 0 }; MAX_RANGES], count: 0, recent_mask: 0 };
+    const EMPTY: Plan = Plan { ranges: [VramRange { offset: 0, size: 0 }; MAX_RANGES], count: 0, recent_mask: 0, samples_only: false };
 
     pub fn ranges(&self) -> &[VramRange] {
         &self.ranges[..self.count]
@@ -460,6 +479,14 @@ pub struct VramRequests {
     pre_refresh: u32,
     /// Blocks marked for a copy ahead since the last `take_pre_refreshed`.
     pre_refreshed: u32,
+    /// The last frames that missed a refresh (bit 0: the latest), see
+    /// `note_frame_time`.
+    late_frames: u8,
+    /// Frames left of `HURRY_FRAMES`.
+    hurry: u32,
+    /// Where `narrow` cuts (size 0: nowhere), and the `frame` it was set.
+    cut: VramRange,
+    cut_at: u32,
 }
 
 impl Default for VramRequests {
@@ -497,6 +524,10 @@ impl VramRequests {
             previous_table: Plan::EMPTY,
             pre_refresh: 0,
             pre_refreshed: 0,
+            late_frames: 0,
+            hurry: 0,
+            cut: VramRange { offset: 0, size: 0 },
+            cut_at: 0,
         }
     }
 
@@ -773,10 +804,96 @@ impl VramRequests {
         self.frame = self.frame.wrapping_add(1);
         let Some(textures) = textures else {
             self.reset();
-            return Plan { ranges: [VramRange::default(); MAX_RANGES], count: 0, recent_mask: 0 };
+            return Plan::EMPTY;
         };
         self.mark_pre_refresh();
+        self.hurry = self.hurry.saturating_sub(1);
         self.build_plan(textures, copied_generation)
+    }
+
+    /// The time between the game's last two flips (PSP time). A game that
+    /// makes most refreshes but missed 2 to 4 of the last 8 is close to its
+    /// 60 frames a second: `narrow` then spares its thread. (Asked at a frame
+    /// on time: a game at 30 has none. One long frame is a load.)
+    pub fn note_frame_time(&mut self, us: u32) {
+        let late = us > LATE_FRAME_US;
+        self.late_frames = self.late_frames << 1 | late as u8;
+        if !late && (2..=4).contains(&self.late_frames.count_ones()) {
+            self.hurry = HURRY_FRAMES;
+        }
+    }
+
+    /// The plugin checks the recent ranges in the game's thread, at each
+    /// enqueue and GE sync, and a joined range is recent as a whole. Final
+    /// Fantasy's battle start draws one 128 KiB texture of a 466 KiB range
+    /// (the rest: the field's), while every third frame the game copies the
+    /// screen to RAM with barely a millisecond to spare: the checks made it
+    /// miss the refresh, 45 frames a second for 59 (2026-12-19).
+    ///
+    /// So while the game misses refreshes (`note_frame_time`), the biggest
+    /// recent range is cut around the textures in use, and only the pieces
+    /// with one are recent. The others are checked by the copy thread like
+    /// any unused range. Only then: what the game loads into such a piece and
+    /// draws in the same frame would be seen a frame late. The cut stays
+    /// while other textures come into use (their pieces turn recent, the
+    /// table stays). Not where the capture reads blocks of its own (lists,
+    /// vertices). Returns the new count of ranges.
+    fn narrow(&mut self, plan: &mut Plan, count: usize) -> usize {
+        if self.hurry == 0 || !NARROW_RANGES.load(core::sync::atomic::Ordering::Relaxed) {
+            self.cut.size = 0;
+            return count;
+        }
+        if count + 2 > MAX_RANGES - CAPTURE_ROOM || (0..BLOCKS).any(|block| self.block_used(block)) {
+            return count;
+        }
+        let end = |range: &VramRange| range.offset + range.size;
+        let recent = |i: &usize| plan.recent_mask & (1 << *i) != 0;
+        let Some(i) = (0..count).filter(recent).max_by_key(|&i| plan.ranges[i].size) else {
+            return count;
+        };
+        let range = plan.ranges[i];
+        let frame = self.frame;
+        let (textures, last_used) = (&self.texture_ranges[..self.texture_count], &self.texture_last_used);
+        // The recent textures over `piece`: from where to where, whole blocks.
+        let used = |piece: &VramRange| {
+            let over = textures
+                .iter()
+                .zip(last_used)
+                .filter(|(texture, &last)| frame.wrapping_sub(last) < RECENT_FRAMES && texture.offset < end(piece) && end(texture) > piece.offset);
+            over.fold(None, |sum: Option<(u32, u32)>, (texture, _)| {
+                let (from, to) = (texture.offset / BLOCK_SIZE * BLOCK_SIZE, end(texture).next_multiple_of(BLOCK_SIZE));
+                let (from, to) = (from.max(piece.offset), to.min(end(piece)));
+                Some(sum.map_or((from, to), |(first, last)| (first.min(from), last.max(to))))
+            })
+        };
+        let Some((from, to)) = used(&range) else { return count };
+        let held = self.cut.size != 0 && self.cut.offset >= range.offset && end(&self.cut) <= end(&range);
+        let covers = held && self.cut.offset <= from && end(&self.cut) >= to;
+        let wasted = range.size - (to - from);
+        if !covers && wasted >= NARROW_FROM && (self.cut.size == 0 || frame.wrapping_sub(self.cut_at) >= NARROW_KEEP) {
+            self.cut = VramRange { offset: from, size: to - from };
+            self.cut_at = frame;
+        } else if !held {
+            return count;
+        }
+        let pieces = [(range.offset, self.cut.offset), (self.cut.offset, end(&self.cut)), (end(&self.cut), end(&range))];
+        plan.recent_mask &= !(1 << i);
+        plan.samples_only = true;
+        let mut next = count;
+        let mut place = Some(i);
+        for (from, to) in pieces {
+            if from == to {
+                continue;
+            }
+            let piece = VramRange { offset: from, size: to - from };
+            let at = place.take().unwrap_or_else(|| {
+                next += 1;
+                next - 1
+            });
+            plan.ranges[at] = piece;
+            plan.recent_mask |= (used(&piece).is_some() as u32) << at;
+        }
+        next
     }
 
     /// Frames since the block was last read or copied again in full
@@ -867,8 +984,9 @@ impl VramRequests {
         self.span_wait_count = 0;
 
         // Texture ranges first, then the capture's blocks.
-        let mut plan = Plan { ranges: [VramRange::default(); MAX_RANGES], count: 0, recent_mask: 0 };
+        let mut plan = Plan::EMPTY;
         let texture_part = self.joined_texture_ranges(&mut plan);
+        let texture_part = self.narrow(&mut plan, texture_part);
         // The capture's blocks: those read in the latest frames in runs of
         // their own, recent (the plugin copies recent ranges whole at the
         // enqueue while they fit `psp_copy::WHOLE_AT_ENQUEUE_BYTES`); the
@@ -2029,6 +2147,71 @@ mod tests {
             requests.plan(Some(&mut no_textures()), 0);
         }
         assert_eq!(requests.plan(Some(&mut no_textures()), 0).count, 0);
+    }
+
+    const RAYS: VramRange = VramRange { offset: 0x174000, size: 128 * 1024 };
+    /// The field's: one over the rays' texture, one behind it.
+    const FIELD: [VramRange; 2] = [VramRange { offset: 0x174000, size: 256 * 1024 }, VramRange { offset: 0x1B4000, size: 210 * 1024 }];
+
+    /// Frames of `textures`, each `times` long; the last plan, and how often
+    /// the table changed.
+    fn drawn(requests: &mut VramRequests, textures: &[VramRange], times: &[u32]) -> (Plan, u32) {
+        let (mut plan, mut changes) = (requests.built, 0);
+        for &time in times {
+            let next = requests.plan(Some(&mut textures.iter().copied()), 0);
+            changes += (next.ranges() != plan.ranges()) as u32;
+            plan = next;
+            requests.note_frame_time(time);
+        }
+        (plan, changes)
+    }
+
+    fn recent(plan: &Plan) -> Vec<VramRange> {
+        plan.ranges().iter().enumerate().filter(|(i, _)| plan.recent_mask & (1 << i) != 0).map(|(_, r)| *r).collect()
+    }
+
+    const ON_TIME: u32 = 16_683;
+    const LATE: u32 = 33_367;
+
+    /// Final Fantasy's battle start: every third frame misses its refresh.
+    #[test]
+    fn a_game_missing_refreshes_is_spared_the_checks_of_unused_textures() {
+        let whole = VramRange { offset: 0x174000, size: 466 * 1024 };
+        let mut requests = Box::new(VramRequests::new());
+        let (plan, _) = drawn(&mut requests, &FIELD, &[ON_TIME; 20]);
+        assert_eq!((recent(&plan), plan.samples_only), (std::vec![whole], false));
+        // The rays, on time: as before.
+        let (plan, _) = drawn(&mut requests, &[RAYS], &[ON_TIME; 8]);
+        assert_eq!(recent(&plan), [whole]);
+        // Two misses: only the rays' texture, cut once.
+        let (plan, changes) = drawn(&mut requests, &[RAYS], &[LATE, ON_TIME, ON_TIME, LATE, ON_TIME, ON_TIME, ON_TIME, ON_TIME]);
+        assert_eq!((recent(&plan), plan.samples_only, changes), (std::vec![RAYS], true, 1));
+        // Everything stays requested.
+        assert_eq!(plan.ranges().iter().map(|range| range.size).sum::<u32>(), whole.size);
+        let (plan, changes) = drawn(&mut requests, &[RAYS], &[ON_TIME; 40]);
+        assert_eq!((recent(&plan), changes), (std::vec![RAYS], 0));
+        // Textures behind the cut come into use: recent at once, same table.
+        let (plan, changes) = drawn(&mut requests, &[RAYS, FIELD[1]], &[ON_TIME]);
+        assert_eq!((recent(&plan).len(), changes), (2, 0));
+        // Long enough on time: one range again.
+        let (plan, changes) = drawn(&mut requests, &[RAYS], &[ON_TIME; 40]);
+        assert_eq!((recent(&plan), plan.samples_only, changes), (std::vec![whole], false, 1));
+    }
+
+    #[test]
+    fn a_game_at_30_or_60_or_with_lists_in_vram_keeps_its_ranges_whole() {
+        for times in [[LATE; 12], [ON_TIME; 12]] {
+            let mut requests = Box::new(VramRequests::new());
+            drawn(&mut requests, &FIELD, &times);
+            drawn(&mut requests, &FIELD, &times);
+            let (plan, _) = drawn(&mut requests, &[RAYS], &times);
+            assert!(!plan.samples_only && recent(&plan)[0].size == 466 * 1024, "{times:?}");
+        }
+        let mut requests = Box::new(VramRequests::new());
+        drawn(&mut requests, &FIELD, &[ON_TIME; 8]);
+        requests.block_ready(block_address(0x40));
+        let (plan, _) = drawn(&mut requests, &[RAYS], &[LATE, ON_TIME, LATE, ON_TIME, ON_TIME]);
+        assert!(!plan.samples_only);
     }
 
     /// NFS UR's main menu: ~100 textures in VRAM filled all MAX_RANGES

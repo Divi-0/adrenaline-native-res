@@ -81,6 +81,11 @@ pub static PIXEL_EDGES: AtomicBool = AtomicBool::new(true);
 /// Needs `UV_CENTRE`.
 pub static STRETCHED: AtomicBool = AtomicBool::new(true);
 
+/// Draws past `MAX_CORNERS` whose sprites are all `whole_sprite`s take the
+/// nearest texel (debug `wholesprites`, default on); off: sampled at the PSP
+/// pixel's centre, as before 2026-12-19 (the same texels).
+pub static WHOLE_SPRITES: AtomicBool = AtomicBool::new(true);
+
 /// The most texels per PSP pixel along the stretched axis for `STRETCHED`: a
 /// tile between the ends of a frame shows a few texels on many pixels. A
 /// layer near the screen's size (Final Fantasy's vignette, 124 texels on 136
@@ -453,8 +458,11 @@ fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offse
     // Sprites: the first triangle of the pair (corners A, (B x, A y),
     // (A x, B y)) and its offset, which the second takes on.
     let mut sprite_first: Option<(FrameVertex, FrameVertex, FrameVertex, Option<TexelMap>)> = None;
-    // More than `MAX_CORNERS`: only at the centre (no offsets kept).
+    // More than `MAX_CORNERS`: only at the centre (no offsets kept), or the
+    // nearest texel where every sprite shows whole texels on whole pixels.
     let mut big = false;
+    let find_whole = sprites && offsets && centre.is_none() && WHOLE_SPRITES.load(Ordering::Relaxed);
+    let mut all_whole = find_whole;
     let mut upright = true;
     while let (Some(a), Some(b), Some(c)) = (corners.next(), corners.next(), corners.next()) {
         seen += 3;
@@ -463,6 +471,21 @@ fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offse
                 return false;
             }
             big = true;
+        }
+        if all_whole && sprite_first.is_none() {
+            if whole_sprite([&a, &b, &c], size) {
+                // Its second triangle is the rest of it: the same texels.
+                let rest = (corners.next(), corners.next(), corners.next());
+                let triangles = if let (Some(_), Some(_), Some(_)) = rest { 2 } else { 1 };
+                seen += 3 * (triangles - 1);
+                any = true;
+                // (Offsets [0, 0]: as `sampling` starts.)
+                if let Some(sampling) = sampling.as_deref_mut() {
+                    sampling.triangles += triangles;
+                }
+                continue;
+            }
+            all_whole = false;
         }
         let mut offset = [0i8; 2];
         let map = texel_map([&a, &b, &c], size);
@@ -511,7 +534,7 @@ fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offse
             sampling.triangles += 1;
         }
     }
-    if off_grid || big {
+    if off_grid || big && !all_whole {
         // Every triangle at the PSP pixel's centre (on-grid ones of the
         // draw too: their centre is the texel's within 1/16, the GE's own
         // offset of them left out).
@@ -528,6 +551,41 @@ fn classify(mut corners: impl Iterator<Item = FrameVertex>, setup: &Setup, offse
         }
     }
     any
+}
+
+/// Whether a through-mode sprite (its first triangle: A, (B x, A y), (A x,
+/// B y)) shows whole texels on whole PSP pixels, unmirrored, where the GE's
+/// planes are exact: `sprite_offset` is [0, 0] and every pixel samples its
+/// texel's centre. Final Fantasy's battle start copies the last frame to the
+/// screen with 510 of them.
+///
+/// Why exact: w is 1, and the sides are powers of two, so the GE's setup
+/// reciprocal of the area is; u and v are multiples of 1 / 512 up to 1, whole
+/// in the planes' 15 bits, and so are their gradients (1 / size a pixel) in
+/// the 14 more bits a subpixel step has. Nothing is cut anywhere.
+/// (Not inlined: `classify` is compiled once per corner iterator.)
+#[inline(never)]
+fn whole_sprite([a, b, c]: [&FrameVertex; 3], (width, height): (f32, f32)) -> bool {
+    // (A side's whole number, 1 .. 512 and a power of two; 0: not one.)
+    let power = |side: f32| {
+        let whole = side as i32;
+        if whole as f32 == side && (1..=512).contains(&whole) && whole & (whole - 1) == 0 { whole } else { 0 }
+    };
+    // (Positions and texels: whole and not negative.)
+    let whole = |value: f32| value >= 0.0 && value <= 1024.0 && value as i32 as f32 == value;
+    let axis = |from: f32, to: f32, t_from: f32, t_to: f32, size: f32| {
+        let (texel_from, texel_to) = (t_from * size, t_to * size);
+        power(size) != 0 && power(to - from) != 0 && whole(from) && whole(texel_from) && texel_to <= size && texel_to - texel_from == to - from
+    };
+    a.w == 1.0
+        && b.w == 1.0
+        && c.w == 1.0
+        && b.y == a.y
+        && c.x == a.x
+        && b.v == a.v
+        && c.u == a.u
+        && axis(a.x, b.x, a.u, b.u, width)
+        && axis(a.y, c.y, a.v, c.v, height)
 }
 
 /// Whether a triangle maps about one texel per PSP pixel: w the same at
@@ -1486,5 +1544,107 @@ mod tests {
                 assert_eq!((n * q) >> (e + 2), (n << 14) >> k, "det 2^{k}, n {n}");
             }
         }
+    }
+
+    /// Final Fantasy's battle start: the previous frame copied 1:1 to the
+    /// screen by 30 x 17 sprites of 16 x 16 texels (draw 1 of
+    /// tests/dumps/ff1_ULES00986/boss-rays.bin) of a 512 x 512 texture.
+    fn frame_copy(count: usize) -> std::vec::Vec<FrameVertex> {
+        let mut corners = std::vec::Vec::new();
+        for sprite in 0..count {
+            let (x, y) = ((sprite % 30 * 16) as f32, (sprite / 30 * 16) as f32);
+            let a = corner(x, y, x / 512.0, y / 512.0);
+            let b = corner(x + 16.0, y + 16.0, (x + 16.0) / 512.0, (y + 16.0) / 512.0);
+            let (ba, ab) = (FrameVertex { x: b.x, u: b.u, ..a }, FrameVertex { y: b.y, v: b.v, ..a });
+            corners.extend([a, ba, ab, ab, ba, b]);
+        }
+        corners
+    }
+
+    #[test]
+    fn a_frame_copied_by_many_whole_sprites_takes_the_nearest_texel() {
+        // Past the offsets' limit every draw went to the PSP pixel's centre
+        // program (19.7 ms of GPU time for this one, the nearest texel 1 to
+        // 2): the battle start ran at 30 frames a second of 60.
+        let setup = Setup { size: (512.0, 512.0), sprites: true, centre: None, stretched: true };
+        let sampled = |corners: &[FrameVertex]| {
+            let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false };
+            classify(corners.iter().copied(), &setup, true, true, Some(&mut sampling)).then_some(sampling)
+        };
+        let copy = frame_copy(510);
+        let grid = sampled(&copy).expect("on the grid");
+        assert!(grid.is_nearest() && !grid.is_centre());
+        assert_eq!(grid.triangles, 1020);
+        // One sprite a hair off: all at the centre, as before.
+        let mut off = copy.clone();
+        for k in [1, 4, 5] {
+            off[6 * 400 + k].u += 0.1 / 512.0;
+        }
+        assert!(sampled(&off).expect("near one texel per pixel").is_centre());
+        // Half a texel off: its own filter.
+        let mut half = copy;
+        half[6 * 400..6 * 401].iter_mut().for_each(|c| c.u += 0.5 / 512.0);
+        assert!(sampled(&half).is_none_or(|grid| !grid.is_nearest()));
+    }
+
+    /// Every kind of sprite `whole_sprite` takes: the GE samples its texels'
+    /// centres at every pixel, not only where `ge_offset` looks.
+    #[test]
+    fn the_ge_samples_whole_sprites_at_their_texels_centres_everywhere() {
+        let sides = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
+        let mut taken = 0;
+        for (size_u, size_v) in [(512, 512), (512, 256), (64, 128), (16, 16), (8, 512)] {
+            for (n, (w, h)) in sides.iter().flat_map(|&w| sides.iter().map(move |&h| (w, h))).enumerate() {
+                if w > size_u || h > size_v {
+                    continue;
+                }
+                let step = |k: usize, most: i32| (k as i32 * 37 + 11) % (most + 1);
+                for k in 0..6 {
+                    let (x, y) = (step(n + k, 480), step(n + 3 * k, 272));
+                    let (s, t) = (step(n + 5 * k, size_u - w), step(n + 7 * k, size_v - h));
+                    let at = |px: i32, py: i32| {
+                        corner((x + px) as f32, (y + py) as f32, (s + px) as f32 / size_u as f32, (t + py) as f32 / size_v as f32)
+                    };
+                    let (a, ba, ab) = (at(0, 0), at(w, 0), at(0, h));
+                    let size = (size_u as f32, size_v as f32);
+                    assert!(whole_sprite([&a, &ba, &ab], size), "{w}x{h} at {x},{y} texel {s},{t} of {size:?}");
+                    taken += 1;
+                    let from = [&a, &ba, &ab];
+                    let (px, py) = (from.map(|c| subpixel(c.x, None)), from.map(|c| subpixel(c.y, None)));
+                    let plane = |value: fn(&FrameVertex) -> f32| {
+                        UvPlane::new(px, py, from.map(|c| ge_math::product_to_f24(ge_math::truncate24(value(c)) as f64 * ge_math::recip(1.0) as f64) as f64))
+                    };
+                    let (u, v, q) = (plane(|c| c.u), plane(|c| c.v), plane(|c| c.w));
+                    for (i, j) in (0..w).map(|i| (i, i % h)).chain((0..h).map(|j| (j % w, j))) {
+                        let (cx, cy) = (((x + i) << 4) + 8, ((y + j) << 4) + 8);
+                        let r = ge_math::recip(q.at(cx, cy)) as f64;
+                        let fixed = |plane: &UvPlane, size: i32| (ge_math::uv_product(plane.at(cx, cy) as f64 * r) * size as f32 * 16.0) as i32 - 8;
+                        assert_eq!((fixed(&u, size_u), fixed(&v, size_v)), (16 * (s + i), 16 * (t + j)), "{w}x{h} at {x},{y} texel {s},{t} of {size:?}, pixel {i},{j}");
+                    }
+                }
+            }
+        }
+        assert!(taken > 1000);
+    }
+
+    #[test]
+    fn sprites_off_whole_pixels_or_texels_are_not_whole() {
+        let size = (512.0, 512.0);
+        let sprite = |x: f32, u: f32, w: f32, texels: f32| {
+            let a = corner(x, 16.0, u / 512.0, 0.0);
+            whole_sprite([&a, &corner(x + w, 16.0, (u + texels) / 512.0, 0.0), &corner(x, 32.0, u / 512.0, 16.0 / 512.0)], size)
+        };
+        assert!(sprite(32.0, 32.0, 16.0, 16.0));
+        assert!(!sprite(32.5, 32.0, 16.0, 16.0)); // between pixels
+        assert!(!sprite(32.0, 32.5, 16.0, 16.0)); // between texels
+        assert!(!sprite(32.0, 32.0, 24.0, 24.0)); // the reciprocal isn't exact
+        assert!(!sprite(32.0, 32.0, 16.0, 15.0)); // scaled
+        assert!(!sprite(32.0, 32.0, 16.0, -16.0)); // mirrored
+        assert!(!sprite(48.0, 32.0, -16.0, 16.0));
+        assert!(!sprite(-16.0, 32.0, 16.0, 16.0)); // left of the screen
+        assert!(!sprite(32.0, f32::NAN, 16.0, 16.0));
+        let mut far = corner(48.0, 16.0, 48.0 / 512.0, 0.0);
+        far.w = 2.0;
+        assert!(!whole_sprite([&corner(32.0, 16.0, 32.0 / 512.0, 0.0), &far, &corner(32.0, 32.0, 32.0 / 512.0, 16.0 / 512.0)], size));
     }
 }

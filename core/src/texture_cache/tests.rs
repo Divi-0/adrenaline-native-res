@@ -157,7 +157,6 @@ impl Host for FakeHost {
                 let other_end = other_offset + self.live[other].bytes();
                 assert!(offset + shape.bytes() <= *other_offset || other_end <= offset, "overlaps texture {other}");
             }
-            assert!(!shape.render_target, "render targets need memory of their own");
             self.in_arena.insert(texture, offset);
         }
         self.live.insert(texture, *shape);
@@ -1370,6 +1369,32 @@ fn a_big_swizzled_5551_texture_is_unswizzled_on_the_gpu() {
     assert_eq!((test.host.gpu_unswizzles, test.host.decodes), (1, 0));
     let Lookup::Ready(target) = shown else { panic!() };
     assert_eq!(test.host.live[&target.handle].format, GpuFormat::Abgr1555);
+}
+
+/// Final Fantasy's battle start: the game copies each frame into one of
+/// three swizzled 512x512 5551 textures and draws the newest twice. With
+/// 2 to 4 MiB of main memory free (below MEMORY_RESERVE) the GPU unswizzle's
+/// render targets were given up every frame and not made again, so about
+/// every second copy was unswizzled by the CPU (5 to 8 ms). They live in the
+/// texture arena, which takes no main memory.
+#[test]
+fn frame_copies_are_unswizzled_on_the_gpu_while_main_memory_is_short() {
+    let mut test = Test::new();
+    test.host.arena_bytes = 6 * 1024 * 1024;
+    test.host.memory = 2 * 1024 * 1024;
+    let copies: Vec<TextureDescriptor> = (0..3u32)
+        .map(|i| TextureDescriptor { swizzled: 1, ..texture(RAM_START + i * 0x8_0000, 512, 512, format::ABGR5551) })
+        .collect();
+    for frame in 0..60u32 {
+        let copy = &copies[frame as usize % 3];
+        test.host.write(copy.address, frame + 1);
+        let shown = test.use_texture(copy);
+        assert_eq!(test.host.shows(shown), test.host.data_hash(copy), "frame {frame}");
+    }
+    assert_eq!((test.host.gpu_unswizzles, test.host.decodes), (60, 0));
+    assert_eq!(test.cache.take_stats().create_failures, 0);
+    // Reused, not made anew: a target and a raw copy per frame in flight.
+    assert!(test.host.creates <= 12, "{} textures made", test.host.creates);
 }
 
 #[test]

@@ -217,9 +217,8 @@ pub fn create(shape: &TextureShape, arena_offset: Option<u32>) -> *mut TextureOb
     unsafe {
         let (data, block) = match arena_offset {
             Some(offset) => {
-                // Already mapped for the GPU (never a render target: those
-                // are blocks of their own).
-                if state.arena.is_null() || render_target || offset as usize + bytes as usize > TEXTURE_ARENA_BYTES {
+                // Already mapped for the GPU, to write too.
+                if state.arena.is_null() || offset as usize + bytes as usize > TEXTURE_ARENA_BYTES {
                     return core::ptr::null_mut();
                 }
                 (state.arena.add(offset as usize) as *mut c_void, -1)
@@ -282,10 +281,12 @@ pub fn create(shape: &TextureShape, arena_offset: Option<u32>) -> *mut TextureOb
                     ) >= 0
                 });
             if !made {
-                // Render targets never live in the arena: `block` is ours.
-                gxm::sceGxmUnmapMemory(data);
                 heap::free(texture as *mut c_void);
-                sys::free_block(block);
+                // (Arena pages stay mapped; the cache takes them back.)
+                if block >= 0 {
+                    gxm::sceGxmUnmapMemory(data);
+                    sys::free_block(block);
+                }
                 return core::ptr::null_mut();
             }
         }

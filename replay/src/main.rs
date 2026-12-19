@@ -223,6 +223,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-stretched-edges") {
         nativeres_core::texel_grid::STRETCHED.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-whole-sprites`: big draws of whole sprites sampled at the PSP
+    // pixel's centre, as before 2026-12-19 (core
+    // `texel_grid::WHOLE_SPRITES`, debug `wholesprites 0`).
+    if args.iter().any(|arg| arg == "--no-whole-sprites") {
+        nativeres_core::texel_grid::WHOLE_SPRITES.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-pixel-edges`: their triangles cover the 2x pixels of their own
     // edges, as before 2026-12-11 (core `texel_grid::PIXEL_EDGES`, debug
     // `pixeledges 0`).

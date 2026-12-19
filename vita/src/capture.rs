@@ -1979,7 +1979,7 @@ static RANGE_COVERAGE: SingleThreaded<nativeres_core::opaque_memo::RangeCoverage
 /// # Safety
 /// `table` must point to the mapped request table.
 unsafe fn publish_vram_plan(table: *mut VramRequestTable, plan: &Plan, spans: &SpanRequests) -> Option<u32> {
-    let whole = VRAM_WHOLE_BYTES.load(Ordering::Relaxed);
+    let whole = if plan.samples_only { 0 } else { VRAM_WHOLE_BYTES.load(Ordering::Relaxed) };
     if read_volatile(addr_of!((*table).whole_bytes)) != whole {
         write_volatile(addr_of_mut!((*table).whole_bytes), whole);
         crate::adrenaline::writeback(addr_of_mut!((*table).whole_bytes) as *mut c_void, 4);
@@ -2447,6 +2447,7 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
     line[length] = b'\n';
     log::append(&line[..=length]);
 
+    state.vram.note_frame_time(frame_time);
     timing.frame_number += 1;
     timing.last_flip_psp_time = flip.psp_time_us;
     timing.vita_time_us = 0;
