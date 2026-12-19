@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::Relaxed};
 
 use nativeres_core::called_lists::ListScan;
 use nativeres_core::event_ring::{
-    Ring, CAPACITY, EVENT_CALLED_LIST, EVENT_FRAMEBUFFER_FLIP, EVENT_GE_RESTORE_CONTEXT, EVENT_GE_SAVE_CONTEXT, EVENT_GE_STATE, EVENT_GE_SYNC,
+    Ring, StallMerge, CAPACITY, EVENT_CALLED_LIST, EVENT_FRAMEBUFFER_FLIP, EVENT_GE_RESTORE_CONTEXT, EVENT_GE_SAVE_CONTEXT, EVENT_GE_STATE, EVENT_GE_SYNC,
     EVENT_LIST_ENQUEUE, EVENT_LIST_ENQUEUE_HEAD, EVENT_STALL_UPDATE, GE_STATE_BONES, GE_STATE_PROJECTION,
     GE_STATE_REGISTERS, GE_STATE_TEXGEN, GE_STATE_VIEW, GE_STATE_WORDS, GE_STATE_WORLD, MAGIC, RING_ADDRESS,
     SYNC_TIMEOUT_US, SYNC_WANTED, VERSION, COPIES_AT_SYNC,
@@ -236,25 +236,61 @@ pub fn without_interrupts<R>(work: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Appends one event to the ring. Interrupts are off so two game threads
-/// calling GE functions at the same time can't write the same slot.
+/// Appends one event to the ring, after the stall update held back, if any.
+/// Interrupts are off so two game threads calling GE functions at the same
+/// time can't write the same slot.
 #[inline(never)]
 fn push_event(event_type: u32, args: [u32; 4]) {
     without_interrupts(|| {
-        let sequence = header_get(header!(write_count));
-        // Safe: the ring is fixed, mapped PSP memory; the index is below
-        // CAPACITY. The fields in the C plugin's order, the sequence last.
-        unsafe {
-            let event = addr_of_mut!((*ring()).events[(sequence % CAPACITY) as usize]);
-            write_volatile(addr_of_mut!((*event).event_type), event_type);
-            for (i, arg) in args.iter().enumerate() {
-                write_volatile(addr_of_mut!((*event).args[i]), *arg);
-            }
-            write_volatile(addr_of_mut!((*event).psp_time_us), now_us());
-            write_volatile(addr_of_mut!((*event).sequence), sequence);
+        // Safe: `STALL_MERGE` is used with interrupts off only.
+        if let Some(held) = unsafe { STALL_MERGE.get() }.take() {
+            write_event(EVENT_STALL_UPDATE, held);
         }
-        header_set(header!(write_count), sequence.wrapping_add(1));
+        write_event(event_type, args);
     });
+}
+
+/// The stall updates the Vita side needn't see one by one (core
+/// `event_ring::StallMerge`); used with interrupts off only.
+static STALL_MERGE: Global<StallMerge> = Global::new(StallMerge::new());
+
+/// A stall update: to the ring, or held back while the Vita side is behind.
+#[inline(never)]
+fn push_stall_update(args: [u32; 4]) {
+    without_interrupts(|| {
+        let unread = header_get(header!(write_count)).wrapping_sub(header_get(header!(vita_handled)));
+        // Safe: as in `push_event`.
+        for args in unsafe { STALL_MERGE.get() }.update(args, unread).into_iter().flatten() {
+            write_event(EVENT_STALL_UPDATE, args);
+        }
+    });
+}
+
+/// The stall update held back goes out now: the game waits for the GE next.
+fn flush_stall_update() {
+    without_interrupts(|| {
+        // Safe: as in `push_event`.
+        if let Some(held) = unsafe { STALL_MERGE.get() }.take() {
+            write_event(EVENT_STALL_UPDATE, held);
+        }
+    });
+}
+
+/// Writes one event into the ring's next slot (interrupts off).
+fn write_event(event_type: u32, args: [u32; 4]) {
+    let sequence = header_get(header!(write_count));
+    // Safe: the ring is fixed, mapped PSP memory; the index is below
+    // CAPACITY. The fields in the C plugin's order, the sequence last.
+    unsafe {
+        let event = addr_of_mut!((*ring()).events[(sequence % CAPACITY) as usize]);
+        write_volatile(addr_of_mut!((*event).event_type), event_type);
+        for (i, arg) in args.iter().enumerate() {
+            write_volatile(addr_of_mut!((*event).args[i]), *arg);
+        }
+        write_volatile(addr_of_mut!((*event).psp_time_us), now_us());
+        write_volatile(addr_of_mut!((*event).sequence), sequence);
+    }
+    header_set(header!(write_count), sequence.wrapping_add(1));
 }
 
 fn original(slot: &AtomicUsize) -> usize {
@@ -375,7 +411,7 @@ unsafe extern "C" fn ge_list_update_stall_addr_hook(queue: i32, stall: u32) -> i
     let original: StallFn = core::mem::transmute(original(&ORIGINAL_UPDATE_STALL));
     let result = original(queue, stall);
     send_called_lists(queue, stall);
-    push_event(EVENT_STALL_UPDATE, [queue as u32, stall, result as u32, 0]);
+    push_stall_update([queue as u32, stall, result as u32, 0]);
     result
 }
 
@@ -549,6 +585,7 @@ fn after_ge_sync(kind: u32, queue: i32, ge_us: u32) {
 
 unsafe extern "C" fn ge_draw_sync_hook(mode: i32) -> i32 {
     let original: DrawSyncFn = core::mem::transmute(original(&ORIGINAL_DRAW_SYNC));
+    flush_stall_update();
     let start = now_us();
     let result = original(mode);
     if mode == 0 {
@@ -560,6 +597,7 @@ unsafe extern "C" fn ge_draw_sync_hook(mode: i32) -> i32 {
 
 unsafe extern "C" fn ge_list_sync_hook(queue: i32, mode: i32) -> i32 {
     let original: ListSyncFn = core::mem::transmute(original(&ORIGINAL_LIST_SYNC));
+    flush_stall_update();
     let start = now_us();
     let result = original(queue, mode);
     if mode == 0 {

@@ -138,33 +138,55 @@ fn crosses_diamond(cx: i64, cy: i64, (x0, y0, x1, y1): (i64, i64, i64, i64), y_m
     diamond_edge_inside(dx, dy, y_major)
 }
 
-/// Calls `pixel(x, y, t)` for every pixel the GE lights for a line from
-/// (x0, y0) to (x1, y1) (1/16 pixels), in order along the line (PPSSPP
-/// `LinePixels`; a diagonal line, |dx| == |dy|, is y-major: gpu/probe exp137),
-/// inside `scissor` (left, top, right, bottom in pixels, inclusive): the GE
-/// lights no pixel outside it. Each column (row) along the line is decided
-/// on its own, so the pixels inside are those of the whole line; the steps
-/// are only the scissor's, however far off the line's ends lie.
-pub fn line_pixels(x0: i64, y0: i64, x1: i64, y1: i64, scissor: (i32, i32, i32, i32), pixel: &mut dyn FnMut(i32, i32, f32)) {
-    if x0 == x1 && y0 == y1 {
-        return;
+/// A line's steps along its major axis inside a scissor (`line_pixels`).
+struct Steps {
+    ends: (i64, i64, i64, i64),
+    x_major: bool,
+    /// The line from `a0` to `a1` along the major, `b0` to `b1` along the
+    /// minor axis (1/16 pixels).
+    a0: i64,
+    a1: i64,
+    b0: i64,
+    b1: i64,
+    /// The scissor along the minor axis (pixels, inclusive).
+    minor: (i64, i64),
+    /// The first and last step (columns of an x-major line), `dir` apart.
+    first: i64,
+    last: i64,
+    dir: i64,
+}
+
+impl Steps {
+    /// None if the line lights nothing inside `scissor`.
+    fn new(x0: i64, y0: i64, x1: i64, y1: i64, scissor: (i32, i32, i32, i32)) -> Option<Steps> {
+        if x0 == x1 && y0 == y1 {
+            return None;
+        }
+        let x_major = (x1 - x0).abs() > (y1 - y0).abs();
+        let (a0, a1, b0, b1) = if x_major { (x0, x1, y0, y1) } else { (y0, y1, x0, x1) };
+        let (major_lo, major_hi, minor_lo, minor_hi) =
+            if x_major { (scissor.0, scissor.2, scissor.1, scissor.3) } else { (scissor.1, scissor.3, scissor.0, scissor.2) };
+        let dir: i64 = if a1 >= a0 { 1 } else { -1 };
+        // PPSSPP divides with C's truncation here.
+        let (first, last) = (a0 / SUB - dir, a1 / SUB + dir);
+        // The steps inside the scissor's major range, in the line's direction.
+        let (lo, hi) = (i64::from(major_lo), i64::from(major_hi));
+        let (first, last) = if dir > 0 { (first.max(lo), last.min(hi)) } else { (first.min(hi), last.max(lo)) };
+        if (last - first) * dir < 0 {
+            return None;
+        }
+        Some(Steps { ends: (x0, y0, x1, y1), x_major, a0, a1, b0, b1, minor: (i64::from(minor_lo), i64::from(minor_hi)), first, last, dir })
     }
-    let x_major = (x1 - x0).abs() > (y1 - y0).abs();
-    let (a0, a1, b0, b1) = if x_major { (x0, x1, y0, y1) } else { (y0, y1, x0, x1) };
-    let (major_lo, major_hi, minor_lo, minor_hi) =
-        if x_major { (scissor.0, scissor.2, scissor.1, scissor.3) } else { (scissor.1, scissor.3, scissor.0, scissor.2) };
-    let dir: i64 = if a1 >= a0 { 1 } else { -1 };
-    let bdir: i64 = if b1 >= b0 { 1 } else { -1 };
-    // PPSSPP divides with C's truncation here.
-    let (first, last) = (a0 / SUB - dir, a1 / SUB + dir);
-    // The steps inside the scissor's major range, in the line's direction.
-    let (lo, hi) = (i64::from(major_lo), i64::from(major_hi));
-    let (first, last) = if dir > 0 { (first.max(lo), last.min(hi)) } else { (first.min(hi), last.max(lo)) };
-    if (last - first) * dir < 0 {
-        return;
+
+    /// Where step `c`'s centre falls along the line.
+    fn t(&self, c: i64) -> f32 {
+        ((c * SUB + SUB / 2 - self.a0) as f32 / (self.a1 - self.a0) as f32).clamp(0.0, 1.0)
     }
-    let mut c = first;
-    while c != last + dir {
+
+    /// The pixels lit at step `c`, in order.
+    fn at(&self, c: i64, pixel: &mut dyn FnMut(i32, i32, f32)) {
+        let Steps { ends: (x0, y0, x1, y1), x_major, a0, a1, b0, b1, .. } = *self;
+        let bdir: i64 = if b1 >= b0 { 1 } else { -1 };
         let ac = c * SUB + SUB / 2;
         // The minor coordinate at this column's centre, floored to a pixel.
         let num = b0 * (a1 - a0) + (ac - a0) * (b1 - b0);
@@ -172,7 +194,7 @@ pub fn line_pixels(x0: i64, y0: i64, x1: i64, y1: i64, scissor: (i32, i32, i32, 
         let r = floor_div(num, den).div_euclid(SUB);
         for k in -1..=1i64 {
             let rr = r + k * bdir;
-            if rr < i64::from(minor_lo) || rr > i64::from(minor_hi) {
+            if rr < self.minor.0 || rr > self.minor.1 {
                 continue;
             }
             let (px, py) = if x_major { (c, rr) } else { (rr, c) };
@@ -181,11 +203,44 @@ pub fn line_pixels(x0: i64, y0: i64, x1: i64, y1: i64, scissor: (i32, i32, i32, 
                 continue;
             }
             if in_diamond(cx, cy, x0, y0, !x_major) || crosses_diamond(cx, cy, (x0, y0, x1, y1), !x_major) {
-                let t = ((ac - a0) as f32 / (a1 - a0) as f32).clamp(0.0, 1.0);
-                pixel(px as i32, py as i32, t);
+                pixel(px as i32, py as i32, self.t(c));
             }
         }
-        c += dir;
+    }
+
+    /// From step `c`, the last one that lights the same rows as `c` does:
+    /// for a level line (horizontal or vertical) all whose diamonds lie
+    /// between the line's ends, a whole pixel from either; they see the same
+    /// line. `c` itself where that isn't known.
+    fn same_until(&self, c: i64) -> i64 {
+        let inside = |c: i64| {
+            let ac = c * SUB + SUB / 2;
+            (ac - self.a0) * self.dir >= SUB && (self.a1 - ac) * self.dir >= SUB
+        };
+        if self.b0 != self.b1 || !inside(c) {
+            return c;
+        }
+        // The steps before the line's end that are inside: its end's pixel
+        // less two is, whatever the end's place in its pixel.
+        let end = self.a1.div_euclid(SUB) - 2 * self.dir;
+        let end = if self.dir > 0 { end.min(self.last) } else { end.max(self.last) };
+        if (end - c) * self.dir > 0 && inside(end) { end } else { c }
+    }
+}
+
+/// Calls `pixel(x, y, t)` for every pixel the GE lights for a line from
+/// (x0, y0) to (x1, y1) (1/16 pixels), in order along the line (PPSSPP
+/// `LinePixels`; a diagonal line, |dx| == |dy|, is y-major: gpu/probe exp137),
+/// inside `scissor` (left, top, right, bottom in pixels, inclusive): the GE
+/// lights no pixel outside it. Each column (row) along the line is decided
+/// on its own, so the pixels inside are those of the whole line; the steps
+/// are only the scissor's, however far off the line's ends lie.
+pub fn line_pixels(x0: i64, y0: i64, x1: i64, y1: i64, scissor: (i32, i32, i32, i32), pixel: &mut dyn FnMut(i32, i32, f32)) {
+    let Some(steps) = Steps::new(x0, y0, x1, y1, scissor) else { return };
+    let mut c = steps.first;
+    while c != steps.last + steps.dir {
+        steps.at(c, pixel);
+        c += steps.dir;
     }
 }
 
@@ -197,22 +252,44 @@ fn floor_div(num: i64, den: i64) -> i64 {
 
 /// `line_pixels` merged into runs: consecutive pixels on the same row
 /// (x-major) or column (y-major) next to each other along the major axis.
+///
+/// A level line's middle is one step (`Steps::same_until`): Persona 2's
+/// dialogs are 76 pairs of screen-wide lines, and deciding each of their
+/// ~73,000 pixels (64-bit divisions, which the Vita does in software) took
+/// the recorder 105 ms a frame.
 pub fn line_runs(x0: i64, y0: i64, x1: i64, y1: i64, scissor: (i32, i32, i32, i32), run: &mut dyn FnMut(Run)) {
-    let x_major = (x1 - x0).abs() > (y1 - y0).abs();
+    let Some(steps) = Steps::new(x0, y0, x1, y1, scissor) else { return };
+    let x_major = steps.x_major;
     let mut current: Option<Run> = None;
-    line_pixels(x0, y0, x1, y1, scissor, &mut |px, py, t| {
-        let (major, minor) = if x_major { (px, py) } else { (py, px) };
-        if let Some(open) = current.as_mut() {
-            let step = if open.last == open.first { (major - open.last).abs() == 1 } else { major - open.last == (open.last - open.first).signum() };
-            if open.minor == minor && step {
-                open.last = major;
-                open.t_last = t;
-                return;
+    let mut c = steps.first;
+    while c != steps.last + steps.dir {
+        let mut lit = 0;
+        steps.at(c, &mut |px, py, t| {
+            lit += 1;
+            let (major, minor) = if x_major { (px, py) } else { (py, px) };
+            if let Some(open) = current.as_mut() {
+                let step = if open.last == open.first { (major - open.last).abs() == 1 } else { major - open.last == (open.last - open.first).signum() };
+                if open.minor == minor && step {
+                    open.last = major;
+                    open.t_last = t;
+                    return;
+                }
+                run(*open);
             }
-            run(*open);
+            current = Some(Run { x_major, minor, first: major, last: major, t_first: t, t_last: t });
+        });
+        // The steps after it that light the same: nothing, or one pixel more
+        // of the open run each. (Two rows at a step would be runs of one.)
+        let same = if lit < 2 { steps.same_until(c) } else { c };
+        if same != c {
+            if let Some(open) = current.as_mut().filter(|_| lit == 1) {
+                open.last = same as i32;
+                open.t_last = steps.t(same);
+            }
+            c = same;
         }
-        current = Some(Run { x_major, minor, first: major, last: major, t_first: t, t_last: t });
-    });
+        c += steps.dir;
+    }
     if let Some(open) = current {
         run(open);
     }
@@ -343,5 +420,66 @@ mod tests {
     fn point_lights_its_pixel() {
         assert_eq!(point_pixel(subpixel(12.9), subpixel(3.0)), (12, 3));
         assert_eq!(point_pixel(subpixel(-0.5), subpixel(0.0)), (-1, 0));
+    }
+
+    /// The runs as they come from every pixel decided on its own.
+    fn runs_pixel_by_pixel(x0: i64, y0: i64, x1: i64, y1: i64, scissor: (i32, i32, i32, i32)) -> Vec<Run> {
+        let x_major = (x1 - x0).abs() > (y1 - y0).abs();
+        let mut runs: Vec<Run> = Vec::new();
+        line_pixels(x0, y0, x1, y1, scissor, &mut |px, py, t| {
+            let (major, minor) = if x_major { (px, py) } else { (py, px) };
+            if let Some(open) = runs.last_mut() {
+                let step = if open.last == open.first { (major - open.last).abs() == 1 } else { major - open.last == (open.last - open.first).signum() };
+                if open.minor == minor && step {
+                    (open.last, open.t_last) = (major, t);
+                    return;
+                }
+            }
+            runs.push(Run { x_major, minor, first: major, last: major, t_first: t, t_last: t });
+        });
+        runs
+    }
+
+    /// Level lines in both directions, every place of both ends and of the
+    /// line in its pixel, whole and cut by the scissor, short and long; and
+    /// sloped ones: the same runs, bit for bit, as pixel by pixel.
+    #[test]
+    fn a_level_lines_middle_taken_in_one_step_lights_the_same_pixels() {
+        let scissors = [(0, 0, 479, 271), (3, 0, 7, 271), (0, 2, 479, 4), (9, 9, 9, 9)];
+        let mut check = |x0: i64, y0: i64, x1: i64, y1: i64| {
+            for scissor in scissors {
+                let mut runs = Vec::new();
+                line_runs(x0, y0, x1, y1, scissor, &mut |run| runs.push(run));
+                assert_eq!(runs, runs_pixel_by_pixel(x0, y0, x1, y1, scissor), "{x0},{y0} - {x1},{y1} in {scissor:?}");
+            }
+        };
+        for length in [0, 1, 2, 3, 4, 5, 9, 40, 480] {
+            for (from, to) in (0..16).flat_map(|from| (0..16).map(move |to| (from, to))) {
+                for across in 0..16 {
+                    let (start, end, level) = (-16 + from, -16 + 16 * length + to, 48 + across);
+                    check(start, level, end, level);
+                    check(end, level, start, level);
+                    check(level, start, level, end);
+                    check(level, end, level, start);
+                }
+            }
+        }
+        for slope in [-300, -17, -1, 1, 7, 160, 4000] {
+            check(5, 1600, 7675, 1600 + slope);
+            check(1600 + slope, 3, 1600, 4345);
+        }
+    }
+
+    /// A screen-wide level line is decided in a handful of steps.
+    #[test]
+    fn a_level_line_takes_a_few_steps() {
+        let steps = Steps::new(0, 1608, 7680, 1608, (0, 0, 479, 271)).unwrap();
+        let mut c = steps.first;
+        let mut decided = 0;
+        while c != steps.last + steps.dir {
+            decided += 1;
+            c = steps.same_until(c) + steps.dir;
+        }
+        assert!(decided <= 6, "{decided} of 480 columns decided one by one");
     }
 }

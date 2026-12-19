@@ -196,6 +196,61 @@ impl RingSource for Ring {
     }
 }
 
+/// Stall updates are merged while this many events or more are unread.
+pub const MERGE_BEHIND: u32 = 8;
+
+/// **Merged stall updates (the plugin's side).** Persona 2 moves its list's
+/// stall address after nearly every primitive, 1,300 times a frame: the ring
+/// (`CAPACITY`) overran, whole lists were lost, and the Vita side, which
+/// handles every event on its own, fell ~100 ms behind. Only the newest stall
+/// address of a list counts (PPSSPP GPUCommon.cpp `UpdateStall`:
+/// `dl.stall = newstall`): the walk that runs to it passes the older ones.
+///
+/// So while the Vita side has [`MERGE_BEHIND`] events left to read, an update
+/// is held back and the list's next one takes its place. The held one is
+/// written before any other event ([`StallMerge::take`]) and before every
+/// wait for the GE or the Vita side, so the events keep their order and none
+/// is missing when the game goes on. It costs no time: the reader is busy
+/// with the events before it. Games with a few updates a frame never get
+/// that far behind; theirs are written at once, as before.
+///
+/// Only the writer knows of it: the reader sees a game that updates less
+/// often (an older plugin in a savestate works too).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StallMerge {
+    /// The update held back: its event's args (queue id first).
+    held: Option<[u32; 4]>,
+}
+
+impl Default for StallMerge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StallMerge {
+    pub const fn new() -> Self {
+        StallMerge { held: None }
+    }
+
+    /// A new update (`args` of its event) with `unread` events in the ring:
+    /// the updates to write now, in this order. The first is one held for
+    /// another list.
+    pub fn update(&mut self, args: [u32; 4], unread: u32) -> [Option<[u32; 4]>; 2] {
+        let other = self.held.take().filter(|held| held[0] != args[0]);
+        if unread < MERGE_BEHIND {
+            return [other, Some(args)];
+        }
+        self.held = Some(args);
+        [other, None]
+    }
+
+    /// The update held back, to be written now: another event or a wait follows.
+    pub fn take(&mut self) -> Option<[u32; 4]> {
+        self.held.take()
+    }
+}
+
 /// What [`RingReader::next`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
@@ -397,6 +452,92 @@ mod tests {
             write(&mut ring, EVENT_FRAMEBUFFER_FLIP);
         }
         assert!(reader.newer_frame_waiting(&*ring));
+    }
+
+    /// A frame as Persona 2's shrine sends it: one list, `updates` stall
+    /// updates, the flip; the reader handles one event while the game sends
+    /// 13. Returns the stall addresses read in order, whether the flip came
+    /// last, and the events lost.
+    fn stalled_list_frame(updates: u32, merge: Option<&mut StallMerge>) -> (Vec<u32>, bool, u32) {
+        fn push(ring: &mut Ring, event_type: u32, args: [u32; 4]) {
+            write(ring, event_type);
+            let newest = ring.header.write_count.wrapping_sub(1) % CAPACITY;
+            ring.events[newest as usize].args = args;
+        }
+        let (mut ring, mut reader, mut merge) = (ring(), RingReader::new(), merge);
+        let (mut stalls, mut last, mut lost) = (Vec::new(), 0, 0);
+        let mut read = |ring: &Ring, most: u32| {
+            lost += reader.catch_up(ring.header.write_count);
+            for _ in 0..most {
+                match reader.next(ring) {
+                    Next::Event(event) => {
+                        last = event.event_type;
+                        if event.event_type == EVENT_STALL_UPDATE {
+                            stalls.push(event.args[1]);
+                        }
+                    }
+                    Next::Lost(count) => lost += count,
+                    Next::Empty => break,
+                }
+            }
+            reader.consumed()
+        };
+        push(&mut ring, EVENT_LIST_ENQUEUE, [0x1000, 0x1000, 7, 0]);
+        let mut handled = 0;
+        for n in 1..=updates {
+            let args = [7, 0x1000 + 4 * n, 0, 0];
+            match merge.as_deref_mut() {
+                Some(merge) => {
+                    let unread = ring.header.write_count.wrapping_sub(handled);
+                    merge.update(args, unread).into_iter().flatten().for_each(|args| push(&mut ring, EVENT_STALL_UPDATE, args));
+                }
+                None => push(&mut ring, EVENT_STALL_UPDATE, args),
+            }
+            if n % 13 == 0 {
+                handled = read(&ring, 1);
+            }
+        }
+        if let Some(args) = merge.and_then(StallMerge::take) {
+            push(&mut ring, EVENT_STALL_UPDATE, args);
+        }
+        push(&mut ring, EVENT_FRAMEBUFFER_FLIP, [0x0400_0000, 512, 3, 1]);
+        read(&ring, u32::MAX);
+        (stalls, last == EVENT_FRAMEBUFFER_FLIP, lost)
+    }
+
+    #[test]
+    fn a_game_that_updates_the_stall_after_every_primitive_loses_no_event() {
+        let (_, _, lost) = stalled_list_frame(1300, None);
+        assert!(lost > 600, "every update its own event: the ring overruns ({lost} lost)");
+
+        let (stalls, flip_last, lost) = stalled_list_frame(1300, Some(&mut StallMerge::new()));
+        assert_eq!(lost, 0);
+        assert_eq!(stalls.last(), Some(&(0x1000 + 4 * 1300)), "the list's end arrives");
+        assert!(stalls.windows(2).all(|pair| pair[0] < pair[1]), "in order");
+        assert!(flip_last);
+    }
+
+    #[test]
+    fn a_game_with_few_stall_updates_sends_each_at_once() {
+        let mut merge = StallMerge::new();
+        for unread in 0..MERGE_BEHIND {
+            let args = [7, 0x1000 + 4 * unread, 0, 0];
+            assert_eq!(merge.update(args, unread), [None, Some(args)]);
+            assert_eq!(merge.take(), None);
+        }
+    }
+
+    #[test]
+    fn a_held_stall_update_is_only_replaced_by_its_own_list_s() {
+        let mut merge = StallMerge::new();
+        let (first, second, other) = ([7, 0x1004, 0, 0], [7, 0x1008, 0, 0], [8, 0x2004, 0, 0]);
+        assert_eq!(merge.update(first, MERGE_BEHIND), [None, None]);
+        assert_eq!(merge.update(second, MERGE_BEHIND), [None, None]);
+        assert_eq!(merge.update(other, MERGE_BEHIND), [Some(second), None], "list 7's newest goes out first");
+        assert_eq!(merge.update([8, 0x2008, 0, 0], 0), [None, Some([8, 0x2008, 0, 0])], "the reader caught up: no older one after it");
+        assert_eq!(merge.take(), None);
+        merge.update(first, MERGE_BEHIND);
+        assert_eq!(merge.take(), Some(first));
     }
 
     #[test]
