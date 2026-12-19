@@ -159,8 +159,20 @@ pub const BLEND_ENABLED: u32 = 1 << 31;
 /// (GPU colour mask RGB).
 pub const BLEND_WRITES_ALPHA: u32 = 1 << 29;
 /// With `BLEND_WRITES_ALPHA`: only the alpha is written, as it is (no
-/// blending; the factors are ignored): clears of the stencil alone.
+/// blending; the factors are ignored, but for `adds_alpha`): clears of the
+/// stencil alone, stencil marks (`stencil_mark`).
 pub const BLEND_ALPHA_ONLY: u32 = 1 << 28;
+
+/// `Draw::blend` of a mark that counts the stencil up (`StencilMark`): the
+/// alpha alone, the source's (1) added to the target's (source one,
+/// destination one), which stops at 255 as the GE's INCR does.
+pub const BLEND_COUNTS_UP: u32 = BLEND_ENABLED | BLEND_WRITES_ALPHA | BLEND_ALPHA_ONLY | Factor::One as u32 | (Factor::One as u32) << 4;
+
+/// Whether a draw that writes the alpha alone adds it (`BLEND_COUNTS_UP`)
+/// instead of writing it as it is.
+pub fn adds_alpha(packed: u32) -> bool {
+    packed & (BLEND_COUNTS_UP | 0x7FF) == BLEND_COUNTS_UP
+}
 
 /// The channels a draw writes into its target, from its packed blend word
 /// (the Vita's colour mask; the replay's rasterizer does the same).
@@ -232,7 +244,8 @@ pub fn stencil_index(packed: u32) -> Option<usize> {
 /// comes down to "test the stored value, then write a constant or keep it"
 /// (`stencil`). Packed: bits 0..8 the value written, bit 8 set if it is
 /// written, bits 9..12 the compare function (PSP order, see `passes`),
-/// bit 12 set if there is a test, bits 16..24 the reference (already
+/// bit 12 set if there is a test, bit 13 if the draw's ops write something
+/// the alpha can't do (`Stencil::Tested`), bits 16..24 the reference (already
 /// masked) and bits 24..32 the mask.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
@@ -241,6 +254,7 @@ pub struct StencilState(pub u32);
 impl StencilState {
     const WRITES: u32 = 1 << 8;
     const TESTS: u32 = 1 << 12;
+    const OPS_LEFT_OUT: u32 = 1 << 13;
 
     pub fn new(test: Option<(u32, u8, u8)>, write: Option<u8>) -> StencilState {
         let mut packed = 0;
@@ -251,6 +265,21 @@ impl StencilState {
             packed |= Self::TESTS | (function & 7) << 9 | ((reference & mask) as u32) << 16 | (mask as u32) << 24;
         }
         StencilState(packed)
+    }
+
+    /// The state of a draw whose test is done, its ops not (`Stencil::Tested`).
+    pub fn ops_left_out(self) -> StencilState {
+        StencilState(self.0 | Self::OPS_LEFT_OUT)
+    }
+
+    /// Whether the test makes the frame one that reads its targets' alpha,
+    /// whose blends are done as the GE does (`frame::wide_variant`). Not
+    /// for `Stencil::Tested`: Final Fantasy's menus test one window (the
+    /// alpha kept in that frame, `Frame::tests_stencil`), and exact blends
+    /// for all their draws took them from 60 to 47 fps (GPU 14.5 -> 19.5
+    /// ms) for 0.003 levels of mean error.
+    pub fn asks_for_exact_blends(self) -> bool {
+        self.test().is_some() && self.0 & Self::OPS_LEFT_OUT == 0
     }
 
     /// The value the draw writes where it draws (`None`: the alpha stays).
@@ -292,9 +321,13 @@ pub enum Stencil {
     Off,
     /// Done exactly by testing and writing the target's alpha.
     Exact(StencilState),
+    /// The test (this state's) done exactly, the stored value kept where the
+    /// ops would write one the alpha can't do: Final Fantasy's windows test
+    /// a mark and count the stencil up (INCR), read by nobody after them.
+    Tested(StencilState),
     /// Ops or masks the alpha can't do (INCR, DECR, INVERT, a partly masked
-    /// write, writes on a failed test): as before, the fragment's alpha is
-    /// written and nothing is tested.
+    /// write, writes on a failed depth test) without a stencil test: the
+    /// fragment's alpha is written.
     Approximated,
 }
 
@@ -323,22 +356,117 @@ pub fn stencil(ge: &GeState) -> Stencil {
     let write_mask = ge.register(op::ALPHA_MASK) & 0xFF; // set bits: not written
     let depth_can_fail = ge.register(op::DEPTH_TEST_ENABLE) & 1 != 0 && ge.register(op::DEPTH_TEST) & 7 != 1;
     let writes = write_mask != 0xFF;
+    let test = (function != 1).then_some((function, reference, mask));
+    let approximated = match test {
+        Some(_) if STENCIL_MARKS.load(Ordering::Relaxed) => Stencil::Tested(StencilState::new(test, None).ops_left_out()),
+        _ => Stencil::Approximated,
+    };
     let fails_written = writes && ((function != 1 && stencil_fail != KEEP) || (depth_can_fail && depth_fail != KEEP));
     let write = match pass {
         _ if !writes => None,
         KEEP => None,
         ZERO => Some(0),
         REPLACE => Some(reference),
-        _ => return Stencil::Approximated,
+        _ => return approximated,
     };
     if fails_written || (write.is_some() && write_mask != 0) {
-        return Stencil::Approximated;
+        return approximated;
     }
-    let test = (function != 1).then_some((function, reference, mask));
     if test.is_none() && write.is_none() {
         return Stencil::Off;
     }
     Stencil::Exact(StencilState::new(test, write))
+}
+
+/// Whether colour-keeping draws that mark the stencil are drawn
+/// (`stencil_mark`) and tests done beside ops the alpha can't do
+/// (`Stencil::Tested`); false: the marks left out and nothing tested there,
+/// as before 2026-12-19. Debug `stencilmarks`, replay `--no-stencil-marks`.
+pub static STENCIL_MARKS: AtomicBool = AtomicBool::new(true);
+
+/// What a colour-keeping draw does to the stencil (`stencil_mark`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StencilMark {
+    /// REPLACE or ZERO: the value written (as a clear of the stencil alone).
+    Value(u8),
+    /// INCR: one more where the vertex alpha passes the alpha test
+    /// (function, reference, mask).
+    CountUp { alpha_test: Option<(u32, u8, u8)> },
+}
+
+impl StencilMark {
+    /// The vertex colour the mark is drawn with, for one of colour `rgba`:
+    /// its alpha is what is written or added. (The alpha test decided per
+    /// vertex: exact where a draw has one alpha, as Final Fantasy's.)
+    pub fn color(self, rgba: u32) -> u32 {
+        let alpha = match self {
+            StencilMark::Value(value) => value as u32,
+            StencilMark::CountUp { alpha_test: None } => 1,
+            // Compared "alpha <op> reference" (the stencil's: "reference
+            // <op> stored", `StencilState::passes`).
+            StencilMark::CountUp { alpha_test: Some((function, reference, mask)) } => {
+                let (alpha, reference) = (rgba >> 24 & mask as u32, (reference & mask) as u32);
+                (match function {
+                    0 => false,
+                    1 => true,
+                    2 => alpha == reference,
+                    3 => alpha != reference,
+                    4 => alpha < reference,
+                    5 => alpha <= reference,
+                    6 => alpha > reference,
+                    _ => alpha >= reference,
+                }) as u32
+            }
+        };
+        alpha << 24
+    }
+
+    /// `Draw::blend` for the mark.
+    pub fn blend(self) -> u32 {
+        match self {
+            StencilMark::Value(_) => BLEND_WRITES_ALPHA | BLEND_ALPHA_ONLY | Blend::KEEP_COLOR.pack(),
+            StencilMark::CountUp { .. } => BLEND_COUNTS_UP,
+        }
+    }
+}
+
+/// The mark a draw that keeps every colour (and writes no depth) makes in
+/// the stencil, if the target's alpha can do it: an untextured draw whose
+/// stencil test always passes, with REPLACE or ZERO (no alpha
+/// test), or INCR in an 8888 target (ppsspp-ref GPU/Software/DrawPixel.cpp
+/// `ApplyStencilOp`: + 1, 255 stays). Final Fantasy's menus mark the windows
+/// on top so and draw the one below where the mark isn't
+/// (`Stencil::Tested`). None: left out, as every such draw before. (3D ones
+/// too: the recorder asks only for through-mode draws, whose vertex colours
+/// it always works out itself.)
+pub fn stencil_mark(ge: &GeState) -> Option<StencilMark> {
+    let on = |opcode: u8| ge.register(opcode) & 1 != 0;
+    let format = ge.register(op::FRAMEBUFFER_PIXEL_FORMAT) & 3;
+    let ops = ge.register(op::STENCIL_OP);
+    let (depth_fail, pass) = ((ops >> 8) & 0xFF, (ops >> 16) & 0xFF);
+    let depth_can_fail = on(op::DEPTH_TEST_ENABLE) && ge.register(op::DEPTH_TEST) & 7 != 1;
+    if !STENCIL_MARKS.load(Ordering::Relaxed)
+        || format == 0
+        || ge.is_clear_mode()
+        || ge.is_texture_enabled()
+        || !on(op::STENCIL_TEST_ENABLE)
+        || ge.register(op::STENCIL_TEST) & 7 != 1
+        || ge.register(op::ALPHA_MASK) & 0xFF != 0
+        || on(op::COLOR_TEST_ENABLE)
+        || (depth_can_fail && depth_fail != 0)
+    {
+        return None;
+    }
+    let alpha_test = on(op::ALPHA_TEST_ENABLE).then(|| {
+        let test = ge.register(op::ALPHA_TEST);
+        (test & 7, (test >> 8) as u8, (test >> 16) as u8)
+    });
+    match pass {
+        1 if alpha_test.is_none() => Some(StencilMark::Value(0)),
+        2 if alpha_test.is_none() => Some(StencilMark::Value((ge.register(op::STENCIL_TEST) >> 8) as u8)),
+        4 if format == 3 => Some(StencilMark::CountUp { alpha_test }),
+        _ => None,
+    }
 }
 
 /// How the display does a draw's exact stencil state (`stencil_way`).
@@ -901,13 +1029,50 @@ mod tests {
         assert_eq!(with(&[(op::STENCIL_OP, 0x04_0000)]), Stencil::Approximated);
         assert_eq!(with(&[(op::STENCIL_OP, 0x02_0200), (op::DEPTH_TEST_ENABLE, 1), (op::DEPTH_TEST, 4)]), Stencil::Approximated);
         assert_eq!(with(&[(op::STENCIL_OP, 0x02_0000), (op::ALPHA_MASK, 0x0F)]), Stencil::Approximated);
-        assert_eq!(with(&[(op::STENCIL_TEST, 0xFF_2002), (op::STENCIL_OP, 0x02_0002)]), Stencil::Approximated);
+        // (The test itself is done.)
+        let equal = StencilState::new(Some((2, 0x20, 0xFF)), None).ops_left_out();
+        assert!(!equal.asks_for_exact_blends() && equal.passes(0x20) && !equal.passes(0));
+        assert!(StencilState::new(Some((2, 0x20, 0xFF)), None).asks_for_exact_blends());
+        assert!(!StencilState::new(None, Some(1)).asks_for_exact_blends());
+        assert_eq!(with(&[(op::STENCIL_TEST, 0xFF_2002), (op::STENCIL_OP, 0x02_0002)]), Stencil::Tested(equal));
         // A depth-fail op without a depth test never runs; nothing written,
         // nothing tested; 565 has no stencil; all bits masked: kept.
         assert!(matches!(with(&[(op::STENCIL_OP, 0x02_0200)]), Stencil::Exact(_)));
         assert_eq!(with(&[(op::STENCIL_OP, 0)]), Stencil::Off);
         assert_eq!(with(&[(op::STENCIL_OP, 0x02_0000), (op::FRAMEBUFFER_PIXEL_FORMAT, 0)]), Stencil::Off);
         assert_eq!(with(&[(op::STENCIL_OP, 0x02_0000), (op::ALPHA_MASK, 0xFF)]), Stencil::Off);
+    }
+
+    /// Which colour-keeping draws are stencil marks, and what they do.
+    #[test]
+    fn stencil_marks_count_up_or_write_a_constant() {
+        // Final Fantasy's: 8888, ALWAYS, INCR on everything.
+        let base = [
+            (op::FRAMEBUFFER_PIXEL_FORMAT, 3),
+            (op::STENCIL_TEST_ENABLE, 1),
+            (op::STENCIL_TEST, 0xFF_0001),
+            (op::STENCIL_OP, 0x04_0404),
+        ];
+        let with = |more: &[(u8, u32)]| stencil_mark(&ge_with(&[&base[..], more].concat()));
+        assert_eq!(with(&[]).map(|mark| mark.color(0xFFFF_FFFF)), Some(0x0100_0000));
+        let tested = with(&[(op::ALPHA_TEST_ENABLE, 1), (op::ALPHA_TEST, 0xFF_FF02)]).expect("a mark");
+        assert_eq!((tested.color(0xFF00_0000), tested.color(0xFE00_0000)), (0x0100_0000, 0));
+        assert_eq!(with(&[(op::STENCIL_OP, 0x02_0000), (op::STENCIL_TEST, 0xFF_2001)]).map(|mark| mark.color(0)), Some(0x2000_0000));
+        assert_eq!(with(&[(op::STENCIL_OP, 0x01_0000)]).map(|mark| mark.color(0xFFFF_FFFF)), Some(0));
+        // Not these: a test that can fail, DECR, KEEP, a masked write, INCR
+        // in a 16-bit target, textured, a constant behind an alpha test.
+        for more in [
+            &[(op::STENCIL_TEST, 0xFF_0103)][..],
+            &[(op::STENCIL_OP, 0x05_0505)],
+            &[(op::STENCIL_OP, 0)],
+            &[(op::ALPHA_MASK, 0x0F)],
+            &[(op::FRAMEBUFFER_PIXEL_FORMAT, 1)],
+            &[(op::FRAMEBUFFER_PIXEL_FORMAT, 0)],
+            &[(op::TEXTURE_MAP_ENABLE, 1)],
+            &[(op::STENCIL_OP, 0x02_0000), (op::ALPHA_TEST_ENABLE, 1), (op::ALPHA_TEST, 0xFF_FF02)],
+        ] {
+            assert_eq!(with(more), None, "{more:x?}");
+        }
     }
 
     #[test]

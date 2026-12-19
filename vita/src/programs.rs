@@ -2528,6 +2528,9 @@ impl Programs {
             // GXM's factors are the PSP's numbers; its functions the PSP's
             // equations + 1 (0 is NONE).
             Some(gxm::BlendInfo::new(mask, equation as u8 + 1, source as u8, destination as u8))
+        } else if nativeres_core::blend::adds_alpha(blend) {
+            // A stencil mark that counts up: the target's alpha + 1 / 255.
+            Some(gxm::BlendInfo::new(mask, gxm::BLEND_FUNC_ADD, gxm::BLEND_FACTOR_ONE, gxm::BLEND_FACTOR_ONE))
         } else if mask != gxm::COLOR_MASK_ALL {
             Some(gxm::BlendInfo::new(mask, gxm::BLEND_FUNC_NONE, gxm::BLEND_FACTOR_ONE, gxm::BLEND_FACTOR_ZERO))
         } else {

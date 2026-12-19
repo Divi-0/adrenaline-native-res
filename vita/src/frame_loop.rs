@@ -814,8 +814,10 @@ impl FrameLoop {
         self.use_targets_as_textures(targets, frame, render_count);
         self.constant_alpha = nativeres_core::target_alpha::constant(frame);
         let alpha_mask = ALPHA_MASK.load(Ordering::Relaxed);
-        let keep_target_alpha = alpha_mask == 2 || (alpha_mask == 1 && blend::keep_target_alpha(self.target_alpha_read, render_count));
-        draw::set_keep_target_alpha(keep_target_alpha);
+        // A stencil test in this frame reads it too: kept from the frame's
+        // start (a menu's first frame had its windows untested).
+        let read = alpha_mask == 2 || (alpha_mask == 1 && blend::keep_target_alpha(self.target_alpha_read, render_count));
+        draw::set_keep_target_alpha(read || (alpha_mask == 1 && frame.tests_stencil()), read);
         self.find_palettes(frame, render_count);
         crate::capture::note_inputs_before_draw(frame.frame_number, self.input_hash(frame));
         let textures_us = now() - start;
@@ -1508,9 +1510,13 @@ impl FrameLoop {
             // The target's alpha read: by the blend, or by a stencil test
             // (core `blend::stencil`; God of War's depth-of-field blur).
             if (draw.blend & BLEND_ENABLED != 0 && blend::reads_destination_alpha(draw.blend))
-                || frame.stencil_state_of(draw).is_some_and(|state| state.test().is_some())
+                || frame.stencil_state_of(draw).is_some_and(|state| state.asks_for_exact_blends())
             {
                 alpha_read = true;
+            }
+            // (The rest of a frame begun early, whose start didn't know it.)
+            if frame.tests_stencil_in(draw) && ALPHA_MASK.load(Ordering::Relaxed) != 0 {
+                draw::keep_target_alpha_from_here();
             }
             // Only the scene's framebuffer (other off-screen ones: without a
             // target, skipped).

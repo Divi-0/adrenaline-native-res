@@ -2383,6 +2383,16 @@ impl Frame {
         self.stencil_states[..self.stencil_state_count as usize].get(index).copied()
     }
 
+    /// Whether `draw` tests the stencil (the target's alpha) exactly.
+    pub fn tests_stencil_in(&self, draw: &Draw) -> bool {
+        draw.blend & crate::blend::BLEND_STENCIL_MASK != 0 && self.stencil_state_of(draw).is_some_and(|state| state.test().is_some())
+    }
+
+    /// Whether any draw of the frame does.
+    pub fn tests_stencil(&self) -> bool {
+        self.stencil_states[..self.stencil_state_count as usize].iter().any(|state| state.test().is_some())
+    }
+
     /// A raw draw's colour rules (`Draw::raw_colors`).
     pub fn raw_colors_of(&self, draw: &Draw) -> Option<&RawColors> {
         let index = (draw.raw_colors as usize).checked_sub(1)?;

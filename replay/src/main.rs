@@ -164,6 +164,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-shared-depth") {
         nativeres_core::offscreen::SHARED_DEPTH.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-stencil-marks`: colour-keeping draws that mark the stencil left
+    // out, tests beside other ops not done, as before 2026-12-19 (core
+    // `blend::STENCIL_MARKS`, debug `stencilmarks 0`).
+    if args.iter().any(|arg| arg == "--no-stencil-marks") {
+        nativeres_core::blend::STENCIL_MARKS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-wide-stencil`: normal and additive blends into 8-bit targets
     // that write a stencil value without a test blended as GXM does, as
     // before 2026-12-05 (core `frame::WIDE_STENCIL_WRITE`, debug

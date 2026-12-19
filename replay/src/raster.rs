@@ -316,9 +316,9 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     // 2 (`--exact-blends`): in every frame (the Vita's `blend8888 0|2`).
     // (A constant one is no read: the factors become ZERO / ONE, core target_alpha.)
     let constant_alpha = nativeres_core::target_alpha::constant(frame);
-    let reads_target_alpha = frame.draws().iter().any(|draw| {
+    let asks_for_exact_blends = frame.draws().iter().any(|draw| {
         (constant_alpha.is_none() && draw.blend & BLEND_ENABLED != 0 && reads_destination_alpha(draw.blend))
-            || frame.stencil_state_of(draw).is_some_and(|state| state.test().is_some())
+            || frame.stencil_state_of(draw).is_some_and(|state| state.asks_for_exact_blends())
     }) || frame.textures().iter().any(|texture| {
         samples_target_alpha(texture.flags)
             && texture.format != format::BGR5650
@@ -326,9 +326,11 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 || other_framebuffer(texture, frame)
                 || offscreen_framebuffers.iter().any(|&framebuffer| framebuffer != 0 && offscreen::reads_framebuffer(texture, framebuffer)))
     });
+    // A test alone keeps the alpha too, the blends left to GXM.
+    let reads_target_alpha = asks_for_exact_blends || frame.tests_stencil();
     let blend_mode = std::env::var("REPLAY_BLEND8888").ok().and_then(|value| value.parse::<u8>().ok())
         .unwrap_or(if EXACT_BLENDS.load(std::sync::atomic::Ordering::Relaxed) { 2 } else { 1 });
-    GE_BLEND_FRAME.store(blend_mode == 2 || (blend_mode == 1 && reads_target_alpha), std::sync::atomic::Ordering::Relaxed);
+    GE_BLEND_FRAME.store(blend_mode == 2 || (blend_mode == 1 && asks_for_exact_blends), std::sync::atomic::Ordering::Relaxed);
     // The screen read only by draws into other framebuffers (God of War's
     // bloom chain): they sample the screen as drawn so far, as the Vita
     // samples its target of it (frame_loop `screen_from_target`).
@@ -1507,7 +1509,9 @@ fn blend(packed: u32, source: Color, destination: Color) -> Color {
     let source = Color { r: clamp(source.r), g: clamp(source.g), b: clamp(source.b), a: clamp(source.a) };
     let mask = channel_mask(packed);
     if !mask.rgb {
-        return Color { a: source.a, ..destination }; // the stencil alone, as is
+        // The stencil alone: as is, or added (a mark that counts up).
+        let kept = if nativeres_core::blend::adds_alpha(packed) { destination.a } else { 0.0 };
+        return Color { a: clamp(source.a + kept), ..destination };
     }
     let blended = blend_channels(packed, source, destination);
     if mask.alpha {
@@ -2052,6 +2056,12 @@ mod tests {
         assert_eq!((written.r, written.a), (1.0, 0.5));
         let stencil_only = blend(Blend::KEEP_COLOR.pack() | BLEND_WRITES_ALPHA | BLEND_ALPHA_ONLY, SOURCE, TARGET);
         assert_eq!((stencil_only.r, stencil_only.b, stencil_only.a), (0.0, 1.0, 0.5));
+        // A mark that counts up (core `blend::adds_alpha`): + 1, 255 stays.
+        let count = nativeres_core::blend::BLEND_COUNTS_UP;
+        for (stored, counted) in [(0, 1), (1, 2), (0xFE, 0xFF), (0xFF, 0xFF)] {
+            let pixel = blend(count, Color::from_rgba(0x0100_0000), Color::from_rgba(stored << 24 | 0x12_3456)).to_rgba();
+            assert_eq!(pixel, counted << 24 | 0x12_3456);
+        }
     }
 
     /// Normal alpha blends into 8-bit targets as the GE does (core
