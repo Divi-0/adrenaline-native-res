@@ -21,6 +21,8 @@
 #   nativeres_textured[_fix|_test|_test_fix|_flat]_slope_f.cg
 #                                   the textured, BLEND_FIX, alpha-test and flat programs + SLOPE_LOD
 #                                   (the GE's slope level mode, setting `slopemip`)
+#   nativeres_textured_double_f.cg  nativeres_textured_flat_f.cg + DOUBLE_ALPHA (source factor 2 x source
+#                                   alpha beside a destination factor of the plain alpha)
 #   nativeres_textured_test[_fix]_snap_f.cg
 #                                   the alpha-test and its BLEND_FIX program + TEXEL_SNAP (draws on the
 #                                   texel grid whose triangles the GE samples off the texel's centre)
@@ -114,6 +116,7 @@ variant nativeres_textured_test_f "BLEND_FIX SLOPE_LOD" nativeres_textured_test_
 variant nativeres_textured_test_f TEXEL_SNAP nativeres_textured_test_snap_f
 variant nativeres_textured_test_f "BLEND_FIX TEXEL_SNAP" nativeres_textured_test_fix_snap_f
 variant nativeres_textured_flat_f SLOPE_LOD nativeres_textured_flat_slope_f
+variant nativeres_textured_flat_f DOUBLE_ALPHA nativeres_textured_double_f
 variant nativeres_textured_read_f UNTEXTURED nativeres_color_read_f
 for dither in "" dither; do
   DITHER=$([ -n "$dither" ] && echo READ_DITHER)

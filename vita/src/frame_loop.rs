@@ -342,6 +342,8 @@ pub struct FrameLoop {
     moved_on_held: u32,
     /// `render_count` when the game last read our targets' alpha; 0: never.
     target_alpha_read: u32,
+    /// The frame's target alpha, if it is one constant (core target_alpha).
+    constant_alpha: Option<u8>,
     /// Log lines left for failed scene ends.
     end_logs: u32,
     /// This frame's textures (ours or a target's; null: none), index
@@ -463,6 +465,7 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     shown_scene_begun: false,
     moved_on_held: 0,
     target_alpha_read: 0,
+    constant_alpha: None,
     end_logs: 5,
     textures: [null(); MAX_TEXTURES],
     palettes: [null(); MAX_TEXTURES],
@@ -809,6 +812,7 @@ impl FrameLoop {
             stats.hash_tex_us += parts.hash_us;
         }
         self.use_targets_as_textures(targets, frame, render_count);
+        self.constant_alpha = nativeres_core::target_alpha::constant(frame);
         let alpha_mask = ALPHA_MASK.load(Ordering::Relaxed);
         let keep_target_alpha = alpha_mask == 2 || (alpha_mask == 1 && blend::keep_target_alpha(self.target_alpha_read, render_count));
         draw::set_keep_target_alpha(keep_target_alpha);
@@ -1498,6 +1502,9 @@ impl FrameLoop {
                 }
                 part_left = part_left.saturating_sub(1);
             }
+            // A destination alpha that is one constant (core target_alpha).
+            let constant_alpha = nativeres_core::target_alpha::resolved(draw, self.constant_alpha);
+            let draw = constant_alpha.as_ref().unwrap_or(draw);
             // The target's alpha read: by the blend, or by a stencil test
             // (core `blend::stencil`; God of War's depth-of-field blur).
             if (draw.blend & BLEND_ENABLED != 0 && blend::reads_destination_alpha(draw.blend))

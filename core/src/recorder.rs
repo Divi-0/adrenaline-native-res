@@ -1795,6 +1795,8 @@ pub(crate) struct Prepared {
     double_source_alpha: bool,
     /// The colours' RGB made 255 (`blend::Blend::source_white`: logic ops).
     source_white: bool,
+    /// The colours' RGB times 2 x their alpha (`blend::Blend::source_doubled`).
+    source_doubled: bool,
     /// TEXTURE_FUNCTION bits 0..3, and whether the texture alpha is used.
     function: u32,
     uses_texture_alpha: bool,
@@ -1878,6 +1880,7 @@ impl Prepared {
         source_scale: None,
         double_source_alpha: false,
         source_white: false,
+        source_doubled: false,
         function: 0,
         uses_texture_alpha: false,
         gpu_transform: false,
@@ -1894,6 +1897,7 @@ impl Prepared {
         let plain = self.source_scale.is_none()
             && !self.double_source_alpha
             && !self.source_white
+            && !self.source_doubled
             && (!textured || self.function == TEXTURE_FUNCTION_MODULATE);
         (self.gpu_transform && plain).then_some(!self.blending)
     }
@@ -1910,7 +1914,8 @@ impl Prepared {
                 | (self.blending as u32) << 1
                 | (self.double_source_alpha as u32) << 2
                 | (self.uses_texture_alpha as u32) << 3
-                | (self.source_white as u32) << 4,
+                | (self.source_white as u32) << 4
+                | (self.source_doubled as u32) << 5,
             self.source_scale.map_or(0, |scale| scale | 1 << 31),
             lighting.map_or(0, |lighting| lighting.ambient),
             lighting.map_or(0, |lighting| lighting.emissive | (lighting.vertex_ambient as u32) << 31 | 1 << 30),
@@ -1937,6 +1942,7 @@ impl Prepared {
             Some(scale) => scale_color(color, scale),
             None => color,
         };
+        let color = if self.source_doubled { times_double_alpha(color) } else { color };
         if self.source_white { color | 0x00FF_FFFF } else { color }
     }
 }
@@ -2049,6 +2055,7 @@ fn prepare_now(
         source_scale: state.source_scale,
         double_source_alpha: state.double_source_alpha,
         source_white: state.source_white,
+        source_doubled: state.source_doubled,
         function,
         uses_texture_alpha,
         gpu_transform: draw_states.gpu_transform
@@ -3511,7 +3518,7 @@ fn may_go_raw(prepared: &Prepared, lights_gpu_ready: Option<bool>, format: Verte
     // Texgen draws only where the raw program's texture coordinates do it
     // (`Texgen::goes_raw`); the others stay on the CPU route (texgen_run.rs).
     // Logic ops' white sources too (their colours are made on the CPU).
-    if format.morph_count() != 1 || prepared.texgen.is_some_and(|texgen| !texgen.goes_raw(format, lights_gpu_ready.is_some())) || prepared.source_white {
+    if format.morph_count() != 1 || prepared.texgen.is_some_and(|texgen| !texgen.goes_raw(format, lights_gpu_ready.is_some())) || prepared.source_white || prepared.source_doubled {
         return false;
     }
     match lights_gpu_ready {
@@ -4773,6 +4780,8 @@ struct DrawState {
     double_source_alpha: bool,
     /// The colours' RGB made 255 (`blend::Blend::source_white`).
     source_white: bool,
+    /// The colours' RGB times 2 x their alpha (`blend::Blend::source_doubled`).
+    source_doubled: bool,
     /// Approximations to count for every draw with this state (`approx` mask).
     approximations: u32,
     /// Textured with a palette format: the loaded palette is part of the state.
@@ -5004,6 +5013,7 @@ fn work_out_draw_state(catalog: &mut Catalog, stats: &mut FrameStats, palette: &
         source_scale: blend.and_then(|blend| blend.source_scale),
         double_source_alpha: blend.is_some_and(|blend| blend.double_source_alpha),
         source_white: blend.is_some_and(|blend| blend.source_white),
+        source_doubled: blend.is_some_and(|blend| blend.source_doubled),
         approximations,
         uses_palette,
     })
@@ -5013,6 +5023,14 @@ fn work_out_draw_state(catalog: &mut Catalog, stats: &mut FrameStats, palette: &
 fn double_alpha(rgba: u32) -> u32 {
     let alpha = ((rgba >> 24) * 2).min(255);
     (rgba & 0x00FF_FFFF) | alpha << 24
+}
+
+/// `rgba` with its RGB times 2 x its alpha, as the GE's blend term
+/// (`frame::ge_blend_term`), at most 255 (the GE clamps the sum: the same).
+fn times_double_alpha(rgba: u32) -> u32 {
+    let alpha = rgba >> 24;
+    let channel = |shift: u32| crate::frame::ge_blend_term((rgba >> shift) & 0xFF, 2 * alpha).min(255) << shift;
+    rgba & 0xFF00_0000 | channel(0) | channel(8) | channel(16)
 }
 
 /// Blend factor "FIX": use the fixed colour from BLEND_FIXED_A / _B.

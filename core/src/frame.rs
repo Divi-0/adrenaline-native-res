@@ -674,6 +674,11 @@ pub fn wide_stencil_variant(flags: u32, blend: u32) -> Option<ReadVariant> {
 pub fn wide_variant(flags: u32, blend: u32, keep_target_alpha: bool) -> Option<ReadVariant> {
     use crate::blend::{BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
     let format = (flags & draw_flags::TARGET_FORMAT_MASK) >> draw_flags::TARGET_FORMAT_SHIFT;
+    // The source times 2 x its alpha: no GXM blend does it, the generic
+    // program always.
+    if format == 0 && flags & draw_flags::TEXTURED != 0 && crate::blend::doubles_source_alpha(blend) {
+        return Some(ReadVariant::Generic);
+    }
     if format != 0 || blend & BLEND_ENABLED == 0 || flags & draw_flags::DITHER != 0 {
         return None;
     }

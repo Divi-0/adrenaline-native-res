@@ -187,10 +187,24 @@ __regformat unsigned char4 main(
 	float4 t = FLOOR(SAMPLE(tex, vTexcoord) * 255.0f + 0.5f); // rounded: GeShade's comment
 #endif
 	float4 p1 = FLOOR(vColor * overW * 255.0f + 1.01f); // p + 1
+#ifdef DOUBLE_ALPHA
+	// DOUBLE_ALPHA (nativeres_textured_double_f.cg): the GE's source factor
+	// "2 x source alpha" beside a destination factor of the plain alpha
+	// (core blend.rs `doubles_source_alpha`): no GXM factor. The colour is
+	// multiplied here by the GE's own term ((2c + 1)(2 (2a) + 1)) / 1024, cut
+	// to whole values, the alpha kept; GXM blends with source ONE. The GE
+	// clamps only the sum: a source term over 255 makes it 255 either way.
+	// (Never whole, the numerator is odd: half a level down, the conversion
+	// to bytes is its floor, as below.)
+	float4 c = min(FLOOR(p1 * t * (float4(uFogAndScale.aaa, 1.0f) * (1.0f / 256.0f))), 255.0f);
+	float factor = c.a * (4.0f / 1024.0f) + (1.0f / 1024.0f);
+	return (unsigned char4)float4(c.rgb * (2.0f * factor) + (factor - 0.5f), c.a);
+#else
 	// The 8-bit values written by the program itself (2026-11-26;
 	// nativeres_textured_f.cg OUT_BYTES): the product
 	// / 256 half a level down, at least 1/512 from a tie, goes through the
 	// conversion to bytes as its floor, saturated at 255 (the colour
 	// doubling's clamp): no floor, no min, no c / 255 for GXM to convert.
 	return (unsigned char4)(p1 * t * (float4(uFogAndScale.aaa, 1.0f) * (1.0f / 256.0f)) - (127.5f / 256.0f));
+#endif
 }

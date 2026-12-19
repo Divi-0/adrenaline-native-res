@@ -95,6 +95,7 @@ pub mod scissor;
 pub mod snapshot;
 pub mod span;
 pub mod stats;
+pub mod target_alpha;
 pub mod texel_grid;
 pub mod tie_levels;
 pub mod texgen_run;

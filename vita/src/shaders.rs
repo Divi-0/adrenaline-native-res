@@ -292,6 +292,8 @@ embed_twin!(nativeres_textured_v, nativeres_textured_pspdepth_v);
 embed_twin!(nativeres_textured_f, nativeres_textured_pspdepth_f);
 // The same without fog and specular (most 2D draws): a third of the work.
 embed_twin!(nativeres_textured_flat_f, nativeres_textured_flat_pspdepth_f);
+// The flat one for the GE's source factor 2 x source alpha (no PSP-depth twin).
+embed_gxp!(nativeres_textured_double_f);
 // The flat one for draws of one vertex colour that need no PSP depth: half the work again.
 embed_twin!(nativeres_textured_const_f, nativeres_textured_const_pspdepth_f);
 // Without the specular part (used in the PSP-depth set only).

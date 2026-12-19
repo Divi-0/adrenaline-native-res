@@ -10,8 +10,11 @@
 //!   uses only the doubled *source* alpha (2a and 1 - 2a, MTX Mototrax's
 //!   menu panels), the recorder doubles the vertex alpha instead and plain
 //!   source alpha is used: exact while the vertex alpha is at most 0x80
-//!   (texture alpha x 2 x vertex alpha never needs clamping then). Other
-//!   uses are approximated.
+//!   (texture alpha x 2 x vertex alpha never needs clamping then). Where the
+//!   destination factor needs the plain source alpha (2a with 1 - a, Persona
+//!   2's world and characters), the frame-read program multiplies the colour
+//!   by 2a itself (`Premultiply::DoubleSourceAlpha`). Other uses are
+//!   approximated.
 //! - destination alpha holds the PSP's stencil values, which the Vita
 //!   framebuffer doesn't have: approximated.
 //! - the framebuffer's alpha channel IS the stencil: blending, and every
@@ -107,6 +110,11 @@ pub struct Blend {
     /// logic ops whose result is a constant or the inverted target
     /// (`logic_op`) blend 255 x factor.
     pub source_white: bool,
+    /// The recorder multiplies the draw's colours by the GE's source factor
+    /// "2 x source alpha" (untextured draws beside a factor of the plain
+    /// alpha; textured ones: `Premultiply::DoubleSourceAlpha`). Exact for a
+    /// draw of one colour or one alpha, as Persona 2's text boxes are.
+    pub source_doubled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +131,17 @@ pub enum Premultiply {
     None = 0,
     SourceAlpha = 1,
     OneMinusSourceAlpha = 2,
+    /// The GE's source factor "2 x source alpha" beside a destination factor
+    /// of the plain source alpha: no FIX B, the alpha stays the source's
+    /// (`doubles_source_alpha`). Only the generic frame-read program does it.
+    DoubleSourceAlpha = 3,
+}
+
+/// Whether a packed blend word is a `Premultiply::DoubleSourceAlpha` one: its
+/// source colour is multiplied by 2 x its alpha, which is kept.
+pub fn doubles_source_alpha(packed: u32) -> bool {
+    const WANTED: u32 = BLEND_ENABLED | BLEND_FIX_B_ALPHA | (Premultiply::DoubleSourceAlpha as u32) << BLEND_PREMULTIPLY_SHIFT;
+    packed & WANTED == WANTED
 }
 
 /// In `Draw::blend`: FIX B as the program's alpha (`Blend::fix_b`), its
@@ -455,6 +474,7 @@ impl Blend {
         approximated: false,
         fix_b: None,
         source_white: false,
+        source_doubled: false,
     };
 
     /// Keeps the colour as it is (source * 0 + destination * 1): for draws
@@ -468,6 +488,7 @@ impl Blend {
         approximated: false,
         fix_b: None,
         source_white: false,
+        source_doubled: false,
     };
 
     pub fn pack(&self) -> u32 {
@@ -589,6 +610,7 @@ fn translate_blend(ge: &GeState) -> Option<Blend> {
             approximated: false,
             fix_b: None,
             source_white: false,
+            source_doubled: false,
         });
     }
 
@@ -601,6 +623,30 @@ fn translate_blend(ge: &GeState) -> Option<Blend> {
     let double_source_alpha = (DOUBLED_SOURCE_ALPHA.contains(&source_code) || DOUBLED_SOURCE_ALPHA.contains(&destination_code))
         && NO_SOURCE_ALPHA.contains(&source_code)
         && NO_SOURCE_ALPHA.contains(&destination_code);
+    // 2a for the source, the plain alpha (2, 3) or the target's (4, 5) for
+    // the destination: the program multiplies the colour by 2a (ppsspp-ref
+    // DrawPixel.cpp GetSourceFactor DOUBLESRCALPHA: 2 * source.a(), the sum
+    // clamped), the source factor is ONE then. Untextured draws: the recorder
+    // does it to the vertex colours.
+    let plain_destination = match destination_code {
+        2 => Some(Factor::SourceAlpha),
+        3 => Some(Factor::OneMinusSourceAlpha),
+        4 => Some(Factor::DestinationAlpha),
+        5 => Some(Factor::OneMinusDestinationAlpha),
+        _ => None,
+    };
+    if let Some(destination) = plain_destination.filter(|_| source_code == 6) {
+        let textured = ge.is_texture_enabled();
+        return Some(Blend {
+            equation,
+            source: Factor::One,
+            destination,
+            fix_b: textured.then_some(FixB { grey: 0, premultiply: Premultiply::DoubleSourceAlpha }),
+            source_doubled: !textured,
+            approximated,
+            ..Blend::ALPHA
+        });
+    }
     let doubled = |approximated: &mut bool, factor: Factor| {
         if double_source_alpha {
             factor
@@ -686,7 +732,7 @@ fn translate_blend(ge: &GeState) -> Option<Blend> {
         }
     }
 
-    Some(Blend { equation, source, destination, source_scale, double_source_alpha, approximated, fix_b, source_white: false })
+    Some(Blend { equation, source, destination, source_scale, double_source_alpha, approximated, fix_b, source_white: false, source_doubled: false })
 }
 
 /// The grey level of a fixed colour (RGB) whose channels are equal, up to a
@@ -951,10 +997,30 @@ mod tests {
         let blend = translate(&ge).unwrap();
         assert_eq!((blend.source, blend.destination), (Factor::SourceAlpha, Factor::OneMinusSourceAlpha));
         assert!(blend.double_source_alpha && !blend.approximated);
-        // Mixed with the plain source alpha: can't be done by doubling.
+        // Mixed with the plain source alpha: can't be done by doubling it;
+        // the colours are multiplied (textured draws: below).
         let ge = ge_with(&[(op::ALPHA_BLEND_ENABLE, 1), (op::BLEND_MODE, 0x036)]);
         let blend = translate(&ge).unwrap();
-        assert!(!blend.double_source_alpha && blend.approximated);
+        assert!(blend.source_doubled && !blend.double_source_alpha && !blend.approximated);
+        assert_eq!((blend.source, blend.destination, blend.fix_b), (Factor::One, Factor::OneMinusSourceAlpha, None));
+    }
+
+    /// Persona 2's world and characters: 2a * source + (1 - a) * destination.
+    #[test]
+    fn doubled_source_alpha_beside_the_plain_one_is_the_programs() {
+        for (mode, destination) in [(0x036, Factor::OneMinusSourceAlpha), (0x026, Factor::SourceAlpha), (0x056, Factor::OneMinusDestinationAlpha)] {
+            let ge = ge_with(&[(op::ALPHA_BLEND_ENABLE, 1), (op::BLEND_MODE, mode), (op::TEXTURE_MAP_ENABLE, 1)]);
+            let blend = translate(&ge).unwrap();
+            assert_eq!((blend.source, blend.destination), (Factor::One, destination));
+            assert_eq!(blend.fix_b, Some(FixB { grey: 0, premultiply: Premultiply::DoubleSourceAlpha }));
+            assert!(!blend.double_source_alpha && !blend.approximated);
+            assert!(doubles_source_alpha(blend.pack()));
+        }
+        assert!(!doubles_source_alpha(Blend::ALPHA.pack()));
+        for premultiply in [Premultiply::None, Premultiply::SourceAlpha, Premultiply::OneMinusSourceAlpha] {
+            let fix_b = Blend { fix_b: Some(FixB { grey: 0xFF, premultiply }), ..Blend::ALPHA };
+            assert!(!doubles_source_alpha(fix_b.pack()));
+        }
     }
 
     #[test]

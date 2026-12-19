@@ -51,6 +51,10 @@ pub enum Kind {
     /// `Textured` for draws without fog and without a separate specular
     /// colour (nativeres_textured_flat_f.cg): the same pixels, less work.
     TexturedFlat,
+    /// `TexturedFlat` with the colour times 2 x its alpha (core
+    /// `blend::doubles_source_alpha`; nativeres_textured_double_f.cg); its
+    /// uniform lies where the flat one's does. Not in the PSP-depth set.
+    TexturedDouble,
     /// `TexturedFlat` for draws whose vertices share one colour and that
     /// need no PSP depth (nativeres_textured_const_f.cg): the colour as a
     /// uniform, the same pixels, half the work again.
@@ -302,6 +306,9 @@ pub struct Textured {
     /// nativeres_textured_flat_f.cg: without fog and specular.
     pub have_flat: bool,
     fragment_flat_id: PatcherId,
+    /// nativeres_textured_double_f.cg (`Kind::TexturedDouble`).
+    pub have_double: bool,
+    fragment_double_id: PatcherId,
     /// nativeres_textured_nospec_f.cg: without the specular part; its
     /// uniforms are `fog_and_scale` and `tex_size` (the same layout).
     pub have_nospec: bool,
@@ -1708,6 +1715,8 @@ impl Textured {
             depth_far: null(),
             fog_and_scale: null(),
             have_flat: false,
+            have_double: false,
+            fragment_double_id: null_mut(),
             have_nospec: false,
             fragment_nospec_id: null_mut(),
             have_const: false,
@@ -2190,6 +2199,14 @@ impl Programs {
             return;
         }
         textured.have_flat = true;
+        let program = gxp(&shaders::nativeres_textured_double_f);
+        if crate::shaders::psp_depth() || !same_uniforms(gxp(&shaders::nativeres_textured_flat_f), program) {
+            return;
+        }
+        if let Some(id) = register(program) {
+            textured.fragment_double_id = id;
+            textured.have_double = true;
+        }
     }
 
     /// The variant without the specular part (nativeres_textured_nospec_f.cg),
@@ -2423,6 +2440,7 @@ impl Programs {
             Kind::TexturedTestFix if textured.have_test && textured.have_fix => textured.fragment_test_fix_id,
             Kind::Textured => textured.fragment_id,
             Kind::TexturedFlat if textured.have_flat => textured.fragment_flat_id,
+            Kind::TexturedDouble if textured.have_double => textured.fragment_double_id,
             Kind::TexturedNoSpec if textured.have_nospec => textured.fragment_nospec_id,
             Kind::TexturedConst if textured.have_const => textured.fragment_const_id,
             Kind::TexturedGe if textured.have_ge => textured.fragment_ge_id,
@@ -2551,6 +2569,7 @@ fn textured_gxp(kind: Kind) -> Option<*const gxm::Program> {
     Some(match kind {
         Kind::Textured => gxp(&shaders::nativeres_textured_f),
         Kind::TexturedFlat => gxp(&shaders::nativeres_textured_flat_f),
+        Kind::TexturedDouble => gxp(&shaders::nativeres_textured_double_f),
         Kind::TexturedNoSpec => gxp(&shaders::nativeres_textured_nospec_f),
         Kind::TexturedConst => gxp(&shaders::nativeres_textured_const_f),
         Kind::TexturedTest => gxp(&shaders::nativeres_textured_test_f),

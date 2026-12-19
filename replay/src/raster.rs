@@ -314,8 +314,10 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     // `target_alpha_read`: a target sampled with its alpha, a blend with
     // the destination alpha, a stencil test). REPLAY_BLEND8888=0: never,
     // 2: in every frame (the Vita's `blend8888 0|2`).
+    // (A constant one is no read: the factors become ZERO / ONE, core target_alpha.)
+    let constant_alpha = nativeres_core::target_alpha::constant(frame);
     let reads_target_alpha = frame.draws().iter().any(|draw| {
-        (draw.blend & BLEND_ENABLED != 0 && reads_destination_alpha(draw.blend))
+        (constant_alpha.is_none() && draw.blend & BLEND_ENABLED != 0 && reads_destination_alpha(draw.blend))
             || frame.stencil_state_of(draw).is_some_and(|state| state.test().is_some())
     }) || frame.textures().iter().any(|texture| {
         samples_target_alpha(texture.flags)
@@ -390,6 +392,8 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
         .collect();
     let (mut black_kept, mut black_culled) = (0u32, 0u32);
     for (index, draw) in frame.draws().iter().enumerate().take(max_draws) {
+        let resolved = nativeres_core::target_alpha::resolved(draw, constant_alpha);
+        let draw = resolved.as_ref().unwrap_or(draw);
         // Debugging: REPLAY_STENCIL_LIST=1 lists the draws with an exact
         // stencil state and the way the Vita does it (core `stencil_way`).
         if std::env::var_os("REPLAY_STENCIL_LIST").is_some() {
@@ -1158,7 +1162,10 @@ fn draw_triangle(
     // write a value without a test go to its generic program, core
     // `wide_stencil_write`), in frames that read their targets' alpha
     // (`GE_BLEND_FRAME`).
-    let ge_exact = GE_BLEND_FRAME.load(std::sync::atomic::Ordering::Relaxed)
+    // 2 x source alpha: by the Vita's flat sibling (`blend_channels`), and
+    // by its generic frame-read program where that one can't.
+    let doubles = nativeres_core::blend::doubles_source_alpha(draw.blend) && (draw.flags & draw_flags::FOG != 0 || alpha_test);
+    let ge_exact = (GE_BLEND_FRAME.load(std::sync::atomic::Ordering::Relaxed) || doubles)
         && target_bits.is_none()
         && match stencil {
             None => wide_variant(draw.flags, draw.blend, true).is_some(),
@@ -1587,7 +1594,8 @@ pub fn print_blend_stats() {
 fn ge_blend(packed: u32, source: Color, destination: Color) -> Color {
     let to8 = |value: f32| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as i32;
     let (sa, da) = (to8(source.a), to8(destination.a));
-    let fix_b = (packed & BLEND_FIX_B_ALPHA != 0).then(|| ((packed >> BLEND_FIX_B_SHIFT) & 0xFF) as i32);
+    let doubles = nativeres_core::blend::doubles_source_alpha(packed);
+    let fix_b = (packed & BLEND_FIX_B_ALPHA != 0 && !doubles).then(|| ((packed >> BLEND_FIX_B_SHIFT) & 0xFF) as i32);
     let factor8 = |code: u32, s: i32, d: i32| -> i32 {
         match code {
             0 => 0,
@@ -1613,6 +1621,7 @@ fn ge_blend(packed: u32, source: Color, destination: Color) -> Color {
                 },
                 grey,
             ),
+            None if doubles => (2 * sa, factor8((packed >> 4) & 0xF, s, d)),
             None => (factor8(packed & 0xF, s, d), factor8((packed >> 4) & 0xF, s, d)),
         };
         let term = |c: i32, f: i32| ge_blend_term(c as u32, f as u32) as i32;
@@ -1712,8 +1721,16 @@ fn blend_channels(packed: u32, source: Color, destination: Color) -> Color {
             2 => 1.0 - source.a,
             _ => 1.0,
         };
+        let doubles = nativeres_core::blend::doubles_source_alpha(packed);
         let fix_b = ((packed >> BLEND_FIX_B_SHIFT) & 0xFF) as f32 / 255.0;
-        Color { r: source.r * multiplier, g: source.g * multiplier, b: source.b * multiplier, a: fix_b }
+        if doubles {
+            // The GE's term, from the program's whole values (nativeres_textured_double_f.cg).
+            let to8 = |value: f32| (clamp(value) * 255.0 + 0.5) as u32;
+            let term = |c: f32| ge_blend_term(to8(c), 2 * to8(source.a)).min(255) as f32 / 255.0;
+            Color { r: term(source.r), g: term(source.g), b: term(source.b), a: source.a }
+        } else {
+            Color { r: source.r * multiplier, g: source.g * multiplier, b: source.b * multiplier, a: fix_b }
+        }
     } else {
         source
     };

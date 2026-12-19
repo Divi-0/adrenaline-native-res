@@ -300,6 +300,14 @@ pub static BLEND_8888: AtomicI32 = AtomicI32::new(1);
 /// default) or, as before, the generic one (0; for A/Bs: the same pixels).
 pub static FIX_B_PROGRAM: AtomicI32 = AtomicI32::new(1);
 
+/// Blends with the GE's source factor 2 x source alpha beside the plain
+/// alpha (core `blend::doubles_source_alpha`: Persona 2's world) by the flat
+/// program's sibling that multiplies the colour itself, GXM adding the
+/// target's part (1, default), or all by the generic frame-read program (0:
+/// the target's part cut as the GE cuts it, at 2.5 times the cost). Debug
+/// `doubleprogram`.
+pub static DOUBLE_PROGRAM: AtomicI32 = AtomicI32::new(1);
+
 /// Normal blends into 8-bit targets that write a stencil value without a
 /// test (core `wide_stencil_write`: Kenka Bancho's world) by the fast
 /// program that writes the value (1, default; core `wide_stencil_variant`)
@@ -1521,6 +1529,10 @@ fn read_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool) -> Option<Re
 /// or a stencil state (done exactly by the generic program or GXM's alpha
 /// factors, `stencil_way`).
 fn wide_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool) -> Option<ReadVariant> {
+    // Whatever the game reads: GXM can't blend these at all.
+    if blend::doubles_source_alpha(draw.blend) {
+        return nativeres_core::frame::wide_variant(draw.flags, draw.blend, keep_target_alpha);
+    }
     match BLEND_8888.load(Ordering::Relaxed) {
         0 => return None,
         1 if !keep_target_alpha => return None,
@@ -2740,7 +2752,7 @@ impl Draws {
         ge_target_read: bool,
     ) {
         let textured = &self.programs.textured;
-        let fix_b = blend & BLEND_ENABLED != 0 && blend & BLEND_FIX_B_ALPHA != 0;
+        let fix_b = blend & BLEND_ENABLED != 0 && blend & BLEND_FIX_B_ALPHA != 0 && !blend::doubles_source_alpha(blend);
         let fix = match stencil_value {
             Some(value) => [value as f32 / 255.0, 0.0, 0.0, 0.0],
             None => [((blend >> 12) & 0xFF) as f32 / 255.0, ((blend >> 20) & 3) as f32, 0.0, 0.0],
@@ -2957,12 +2969,14 @@ impl Draws {
             }
         }
         if let Some((fog_and_scale, alpha_range)) = textured {
-            // BLEND_FIX: rgb x (x + y * source alpha), alpha -> FIX B.
+            // BLEND_FIX: rgb x (x + y * source alpha), alpha -> FIX B
+            // (2 x source alpha: the alpha kept).
             let fix = if enabled && blend & BLEND_FIX_B_ALPHA != 0 {
                 let fix_b = ((blend >> 12) & 0xFF) as f32 / 255.0;
                 match (blend >> 20) & 3 {
                     1 => [0.0, 1.0, 1.0, fix_b],
                     2 => [1.0, -1.0, 1.0, fix_b],
+                    3 => [0.0, 2.0, 0.0, 0.0],
                     _ => [1.0, 0.0, 1.0, fix_b],
                 }
             } else {
@@ -3799,6 +3813,22 @@ impl Draws {
         if choice.is_none() && programs_ready {
             choice = wide_choice(frame, draw, keep);
         }
+        // 2 x source alpha: the flat program's sibling where the draw needs
+        // no more than the flat one and the game reads no target alpha (then
+        // every blend is the GE's to the last level, `wide_choice`).
+        let double = choice == Some(ReadVariant::Generic)
+            && blend::doubles_source_alpha(draw.blend)
+            && self.programs.textured.have_double
+            && !keep
+            && !tested
+            && !from_target
+            && snap.is_none()
+            && draw.flags & draw_flags::MIPS == 0
+            && flat_shading(frame, draw)
+            && DOUBLE_PROGRAM.load(Ordering::Relaxed) != 0;
+        if double {
+            choice = None;
+        }
         // The FIX B program has no alpha test: the generic one then.
         if tested && matches!(choice, Some(ReadVariant::Fast { way: ReadWay::FixB, .. })) {
             choice = Some(ReadVariant::Generic);
@@ -4034,6 +4064,9 @@ impl Draws {
                 Kind::TexturedTestMask
             } else if tested {
                 Kind::TexturedTest
+            } else if double {
+                flat = true; // the flat one's uniform
+                Kind::TexturedDouble
             } else if self.programs.textured.have_flat && flat_shading(frame, draw) {
                 flat = true;
                 // One vertex colour and no depth: the constant-colour program
