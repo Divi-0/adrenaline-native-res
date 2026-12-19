@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 use nativeres_core::debug_hooks::drain;
 use nativeres_core::frame::{Frame, TextureDescriptor, TextureLevels, MAX_TEXTURES};
 use nativeres_core::texture::{self, DecodeError};
+use nativeres_core::texture_copies::TextureCopy;
 use nativeres_core::texture_cache::gpu::{GpuFormat, GpuTexture, TextureShape};
 use nativeres_core::texture_cache::refresh::{run_refresh, RefreshJob, RefreshResult};
 use nativeres_core::texture_cache::staging::{self, StagedLayout, STAGING_SIZE};
@@ -150,12 +151,12 @@ pub fn for_frame(
         Some(start) => {
             // The texture work deadline from the publish (`info`), not from
             // the early scene's start.
-            display.cache.resume_lookups(&VitaHost, info.loop_start_us);
-            display.cache.look_up_rest(&mut VitaHost, staging, frame, &start, &mut display.lookups)
+            display.cache.resume_lookups(&VitaHost::new(), info.loop_start_us);
+            display.cache.look_up_rest(&mut VitaHost::new(), staging, frame, &start, &mut display.lookups)
         }
         None => {
             let start = frame_start(frame.frame_number, info);
-            display.cache.textures_for_frame(&mut VitaHost, staging, frame, start, &mut display.lookups);
+            display.cache.textures_for_frame(&mut VitaHost::new(), staging, frame, start, &mut display.lookups);
             display.last_start = Some(start);
         }
     }
@@ -198,7 +199,7 @@ pub fn begin_early(frame_number: u32, info: &FrameInfo) -> bool {
         return false;
     }
     let start = frame_start(frame_number, info);
-    display.cache.begin_lookups(&mut VitaHost, start);
+    display.cache.begin_lookups(&mut VitaHost::new(), start);
     display.last_start = Some(start);
     true
 }
@@ -206,7 +207,8 @@ pub fn begin_early(frame_number: u32, info: &FrameInfo) -> bool {
 /// Display thread, after `begin_early`: looks up texture `index` of that
 /// frame, `texture` (its palette hash resolved), with its mip levels and
 /// capture-time samples (`samples`: `Frame::texture_sample` and
-/// `texture_top_sample`); `palette_words` and `textures` as far as the frame
+/// `texture_top_sample`) and the frame's copy of its data
+/// (`Frame::texture_copy`); `palette_words` and `textures` as far as the frame
 /// has them (with everything `texture` uses). `Lookup::Unavailable` if no
 /// frame began early.
 #[allow(clippy::too_many_arguments)]
@@ -216,6 +218,7 @@ pub fn texture_early(
     texture: &TextureDescriptor,
     levels: &TextureLevels,
     samples: (u32, u32),
+    copy: TextureCopy,
     index: usize,
 ) -> Lookup {
     // Safe: only the display thread calls this; the reference ends here.
@@ -226,7 +229,7 @@ pub fn texture_early(
     // Safe: the staging buffer holds STAGING_SIZE bytes, used only here.
     let staging = unsafe { core::slice::from_raw_parts_mut(display.staging, STAGING_SIZE) };
     // (The capture still records the frame: its draws aren't all known.)
-    let lookup = display.cache.look_up_one(&mut VitaHost, staging, palette_words, textures, texture, levels, samples, index, &start, None);
+    let lookup = display.cache.look_up_one(&mut VitaHost::new(), staging, palette_words, textures, texture, levels, samples, copy, index, &start, None);
     display.lookups[index] = lookup;
     lookup
 }
@@ -254,7 +257,7 @@ pub fn prefetch(
     // (The frame number is the cache's business only at its lookups.)
     let start = frame_start(0, info);
     // (Its counters stay in the cache until the frame's `for_frame`.)
-    display.cache.prefetch(&mut VitaHost, staging, palette_words, textures, texture, levels, sample, &start)
+    display.cache.prefetch(&mut VitaHost::new(), staging, palette_words, textures, texture, levels, sample, &start)
 }
 
 /// Display thread, while it waits for a frame: re-checks one of the textures
@@ -268,7 +271,7 @@ pub fn check_ahead() -> bool {
     }
     // Safe: the staging buffer holds STAGING_SIZE bytes, used only here.
     let staging = unsafe { core::slice::from_raw_parts_mut(display.staging, STAGING_SIZE) };
-    display.cache.check_ahead(&mut VitaHost, staging).is_some()
+    display.cache.check_ahead(&mut VitaHost::new(), staging).is_some()
 }
 
 /// Display thread, after `for_frame`: how many rows from the top of the
@@ -523,7 +526,7 @@ unsafe extern "C" fn worker_thread(_args: u32, _argp: *mut c_void) -> i32 {
         // Safe: RUNNING, so the job is ours.
         let Some(job) = *WORKER.job.get() else { continue };
         let hook = nativeres_core::debug_hooks::span(nativeres_core::debug_hooks::Point::Texture);
-        *WORKER.result.get() = Some(run_refresh(&mut VitaHost, &job, staging));
+        *WORKER.result.get() = Some(run_refresh(&mut VitaHost::new(), &job, staging));
         drop(hook);
         WORKER.state.store(DONE, Ordering::Release); // the texels and result before the state
     }
@@ -539,8 +542,25 @@ fn log_line(text: fmt::Arguments) {
     crate::render_log::line(text);
 }
 
-/// Holds no state: what it reaches is the Vita's, or `WORKER`'s.
-pub struct VitaHost;
+/// What it reaches is the Vita's, or `WORKER`'s; its only state is the copy
+/// the texture being looked up is read from.
+pub struct VitaHost {
+    /// Read instead of the PSP memory it holds (`Host::use_copy`).
+    copy: TextureCopy,
+}
+
+impl VitaHost {
+    /// One that reads PSP memory.
+    pub const fn new() -> VitaHost {
+        VitaHost { copy: TextureCopy::NONE }
+    }
+
+    /// `size` bytes of PSP memory at `address`, or where the copy in use
+    /// holds them; null if not mapped.
+    fn memory(&self, address: u32, size: u32) -> *const u8 {
+        self.copy.place(address, size).unwrap_or_else(|| psp_memory(address, size))
+    }
+}
 
 
 fn as_object(texture: GpuTexture) -> *mut gpu_textures::TextureObject {
@@ -667,17 +687,21 @@ impl Host for VitaHost {
     }
 
     fn psp_memory(&self, address: u32, size: u32) -> Option<&[u8]> {
-        let data = psp_memory(address, size);
-        // Safe: mapped PSP memory (the game may write it meanwhile; we only
-        // copy and hash it).
+        let data = self.memory(address, size);
+        // Safe: mapped PSP memory (the game may write it meanwhile) or the
+        // frame's copy of it; we only copy and hash it.
         (!data.is_null()).then(|| unsafe { core::slice::from_raw_parts(data, size as usize) })
     }
 
     fn psp_words(&self, address: u32, size: u32) -> Option<&[u32]> {
-        let data = psp_memory(address, size);
+        let data = self.memory(address, size);
         // Safe: as `psp_memory`; texture addresses are 16-byte aligned.
         (!data.is_null() && data as usize % 4 == 0)
             .then(|| unsafe { core::slice::from_raw_parts(data as *const u32, size as usize / 4) })
+    }
+
+    fn use_copy(&mut self, copy: TextureCopy) {
+        self.copy = copy;
     }
 
     fn copy(&self, target: &mut [u8], source: &[u8]) {

@@ -1530,6 +1530,10 @@ pub struct Frame {
     /// The frame's glow buffer that carries its picture on, with the
     /// sprites of the frames before (`feedback`, at the frame's end).
     pub feedback: crate::feedback::Feedback,
+    /// The frame's copies of textures the game rewrites in place
+    /// (`texture_copies`). Part of the catalog.
+    pub texture_copy_count: u32,
+    pub texture_copies: [crate::texture_copies::TextureCopy; crate::texture_copies::MAX_FRAME_COPIES],
 }
 
 /// The depth buffer (`GeState::depth_buffer`: address, stride) the draws
@@ -1673,6 +1677,7 @@ impl Frame {
         self.feedback = crate::feedback::Feedback::NONE;
         self.start_depth = f32::NAN;
         self.depth_buffer_count = 0;
+        self.texture_copy_count = 0;
         self.shown_framebuffer = 0;
         self.vertex_count = 0;
         self.index_count = 0;
@@ -1785,6 +1790,8 @@ impl Frame {
             occluders_end,
             depth_buffer_count,
             depth_buffers,
+            texture_copy_count,
+            texture_copies,
             ..
         } = self;
         (
@@ -1835,6 +1842,8 @@ impl Frame {
                 texture_sampled,
                 depth_buffer_count,
                 depth_buffers,
+                texture_copy_count,
+                texture_copies,
             },
         )
     }
@@ -1936,6 +1945,8 @@ impl Frame {
             texture_levels: &mut *addr_of_mut!((*frame).texture_levels),
             depth_buffer_count: &mut *addr_of_mut!((*frame).depth_buffer_count),
             depth_buffers: &mut *addr_of_mut!((*frame).depth_buffers),
+            texture_copy_count: &mut *addr_of_mut!((*frame).texture_copy_count),
+            texture_copies: &mut *addr_of_mut!((*frame).texture_copies),
             texture_samples: addr_of_mut!((*frame).texture_samples) as *mut u32,
             texture_sampled: &mut *addr_of_mut!((*frame).texture_sampled),
         }
@@ -1968,6 +1979,20 @@ impl Frame {
 
     /// The mip levels of the texture at `index` (meaningful when its flags
     /// have `texture_flags::LEVELS_SHIFT`).
+    /// The frame's copy of `texture`'s data, as the GE read it
+    /// (`texture_copies`); `TextureCopy::NONE` without one.
+    pub fn texture_copy(&self, texture: &TextureDescriptor) -> crate::texture_copies::TextureCopy {
+        use crate::texture_copies::TextureCopy;
+        let copies = &self.texture_copies[..(self.texture_copy_count as usize).min(crate::texture_copies::MAX_FRAME_COPIES)];
+        if copies.is_empty() {
+            return TextureCopy::NONE;
+        }
+        let Some((address, bytes)) = crate::texture_copies::source(texture) else {
+            return TextureCopy::NONE;
+        };
+        copies.iter().find(|copy| copy.place(address, bytes).is_some()).copied().unwrap_or(TextureCopy::NONE)
+    }
+
     /// `texture_samples` of texture `index` (0 = not sampled).
     pub fn texture_sample(&self, index: usize) -> u32 {
         self.texture_samples[..MAX_TEXTURES].get(index).copied().unwrap_or(0)
@@ -3601,6 +3626,8 @@ pub struct Catalog<'a> {
     texture_sampled: &'a mut [u32; MAX_TEXTURES / 32],
     depth_buffer_count: &'a mut u32,
     depth_buffers: &'a mut [FramebufferDepth; MAX_DEPTH_BUFFERS],
+    texture_copy_count: &'a mut u32,
+    texture_copies: &'a mut [crate::texture_copies::TextureCopy; crate::texture_copies::MAX_FRAME_COPIES],
 }
 
 /// A palette's place in a frame (`Catalog::add_palette`).
@@ -3628,6 +3655,20 @@ impl Catalog<'_> {
         if let Some(slot) = self.depth_buffers.get_mut(count) {
             *slot = FramebufferDepth { framebuffer, address, stride };
             *self.depth_buffer_count += 1;
+        }
+    }
+
+    /// The frame's texture copies so far (`Frame::texture_copies`).
+    pub fn texture_copies(&self) -> &[crate::texture_copies::TextureCopy] {
+        &self.texture_copies[..(*self.texture_copy_count as usize).min(crate::texture_copies::MAX_FRAME_COPIES)]
+    }
+
+    /// Adds a texture copy to the frame, if there is room (the caller asked
+    /// `texture_copies`).
+    pub fn add_texture_copy(&mut self, copy: crate::texture_copies::TextureCopy) {
+        if let Some(slot) = self.texture_copies.get_mut(*self.texture_copy_count as usize) {
+            *slot = copy;
+            *self.texture_copy_count += 1;
         }
     }
 

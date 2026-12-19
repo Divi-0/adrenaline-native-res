@@ -757,7 +757,7 @@ impl FrameLoop {
             return false;
         }
         let words = palettes::frame_palette_words(frame);
-        let lookup = textures::texture_early(words, textures, &resolved, frame.texture_levels(t), (frame.texture_sample(t), frame.texture_top_sample(t)), t);
+        let lookup = textures::texture_early(words, textures, &resolved, frame.texture_levels(t), (frame.texture_sample(t), frame.texture_top_sample(t)), frame.texture_copy(descriptor), t);
         early.looked_up[t / 32] |= 1 << (t % 32);
         self.textures[t] = textures::object_of(&lookup);
         self.waiting[t] = 0;

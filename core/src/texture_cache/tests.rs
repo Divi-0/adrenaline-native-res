@@ -57,6 +57,8 @@ struct FakeHost {
     /// Vita the game runs on while the display copies its textures out:
     /// a copy and a later direct read can see different data.
     copies_see: Option<Vec<u32>>,
+    /// `Host::use_copy`.
+    copy: crate::texture_copies::TextureCopy,
     /// The bytes staged straight into each texture (`stage_into_texture`).
     texels: HashMap<usize, Vec<u8>>,
     /// How many decodes were stages into the texture.
@@ -89,12 +91,17 @@ impl FakeHost {
             result: None,
             log: String::new(),
             copies_see: None,
+            copy: crate::texture_copies::TextureCopy::NONE,
             texels: HashMap::new(),
             stages_into: 0,
         }
     }
 
     fn words(&self, address: u32, size: u32) -> Option<&[u32]> {
+        if let Some(place) = self.copy.place(address, size) {
+            // Safe: the copy holds them (the tests' copies are word vectors).
+            return Some(unsafe { core::slice::from_raw_parts(place as *const u32, size.div_ceil(4) as usize) });
+        }
         let (words, start) = if (VRAM_START..VRAM_START + VRAM_SIZE).contains(&address) {
             (&self.vram_words, VRAM_START)
         } else if (RAM_START..RAM_START + RAM_SIZE).contains(&address) {
@@ -263,6 +270,10 @@ impl Host for FakeHost {
 
     fn psp_words(&self, address: u32, size: u32) -> Option<&[u32]> {
         self.words(address, size)
+    }
+
+    fn use_copy(&mut self, copy: crate::texture_copies::TextureCopy) {
+        self.copy = copy;
     }
 
     fn copy(&self, target: &mut [u8], source: &[u8]) {
@@ -825,7 +836,7 @@ fn a_palette_texture_is_opaque_when_no_texel_uses_a_transparent_entry() {
             render_targets: [0; MAX_RENDER_TARGETS],
         };
         let levels = crate::frame::TextureLevels::default();
-        let lookup = test.cache.look_up_one(&mut test.host, &mut test.staging, palette, &[*sky], sky, &levels, (0, 0), 0, &start, None);
+        let lookup = test.cache.look_up_one(&mut test.host, &mut test.staging, palette, &[*sky], sky, &levels, (0, 0), TextureCopy::NONE, 0, &start, None);
         assert!(matches!(lookup, Lookup::Ready(_)));
         test.cache.opaque_rows(0)
     };
@@ -1825,7 +1836,7 @@ fn textures_looked_up_early_and_the_rest_later_match_one_pass() {
             test.cache.begin_lookups(&mut test.host, start);
             for &index in early {
                 let textures = frame.textures();
-                out[index] = test.cache.look_up_one(&mut test.host, &mut test.staging, &[], textures, &textures[index], frame.texture_levels(index), (0, 0), index, &start, None);
+                out[index] = test.cache.look_up_one(&mut test.host, &mut test.staging, &[], textures, &textures[index], frame.texture_levels(index), (0, 0), TextureCopy::NONE, index, &start, None);
             }
             test.cache.look_up_rest(&mut test.host, &mut test.staging, &frame, &start, &mut out);
         }
@@ -1865,7 +1876,7 @@ fn the_rest_of_an_early_frame_has_its_texture_time_from_the_publish() {
         let mut out = [Lookup::Unavailable; MAX_TEXTURES];
         test.cache.begin_lookups(&mut test.host, start);
         let textures = frame.textures();
-        out[0] = test.cache.look_up_one(&mut test.host, &mut test.staging, &[], textures, &textures[0], frame.texture_levels(0), (0, 0), 0, &start, None);
+        out[0] = test.cache.look_up_one(&mut test.host, &mut test.staging, &[], textures, &textures[0], frame.texture_levels(0), (0, 0), TextureCopy::NONE, 0, &start, None);
         // The capture records the rest of the frame past the deadline.
         test.host.now += TEXTURE_DEADLINE_US as u64 + 5_000;
         if resumed {
@@ -2454,4 +2465,89 @@ fn a_movie_frame_is_staged_straight_into_its_texture() {
         assert!(matches!(test.use_texture(&other), Lookup::Ready(_)), "{what}");
         assert_eq!(test.host.stages_into, before, "{what}: decoded");
     }
+}
+
+/// Persona 2's battles (2026-12-19): the running figure's animation step is
+/// unpacked into rows 0-79 of one 256x512 CLUT4 sheet for nearly every
+/// picture, between the GE sync of one frame and that frame's decode on the
+/// display. Frame n drew step n; by its decode the sheet holds step n + 1:
+/// the frame was left out, or, once the sheet counted as volatile, shown
+/// with the next step's figure. With the capture's copies
+/// (`texture_copies`) every frame shows its own step.
+#[test]
+fn a_sheet_rewritten_before_its_decode_shows_the_step_the_ge_drew() {
+    use crate::frame::{draw_flags, Draw, FrameVertex};
+    use crate::texture_copies;
+    let _lock = texture_copies::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let sheet = texture(RAM_START, 256, 512, format::CLUT4);
+    let top = TextureDescriptor { height: 272, ..sheet };
+    // Step `step` of the figure: rows 0-79, 5 words wide (32 to a row).
+    let unpack = |host: &mut FakeHost, step: u32| {
+        for row in 0..80 {
+            for column in 0..5 {
+                host.write(RAM_START + 128 * row + 4 * column, (step + 1).wrapping_mul(0x0101_0101) ^ row);
+            }
+        }
+    };
+    // Steps `steps` drawn one after the other (a pause where the step stays
+    // the same); per frame whether it showed its own step, and how many
+    // frames were left out.
+    let play = |copies: bool, steps: &[u32]| {
+        texture_copies::watch_none();
+        texture_copies::ENABLED.store(copies, Ordering::Relaxed);
+        let mut test = Test::new();
+        for word in 0..256 * 512 / 8 {
+            test.host.write(RAM_START + 4 * word, word);
+        }
+        let mut watcher = texture_copies::Watcher::new();
+        let (mut own, mut left_out, mut copied) = (Vec::new(), 0, 0);
+        for (n, &step) in steps.iter().enumerate() {
+            unpack(&mut test.host, step);
+            let mut frame = crate::frame::new_boxed_frame();
+            let index = frame.add_texture(sheet).unwrap();
+            let corner = |x: f32, y: f32| FrameVertex { x, y, u: x / 256.0, v: y / 512.0, w: 1.0, color: !0, ..Default::default() };
+            let (first_vertex, first_index) = (frame.vertices().len() as u32, frame.indices().len() as u32);
+            for at in [corner(0.0, 0.0), corner(40.0, 0.0), corner(0.0, 80.0), corner(40.0, 0.0), corner(40.0, 80.0), corner(0.0, 80.0)] {
+                frame.add_corner(first_vertex, at).unwrap();
+            }
+            let flags = draw_flags::TEXTURED | draw_flags::CLAMP_U | draw_flags::CLAMP_V | draw_flags::RECTANGLES;
+            frame.finish_draw(Draw { first_vertex, first_index, texture: index, flags, ..Default::default() });
+            // The capture, while the GE sync holds the game.
+            frame.texture_samples[0] = staging::quick_hash(&test.host, &sheet);
+            frame.texture_samples[MAX_TEXTURES] = staging::top_hash(&test.host, &sheet);
+            let held = test.host.words(RAM_START, 64 * 1024).unwrap().to_vec();
+            if let Some(place) = texture_copies::watched(RAM_START) {
+                let sample = texture_copies::sample(&sheet, &mut |positions, out| {
+                    out.iter_mut().zip(positions).for_each(|(out, &position)| *out = held[position]);
+                    true
+                });
+                if watcher.changed(place, (RAM_START, 64 * 1024), sample.unwrap()) {
+                    frame.texture_copies[0] = texture_copies::TextureCopy { address: RAM_START, bytes: 64 * 1024, data: held.as_ptr() as *const u8 };
+                    frame.texture_copy_count = 1;
+                    copied += 1;
+                }
+            }
+            let wanted = [test.host.data_hash(&sheet), test.host.data_hash(&top)];
+            // The game goes on: the next step.
+            if let Some(&next) = steps.get(n + 1) {
+                unpack(&mut test.host, next);
+            }
+            test.render_count += 1;
+            let start = FrameStart { frame_number: n as u32 + 1, render_count: test.render_count, loop_start_us: test.host.now as u32, ..Default::default() };
+            let mut out = [Lookup::Unavailable; MAX_TEXTURES];
+            test.cache.textures_for_frame(&mut test.host, &mut test.staging, &frame, start, &mut out);
+            assert!(test.host.copy.data.is_null(), "back to PSP memory after the lookup");
+            let shown = test.cache.moved_on(&frame) == 0;
+            left_out += !shown as u32;
+            own.push(shown && wanted.contains(&test.host.shows(out[0])));
+        }
+        texture_copies::ENABLED.store(true, Ordering::Relaxed);
+        texture_copies::watch_none();
+        (own.iter().filter(|&&own| !own).count(), left_out, copied)
+    };
+    // Standing for 20 frames, then running: 40 steps, then standing again.
+    let steps: Vec<u32> = (0..80).map(|n: u32| n.clamp(20, 60)).collect();
+    let (wrong, left_out, _) = play(false, &steps);
+    assert!(wrong >= 30 && left_out > 0, "before: {wrong} of 80 frames wrong, {left_out} of them left out");
+    assert_eq!(play(true, &steps), (0, 0, 40), "every frame its own step, a copy for each of the 40 changes");
 }

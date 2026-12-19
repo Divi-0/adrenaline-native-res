@@ -543,6 +543,8 @@ impl Capture {
         }
         self.stream.wait_for_tasks();
         frame.texture_sampled = [0; crate::frame::MAX_TEXTURES / 32];
+        // (Copies taken with the old samples.)
+        frame.texture_copy_count = 0;
     }
 
     /// A walk that reaches a PAUSE walks on (`WALK_ON_AT_PAUSE`).
@@ -562,6 +564,8 @@ impl Capture {
         }
         self.stream.wait_for_tasks();
         frame.texture_sampled = [0; crate::frame::MAX_TEXTURES / 32];
+        // (Copies taken with the old samples.)
+        frame.texture_copy_count = 0;
         let frame: *mut Frame = frame;
         // Safe: only the producer (this thread) uses the catalog.
         let mut catalog = unsafe { Frame::catalog_raw(frame) };

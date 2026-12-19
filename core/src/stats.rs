@@ -264,6 +264,8 @@ pub struct FrameStats {
     /// the capture thread, and handed to the copier as sample tasks (capture
     /// log `samples=`).
     pub texture_samples_taken: u32,
+    /// Textures copied for the display (`texture_copies`).
+    pub texture_copies: u32,
     pub texture_sample_tasks: u32,
     /// PRIMs whose vertices were decoded on the CPU, and their PSP
     /// vertices, by reason (`recorder::fallback`; capture log `cpu=`).
@@ -360,6 +362,7 @@ impl FrameStats {
             inline_words: 0,
             color_masked_draws: 0,
             texture_samples_taken: 0,
+            texture_copies: 0,
             texture_sample_tasks: 0,
             fallback_prims: [0; crate::recorder::fallback::COUNT],
             fallback_vertices: [0; crate::recorder::fallback::COUNT],

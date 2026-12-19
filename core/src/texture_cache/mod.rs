@@ -49,6 +49,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::frame::{Frame, TextureDescriptor, MAX_TEXTURES};
 use crate::opaque_source::{opaque_table_entries, palette_texture_opaque, texels_use_only_opaque_entries, USED_ENTRIES};
 use crate::texture::{self, format, DecodeError, OpaqueBox};
+use crate::texture_copies::TextureCopy;
 use crate::vram_requests::{VRAM_SIZE, VRAM_START};
 
 use gpu::{can_unswizzle_on_gpu, GpuFormat, GpuTexture, TextureShape};
@@ -236,6 +237,10 @@ pub trait Host {
     fn psp_memory(&self, address: u32, size: u32) -> Option<&[u8]>;
     /// The same as words (`address` is word-aligned).
     fn psp_words(&self, address: u32, size: u32) -> Option<&[u32]>;
+    /// From now on `psp_memory` and `psp_words` read what lies in `copy`
+    /// there, not in PSP memory (`texture_copies`; `TextureCopy::NONE`: all
+    /// from PSP memory).
+    fn use_copy(&mut self, copy: TextureCopy);
     /// Copies out of PSP memory, fast (DMA for big copies on the Vita).
     fn copy(&self, target: &mut [u8], source: &[u8]);
     /// The shared VRAM copy request table.
@@ -383,7 +388,8 @@ pub struct TextureStats {
     /// Decodes whose data no longer matched the frame's capture-time sample.
     pub moved_on: u32,
     /// Big VRAM textures kept as the frame drew them, rewritten since
-    /// (`TextureCache::moved_on_from`).
+    /// (`TextureCache::moved_on_from`), and watched RAM ones
+    /// (`TextureCache::rewritten_since`).
     pub kept_drawn: u32,
     /// Textures kept although their whole sample changed: the frame reads
     /// only their top rows, which hadn't (`TextureCache::moved_on`).
@@ -602,6 +608,9 @@ pub struct TextureCache {
     /// The frame's top sample of the texture being looked up
     /// (`Frame::texture_top_sample`; 0 = none), set like `lookup_sample`.
     pub lookup_top_sample: u32,
+    /// The host reads the next lookup's texture from the frame's copy of it
+    /// (`Host::use_copy`).
+    lookup_copied: bool,
     /// See `moved_on`.
     moved_on: u32,
     /// Textures of the frame being looked up (one bit per index) whose
@@ -670,6 +679,7 @@ impl TextureCache {
             lookup_levels: crate::frame::TextureLevels { address: [0; 8], buffer_width: [0; 8], log2_size: [0; 8] },
             lookup_sample: 0,
             lookup_top_sample: 0,
+            lookup_copied: false,
             moved_on: 0,
             top_rows_same: [0; MAX_TEXTURES / 32],
             looked_up: [0; MAX_TEXTURES / 32],
@@ -758,7 +768,7 @@ impl TextureCache {
                 continue;
             }
             let samples = (frame.texture_sample(index), frame.texture_top_sample(index));
-            out[index] = self.look_up_one(host, staging, palette_words, textures, &textures[index], frame.texture_levels(index), samples, index, start, Some(frame));
+            out[index] = self.look_up_one(host, staging, palette_words, textures, &textures[index], frame.texture_levels(index), samples, frame.texture_copy(&textures[index]), index, start, Some(frame));
         }
     }
 
@@ -766,7 +776,8 @@ impl TextureCache {
     /// `texture` (its palette hash resolved, `Frame::resolve_palette_hashes`),
     /// with its mip levels and capture-time samples (`samples`: the whole
     /// texture's and its top rows', `Frame::texture_sample` /
-    /// `texture_top_sample`); `palette_words` and
+    /// `texture_top_sample`) and the frame's copy of its data
+    /// (`Frame::texture_copy`); `palette_words` and
     /// `textures` are the frame's (as far as recorded: those `texture` uses
     /// must be in place). Notes its opaque rows, mask and whether the game
     /// moved on from it, as `textures_for_frame` does; `look_up_rest` skips
@@ -783,6 +794,7 @@ impl TextureCache {
         texture: &TextureDescriptor,
         levels: &crate::frame::TextureLevels,
         (sample, top_sample): (u32, u32),
+        copy: TextureCopy,
         index: usize,
         start: &FrameStart,
         complete: Option<&Frame>,
@@ -801,7 +813,15 @@ impl TextureCache {
             self.lookup_levels = *levels;
             self.lookup_sample = sample;
             self.lookup_top_sample = top_sample;
+            self.lookup_copied = !copy.data.is_null();
+            if self.lookup_copied {
+                host.use_copy(copy);
+            }
             let lookup = self.texture_reading(host, staging, palette_words, texture, complete.map(|frame| (frame, index)));
+            if self.lookup_copied {
+                host.use_copy(TextureCopy::NONE);
+                self.lookup_copied = false;
+            }
             if matches!(lookup, Lookup::Ready(_)) && self.shows_other_pixels(texture) {
                 if self.shows_same_top_rows(texture) {
                     // Decided once the frame's draws are all known (`moved_on`).
@@ -1398,6 +1418,32 @@ impl TextureCache {
             && self.lookup_sample == entry.sample_hash | 1
     }
 
+    /// Whether the cached pixels of entry `slot` (`wanted`, about to be
+    /// hashed or decoded again) are the ones the GE drew the frame with,
+    /// while PSP RAM holds others by now: the frame's sample of the texture
+    /// is the cached pixels' and not that of the RAM. Decoded now, the frame
+    /// would show the next one's pixels or be left out (`moved_on`).
+    ///
+    /// Only for textures the capture copies when they change
+    /// (`texture_copies`; they are watched from here on): a change the
+    /// sample misses can't hide behind the next one then, the copy says.
+    fn rewritten_since<H: Host>(&self, host: &H, slot: usize, wanted: &TextureDescriptor) -> bool {
+        if self.lookup_copied
+            || self.lookup_sample == 0
+            || !crate::texture_copies::ENABLED.load(Ordering::Relaxed)
+            || crate::texture_copies::source(wanted).is_none()
+        {
+            return false;
+        }
+        let entry = &self.entries[slot];
+        let (cached, drawn) = entry.samples(self);
+        if drawn == 0 || cached != drawn {
+            return false;
+        }
+        let now = if entry.has_top_rows_only() { top_hash(host, wanted) } else { quick_hash(host, wanted) };
+        now != 0 && now != drawn
+    }
+
     /// The lookup itself, see the module description.
     fn look_up<H: Host>(
         &mut self,
@@ -1522,7 +1568,9 @@ impl TextureCache {
                     }
                 }
             }
-            if !changing {
+            // Copied because the capture saw other pixels than in the frame
+            // before: compared (with the copy), whatever the samples say.
+            if !changing && !self.lookup_copied {
                 if render_count.wrapping_sub(self.entries[slot].verified_at) < VERIFY_INTERVAL || vram_pending {
                     return self.ready(slot);
                 }
@@ -1541,6 +1589,11 @@ impl TextureCache {
                     return self.ready(slot);
                 }
                 self.verify_budget = self.verify_budget.saturating_sub(size);
+            }
+            if self.rewritten_since(host, slot, wanted) {
+                self.stats.kept_drawn += 1;
+                crate::texture_copies::watch(wanted);
+                return self.ready(slot);
             }
             self.entries[slot].verified_at = render_count;
         } else if vram_pending || (!decode_now && self.defers_new_textures(host)) {
@@ -1794,6 +1847,8 @@ impl TextureCache {
             (quick, self.lookup_sample)
         };
         if frame_sample != 0 && decoded_sample != frame_sample {
+            // (The capture copies it from now on.)
+            crate::texture_copies::watch(wanted);
             // The game wrote other pixels there after the GE drew the frame:
             // what we decoded isn't what the frame showed.
             host.log(format_args!(

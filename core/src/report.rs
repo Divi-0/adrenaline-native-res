@@ -205,6 +205,7 @@ pub fn write_frame(out: &mut impl Write, stats: &FrameStats) -> fmt::Result {
         ("inline", stats.inline_draws),
         ("inline_kb", stats.inline_words / 256),
         ("early_pal", stats.early_palettes),
+        ("tex_copies", stats.texture_copies),
         ("masked", stats.color_masked_draws),
     ];
     for (name, count) in problems {

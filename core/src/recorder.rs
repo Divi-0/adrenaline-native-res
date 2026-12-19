@@ -84,15 +84,58 @@ pub mod approx {
 /// textures per MTX race frame were ~1 ms of the capture thread's run, the
 /// thread the game waits for. The GE sync and the frame's end wait for the
 /// tasks, so the sample is still taken while the game is held.
-fn sample_texture(catalog: &mut Catalog, stats: &mut FrameStats, memory: &mut impl PspMemory, stream: &mut DrawStream, prepared: &Prepared) {
+fn sample_texture(catalog: &mut Catalog, stats: &mut FrameStats, memory: &mut impl PspMemory, queues: &mut Queues, prepared: &Prepared) {
     let started = crate::cycles::start(crate::cycles::SAMPLE);
-    sample_texture_now(catalog, stats, memory, stream, prepared);
+    let index = prepared.draw.texture;
+    if prepared.draw.flags & draw_flags::TEXTURED != 0 && !catalog.is_sampled(index) {
+        sample_texture_at(catalog, stats, memory, queues.stream, index);
+        copy_rewritten_texture(catalog, stats, memory, queues, index);
+    }
     crate::cycles::add(crate::cycles::SAMPLE, started);
 }
 
-fn sample_texture_now(catalog: &mut Catalog, stats: &mut FrameStats, memory: &mut impl PspMemory, stream: &mut DrawStream, prepared: &Prepared) {
-    if prepared.draw.flags & draw_flags::TEXTURED != 0 {
-        sample_texture_at(catalog, stats, memory, stream, prepared.draw.texture);
+/// The frame's texture `index` (sampled just now): its bytes copied into the
+/// raw arena for the display (`Catalog::add_texture_copy`) if it is one the
+/// game rewrites in place (`texture_copies::watched`) and it holds other
+/// pixels than in the last frame that drew it. By the copier, as any run's
+/// vertices: the GE sync holds the game until it is done. Without room (or
+/// an arena) the display reads PSP RAM, as for every other texture.
+fn copy_rewritten_texture(catalog: &mut Catalog, stats: &mut FrameStats, memory: &mut impl PspMemory, queues: &mut Queues, index: u32) {
+    let Some(texture) = catalog.textures().get(index as usize) else {
+        return;
+    };
+    let Some(place) = crate::texture_copies::watched(physical(texture.address)) else {
+        return;
+    };
+    copy_watched_texture(catalog, stats, memory, queues, index, place);
+}
+
+#[inline(never)]
+fn copy_watched_texture(catalog: &mut Catalog, stats: &mut FrameStats, memory: &mut impl PspMemory, queues: &mut Queues, index: u32, place: usize) {
+    use crate::texture_copies::{source, MAX_FRAME_BYTES, MAX_FRAME_COPIES};
+    let texture = catalog.textures()[index as usize];
+    let (Some((address, bytes)), Some(builder)) = (source(&texture), queues.builder.as_deref_mut()) else {
+        return;
+    };
+    let copies = catalog.texture_copies();
+    // (The same sheet drawn with another palette: one copy serves both.)
+    if copies.iter().any(|copy| copy.place(address, bytes).is_some()) {
+        return;
+    }
+    let Some(sample) = crate::texture_copies::sample(&texture, &mut |positions, out| memory.read_samples(address, positions, out).is_some()) else {
+        return;
+    };
+    if !builder.texture_watcher.changed(place, (address, bytes), sample) {
+        return;
+    }
+    let copied: u32 = copies.iter().map(|copy| copy.bytes).sum();
+    let copy = if copies.len() < MAX_FRAME_COPIES && copied + bytes <= MAX_FRAME_BYTES { builder.copy_texture(queues.stream, memory, address, bytes) } else { None };
+    match copy {
+        Some(copy) => {
+            catalog.add_texture_copy(copy);
+            stats.texture_copies += 1;
+        }
+        None => builder.texture_watcher.forget(place),
     }
 }
 
@@ -847,7 +890,7 @@ fn queue_batch(
         return;
     };
     count_approximations(stats, prepared.approximations, calls.len() as u32);
-    sample_texture(catalog, stats, memory, &mut *queues.stream, &prepared);
+    sample_texture(catalog, stats, memory, queues, &prepared);
     let format = ge.vertex_format();
     let vertices = calls.iter().map(|call| call.count).sum::<u32>() * ge.vertex_layout().size;
     let previous = crate::phase::enter(crate::phase::TRANSFORM);
@@ -927,7 +970,7 @@ fn queue_draw(
         return;
     };
     count_approximations(stats, prepared.approximations, calls.len() as u32);
-    sample_texture(catalog, stats, memory, &mut *queues.stream, &prepared);
+    sample_texture(catalog, stats, memory, queues, &prepared);
     let mut refused = None;
     if !ge.vertex_format().is_through() && queues.builder.is_some() {
         let previous = crate::phase::enter(crate::phase::TRANSFORM);
@@ -1165,7 +1208,7 @@ fn queue_curve_job(
         return;
     };
     count_approximations(stats, prepared.approximations, 1);
-    sample_texture(catalog, stats, memory, &mut *queues.stream, &prepared);
+    sample_texture(catalog, stats, memory, queues, &prepared);
     let format = ge.vertex_format();
     let tile_format = curve_ge.vertex_format();
     let sampled = curve.sampled();
@@ -1287,7 +1330,7 @@ fn record_curve_tile(
         return;
     };
     count_approximations(stats, prepared.approximations, 1);
-    sample_texture(catalog, stats, memory, &mut *queues.stream, &prepared);
+    sample_texture(catalog, stats, memory, queues, &prepared);
     let format = ge.vertex_format();
     let calls = [call];
     let draw = QueuedDraw {
@@ -6761,6 +6804,53 @@ mod tests {
         assert_ne!(wanted, 0);
         assert_eq!(frame.texture_sample(big_at as usize), wanted);
         assert_eq!(frame.texture_sample(small_at as usize), 0);
+    }
+
+    /// `copy_rewritten_texture`: a watched sheet drawn with two palettes is
+    /// copied once, in the frames whose pixels changed; one that isn't
+    /// watched never.
+    #[test]
+    fn a_watched_texture_is_copied_when_its_pixels_changed() {
+        use crate::texture_copies::{self, TextureCopy};
+        const SHEET: u32 = 0x0896_0000;
+        let _lock = texture_copies::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        texture_copies::watch_none();
+        let sheet = TextureDescriptor { address: SHEET, buffer_width: 256, width: 256, height: 512, format: crate::texture::format::CLUT4, ..Default::default() };
+        let other_palette = TextureDescriptor { clut_format: 3, ..sheet };
+        let mut memory = TestMemory::default();
+        let mut words: Vec<u32> = (0..16 * 1024u32).map(|n| n.wrapping_mul(0x9E37_79B9)).collect();
+        memory.write(SHEET, &words);
+        let mut cache = VertexCache::new(Box::leak(vec![FrameVertex::default(); 64].into_boxed_slice()));
+        cache.set_raw_arena(Box::leak(vec![0u8; 2 * crate::raw_arena::WINDOW_BYTES as usize].into_boxed_slice()));
+        let mut builder = FrameBuilder::new();
+        builder.set_lists(Some(crate::frame_builder::DirectLists::boxed()));
+        assert!(builder.begin_frame(true, Some(&mut cache)));
+        let mut stream = Box::new(DrawStream::new());
+        // A frame drawing with the sheet under both palettes: its copies.
+        let mut draw = |memory: &mut TestMemory| -> (Vec<TextureCopy>, u32) {
+            let mut frame = new_boxed_frame();
+            let frame: *mut Frame = &mut *frame;
+            // Safe: the catalog is only used by this thread.
+            let mut catalog = unsafe { Frame::catalog_raw(frame) };
+            let mut stats = FrameStats::new();
+            for texture in [sheet, other_palette] {
+                let index = catalog.add_texture(texture).unwrap();
+                copy_rewritten_texture(&mut catalog, &mut stats, memory, &mut Queues { stream: &mut stream, builder: Some(&mut builder) }, index);
+            }
+            (catalog.texture_copies().to_vec(), stats.texture_copies)
+        };
+        assert_eq!(draw(&mut memory).1, 0, "not watched");
+        texture_copies::watch(&sheet);
+        let (copies, count) = draw(&mut memory);
+        assert_eq!((copies.len(), count), (1, 1), "one for both palettes");
+        // Safe: the arena's bytes, 64 KiB of them.
+        let copied = unsafe { core::slice::from_raw_parts(copies[0].data as *const u32, words.len()) };
+        assert_eq!(copied, &words[..]);
+        assert_eq!(draw(&mut memory).1, 0, "the same pixels: no copy");
+        words[17 * 32] ^= 0x10;
+        memory.write(SHEET, &words);
+        assert_eq!(draw(&mut memory).1, 1, "changed");
+        texture_copies::watch_none();
     }
 
     #[test]

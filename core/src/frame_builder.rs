@@ -296,6 +296,9 @@ pub struct FrameBuilder {
     /// Indexed draws' converted indices from frame to frame (`index_memo`;
     /// `None`: none).
     memo: Option<&'static mut IndexMemo>,
+    /// What the textures the game rewrites in place held last
+    /// (`texture_copies`; kept across frames).
+    pub texture_watcher: crate::texture_copies::Watcher,
     pub stats: DirectStats,
 }
 
@@ -317,6 +320,7 @@ impl FrameBuilder {
             early: false,
             checkpoint_draws: 0,
             memo: None,
+            texture_watcher: crate::texture_copies::Watcher::new(),
             stats: DirectStats::EMPTY,
         }
     }
@@ -395,6 +399,24 @@ impl FrameBuilder {
     /// `position` (`RawArena::holds`); false without one.
     pub fn raw_holds(&self, position: u64, length: u32) -> bool {
         self.raw.as_ref().is_some_and(|raw| raw.holds(position, length))
+    }
+
+    /// Copies `bytes` bytes of a texture at `address` into the raw arena
+    /// (`texture_copies`), by the copier where there is one. `None`: not
+    /// active, no room or not readable.
+    pub(crate) fn copy_texture(&mut self, stream: &mut DrawStream, memory: &mut impl PspMemory, address: u32, bytes: u32) -> Option<crate::texture_copies::TextureCopy> {
+        let raw = self.raw.as_mut().filter(|_| self.active)?;
+        // (From 16 bytes on, as textures lie in PSP memory.)
+        let (_, room) = raw.reserve(bytes, 16)?;
+        let destination = room.as_mut_ptr();
+        // The arena's newest run is not the last call's any more.
+        self.last_run = None;
+        let task = CopyTask { source: address, length: bytes, destination, layout: Layout::Plain };
+        if !stream.copy_task(memory, task) {
+            raw.undo_last();
+            return None;
+        }
+        Some(crate::texture_copies::TextureCopy { address, bytes, data: destination })
     }
 
     /// The index ring while active.
