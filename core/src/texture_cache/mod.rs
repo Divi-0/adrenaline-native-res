@@ -55,6 +55,7 @@ use gpu::{can_unswizzle_on_gpu, GpuFormat, GpuTexture, TextureShape};
 use arena::PageArena;
 use memory::Retired;
 use refresh::{PendingRefresh, RefreshJob, RefreshResult};
+pub use staging::drawn_sample;
 use staging::{quick_hash, sample_hash, stage, staged_quick_hash, staged_top_hash, top_hash, FrameHash, StagedLayout};
 
 /// The frame being looked up and the texture's index in it, if all its
@@ -140,6 +141,11 @@ pub const WIDE_UPGRADES_PER_FRAME: u32 = 2;
 /// Textures this big (and direct colour) are sampled at every use and
 /// re-checked by the worker; smaller ones take < 1 ms on the display thread.
 pub const BACKGROUND_MIN_BYTES: u32 = 64 * 1024;
+
+/// Big VRAM textures the game rewrote after the GE drew the frame keep the
+/// pixels it drew (`TextureCache::moved_on_from`; debug `keepdrawn`, default
+/// on). Off: decoded from the new ones, as before 2026-12-19.
+pub static KEEP_DRAWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// Texture work per frame: once this long has passed since the display loop
 /// started, new textures wait for the next frame and re-checks are skipped.
 /// Final Fantasy's battle start brings ~25 new textures at once (a 50 ms
@@ -376,6 +382,9 @@ pub struct TextureStats {
     pub scans: u32,
     /// Decodes whose data no longer matched the frame's capture-time sample.
     pub moved_on: u32,
+    /// Big VRAM textures kept as the frame drew them, rewritten since
+    /// (`TextureCache::moved_on_from`).
+    pub kept_drawn: u32,
     /// Textures kept although their whole sample changed: the frame reads
     /// only their top rows, which hadn't (`TextureCache::moved_on`).
     pub top_rows_kept: u32,
@@ -461,8 +470,11 @@ impl Entry {
     /// Its sample of the pixels decoded, and the frame's capture-time
     /// sample to compare it with: the whole texture's, or the top rows'
     /// for an entry with only those (0: unknown).
+    /// Not for VRAM: its sample is another one (`TextureCache::moved_on_from`).
     fn samples(&self, cache: &TextureCache) -> (u32, u32) {
-        if self.has_top_rows_only() {
+        if is_in_vram(&self.key) {
+            (self.quick, 0)
+        } else if self.has_top_rows_only() {
             (self.top_quick, cache.lookup_top_sample)
         } else {
             (self.quick, cache.lookup_sample)
@@ -585,6 +597,7 @@ pub struct TextureCache {
     lookup_levels: crate::frame::TextureLevels,
     /// The frame's capture-time sample of the texture being looked up
     /// (`Frame::texture_samples`; 0 = none), set like `lookup_levels`.
+    /// A big VRAM texture's is `staging::drawn_sample`.
     pub lookup_sample: u32,
     /// The frame's top sample of the texture being looked up
     /// (`Frame::texture_top_sample`; 0 = none), set like `lookup_sample`.
@@ -683,6 +696,7 @@ impl TextureCache {
                 finds: 0,
                 scans: 0,
                 moved_on: 0,
+                kept_drawn: 0,
                 top_rows_kept: 0,
                 top_row_decodes: 0,
                 staged_into_textures: 0,
@@ -1360,6 +1374,30 @@ impl TextureCache {
         self.failed_next = (self.failed_next + 1) % FAILED_TEXTURES;
     }
 
+    /// Whether the frame drew entry `slot`'s pixels, a big VRAM texture's,
+    /// and the game has written others there since (`now`: `sample_hash` of
+    /// the plugin's copy as it is). The capture took the same sample at the
+    /// texture's first use in the frame (`lookup_sample`).
+    ///
+    /// Final Fantasy loads the light rays of a battle start over the map's
+    /// tiles right after the last field frame, which is still on its way to
+    /// the screen: its floor and walls were decoded from the rays' bytes, a
+    /// frame of noise at most battle starts (2026-12-19). Frames whose RAM
+    /// textures were rewritten are left out (`moved_on`); here the pixels
+    /// are still cached, so the frame is drawn as the GE drew it.
+    ///
+    /// Asked only for a texture the last frames used: its range was checked
+    /// at this frame's enqueue (`vram_requests::RECENT_FRAMES`), so the
+    /// copy the capture sampled was what the GE read.
+    fn moved_on_from(&self, slot: usize, wanted: &TextureDescriptor, now: u32) -> bool {
+        let entry = &self.entries[slot];
+        KEEP_DRAWN.load(Ordering::Relaxed)
+            && self.lookup_sample != 0
+            && is_in_vram(wanted)
+            && now != entry.sample_hash
+            && self.lookup_sample == entry.sample_hash | 1
+    }
+
     /// The lookup itself, see the module description.
     fn look_up<H: Host>(
         &mut self,
@@ -1443,11 +1481,16 @@ impl TextureCache {
                 return Lookup::Waiting;
             }
             let entry = &mut self.entries[slot];
+            let used_lately = render_count.wrapping_sub(entry.last_used) < crate::vram_requests::RECENT_FRAMES;
             entry.last_used = render_count;
             // Changed at its last re-check: re-checked now, past the budgets.
             let mut changing = entry.changes > 0 && !vram_pending;
             if !vram_pending && big {
                 new_sample_hash = sample_hash(host, wanted);
+                if used_lately && self.moved_on_from(slot, wanted, new_sample_hash) {
+                    self.stats.kept_drawn += 1;
+                    return self.ready(slot);
+                }
                 let entry = &mut self.entries[slot];
                 if new_sample_hash != entry.sample_hash {
                     sampled = true;
@@ -1742,8 +1785,14 @@ impl TextureCache {
             new_sample_hash = quick;
         }
         // (Top rows only: their samples.)
-        let (decoded_sample, frame_sample) =
-            if rows < wanted.height { (top_quick, self.lookup_top_sample) } else { (quick, self.lookup_sample) };
+        // (VRAM: no such sample.)
+        let (decoded_sample, frame_sample) = if is_in_vram(wanted) {
+            (0, 0)
+        } else if rows < wanted.height {
+            (top_quick, self.lookup_top_sample)
+        } else {
+            (quick, self.lookup_sample)
+        };
         if frame_sample != 0 && decoded_sample != frame_sample {
             // The game wrote other pixels there after the GE drew the frame:
             // what we decoded isn't what the frame showed.
@@ -2127,7 +2176,7 @@ fn is_big_direct_colour(texture: &TextureDescriptor) -> bool {
 /// Bancho's whiteout after the train rewrites a 512x512 CLUT8 mask every
 /// frame; checked only by those words, 12 frames drew the first frame's
 /// mask under the current palette (the hole jumped back and forth).
-fn is_sampled_at_every_use(texture: &TextureDescriptor) -> bool {
+pub(crate) fn is_sampled_at_every_use(texture: &TextureDescriptor) -> bool {
     (texture.format < format::CLUT4 || SAMPLE_PALETTE_TEXTURES.load(Ordering::Relaxed))
         && texture::data_size(texture).unwrap_or(0) >= BACKGROUND_MIN_BYTES
 }

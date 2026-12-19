@@ -1180,6 +1180,100 @@ fn a_palette_texture_rewritten_every_frame_is_never_drawn_stale() {
     }
 }
 
+/// Final Fantasy's map tiles (512 x 512 CLUT8 in VRAM), and the battle
+/// start's light rays, 128 KiB loaded over them.
+fn vram_tiles() -> TextureDescriptor {
+    texture(VRAM_START + 0x17_4000, 512, 512, format::CLUT8)
+}
+
+fn load_rays(test: &mut Test, seed: u32) {
+    for word in 0..128 * 1024 / 4 {
+        test.host.write(vram_tiles().address + 4 * word, seed.wrapping_mul(0x9E37_79B9) ^ word.wrapping_mul(0x0101_0107));
+    }
+}
+
+/// `drawn_sample` of a texture as its data is now.
+fn drawn_now(test: &Test, wanted: &TextureDescriptor) -> u32 {
+    let size = texture::data_size(wanted).unwrap();
+    let words = test.host.psp_words(wanted.address, size).unwrap();
+    staging::drawn_sample(wanted, &mut |positions, out| {
+        out.iter_mut().zip(positions).for_each(|(word, &position)| *word = words[position]);
+        true
+    })
+}
+
+/// A frame whose capture took `sample` of the texture.
+fn use_drawn(test: &mut Test, wanted: &TextureDescriptor, sample: u32) -> Lookup {
+    test.cache.lookup_sample = sample;
+    let lookup = test.use_texture(wanted);
+    test.cache.lookup_sample = 0;
+    lookup
+}
+
+/// Final Fantasy's battle start (2026-12-19): the last field frame's floor
+/// and walls were a frame of noise in 5 of 6 battles. The game loads the
+/// rays over the tiles once the GE drew that frame, before the display looks
+/// up its textures.
+#[test]
+fn vram_tiles_rewritten_after_the_frame_was_drawn_stay_as_drawn() {
+    let mut test = Test::new();
+    let tiles = vram_tiles();
+    load_rays(&mut test, 1); // (any first picture)
+    let field = test.host.data_hash(&tiles);
+    let drawn = drawn_now(&test, &tiles);
+    for _ in 0..3 {
+        use_drawn(&mut test, &tiles, drawn);
+    }
+    load_rays(&mut test, 2);
+    test.host.vram.changes += 128;
+    let last = use_drawn(&mut test, &tiles, drawn);
+    assert_eq!(test.host.shows(last), field, "the last field frame, as the GE drew it");
+    // A frame drawn with the new pixels shows them at once.
+    let drawn = drawn_now(&test, &tiles);
+    let next = use_drawn(&mut test, &tiles, drawn);
+    assert_eq!(test.host.shows(next), test.host.data_hash(&tiles));
+}
+
+/// Kenka Bancho's way (`a_palette_texture_rewritten_every_frame_is_never_drawn_stale`)
+/// in VRAM: a texture drawn with new pixels is never kept.
+#[test]
+fn a_big_vram_texture_rewritten_before_the_frame_is_decoded() {
+    let mut test = Test::new();
+    let tiles = vram_tiles();
+    for frame in 0..6 {
+        load_rays(&mut test, frame);
+        let drawn = drawn_now(&test, &tiles);
+        let shown = use_drawn(&mut test, &tiles, drawn);
+        assert_eq!(test.host.shows(shown), test.host.data_hash(&tiles), "frame {frame}");
+    }
+}
+
+/// Not used lately: its range isn't checked at the enqueue, the capture may
+/// have sampled an old copy. Decoded from what is there now.
+#[test]
+fn a_vram_texture_back_after_a_pause_is_decoded() {
+    let mut test = Test::new();
+    let tiles = vram_tiles();
+    load_rays(&mut test, 1);
+    let drawn = drawn_now(&test, &tiles);
+    use_drawn(&mut test, &tiles, drawn);
+    test.idle_frames(3);
+    load_rays(&mut test, 2);
+    let shown = use_drawn(&mut test, &tiles, drawn);
+    assert_eq!(test.host.shows(shown), test.host.data_hash(&tiles));
+}
+
+/// The capture's sample and the display's read the same words.
+#[test]
+fn the_captures_sample_is_the_displays() {
+    let mut test = Test::new();
+    load_rays(&mut test, 7);
+    let tiles = vram_tiles();
+    assert_eq!(drawn_now(&test, &tiles), staging::sample_hash(&test.host, &tiles) | 1);
+    assert_eq!(staging::drawn_sample(&tiles, &mut |_, _| false), 0, "unreadable: not sampled");
+    assert_eq!(staging::drawn_sample(&texture(VRAM_START, 64, 64, format::CLUT8), &mut |_, _| true), 0, "small: not compared this way");
+}
+
 /// FF1 reuses its font texture for the field right after the menu's last
 /// frame. A refresh copied after the change must not be swapped in for a
 /// frame captured before it (that frame showed garbage instead of text).

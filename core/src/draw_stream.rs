@@ -550,6 +550,11 @@ impl DrawStream {
     /// which is the slower half once the vertex cache saves the consumer
     /// most of its work (MTX's race, 2026-11-05). The consumer then reads
     /// the memory a little later than the producer would have.
+    /// The copier's way to PSP memory, if there is one (`set_reader`).
+    pub(crate) fn reader(&self) -> Option<DeferredReader> {
+        self.reader
+    }
+
     pub fn set_reader(&mut self, reader: Option<DeferredReader>) {
         self.wait_until_idle();
         self.reader = reader;

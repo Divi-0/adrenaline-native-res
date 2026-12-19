@@ -778,8 +778,8 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     // decodes of only those rows, decodes staged straight into the texture.
     let _ = write!(
         text,
-        " moved_on_frames={} top_rows_kept={} top_row_decodes={} staged_into={} checked_ahead={} check_ahead={}us",
-        s.moved_on_frames, t.top_rows_kept, t.top_row_decodes, t.staged_into_textures, t.checked_ahead, s.check_ahead_us / frames as u64
+        " moved_on_frames={} kept_drawn={} top_rows_kept={} top_row_decodes={} staged_into={} checked_ahead={} check_ahead={}us",
+        s.moved_on_frames, t.kept_drawn, t.top_rows_kept, t.top_row_decodes, t.staged_into_textures, t.checked_ahead, s.check_ahead_us / frames as u64
     );
     let _ = write!(
         text,

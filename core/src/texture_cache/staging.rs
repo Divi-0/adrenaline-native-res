@@ -95,16 +95,51 @@ pub fn sample_hash<H: Host>(host: &H, texture: &TextureDescriptor) -> u32 {
     let Some(words) = host.psp_words(texture.address & 0x0FFF_FFFF, size) else {
         return 0;
     };
+    fold_samples(size, &mut |positions, out| {
+        out.iter_mut().zip(positions).for_each(|(out, &position)| *out = words[position]);
+        true
+    })
+}
+
+/// The words of `sample_hash`, read by `read(positions, out)` and folded;
+/// 0 if one can't be read. (One copy of the code for the display and the
+/// capture: main memory is short.)
+#[inline(never)]
+fn fold_samples(size: u32, read: &mut dyn FnMut(&[usize], &mut [u32]) -> bool) -> u32 {
+    const CHUNK: usize = 64;
+    let steps = (size / SAMPLE_STEP) as usize;
+    let (mut positions, mut words) = ([0usize; CHUNK], [0u32; CHUNK]);
     let mut hash = 0x811C_9DC5u32;
-    let mut at = 0;
-    let mut step = 0;
-    while at + SAMPLE_STEP <= size {
-        let offset = at + (step * 68) % SAMPLE_STEP;
-        hash = (hash ^ words[(offset / 4) as usize]).wrapping_mul(0x0100_0193);
-        at += SAMPLE_STEP;
-        step += 1;
+    let mut first = 0;
+    while first < steps {
+        let count = (steps - first).min(CHUNK);
+        for (k, position) in positions[..count].iter_mut().enumerate() {
+            let step = (first + k) as u32;
+            *position = ((step * SAMPLE_STEP + (step * 68) % SAMPLE_STEP) / 4) as usize;
+        }
+        if !read(&positions[..count], &mut words[..count]) {
+            return 0;
+        }
+        for &word in &words[..count] {
+            hash = (hash ^ word).wrapping_mul(0x0100_0193);
+        }
+        first += count;
     }
     hash
+}
+
+/// `sample_hash` as the capture takes it of a big VRAM texture at its first
+/// use in a frame (`Frame::texture_samples`): the words read by
+/// `read(positions, out)`. 0, which means "not sampled", if the texture
+/// isn't compared this way or a word can't be read; else never 0.
+pub fn drawn_sample(texture: &TextureDescriptor, read: &mut dyn FnMut(&[usize], &mut [u32]) -> bool) -> u32 {
+    if !super::is_sampled_at_every_use(texture) {
+        return 0;
+    }
+    match fold_samples(texture::data_size(texture).unwrap_or(0), read) {
+        0 => 0,
+        hash => hash | 1,
+    }
 }
 
 /// `texture::quick_sample` of the texture's data as it is now (0 if it

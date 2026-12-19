@@ -75,9 +75,9 @@ pub mod approx {
 
 /// Samples the data of the draw's texture at its first use in the frame
 /// (`Frame::texture_samples`, `texture::quick_sample`): 8 words straight from
-/// PSP RAM, while the GE sync holds the game at this frame. Not for VRAM
-/// textures (read from the plugin's copy, which has its own update rules:
-/// `vram_requests`).
+/// PSP RAM, while the GE sync holds the game at this frame. VRAM textures
+/// (read from the plugin's copy, which has its own update rules:
+/// `vram_requests`) only if they are big: `sample_vram_texture`.
 ///
 /// The copier reads them (a sample task, `copy_tasks::Layout::Sample`)
 /// where it can read the memory now: 8 uncached reads for each of ~400
@@ -110,6 +110,7 @@ pub(crate) fn sample_texture_at(catalog: &mut Catalog, stats: &mut FrameStats, m
     };
     let address = physical(texture.address);
     if !(crate::memory::RAM_START..crate::memory::RAM_END).contains(&address) {
+        sample_vram_texture(catalog, stats, stream, index, &texture);
         return;
     }
     let Some(positions) = crate::texture::quick_sample_positions(&texture) else {
@@ -138,6 +139,36 @@ pub(crate) fn sample_texture_at(catalog: &mut Catalog, stats: &mut FrameStats, m
         stats.texture_samples_taken += 1;
         sample_top_rows(catalog, stats, memory, stream, index, &texture, address);
     }
+}
+
+/// The frame's texture `index` in VRAM, if it is big: the words the display
+/// compares at every use (`texture_cache::drawn_sample`), from the plugin's
+/// copy as this frame's enqueue left it. The display keeps the texture it
+/// has if these are its pixels, even when the game has loaded others there
+/// since (`TextureCache::moved_on_from`).
+///
+/// Read past the capture's memory: that would note the blocks as read by the
+/// capture (`VramRequests::block_ready`), which asks for them one by one and
+/// keeps `VramRequests::narrow` from sparing the game's thread. Not copied
+/// yet: the sample matches nothing, the display decodes as without one.
+/// Without a copier's reader (the replay: one frame, nothing cached) none is
+/// taken.
+#[inline(never)]
+fn sample_vram_texture(catalog: &mut Catalog, stats: &mut FrameStats, stream: &DrawStream, index: u32, texture: &TextureDescriptor) {
+    let Some(reader) = stream.reader() else {
+        return;
+    };
+    let address = crate::memory::fold_vram_mirror(physical(texture.address));
+    if address % 4 != 0
+        || !(crate::memory::VRAM_START..crate::memory::VRAM_END).contains(&address)
+        || !crate::texture_cache::KEEP_DRAWN.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let sample = crate::texture_cache::drawn_sample(texture, &mut |positions, out| (reader.sample)(address, positions, out));
+    // (Marked sampled also with 0: not tried again in this frame.)
+    catalog.set_texture_sample(index, sample);
+    stats.texture_samples_taken += (sample != 0) as u32;
 }
 
 /// The frame's texture `index` (sampled just now, PSP RAM `address`): its
@@ -6671,6 +6702,47 @@ mod tests {
             let at = address + n as u32;
             memory.read_u32(at & !3).map(|word| *byte = (word >> (8 * (at & 3))) as u8).is_some()
         })
+    }
+
+    /// A big VRAM texture's sample is the display's every-use one, read past
+    /// the capture's memory where there is a copier's reader (read through
+    /// it, its blocks would count as read by the capture).
+    #[test]
+    fn a_big_vram_texture_is_sampled_past_the_captures_memory() {
+        use crate::draw_stream::DeferredReader;
+        const TILES: u32 = 0x0417_4000;
+        fn word(address: u32) -> u32 {
+            (address ^ TILES).wrapping_mul(0x9E37_79B9)
+        }
+        fn read(_: u32, _: &mut [u32]) -> bool {
+            false
+        }
+        fn bytes(_: u32, _: &mut [u8]) -> bool {
+            false
+        }
+        fn sample(address: u32, positions: &[usize], out: &mut [u32]) -> bool {
+            out.iter_mut().zip(positions).for_each(|(out, &position)| *out = word(address + 4 * position as u32));
+            true
+        }
+        let big = TextureDescriptor { address: TILES, buffer_width: 512, width: 512, height: 512, format: crate::texture::format::CLUT8, ..Default::default() };
+        let small = TextureDescriptor { address: TILES, buffer_width: 64, width: 64, height: 64, ..big };
+        let mut frame = new_boxed_frame();
+        let frame: *mut Frame = &mut *frame;
+        // Safe: the catalog is only used by this thread.
+        let mut catalog = unsafe { Frame::catalog_raw(frame) };
+        let (big_at, small_at) = (catalog.add_texture(big).unwrap(), catalog.add_texture(small).unwrap());
+        let mut stream = Box::new(DrawStream::new());
+        stream.set_reader(Some(DeferredReader { read, sample, copy_bytes: bytes }));
+        let (mut stats, mut memory) = (FrameStats::new(), TestMemory::default()); // (nothing readable in it)
+        for index in [big_at, small_at] {
+            sample_texture_at(&mut catalog, &mut stats, &mut memory, &mut stream, index);
+        }
+        let wanted = crate::texture_cache::drawn_sample(&big, &mut |positions, out| sample(TILES, positions, out));
+        // Safe: as above.
+        let frame = unsafe { &*frame };
+        assert_ne!(wanted, 0);
+        assert_eq!(frame.texture_sample(big_at as usize), wanted);
+        assert_eq!(frame.texture_sample(small_at as usize), 0);
     }
 
     #[test]
