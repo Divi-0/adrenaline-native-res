@@ -65,7 +65,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::frame::{draw_flags, Draw, Frame, FrameVertex};
 use crate::ge_math;
-use crate::texel_turns::Sprites;
+use crate::texel_turns::{any_turns, Sprites};
 
 pub mod line_tiles;
 
@@ -279,16 +279,18 @@ impl Default for KeptCorners {
     }
 }
 
-/// The grid test of a nearest draw whose sprites `texel_turns` takes, the
-/// same as `classify_nearest`'s; None: another draw.
+/// The grid test of a nearest draw whose sprites or triangles `texel_turns`
+/// takes, the same as `classify_nearest`'s; None: another draw. (Not inlined:
+/// three callers.)
+#[inline(never)]
 fn quick_turns(frame: &Frame, draw: &Draw) -> Option<Option<GridSampling>> {
     if draw.flags & draw_flags::LINEAR_FILTER != 0 {
         return None;
     }
     let setup = setup(frame, draw)?;
-    let sprites = Sprites::of(frame, draw, setup.size)?;
-    Some(sprites.any_turns().then(|| GridSampling {
-        triangles: sprites.corner_count() / 3,
+    let (turns, triangles) = any_turns(frame, draw, setup.size)?;
+    Some(turns.then(|| GridSampling {
+        triangles,
         offsets: [[0; 2]; MAX_TRIANGLES],
         centre: false,
         upright: true,
