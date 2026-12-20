@@ -6851,6 +6851,7 @@ mod tests {
     /// it, its blocks would count as read by the capture).
     #[test]
     fn a_vram_texture_is_sampled_past_the_captures_memory() {
+        crate::texture_cache::KEEP_DRAWN_SMALL.store(true, core::sync::atomic::Ordering::Relaxed); // (off by default)
         use crate::draw_stream::DeferredReader;
         const TILES: u32 = 0x0417_4000;
         fn word(address: u32) -> u32 {

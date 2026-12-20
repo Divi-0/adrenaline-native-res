@@ -1084,6 +1084,11 @@ pub struct CaptureBox {
     memo: *mut IndexMemo,
 }
 
+/// The words of a frame's palettes read at its enqueue (core
+/// `early_palettes::STILL_EARLY`), 14 KiB: the capture's block is full.
+static STILL_PALETTES: crate::SingleThreaded<[u32; nativeres_core::early_palettes::STILL_WORDS]> =
+    crate::SingleThreaded::new([0; nativeres_core::early_palettes::STILL_WORDS]);
+
 /// Where the store lies in the block: after the capture, on a cache line.
 const STORE_OFFSET: usize = (core::mem::size_of::<Capture>() + 63) & !63;
 /// Where the walk's stamp snapshot (`WalkStamps`) lies: after the store
@@ -2582,6 +2587,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             state.capture.set_direct_lists(lists);
             let memo = state.capture.take_index_memo();
             state.capture.set_index_memo(memo);
+            // Safe: taken once, here; the capture thread alone uses it.
+            state.capture.set_still_palette_room(unsafe { STILL_PALETTES.get() });
         }
         let header = ring.header();
         if header.magic == event_ring::MAGIC {

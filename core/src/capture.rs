@@ -377,6 +377,12 @@ impl Capture {
         self.builder.set_board(board);
     }
 
+    /// Room for the words of palettes read at the enqueue
+    /// (`early_palettes::STILL_EARLY`; without it none are).
+    pub fn set_still_palette_room(&mut self, room: &'static mut [u32; crate::early_palettes::STILL_WORDS]) {
+        self.palette.early.set_still_room(room);
+    }
+
     /// Gives the capture thread's builder its index memo (`index_memo`;
     /// `None`: none, every indexed draw converts its indices).
     pub fn set_index_memo(&mut self, memo: Option<&'static mut crate::index_memo::IndexMemo>) {
@@ -492,6 +498,7 @@ impl Capture {
             }
             Event::StallUpdated { id, stall } => {
                 self.current_frame.stall_updates += 1;
+                self.palette.early.forget_still();
                 if let Some(list) = self.queue[..self.queue_len].iter_mut().find(|list| list.id == id) {
                     list.set_stall(stall);
                 }
@@ -508,6 +515,7 @@ impl Capture {
                     // they are walked now, into this frame. A list that pauses
                     // again waits for the next flip.
                     self.queue[0].resume();
+                    self.palette.early.forget_still();
                     self.current_frame.flips_resumed += 1;
                     if RESAMPLE_AFTER_RESUME.load(core::sync::atomic::Ordering::Relaxed) {
                         self.sample_textures_again(frame.as_deref_mut());
@@ -585,6 +593,8 @@ impl Capture {
     fn read_early_palettes(&mut self, memory: &mut impl PspMemory) {
         if self.current_frame.lists_enqueued == 0 && !self.walk_only {
             self.palette.early.read_now(memory);
+        } else {
+            self.palette.early.forget_still();
         }
     }
 
@@ -2116,29 +2126,30 @@ mod tests {
         assert_eq!((stats.contexts_saved, stats.contexts_restored), (1, 1));
     }
 
-    /// The game rewrites a palette while its list is walked (Kenka Bancho's
-    /// cloud wipe: the next frame's ramp, 2-4.5 ms after the enqueue, our
-    /// walk takes ~10 ms). The GE drew with the words of the enqueue's time;
-    /// so must we, once the palette is known to change every frame.
-    #[test]
-    fn a_palette_rewritten_during_the_walk_keeps_the_words_of_the_enqueue() {
-        struct GameWritesDuringWalk {
-            memory: TestMemory,
-            at: u32,
-            writes: Vec<(u32, Vec<u32>)>,
-        }
-        impl PspMemory for GameWritesDuringWalk {
-            fn read_u32(&mut self, address: u32) -> Option<u32> {
-                if physical(address) == physical(self.at) {
-                    for (to, words) in self.writes.drain(..) {
-                        self.memory.write(to, &words);
-                    }
+    /// PSP memory the game writes to when the walk reads the word at `at`.
+    struct GameWritesDuringWalk {
+        memory: TestMemory,
+        at: u32,
+        writes: Vec<(u32, Vec<u32>)>,
+    }
+    impl PspMemory for GameWritesDuringWalk {
+        fn read_u32(&mut self, address: u32) -> Option<u32> {
+            if physical(address) == physical(self.at) {
+                for (to, words) in self.writes.drain(..) {
+                    self.memory.write(to, &words);
                 }
-                self.memory.read_u32(address)
             }
+            self.memory.read_u32(address)
         }
-        let list = 0x0890_0000;
-        let palette = 0x0880_0000;
+    }
+
+    const PALETTE_LIST: u32 = 0x0890_0000;
+    const PALETTE: u32 = 0x0880_0000;
+
+    /// A list that loads the palette at `PALETTE` and draws a CLUT8 sprite
+    /// with it; `at` is its PRIM, word 32.
+    fn palette_memory() -> GameWritesDuringWalk {
+        let list = PALETTE_LIST;
         let mut words = vec![
             cmd(op::BASE, 0x08_0000),
             cmd(op::VERTEX_TYPE, (1 << 23) | (2 << 7) | (7 << 2) | 2), // through, s16, 8888, u16 texture
@@ -2160,22 +2171,72 @@ mod tests {
         memory.memory.write(list, &words);
         memory.memory.write(0x0891_0000, &[0, 0xFFFF_FFFF, 0, 0, 16 | (16 << 16), 0xFFFF_FFFF, 16 | (16 << 16), 0]);
         memory.memory.write(0x0895_0000, &[0; 64]);
+        memory
+    }
+
+    /// One frame of that list, all of it there at the enqueue (`stall` 0) or
+    /// in parts: its palette's words as recorded.
+    fn record_palette(capture: &mut Capture, memory: &mut GameWritesDuringWalk) -> Vec<u32> {
+        let mut frame = crate::frame::new_boxed_frame();
+        capture.handle(Event::ListEnqueued { list: PALETTE_LIST, stall: 0, id: 0, context: 0 }, memory, Some(&mut frame));
+        capture.handle(shown(), memory, Some(&mut frame)).unwrap();
+        assert_eq!(frame.palettes().len(), 1);
+        frame.palette_words[..8].to_vec()
+    }
+
+    /// The game rewrites a palette while its list is walked (Kenka Bancho's
+    /// cloud wipe: the next frame's ramp, 2-4.5 ms after the enqueue, our
+    /// walk takes ~10 ms). The GE drew with the words of the enqueue's time;
+    /// so must we, once the palette is known to change every frame.
+    #[test]
+    fn a_palette_rewritten_during_the_walk_keeps_the_words_of_the_enqueue() {
+        let mut memory = palette_memory();
         let mut capture = Box::new(Capture::new());
-        let mut record = |memory: &mut GameWritesDuringWalk| {
-            let mut frame = crate::frame::new_boxed_frame();
-            capture.handle(Event::ListEnqueued { list, stall: 0, id: 0, context: 0 }, memory, Some(&mut frame));
-            capture.handle(shown(), memory, Some(&mut frame)).unwrap();
-            assert_eq!(frame.palettes().len(), 1);
-            frame.palette_words[..8].to_vec()
-        };
         for (n, value) in [(1u32, 0x1111_1111u32), (2, 0x2222_2222)] {
-            memory.memory.write(palette, &[value; 8]);
-            assert_eq!(record(&mut memory), [value; 8], "frame {n}");
+            memory.memory.write(PALETTE, &[value; 8]);
+            assert_eq!(record_palette(&mut capture, &mut memory), [value; 8], "frame {n}");
         }
         // Frame 3: the game writes frame 4's palette when the walk reaches the PRIM.
-        memory.memory.write(palette, &[0x3333_3333; 8]);
-        memory.writes.push((palette, vec![0x4444_4444; 8]));
-        assert_eq!(record(&mut memory), [0x3333_3333; 8], "the enqueue's words, not the next frame's");
+        memory.memory.write(PALETTE, &[0x3333_3333; 8]);
+        memory.writes.push((PALETTE, vec![0x4444_4444; 8]));
+        assert_eq!(record_palette(&mut capture, &mut memory), [0x3333_3333; 8], "the enqueue's words, not the next frame's");
+    }
+
+    /// Final Fantasy's menu closes: the last menu frame's list still draws
+    /// the crystals, whose palettes never changed before, and the game frees
+    /// the menu's memory and loads the field over it while our walk is on its
+    /// way. Sony's emulator drew them with the words of the enqueue.
+    #[test]
+    fn a_still_palette_freed_during_the_walk_keeps_the_words_of_the_enqueue() {
+        let mut memory = palette_memory();
+        let mut capture = Box::new(Capture::new());
+        capture.set_still_palette_room(Box::leak(Box::new([0; crate::early_palettes::STILL_WORDS])));
+        memory.memory.write(PALETTE, &[0x1111_1111; 8]);
+        for _ in 0..3 {
+            assert_eq!(record_palette(&mut capture, &mut memory), [0x1111_1111; 8]);
+        }
+        memory.writes.push((PALETTE, vec![0x4444_4444; 8]));
+        assert_eq!(record_palette(&mut capture, &mut memory), [0x1111_1111; 8], "the enqueue's words, not the field's");
+    }
+
+    /// A list that comes in parts: what the game writes before it gives the
+    /// GE the next part is meant for that part. The words read when the first
+    /// part came are too old then.
+    #[test]
+    fn a_still_palette_written_before_the_lists_next_part_is_read_again() {
+        let mut memory = palette_memory();
+        let mut capture = Box::new(Capture::new());
+        capture.set_still_palette_room(Box::leak(Box::new([0; crate::early_palettes::STILL_WORDS])));
+        memory.memory.write(PALETTE, &[0x1111_1111; 8]);
+        for _ in 0..3 {
+            record_palette(&mut capture, &mut memory);
+        }
+        let mut frame = crate::frame::new_boxed_frame();
+        capture.handle(Event::ListEnqueued { list: PALETTE_LIST, stall: PALETTE_LIST + 16, id: 0, context: 0 }, &mut memory, Some(&mut frame));
+        memory.memory.write(PALETTE, &[0x2222_2222; 8]);
+        capture.handle(Event::StallUpdated { id: 0, stall: 0 }, &mut memory, Some(&mut frame));
+        capture.handle(shown(), &mut memory, Some(&mut frame)).unwrap();
+        assert_eq!(frame.palette_words[..8], [0x2222_2222; 8]);
     }
 
     /// Kenka Bancho's fight afterimage (2026-12-09): before its PAUSE the

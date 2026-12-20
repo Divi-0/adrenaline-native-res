@@ -148,9 +148,11 @@ pub const BACKGROUND_MIN_BYTES: u32 = 64 * 1024;
 /// on). Off: decoded from the new ones, as before 2026-12-19.
 pub static KEEP_DRAWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// The same for VRAM textures under `BACKGROUND_MIN_BYTES` (debug
-/// `keepdrawnsmall`, default on; needs `KEEP_DRAWN` too). Off: the capture
-/// takes no sample of them.
-pub static KEEP_DRAWN_SMALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// `keepdrawnsmall`; needs `KEEP_DRAWN` too). Off (default): the capture
+/// takes no sample of them. No game was seen to need it (Final Fantasy's menu
+/// crystals were their palettes, `early_palettes::STILL_EARLY`), and Need for
+/// Speed's race has up to 90 a frame: 0.6-1.1 ms of the capture.
+pub static KEEP_DRAWN_SMALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Texture work per frame: once this long has passed since the display loop
 /// started, new textures wait for the next frame and re-checks are skipped.
 /// Final Fantasy's battle start brings ~25 new textures at once (a 50 ms

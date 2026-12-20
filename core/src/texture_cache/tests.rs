@@ -1280,6 +1280,7 @@ fn a_vram_texture_back_after_a_pause_is_decoded() {
 /// field's tiles are loaded over them once the GE drew its last frame, which
 /// then could show without crystals. All are under `BACKGROUND_MIN_BYTES`.
 fn small_vram_textures() -> [TextureDescriptor; 4] {
+    KEEP_DRAWN_SMALL.store(true, Ordering::Relaxed); // (off by default)
     [
         texture(VRAM_START + 0x1D_C000, 64, 64, format::CLUT4),
         TextureDescriptor { swizzled: 1, ..texture(VRAM_START + 0x17_4000, 256, 64, format::CLUT8) },
