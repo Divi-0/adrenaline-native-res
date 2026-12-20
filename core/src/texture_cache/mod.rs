@@ -63,7 +63,7 @@ use staging::{quick_hash, sample_hash, small_vram_sample, stage, staged_quick_ha
 /// draws are known (`TextureCache::look_up_one`'s `complete`).
 type Readers<'a> = Option<(&'a Frame, usize)>;
 
-pub use memory::{ARENA_IDLE_FRAMES, ARENA_SLACK, BUDGET_BYTES, MEMORY_MINIMUM, MEMORY_RESERVE, RETIRE_FRAMES, SPARE_FRAMES};
+pub use memory::{ARENA_IDLE_FRAMES, ARENA_SLACK, BUDGET_BYTES, KEEP_TURNS, MEMORY_MINIMUM, MEMORY_RESERVE, RETIRE_FRAMES, SPARE_FRAMES};
 
 /// Debug switch `latework` (1, the default): texture work that begins past
 /// `TEXTURE_DEADLINE_US` gets that time from its own start; 0: new textures
