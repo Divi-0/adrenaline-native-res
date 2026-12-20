@@ -91,6 +91,11 @@ pub struct RenderStats {
     pub stencil_read_draws: u32,
     pub stencil_fast_draws: u32,
     pub stencil_missing_draws: u32,
+    /// Windows tested against the stencil drawn by tile (`Draws::draw_part`),
+    /// their tiles with the test and those without.
+    pub stencil_tile_draws: u32,
+    pub stencil_tested_tiles: u32,
+    pub stencil_free_tiles: u32,
     /// Textured draws whose alpha test has a mask other than 0xFF (done by
     /// the generic frame-read program, draw.rs `masked_alpha_test_uniform`).
     pub masked_alpha_tests: u32,
@@ -422,6 +427,9 @@ impl RenderStats {
         stencil_read_draws: 0,
         stencil_fast_draws: 0,
         stencil_missing_draws: 0,
+        stencil_tile_draws: 0,
+        stencil_tested_tiles: 0,
+        stencil_free_tiles: 0,
         masked_alpha_tests: 0,
         mask_test_draws: 0,
         nospec_draws: 0,
@@ -785,12 +793,15 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} masked_alpha_tests={} mask_test_draws={} nospec_draws={}",
+        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} stencil_tile_draws={} stencil_tiles={}/{} masked_alpha_tests={} mask_test_draws={} nospec_draws={}",
         s.stencil_fix_draws / frames,
         s.stencil_zero_draws / frames,
         s.stencil_read_draws / frames,
         s.stencil_fast_draws / frames,
         s.stencil_missing_draws / frames,
+        s.stencil_tile_draws / frames,
+        s.stencil_tested_tiles / frames,
+        s.stencil_free_tiles / frames,
         s.masked_alpha_tests / frames,
         s.mask_test_draws / frames,
         s.nospec_draws / frames

@@ -646,6 +646,7 @@ impl FrameLoop {
         }
         self.wide_frame = false;
         self.screen_from_target = false;
+        self.stencil_tiles = None;
         let alpha_mask = ALPHA_MASK.load(Ordering::Relaxed);
         let keep_target_alpha = alpha_mask == 2 || (alpha_mask == 1 && blend::keep_target_alpha(self.target_alpha_read, render_count));
         draw::set_keep_target_alpha(keep_target_alpha, keep_target_alpha);
@@ -734,7 +735,7 @@ impl FrameLoop {
                 draw::draw_textured(frame, draw, indices, texture, self.palettes[t], self.uv_scales[t], self.opaque_rows[t], self.lowest_alpha[t], false, None);
             }
         } else {
-            draw::draw_colored(frame, draw, indices);
+            draw::draw_colored(frame, draw, indices, None);
         }
         true
     }

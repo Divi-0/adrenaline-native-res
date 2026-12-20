@@ -27,6 +27,7 @@ use nativeres_core::frame::{draw_flags, test_flags, texture_flags, Draw, Frame, 
 use nativeres_core::covered_tiles::{self, Cover, COVERED_TILES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
+use nativeres_core::stencil_tiles::{self, STENCIL_TILES};
 use nativeres_core::opaque_source::{palette_texture_lowest_alpha, palette_texture_opaque};
 use nativeres_core::texture::ALL_ROWS_OPAQUE;
 use nativeres_core::texture::format as texture_format;
@@ -378,6 +379,9 @@ pub struct FrameLoop {
     /// The draw that covers part of the screen: those before it are kept out
     /// (core `covered_tiles`; in any frame).
     cover: Option<Cover>,
+    /// The tiles whose stencil a test of this frame reads, where its windows
+    /// are drawn by tile (core `stencil_tiles`).
+    stencil_tiles: Option<Tiles>,
     /// The game was quit: its frames still in the handover are never shown.
     after_quit: AfterQuit,
     /// This frame reads the shown framebuffer only from runs into other
@@ -479,6 +483,7 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     hiding: false,
     depth_only: false,
     cover: None,
+    stencil_tiles: None,
     after_quit: AfterQuit::new(),
     screen_from_target: false,
     wide_frame: false,
@@ -817,7 +822,11 @@ impl FrameLoop {
         // A stencil test in this frame reads it too: kept from the frame's
         // start (a menu's first frame had its windows untested).
         let read = alpha_mask == 2 || (alpha_mask == 1 && blend::keep_target_alpha(self.target_alpha_read, render_count));
-        draw::set_keep_target_alpha(read || (alpha_mask == 1 && frame.tests_stencil()), read);
+        let tested = alpha_mask == 1 && frame.tests_stencil();
+        draw::set_keep_target_alpha(read || tested, read);
+        // The alpha read by this frame's tests alone: by tile.
+        let by_tile = tested && !read && STENCIL_TILES.load(Ordering::Relaxed) && draw::can_draw_part();
+        self.stencil_tiles = if by_tile { stencil_tiles::needed(frame) } else { None };
         self.find_palettes(frame, render_count);
         crate::capture::note_inputs_before_draw(frame.frame_number, self.input_hash(frame));
         let textures_us = now() - start;
@@ -1585,7 +1594,9 @@ impl FrameLoop {
                 if i == frame.feedback.fade as usize && framebuffer == frame.feedback.framebuffer && LIT_TILES.load(Ordering::Relaxed) {
                     draw::glow_tiles(self.lit.tiles());
                 }
-                draw::draw_colored(frame, draw, draw::DrawIndices::of_frame(frame, draw, i));
+                let needed = self.stencil_tiles.as_ref().filter(|_| framebuffer == frame.shown_framebuffer);
+                let part = needed.and_then(|needed| stencil_tiles::part(frame, i, needed));
+                draw::draw_colored(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), part);
             }
             self.note_contents(frame, draw, false);
         }

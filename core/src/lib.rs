@@ -95,6 +95,7 @@ pub mod scissor;
 pub mod snapshot;
 pub mod span;
 pub mod stats;
+pub mod stencil_tiles;
 pub mod target_alpha;
 pub mod texel_grid;
 pub mod texel_turns;
