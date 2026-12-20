@@ -906,9 +906,13 @@ pub struct TexelMask {
     pub grid_shift: [u8; 2],
     /// Per cell, row by row: bit k set if a texel of raw value k lies in it
     /// (4-bit indices: the index; 4444 / 5551 / 8888: bit 0 for a texel
-    /// whose alpha is not 0).
+    /// whose alpha is not 0). Past the cells: `line`'s, or 0.
     pub used: [u16; MASK_CELLS],
 }
+
+/// Where a `TexelMask` with room for them (at most 16 cells) keeps its lines:
+/// a byte each in `TexelMask::used` from here on (`line`).
+const MASK_LINES: usize = MASK_CELLS / 2;
 
 /// The most cells a `TexelMask` has.
 pub const MASK_CELLS: usize = 256;
@@ -923,9 +927,33 @@ impl TexelMask {
     /// whose texels are not palette indices (bit 0 means "alpha not 0").
     pub const DIRECT_TRANSPARENT: u16 = !1;
 
-    /// The cells of the grid (`used` past them is 0 and means nothing).
+    /// The cells of the grid.
     pub fn cells(&self) -> &[u16] {
         &self.used[..1 << (self.grid_shift[0] + self.grid_shift[1])]
+    }
+
+    /// The raw index of a cell's line, if its 8 texels are all one: row
+    /// `texel` of the texture in cell column `cell` (`axis` 0), or column
+    /// `texel` in cell row `cell` (1). A window frame's edges are such lines
+    /// (`texel_grid::line_tiles`). Known for 4-bit index textures of 8 .. 32
+    /// texels a side.
+    pub fn line(&self, axis: usize, cell: usize, texel: usize) -> Option<u8> {
+        if !self.has_lines() || cell >= 4 || texel >= 32 {
+            return None;
+        }
+        let at = 128 * (axis & 1) + 32 * cell + texel;
+        let line = (self.used[MASK_LINES + at / 2] >> (8 * (at % 2))) as u8;
+        (line & 0x80 != 0).then_some(line & 0xF)
+    }
+
+    /// Whether `line` may know any.
+    pub fn has_lines(&self) -> bool {
+        self.cell_shift == [3; 2] && self.grid_shift.iter().all(|&shift| shift <= 2)
+    }
+
+    fn set_line(&mut self, axis: usize, cell: usize, texel: usize, index: u8) {
+        let at = 128 * axis + 32 * cell + texel;
+        self.used[MASK_LINES + at / 2] |= (0x80 | index as u16) << (8 * (at % 2));
     }
 
     /// True if every cell in columns `columns` and rows `rows` (inclusive,
@@ -965,6 +993,9 @@ pub fn texel_mask(data: &[u8], texture: &TextureDescriptor) -> Option<TexelMask>
     let bytes = &mut bytes[..texel_bytes(width as usize, bits)];
     if texture.format == format::CLUT4 && cell_x > 0 {
         clut4_cells(data, texture, row, bytes, &mut mask);
+        if mask.has_lines() {
+            clut4_lines(data, texture, row, bytes, &mut mask);
+        }
         return Some(mask);
     }
     for y in 0..height {
@@ -984,6 +1015,34 @@ pub fn texel_mask(data: &[u8], texture: &TextureDescriptor) -> Option<TexelMask>
         }
     }
     Some(mask)
+}
+
+/// The lines (`TexelMask::line`) of a 4-bit index texture that has room for
+/// them.
+fn clut4_lines(data: &[u8], texture: &TextureDescriptor, row: u32, bytes: &mut [u8], mask: &mut TexelMask) {
+    // Per cell column: the 8 indices of the band's first row, and the
+    // columns that differ from it further down (any bit of their nibble).
+    let (mut first, mut differ) = ([0u32; 4], [0u32; 4]);
+    for y in 0..texture.height as usize {
+        read_row(data, texture, row, y as u32, bytes);
+        for (cell, texels) in bytes.chunks_exact(4).enumerate() {
+            let texels = u32::from_le_bytes([texels[0], texels[1], texels[2], texels[3]]);
+            if texels == (texels & 0xF) * 0x1111_1111 {
+                mask.set_line(0, cell, y, texels as u8 & 0xF);
+            }
+            if y % 8 == 0 {
+                (first[cell], differ[cell]) = (texels, 0);
+            }
+            differ[cell] |= texels ^ first[cell];
+            if y % 8 == 7 {
+                for column in 0..8 {
+                    if differ[cell] >> (4 * column) & 0xF == 0 {
+                        mask.set_line(1, y / 8, 8 * cell + column, (first[cell] >> (4 * column)) as u8 & 0xF);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `texel_mask`'s cells for 4-bit indices at least 2 texels wide (cells
@@ -2127,6 +2186,29 @@ mod dxt_tests {
                 };
             }
         }
+        // The lines, texel by texel.
+        if texture.format == format::CLUT4 && [width, height].iter().all(|side| (8..=32).contains(side)) {
+            let mut texels = vec![0u8; (width * height) as usize];
+            for (y, line) in texels.chunks_exact_mut(width as usize).enumerate() {
+                read_row(data, texture, row, y as u32, bytes);
+                spread_reference(bytes, line);
+            }
+            let at = |x: u32, y: u32| texels[(y * width + x) as usize];
+            for y in 0..height {
+                for cell in 0..width / 8 {
+                    if (0..8).all(|k| at(8 * cell + k, y) == at(8 * cell, y)) {
+                        mask.set_line(0, cell as usize, y as usize, at(8 * cell, y));
+                    }
+                }
+            }
+            for x in 0..width {
+                for cell in 0..height / 8 {
+                    if (0..8).all(|k| at(x, 8 * cell + k) == at(x, 8 * cell)) {
+                        mask.set_line(1, cell as usize, x as usize, at(x, 8 * cell));
+                    }
+                }
+            }
+        }
         Some(mask)
     }
 
@@ -2163,7 +2245,7 @@ mod dxt_tests {
                             palette_hash: 0,
                         };
                         let Some(size) = data_size(&texture) else { continue };
-                        for density in [64, 4, 1] {
+                        for density in [1000, 64, 4, 1] {
                             let data: Vec<u8> = (0..size).map(|_| if next(density) == 0 { next(256) as u8 } else { 0 }).collect();
                             let old = texel_mask_reference(&data, &texture);
                             assert_eq!(texel_mask(&data, &texture), old, "{width}x{height} buffer {buffer_width} swizzled {swizzled}");
@@ -2174,6 +2256,20 @@ mod dxt_tests {
             }
         }
         assert!(checked > 300, "{checked} masks");
+    }
+
+    /// A cell's rows and columns of one index, and only those.
+    #[test]
+    fn a_texel_mask_knows_its_lines_of_one_index() {
+        let texture = TextureDescriptor { address: 0x0890_0000, buffer_width: 32, width: 32, height: 16, format: format::CLUT4, swizzled: 0, flags: 0, clut_format: 0, palette_offset: 0, palette_word_count: 0, palette_hash: 0 };
+        // Row y holds index y, but for texel (9, 2).
+        let mut data: Vec<u8> = (0..16 * 16).map(|i| (i / 16 * 0x11) as u8).collect();
+        data[2 * 16 + 4] = 0x72;
+        let mask = texel_mask(&data, &texture).unwrap();
+        assert_eq!((mask.line(0, 0, 2), mask.line(0, 1, 2), mask.line(0, 3, 15)), (Some(2), None, Some(15)));
+        assert!((0..32).all(|x| mask.line(1, 0, x).is_none() && mask.line(1, 1, x).is_none()));
+        assert_eq!(texel_mask(&[0x55; 256], &texture).unwrap().line(1, 1, 31), Some(5));
+        assert_eq!((mask.line(0, 4, 0), mask.line(0, 0, 32), mask.line(0, 0, 16)), (None, None, None));
     }
 
     /// `hash_texture` with its prefetching 64-byte steps: the hash of the
