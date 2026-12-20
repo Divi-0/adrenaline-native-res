@@ -909,6 +909,13 @@ impl FrameBuilder {
         }
     }
 
+    /// The frame's catalog has `count` textures (`EarlyBoard::note_textures`).
+    pub fn note_textures(&self, count: usize) {
+        if let Some(board) = self.board.filter(|_| self.early) {
+            board.note_textures(count as u32);
+        }
+    }
+
     /// Before the frame's end rewrites it in place (`finish_frame`, the
     /// palette hashes): the display drawing it early stops reading it
     /// (`EarlyBoard::close`).

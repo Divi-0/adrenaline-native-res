@@ -25,7 +25,7 @@ use nativeres_core::texture_copies::TextureCopy;
 use nativeres_core::texture_cache::gpu::{GpuFormat, GpuTexture, TextureShape};
 use nativeres_core::texture_cache::refresh::{run_refresh, RefreshJob, RefreshResult};
 use nativeres_core::texture_cache::staging::{self, StagedLayout, STAGING_SIZE};
-use nativeres_core::texture_cache::{FrameStart, FrameTimes, Host, Lookup, Prefetched, TextureCache, TextureStats, VramState, MAX_RENDER_TARGETS};
+use nativeres_core::texture_cache::{is_in_vram, misses_vram_copy, FrameStart, FrameTimes, Host, Lookup, Prefetched, TextureCache, TextureStats, VramState, MAX_RENDER_TARGETS};
 
 use crate::capture::{self, CAPTURED_FRAME_NUMBER};
 use crate::platform::{psp_copy, psp_memory};
@@ -167,6 +167,50 @@ pub fn for_frame(
     STATS.add(&display.cache.take_stats());
 }
 
+/// How long after the display loop's start a frame waits for the plugin's
+/// copy of VRAM textures new to it (`wait_for_copies`, debug `copywait`; 0:
+/// not at all, as before 2026-12-20). The plugin copies them when the game
+/// next idles: in Final Fantasy's battles ~4 ms after the flip that ended
+/// the frame, i.e. after the loop's start. With ~8 ms to draw the frame, 7 ms
+/// still make the refresh; a copy that comes later holds the frame as ever.
+pub static COPY_WAIT_US: AtomicU32 = AtomicU32::new(7_000);
+
+/// Display thread, right after `for_frame` with the same arguments: where
+/// VRAM textures wait for their copy alone, sleeps until it is there (at most
+/// until `COPY_WAIT_US`) and looks them up then. Without it the frame was
+/// held, and as the game's next frame was there at the next refresh, it was
+/// never shown: every new picture in VRAM of Final Fantasy's battles (message
+/// windows, effects) cost a frame. The same copy as the next frame would
+/// have read, taken after the frame's flip.
+pub fn wait_for_copies(
+    frame: &Frame,
+    info: &FrameInfo,
+    textures: &mut [*const gpu_textures::TextureObject; MAX_TEXTURES],
+    waiting: &mut [u8; MAX_TEXTURES],
+) {
+    let limit = COPY_WAIT_US.load(Ordering::Relaxed);
+    let waits = |texture: usize| waiting[texture] != 0 && is_in_vram(&frame.textures()[texture]);
+    let count = frame.textures().len();
+    if limit == 0 || !(0..count).any(waits) {
+        return;
+    }
+    let host = VitaHost::new();
+    let start = sys::now_us();
+    let stats = crate::render_stats::stats();
+    stats.copy_waits += 1;
+    while (0..count).any(|texture| waits(texture) && misses_vram_copy(&host, &frame.textures()[texture])) {
+        if (sys::now_us() as u32).wrapping_sub(info.loop_start_us) >= limit {
+            stats.copy_waits_failed += 1;
+            stats.copy_wait_us += sys::now_us() - start;
+            return;
+        }
+        // Safe: a plain kernel call.
+        unsafe { sys::sceKernelDelayThread(100) };
+    }
+    stats.copy_wait_us += sys::now_us() - start;
+    for_frame(frame, info, textures, waiting, true);
+}
+
 /// The cache's `FrameStart` for frame `frame_number`.
 fn frame_start(frame_number: u32, info: &FrameInfo) -> FrameStart {
     FrameStart {
@@ -258,6 +302,21 @@ pub fn prefetch(
     let start = frame_start(0, info);
     // (Its counters stay in the cache until the frame's `for_frame`.)
     display.cache.prefetch(&mut VitaHost::new(), staging, palette_words, textures, texture, levels, sample, &start)
+}
+
+/// `prefetch` for a texture from the recorded frame's list alone (core
+/// `TextureCache::prefetch_listed`): `texture` as the capture wrote it,
+/// `words` where the frame's palette words go.
+pub fn prefetch_listed(words: &[u32], textures: &[TextureDescriptor], texture: &TextureDescriptor, levels: &TextureLevels, info: &FrameInfo) -> Prefetched {
+    // Safe: only the display thread calls this; the reference ends here.
+    let display = unsafe { DISPLAY.get() };
+    if display.staging.is_null() {
+        return Prefetched::Skipped;
+    }
+    // Safe: the staging buffer holds STAGING_SIZE bytes, used only here.
+    let staging = unsafe { core::slice::from_raw_parts_mut(display.staging, STAGING_SIZE) };
+    let start = frame_start(0, info);
+    display.cache.prefetch_listed(&mut VitaHost::new(), staging, words, textures, texture, levels, &start)
 }
 
 /// Display thread, while it waits for a frame: re-checks one of the textures

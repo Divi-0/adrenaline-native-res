@@ -64,6 +64,14 @@ pub static EARLY_DRAW: AtomicU32 = AtomicU32::new(1);
 /// off (decoded at the frame's lookups).
 pub static TEXTURE_PREFETCH: AtomicU32 = AtomicU32::new(1);
 
+/// Debug `listprefetch`: 1 = a frame the recorder makes alone (Final
+/// Fantasy: no draw of it is ready before its end) has its new textures
+/// decoded in the same waits by its list of textures
+/// (`EarlyCursor::listed_textures`, default); 0 = all at its lookups.
+/// Final Fantasy's battles bring 10-16 new textures in their first frame,
+/// ~10 ms of work with ~7 ms idle before it: past the deadline, a frame lost.
+pub static LIST_PREFETCH: AtomicU32 = AtomicU32::new(1);
+
 /// Debug `texahead`: 1 = in the same waits, the textures the next frame would
 /// re-check are re-checked (`textures::check_ahead`, default): in Need for
 /// Speed's race ~1 ms less between a frame's publish and its picture; 0 = all at
@@ -162,6 +170,8 @@ pub struct Prefetch {
     pending: Option<EarlyRun>,
     /// Texture indices looked up (one bit per index).
     looked_up: [u32; MAX_TEXTURES / 32],
+    /// Textures of the frame's list looked at (`EarlyCursor::listed_textures`).
+    listed: u32,
     /// The frame's end began (or its data couldn't be read): nothing more.
     stopped: bool,
 }
@@ -220,6 +230,50 @@ pub fn wait_drawing_early(timeout_us: u32) -> i32 {
         }
         if wait_for_frame(((deadline - time) as u32).min(EARLY_POLL_US)) == 1 {
             return 1;
+        }
+    }
+}
+
+/// `prefetch_step` for a frame without ready draws: decodes the new ones of
+/// its first `count` textures, until `deadline` or a publish.
+#[inline(never)]
+fn prefetch_listed(board: &EarlyBoard, prefetch: &mut Prefetch, count: u32, info: &FrameInfo, deadline: u64) {
+    let (frame, _, _) = board.frame();
+    if frame.is_null() || info.wide {
+        return;
+    }
+    // Safe: the slot the board named for the cursor's frame (it listed
+    // textures); only those are read, and the palette words as they are
+    // (`TextureCache::prefetch_listed`).
+    let frame = unsafe { &*frame };
+    let count = (count as usize).min(MAX_TEXTURES);
+    let mut decoded = false;
+    while (prefetch.listed as usize) < count {
+        let t = prefetch.listed as usize;
+        // A decode, or every `CLOCK_EVERY` textures: the publish (or the
+        // refresh) isn't kept waiting.
+        if (decoded || t % CLOCK_EVERY as usize == 0) && (now() >= deadline || crate::frames::has_new_frame()) {
+            return;
+        }
+        let (texture, levels) = (frame.textures[t], *frame.texture_levels(t));
+        // Read before the frame's end began (it resolves descriptors in
+        // place, and the slot is another frame's later).
+        if !prefetch.cursor.still_open(board) {
+            prefetch.stopped = true;
+            return;
+        }
+        prefetch.listed += 1;
+        prefetch.looked_up[t / 32] |= 1 << (t % 32);
+        let result = textures::prefetch_listed(&frame.palette_words, &frame.textures[..count], &texture, &levels, info);
+        decoded = result == Prefetched::Decoded;
+        let stats = stats();
+        match result {
+            Prefetched::Decoded => {
+                stats.prefetch_decodes += 1;
+                stats.prefetch_listed += 1;
+            }
+            Prefetched::Cached => stats.prefetch_cached += 1,
+            Prefetched::Skipped | Prefetched::Failed => stats.prefetch_skipped += 1,
         }
     }
 }
@@ -389,7 +443,7 @@ impl FrameLoop {
         }
         // A cursor for the frame the board holds now.
         if !self.prefetch.as_ref().is_some_and(|prefetch| prefetch.cursor.current(board)) {
-            self.prefetch = EarlyCursor::start(board).map(|cursor| Prefetch { cursor, pending: None, looked_up: [0; MAX_TEXTURES / 32], stopped: false });
+            self.prefetch = EarlyCursor::start(board).map(|cursor| Prefetch { cursor, pending: None, looked_up: [0; MAX_TEXTURES / 32], listed: 0, stopped: false });
         }
         let Some(mut prefetch) = self.prefetch.take() else {
             return;
@@ -403,6 +457,11 @@ impl FrameLoop {
         // run of ready draws comes (most looks find none).
         let mut info: Option<FrameInfo> = None;
         let mut since_clock = 0;
+        let listed = if LIST_PREFETCH.load(Ordering::Relaxed) != 0 { prefetch.cursor.listed_textures(board) } else { 0 };
+        if listed > prefetch.listed {
+            let info = info.get_or_insert_with(|| self.prefetch_info(targets, start));
+            prefetch_listed(board, &mut prefetch, listed, info, deadline);
+        }
         'runs: loop {
             let run = match prefetch.pending.take() {
                 Some(run) => run,

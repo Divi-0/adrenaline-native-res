@@ -90,6 +90,9 @@ fn sample_texture(catalog: &mut Catalog, stats: &mut FrameStats, memory: &mut im
     if prepared.draw.flags & draw_flags::TEXTURED != 0 && !catalog.is_sampled(index) {
         sample_texture_at(catalog, stats, memory, queues.stream, index);
         copy_rewritten_texture(catalog, stats, memory, queues, index);
+        if let Some(builder) = queues.builder.as_deref() {
+            builder.note_textures(catalog.textures().len());
+        }
     }
     crate::cycles::add(crate::cycles::SAMPLE, started);
 }
@@ -6885,6 +6888,51 @@ mod tests {
         let frame = unsafe { &*frame };
         assert!(!wanted.contains(&0));
         assert_eq!([big_at, small_at].map(|index| frame.texture_sample(index as usize)), wanted);
+    }
+
+    /// The capture thread notes the textures of a frame it queues for the
+    /// recorder as it walks it (`EarlyBoard::note_textures`).
+    #[test]
+    fn the_board_lists_the_textures_of_a_frame_the_recorder_makes() {
+        use crate::early_frame::{EarlyBoard, EarlyCursor, FrameBases};
+        let mut memory = TestMemory::default();
+        vertex(&mut memory, VERTICES, 0, 0, 0, 0, 0xFFFF_FFFF);
+        vertex(&mut memory, VERTICES + 16, 32, 16, 32, 16, 0xFFFF_FFFF);
+        memory.write(0x0895_0000, &[7; 4096]);
+        let mut cache = VertexCache::new(Box::leak(vec![FrameVertex::default(); 64].into_boxed_slice()));
+        cache.set_raw_arena(Box::leak(vec![0u8; 2 * crate::raw_arena::WINDOW_BYTES as usize].into_boxed_slice()));
+        let board: &'static EarlyBoard = Box::leak(Box::new(EarlyBoard::new()));
+        let mut builder = FrameBuilder::new();
+        builder.set_lists(Some(crate::frame_builder::DirectLists::boxed()));
+        builder.set_board(Some(board));
+        let mut stream = Box::new(DrawStream::new());
+        let mut frame = new_boxed_frame();
+        let frame: *mut Frame = &mut *frame;
+        // The frame before had no checkpoint either.
+        for _ in 0..2 {
+            assert!(builder.begin_frame(true, Some(&mut cache)));
+            builder.begin_early(&mut stream);
+            board.set_frame(frame, 1, FrameBases::NONE);
+        }
+        let cursor = EarlyCursor::start(board).unwrap();
+        let (mut states, mut palette, mut stats) = (DrawStateCache::new(), LoadedPalette::new(), FrameStats::new());
+        let mut ge = ge_for_sprites();
+        ge.set_register(cmd(op::TEXTURE_MAP_ENABLE, 1));
+        ge.set_register(cmd(op::TEXTURE_FORMAT, 3));
+        ge.set_register(cmd(op::TEXTURE_SIZE_0, 5 | (4 << 8)));
+        ge.set_register(cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x08_0020));
+        for (address, count) in [(0x95_0000, 1), (0x95_0000, 1), (0x95_2000, 2)] {
+            ge.set_register(cmd(op::TEXTURE_ADDRESS_0, address));
+            // Safe: the catalog is only used by this (the producer's) thread.
+            let mut catalog = unsafe { Frame::catalog_raw(frame) };
+            let queues = &mut Queues { stream: &mut stream, builder: Some(&mut builder) };
+            record_prims(frame, &mut catalog, &mut stats, &mut palette, &mut states, &ge, &mut memory, &[cmd(op::PRIM, (primitive::RECTANGLES << 16) | 2)], queues);
+            assert_eq!(cursor.listed_textures(board), count);
+            // Safe: the board's slot; a listed descriptor is written.
+            let listed = unsafe { (*board.frame().0).textures[count as usize - 1] };
+            assert_eq!((listed.address & 0x00FF_FFFF, listed.width, listed.height), (address, 32, 16));
+        }
+        stream.finish(&mut stats);
     }
 
     /// `copy_rewritten_texture`: a watched sheet drawn with two palettes is

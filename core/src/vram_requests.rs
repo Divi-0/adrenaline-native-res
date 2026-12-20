@@ -116,6 +116,14 @@ const NARROW_FROM: u32 = 128 * 1024;
 /// whose ranges the plugin copies in full.
 const NARROW_KEEP: u32 = 16;
 
+/// A frame's time is noted before its plan is made (debug `narrowsoon`,
+/// default on); off: after it, so a cut came one plan later. Final
+/// Fantasy's battle start misses every third frame, the rule holds one frame
+/// after the second miss, and the table of the plan after that was copied
+/// (466 KiB, new ranges in full) into the third frame again, the one without
+/// time to spare: missed too, in four starts of four (2026-12-20).
+pub static NARROW_SOON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 /// Cut the recent texture ranges while the game misses refreshes (debug
 /// `narrowranges`, default on).
 pub static NARROW_RANGES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
@@ -814,7 +822,8 @@ impl VramRequests {
     /// The time between the game's last two flips (PSP time). A game that
     /// makes most refreshes but missed 2 to 4 of the last 8 is close to its
     /// 60 frames a second: `narrow` then spares its thread. (Asked at a frame
-    /// on time: a game at 30 has none. One long frame is a load.)
+    /// on time: a game at 30 has none. One long frame is a load.) Called
+    /// before that frame's `plan` (`NARROW_SOON`).
     pub fn note_frame_time(&mut self, us: u32) {
         let late = us > LATE_FRAME_US;
         self.late_frames = self.late_frames << 1 | late as u8;
@@ -2158,10 +2167,10 @@ mod tests {
     fn drawn(requests: &mut VramRequests, textures: &[VramRange], times: &[u32]) -> (Plan, u32) {
         let (mut plan, mut changes) = (requests.built, 0);
         for &time in times {
+            requests.note_frame_time(time);
             let next = requests.plan(Some(&mut textures.iter().copied()), 0);
             changes += (next.ranges() != plan.ranges()) as u32;
             plan = next;
-            requests.note_frame_time(time);
         }
         (plan, changes)
     }
@@ -2196,6 +2205,33 @@ mod tests {
         // Long enough on time: one range again.
         let (plan, changes) = drawn(&mut requests, &[RAYS], &[ON_TIME; 40]);
         assert_eq!((recent(&plan), plan.samples_only, changes), (std::vec![whole], false, 1));
+    }
+
+    /// The same start by its frame times (2026-12-20, three starts of four):
+    /// the third frames, without time to spare, miss. After the second miss
+    /// the cut has to be in the table of the frame after it: the plugin
+    /// copies the new ranges in full then, and the third frame after the
+    /// miss finds them known. One plan later (a frame's time noted after its
+    /// plan) that copy fell into the third frame, which missed again.
+    #[test]
+    fn the_cut_comes_before_the_next_frame_without_time_to_spare() {
+        let rays = [LATE, ON_TIME, ON_TIME, LATE, ON_TIME, ON_TIME, LATE];
+        let cut_after = |soon: bool| {
+            let mut requests = Box::new(VramRequests::new());
+            drawn(&mut requests, &FIELD, &[ON_TIME; 20]);
+            rays.iter().position(|&time| {
+                if soon {
+                    requests.note_frame_time(time);
+                }
+                let plan = requests.plan(Some(&mut core::iter::once(RAYS)), 0);
+                if !soon {
+                    requests.note_frame_time(time);
+                }
+                plan.samples_only
+            })
+        };
+        assert_eq!(cut_after(true), Some(4), "copied in frame 5, which has the time");
+        assert_eq!(cut_after(false), Some(5), "copied in frame 6");
     }
 
     #[test]

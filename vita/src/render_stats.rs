@@ -353,6 +353,14 @@ pub struct RenderStats {
     pub prefetch_cached: u32,
     pub prefetch_skipped: u32,
     pub prefetch_us: u64,
+    /// Of the decodes: by the frame's list of textures (`LIST_PREFETCH`).
+    pub prefetch_listed: u32,
+    /// Frames that waited for the copy of new VRAM textures
+    /// (`textures::wait_for_copies`), in how many it didn't come in time, and
+    /// the time waited.
+    pub copy_waits: u32,
+    pub copy_waits_failed: u32,
+    pub copy_wait_us: u64,
     /// Time spent re-checking textures between frames (frame_loop/early.rs
     /// `CHECK_AHEAD`).
     pub check_ahead_us: u64,
@@ -538,6 +546,10 @@ impl RenderStats {
         prefetch_cached: 0,
         prefetch_skipped: 0,
         prefetch_us: 0,
+        prefetch_listed: 0,
+        copy_waits: 0,
+        copy_waits_failed: 0,
+        copy_wait_us: 0,
         check_ahead_us: 0,
         opaque_us: 0,
         fog_proof_format: 0,
@@ -788,8 +800,9 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     // decodes of only those rows, decodes staged straight into the texture.
     let _ = write!(
         text,
-        " moved_on_frames={} kept_drawn={} top_rows_kept={} top_row_decodes={} staged_into={} checked_ahead={} check_ahead={}us",
-        s.moved_on_frames, t.kept_drawn, t.top_rows_kept, t.top_row_decodes, t.staged_into_textures, t.checked_ahead, s.check_ahead_us / frames as u64
+        " moved_on_frames={} kept_drawn={} top_rows_kept={} top_row_decodes={} staged_into={} checked_ahead={} check_ahead={}us prefetch_listed={} copy_waits={}/{}/{}us",
+        s.moved_on_frames, t.kept_drawn, t.top_rows_kept, t.top_row_decodes, t.staged_into_textures, t.checked_ahead, s.check_ahead_us / frames as u64,
+        s.prefetch_listed, s.copy_waits, s.copy_waits_failed, s.copy_wait_us
     );
     let _ = write!(
         text,
