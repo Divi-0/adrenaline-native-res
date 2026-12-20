@@ -32,7 +32,7 @@ use nativeres_core::report::{self, TextBuffer};
 use nativeres_core::stats::FrameStats;
 use nativeres_core::texture_cache::VramState;
 use nativeres_core::texture;
-use nativeres_core::vram_requests::{Plan, SpanRequests, VramRange, VramRequests, MAX_RANGES, MAX_SPANS, VRAM_SIZE, VRAM_START};
+use nativeres_core::vram_requests::{Plan, SpanRequests, VramRange, VramRequests, MAX_RANGES, MAX_SPANS, NARROW_SOON, VRAM_SIZE, VRAM_START};
 
 use crate::dump::DumpRecorder;
 use crate::{copy_thread, ext, frames, log, platform, recorder_thread, sys, SingleThreaded};
@@ -2468,7 +2468,9 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
     line[length] = b'\n';
     log::append(&line[..=length]);
 
-    state.vram.note_frame_time(frame_time);
+    if !NARROW_SOON.load(Ordering::Relaxed) {
+        state.vram.note_frame_time(frame_time);
+    }
     timing.frame_number += 1;
     timing.last_flip_psp_time = flip.psp_time_us;
     timing.vita_time_us = 0;
@@ -2798,6 +2800,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 SKIN_EDGE.store(edge.to_bits(), Ordering::Relaxed);
                 SKIN_DRAW.store(draw, Ordering::Relaxed);
                 SKIN_TRIANGLES.store(triangles, Ordering::Relaxed);
+            }
+            // Before the frame's VRAM plan, which goes by it.
+            if NARROW_SOON.load(Ordering::Relaxed) {
+                state.vram.note_frame_time(event.psp_time_us.wrapping_sub(timing.last_flip_psp_time));
             }
             // The log line's VRAM counts as the frame left them (the gate takes
             // `missing`, the next plan sets `capture_blocks`; both come first).
