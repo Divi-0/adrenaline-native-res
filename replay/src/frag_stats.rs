@@ -35,6 +35,13 @@
 //! REPLAY_FRAG_CLASS=<file> with lines "<draw> <class>" gives the classes of
 //! the programs really taken instead (for the draws it lists).
 //!
+//! "frag blend: draw n ..." says what decides a blended draw's program: the
+//! source alphas of its written fragments with their counts (`alphas`, the
+//! eight most frequent of `kinds`), its vertex colors (`colors`: one, runs of
+//! triangles of one, or mixed), the texture's format, whether every texel has
+//! alpha 0 or 255 (`cutout`) or 255 (`opaque`), and whether the texture is
+//! filtered (`linear`: not where the draw takes the nearest texel on the grid).
+//!
 //! "frag hides: draw n over k count": fragments of draw k that waited to be
 //! shaded and never are, because opaque fragments of draw n took their
 //! pixels. A frame cut off before draw n (a prefix of its draws) shades them.
@@ -106,6 +113,9 @@ struct State {
     /// (the draw that hides, the draw hidden) -> fragments.
     hides: BTreeMap<(usize, usize), u32>,
     scenes: Vec<Scene>,
+    /// Per draw the source alphas written, and what it samples.
+    alphas: BTreeMap<usize, BTreeMap<u8, u32>>,
+    samplings: BTreeMap<usize, String>,
     current: usize,
     class: u8,
     /// Replay pixels along one side of a tile (32, or 64 at the PSP's resolution).
@@ -125,6 +135,8 @@ thread_local! {
         draws: BTreeMap::new(),
         hides: BTreeMap::new(),
         scenes: Vec::new(),
+        alphas: BTreeMap::new(),
+        samplings: BTreeMap::new(),
         current: 0,
         class: 0,
         tile: TILE,
@@ -219,6 +231,50 @@ pub fn begin_draw(index: usize, frame: &Frame, draw: &Draw, native: bool, no_pro
     });
 }
 
+/// What draw `index` samples, for its "frag blend" line.
+pub fn note_sampling(index: usize, sampling: String) {
+    STATE.with(|state| {
+        state.borrow_mut().samplings.insert(index, sampling);
+    });
+}
+
+/// The vertex colors of `draw` as the Vita looks at them for the
+/// constant-color program (core `constant_color`, `color_runs`).
+fn colors_of(frame: &Frame, draw: &Draw) -> String {
+    use nativeres_core::opaque_source::{color_runs, constant_color};
+    if draw.flags & (draw_flags::RAW_VERTICES | draw_flags::CACHED_VERTICES) != 0 || draw.transform != 0 {
+        return "raw".into();
+    }
+    let vertices = &frame.vertices[draw.first_vertex as usize..(draw.first_vertex + draw.vertex_count) as usize];
+    let alphas = vertices.iter().fold((255, 0), |(low, high), vertex| ((vertex.color >> 24).min(low), (vertex.color >> 24).max(high)));
+    if let Some(color) = constant_color(vertices) {
+        return format!("one:{color:08x}");
+    }
+    let indices: Vec<u16> = frame.draw_indices(draw).collect();
+    let flat = indices.chunks_exact(3).all(|t| {
+        let [a, b, c] = [t[0], t[1], t[2]].map(|at| vertices.get(at as usize).map(|vertex| vertex.color));
+        a == b && b == c
+    });
+    let runs = color_runs(vertices, &indices).map(|runs| runs.as_slice().len());
+    // Runs of triangles of alpha 255 (o) and others (t), with half their boxes' PSP pixels.
+    let mut kinds: Vec<(bool, u32, f32)> = Vec::new();
+    for t in indices.chunks_exact(3) {
+        let corners = [t[0], t[1], t[2]].map(|at| vertices[at as usize]);
+        let opaque = corners.iter().all(|corner| corner.color >> 24 == 0xFF);
+        let span = |value: fn(&nativeres_core::frame::FrameVertex) -> f32, most: f32| {
+            let [a, b, c] = [value(&corners[0]), value(&corners[1]), value(&corners[2])];
+            (a.max(b).max(c).min(most) - a.min(b).min(c).max(0.0)).max(0.0)
+        };
+        let pixels = span(|corner| corner.x, 480.0) * span(|corner| corner.y, 272.0) * 0.5;
+        match kinds.last_mut() {
+            Some(last) if last.0 == opaque => (last.1, last.2) = (last.1 + 1, last.2 + pixels),
+            _ => kinds.push((opaque, 1, pixels)),
+        }
+    }
+    let list: Vec<String> = kinds.iter().take(24).map(|(opaque, count, pixels)| format!("{}{count}/{pixels:.0}", if *opaque { "o" } else { "t" })).collect();
+    format!("{}:{}:a{}-{}:{}#{}", if flat { "runs" } else { "mixed" }, runs.unwrap_or(0), alphas.0, alphas.1, kinds.len(), list.join("+"))
+}
+
 fn issued_indices(frame: &Frame, draw: &Draw) -> u32 {
     if draw.flags & draw_flags::INDEX_RUNS != 0 && draw.flags & draw_flags::RAW_VERTICES != 0 {
         let runs = &frame.indices()[draw.first_index as usize..(draw.first_index + draw.index_count) as usize];
@@ -269,6 +325,7 @@ pub fn source([r, g, b, a]: [u8; 4]) {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         let index = state.current;
+        *state.alphas.entry(index).or_default().entry(a).or_default() += 1;
         let counts = state.draws.entry(index).or_default();
         counts.opaque += (a == 255) as u32;
         counts.see_through += (a == 0) as u32;
@@ -341,6 +398,19 @@ pub fn print(frame: &Frame) {
                 draw.framebuffer, draw.blend, draw.tests, draw.flags, draw.vertex_count, draw.index_count,
                 counts.alpha_kills, counts.written, counts.opaque, counts.see_through, counts.black, counts.zero_term, counts.unchanged, (0..4).map(|k| counts.highest[k] - counts.lowest[k]).max().unwrap_or(0), counts.shaded, counts.shaded_pixel, counts.tiles, counts.new_tiles, issued_indices(frame, draw), counts.scale, counts.class,
                 counts.fog_min_plus_one - 1.0, (draw.flags & draw_flags::FOG != 0) as u8
+            );
+            let mut alphas: Vec<(u32, u8)> = state.alphas.get(index).into_iter().flatten().map(|(&alpha, &count)| (count, alpha)).collect();
+            alphas.sort_unstable_by(|a, b| b.cmp(a));
+            let list: Vec<String> = alphas.iter().take(8).map(|(count, alpha)| format!("{alpha}:{count}")).collect();
+            println!(
+                "frag blend: draw {index} blend {:03x} textured {} written {} alphas {} kinds {} colors {} {}",
+                draw.blend & 0x7FF,
+                (draw.flags & draw_flags::TEXTURED != 0) as u8,
+                counts.written,
+                if list.is_empty() { "-".to_string() } else { list.join(",") },
+                alphas.len(),
+                colors_of(frame, draw),
+                state.samplings.get(index).map_or("", |sampling| sampling.as_str())
             );
             if std::env::var_os("REPLAY_FOG_PROOF").is_some() {
                 fog_proof(frame, *index, draw);

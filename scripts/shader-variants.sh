@@ -64,6 +64,9 @@
 #   nativeres_textured_read_<way>widekeep[nofog][test][snap]_f.cg, nativeres_color_read_<way>widekeep_f.cg
 #                                   8-bit targets (READ_WIDE READ_KEEP_ALPHA: the normal / add blend as
 #                                   the GE does, no cut; frame read)
+#   nativeres_color_read_normalflatwidekeep_f.cg
+#                                   UNTEXTURED READ_NORMAL READ_FLAT READ_WIDE READ_KEEP_ALPHA (8-bit targets, triangles
+#                                   of one color each: the source's term comes as the vertex color)
 #   nativeres_textured_read_{normal,add}widestencil[nofog][test]_f.cg
 #                                   8-bit targets, READ_STENCIL: the normal / additive blend that
 #                                   writes the draw's stencil value as the alpha
@@ -258,6 +261,8 @@ variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_KEEP_ALPHA READ_ST
 # FIX B onto 8-bit targets with the stencil test (READ_FIXB, core frame.rs
 # `ReadWay::FixB`): God of War's full-screen stencil pass and bloom downsampling.
 variant nativeres_textured_read_f "READ_FIXB READ_WIDE READ_KEEP_ALPHA" nativeres_textured_read_fixbwidekeep_f
+# Untextured triangles of one color each (core frame.rs `ReadWay::NormalFlat`).
+variant nativeres_textured_read_f "UNTEXTURED READ_NORMAL READ_FLAT READ_WIDE READ_KEEP_ALPHA" nativeres_color_read_normalflatwidekeep_f
 variant nativeres_textured_read_f "READ_FIXB READ_WIDE READ_KEEP_ALPHA TEXEL_SNAP" nativeres_textured_read_fixbwidekeepsnap_f
 # The generic textured frame-read program's TEXEL_SNAP twin (stencil values, masked tests).
 variant nativeres_textured_read_f TEXEL_SNAP nativeres_textured_read_snap_f

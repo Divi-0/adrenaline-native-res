@@ -46,6 +46,9 @@ pub const BLEND_FIX_B_VALUES: u32 = 0x3FF << 12;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Color,
+    /// `Color` for opaque draws of one color per triangle
+    /// (nativeres_color_plain_f.cg, core `flat_color`): the same pixels.
+    ColorPlain,
     TextureTint,
     Textured,
     /// `Textured` for draws without fog and without a separate specular
@@ -870,7 +873,7 @@ fn wide_way(way: ReadWay) -> usize {
     match way {
         ReadWay::Normal => 0,
         ReadWay::Add => 1,
-        _ => 2, // FixB
+        _ => 2, // FixB (textured), NormalFlat (untextured)
     }
 }
 
@@ -1054,7 +1057,7 @@ fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Progr
 }
 
 fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::Program {
-    use ReadWay::{Add, AddWhite, FixB, Invisible, Max, Normal, NormalSpecular, NormalWhite, Off, OffSpecular, One, Precut, Subtract};
+    use ReadWay::{Add, AddWhite, FixB, Invisible, Max, Normal, NormalFlat, NormalSpecular, NormalWhite, Off, OffSpecular, One, Precut, Subtract};
     use shaders::*;
     let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test } = with_made_fog(tested, variant) else {
         return if textured { gxp(&nativeres_textured_read_f) } else { gxp(&nativeres_color_read_f) };
@@ -1108,6 +1111,8 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
         let fogless = fogless && textured;
         return match (textured, way, fogless, tested) {
             (false, Normal, _, _) => gxp(&nativeres_color_read_normalwidekeep_f),
+            // (An empty file until it is compiled: no such program then.)
+            (false, NormalFlat, _, _) if nativeres_color_read_normalflatwidekeep_f.bytes() != 0 => gxp(&nativeres_color_read_normalflatwidekeep_f),
             (false, Add, _, _) => gxp(&nativeres_color_read_addwidekeep_f),
             (true, Normal, false, false) => gxp(&nativeres_textured_read_normalwidekeep_f),
             (true, Normal, false, true) => gxp(&nativeres_textured_read_normalwidekeeptest_f),
@@ -1167,7 +1172,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Off | Precut, true, false) => gxp(&nativeres_textured_read_off565nofogtest_f),
             (Off | Precut, false, true) => gxp(&nativeres_textured_read_off565nofogdither_f),
             (Off | Precut, true, true) => gxp(&nativeres_textured_read_off565nofogtestdither_f),
-            (Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite | NormalFlat, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if green6 {
@@ -1193,7 +1198,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (true, Off | Precut, true, false) => gxp(&nativeres_textured_read_off565test_f),
             (true, Off | Precut, false, true) => gxp(&nativeres_textured_read_off565dither_f),
             (true, Off | Precut, true, true) => gxp(&nativeres_textured_read_off565testdither_f),
-            (_, Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (_, Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite | NormalFlat, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if !textured {
@@ -1212,7 +1217,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Invisible, true, false) => gxp(&nativeres_color_read_invisiblekeep_f),
             (Invisible, false, true) => gxp(&nativeres_color_read_invisibledither_f),
             (Invisible, true, true) => gxp(&nativeres_color_read_invisiblekeepdither_f),
-            (Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite | NormalFlat, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     // Without fog (`SHORT_5551`).
@@ -1247,7 +1252,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
         (Add, true, true, true) => gxp(&nativeres_textured_read_addkeeptestdither_f),
         (Off | Precut, _, false, true) => gxp(&nativeres_textured_read_offdither_f),
         (Off | Precut, _, true, true) => gxp(&nativeres_textured_read_offtestdither_f),
-        (Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite, _, _, _) => null(), // above; FixB: 8-bit targets only
+        (Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite | NormalFlat, _, _, _) => null(), // above; FixB: 8-bit targets only
     }
 }
 
@@ -2539,6 +2544,7 @@ impl Programs {
         let info_pointer = info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
         let program = match kind {
             Kind::Color => basic_programs::blend_fragment_program(false, info_pointer),
+            Kind::ColorPlain => basic_programs::plain_fragment_program(info_pointer),
             Kind::TextureTint => basic_programs::blend_fragment_program(true, info_pointer),
             _ => self.textured_fragment_program(kind, info_pointer),
         };
@@ -2581,7 +2587,7 @@ fn textured_gxp(kind: Kind) -> Option<*const gxm::Program> {
         Kind::TexturedTestFix => gxp(&shaders::nativeres_textured_test_fix_f),
         Kind::TexturedGe => gxp(&shaders::nativeres_textured_ge_f),
         Kind::TexturedFixGe => gxp(&shaders::nativeres_textured_fix_ge_f),
-        Kind::Color | Kind::TextureTint => return None,
+        Kind::Color | Kind::ColorPlain | Kind::TextureTint => return None,
     })
 }
 

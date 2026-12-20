@@ -160,6 +160,16 @@
 // an opaque texture (Monster Hunter Freedom's light over the forest camp):
 // 17 instructions in place of 54.
 //
+// READ_FLAT (untextured, 8-bit targets, with READ_NORMAL, READ_WIDE and
+// READ_KEEP_ALPHA: nativeres_color_read_normalflatwidekeep_f.cg; core frame.rs
+// `ReadWay::NormalFlat`): the normal blend of triangles of one color each. The
+// source's term is one number there, worked out by the renderer and handed on
+// as the vertex color's rgb, the alpha as it is (core flat_color.rs
+// `source_term`): what is left is the target's term (d + 1/2) K with K =
+// (511 - 2a) / 512 as below, half a level down for the conversion to bytes.
+// Interpolation of equal values is off by parts in 10^7, the sum at least
+// 1/1024 from a tie. Core test `the_flat_program_blends_as_the_ge`.
+//
 // Needs the compiler's Vita extensions (shadercompiler: on by a hook).
 // Compiled on the Vita with the shader compiler app (README.md "Shaders").
 
@@ -234,6 +244,15 @@
 //   the targets' alpha then), but for the "off" programs': whole.
 #if defined(READ_FAST) && !defined(READ_565) && !defined(READ_WIDE) && !defined(UNTEXTURED) && !defined(PSP_DEPTH) && !defined(GE_FILTER)
 #define ONE_CUT 1
+#endif
+
+// WIDE_CUT: the 8-bit targets' normal blend without fog (with and without the
+// alpha test) in ONE_CUT's steps. The target isn't cut: its term lies half a
+// level further down (k.z) and the conversion to bytes rounds the sum. The same
+// results for every input (core frame.rs tests `one_cut`,
+// `wide_blends_round_to_the_ges`). Persona 2's windows and text.
+#if defined(READ_WIDE) && defined(READ_NORMAL) && defined(READ_KEEP_ALPHA) && defined(NO_FOG) && !defined(UNTEXTURED) && !defined(READ_STENCIL_TEST) && !defined(TEXEL_SNAP) && !defined(PSP_DEPTH) && !defined(GE_FILTER)
+#define WIDE_CUT 1
 #endif
 
 // The GE's texture function (modulate) and fog in its integer arithmetic
@@ -557,7 +576,36 @@ __nativecolor __regformat unsigned char4 main(
 	: COLOR
 #endif
 {
-#if defined(READ_ADD_WHITE)
+#if defined(READ_FLAT)
+	// The source's term and the alpha (READ_FLAT above); the target as a share of 1.
+	float2 k = vColor.a * float2(-255.0f * 255.0f / 256.0f, -255.0f / 512.0f) + float2(255.0f * 511.0f / 512.0f, 511.0f / 1024.0f - 0.5f);
+	float4 d = (float4)target * (1.0f / 255.0f);
+	float3 value = d.rgb * k.x + (vColor.rgb * 255.0f + k.y);
+	unsigned char4 blended = (unsigned char4)value.rgbb;
+	blended.a = target.a;
+	return blended;
+#elif defined(WIDE_CUT)
+	// WIDE_CUT above. Colour came times w (screen-linear).
+#define WHOLE(x) (abs(x) - frac(abs(x)))
+	float overW = 1.0f / vFog.y;
+	float4 q = 0.0f - WHOLE(vColor * overW * 255.0f + 1.01f); // -(p + 1)
+	float4 x = q * SAMPLE(tex, vTexcoord) * (float4(uFogAndScale.aaa, 1.0f) * (255.0f / 256.0f * (1.0f + 1.0f / 524288.0f)));
+	float4 m = -0.5f - WHOLE(x); // -(c + 1/2), c the GE's whole colour
+#ifdef READ_TEST
+	// alpha < lo (uAlphaTest.x = lo - 0.5): -alpha - 1/2 above -lo.
+	if (m.a > -uAlphaTest.x - 0.5f)
+		discard;
+#endif
+	float3 c = min(-m.rgb, 255.5f); // c + 1/2
+	// As the 565 programs' normal blend below, k.z 1/2 less.
+	float4 k = m.a * float4(1.0f / 256.0f, 255.0f / 256.0f, 1.0f / 512.0f, 1.0f / 1048576.0f) + float4(0.0f, 255.0f, -1.0f, 0.0f);
+	float4 d = (float4)target * (1.0f / 255.0f);
+	float3 negated = c * k.x + k.w;
+	float3 value = (d.rgb * k.y + k.z) - floor(negated);
+	unsigned char4 blended = (unsigned char4)value.rgbb;
+	blended.a = target.a;
+	return blended;
+#elif defined(READ_ADD_WHITE)
 	// A white source of one alpha A, an opaque texture: c is the texel t,
 	// a = A. T = (2t + 1)(2A + 1) / 1024 = t (2A + 1) / 512 + (2A + 1) / 1024,
 	// per draw in uFogAndScale.xy (core frame.rs `add_white_uniform`), is

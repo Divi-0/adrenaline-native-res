@@ -240,6 +240,8 @@ pub struct Basic {
     pub texture_wvp: *const ProgramParameter,
     pub tint_color: *const ProgramParameter,
     color_fragment_id: PatcherId,
+    /// nativeres_color_plain_f.cg (null if it can't be registered).
+    plain_fragment_id: PatcherId,
     texture_tint_fragment_id: PatcherId,
 }
 
@@ -432,6 +434,7 @@ fn make_basic() -> Option<Basic> {
         texture_wvp,
         tint_color,
         color_fragment_id,
+        plain_fragment_id: register(gxp(&shaders::nativeres_color_plain_f)).unwrap_or(null_mut()),
         texture_tint_fragment_id,
     })
 }
@@ -457,6 +460,15 @@ pub fn blend_fragment_program(textured: bool, blend: *const gxm::BlendInfo) -> *
         fragment_program(basic.texture_tint_fragment_id, blend, gxp(&shaders::nativeres_texture_v))
     } else {
         fragment_program(basic.color_fragment_id, blend, gxp(&shaders::nativeres_color_v))
+    }
+}
+
+/// `blend_fragment_program` of the program that hands the color on
+/// (nativeres_color_plain_f.cg).
+pub fn plain_fragment_program(blend: *const gxm::BlendInfo) -> *mut gxm::FragmentProgram {
+    match get() {
+        Some(basic) if !basic.plain_fragment_id.is_null() => fragment_program(basic.plain_fragment_id, blend, gxp(&shaders::nativeres_color_v)),
+        _ => null_mut(),
     }
 }
 

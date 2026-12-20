@@ -28,7 +28,7 @@ use nativeres_core::covered_tiles::{self, Cover, COVERED_TILES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
 use nativeres_core::stencil_tiles::{self, STENCIL_TILES};
-use nativeres_core::opaque_source::{palette_texture_lowest_alpha, palette_texture_opaque};
+use nativeres_core::opaque_source::{palette_texture_cutout, palette_texture_lowest_alpha, palette_texture_opaque};
 use nativeres_core::texture::ALL_ROWS_OPAQUE;
 use nativeres_core::texture::format as texture_format;
 use nativeres_core::texture_cache::MAX_RENDER_TARGETS;
@@ -370,6 +370,9 @@ pub struct FrameLoop {
     /// 255 when `opaque_rows` is all of them, else 0). For alpha tests that
     /// pass every alpha a draw can have (draw.rs `LOWEST_UNTESTED`).
     lowest_alpha: [u8; MAX_TEXTURES],
+    /// Per texture of the frame: an index texture whose colour table has no
+    /// alpha but 0 and 255 (core `palette_texture_cutout`).
+    cutout: [bool; MAX_TEXTURES],
     /// This frame's draws a later one paints over (`HIDE_DRAWS`), and
     /// whether they are left out (`hiding`: not in a frame drawn in runs)
     /// and depth-only ones drawn so (`depth_only`).
@@ -479,6 +482,7 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     tile_views: [const { TextureObject::view(gxm::Texture { control_words: [0; 4] }) }; TILE_VIEWS],
     opaque_rows: [0; MAX_TEXTURES],
     lowest_alpha: [0; MAX_TEXTURES],
+    cutout: [false; MAX_TEXTURES],
     hidden: HiddenDraws::new(),
     hiding: false,
     depth_only: false,
@@ -1329,6 +1333,7 @@ impl FrameLoop {
         self.palettes[i] = null();
         self.opaque_rows[i] = 0;
         self.lowest_alpha[i] = 0;
+        self.cutout[i] = false;
         // Safe: textures from the cache or targets, alive this frame.
         let Some(texture) = (unsafe { self.textures[i].as_ref() }) else {
             return;
@@ -1353,6 +1358,7 @@ impl FrameLoop {
         // (Or only entries no texel uses are transparent: the cache knows.)
         let opaque = palette_texture_opaque(descriptor.format, opaque_entries) || textures::opaque_rows(i) == ALL_ROWS_OPAQUE;
         self.opaque_rows[i] = if opaque { ALL_ROWS_OPAQUE } else { 0 };
+        self.cutout[i] = palette_texture_cutout(descriptor.format, opaque_entries);
         self.lowest_alpha[i] = if opaque { 0xFF } else { palette_texture_lowest_alpha(descriptor.format, lowest) };
     }
 
@@ -1587,7 +1593,7 @@ impl FrameLoop {
                         if self.glow_onto == Some(i) && self.from_targets[t] {
                             draw::glow_tiles(self.lit.tiles());
                         }
-                        draw::draw_textured(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), texture, self.palettes[t], uv_scale, self.opaque_rows[t], self.lowest_alpha[t], self.from_targets[t], black);
+                        draw::draw_textured(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), texture, self.palettes[t], uv_scale, self.opaque_rows[t], self.lowest_alpha[t], self.cutout[t], self.from_targets[t], black);
                     }
                 }
             } else {

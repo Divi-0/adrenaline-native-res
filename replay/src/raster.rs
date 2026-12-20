@@ -402,6 +402,7 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     let by_tile = frame.tests_stencil() && !asks_for_exact_blends && std::env::var("REPLAY_STENCIL_TILES").map_or(true, |value| value != "0");
     let stencil_needed = by_tile.then(|| stencil_tiles::needed(frame)).flatten();
     let (mut black_kept, mut black_culled) = (0u32, 0u32);
+    let mut blend_ways = [0u32; 6];
     for (index, draw) in frame.draws().iter().enumerate().take(max_draws) {
         let resolved = nativeres_core::target_alpha::resolved(draw, constant_alpha);
         let draw = resolved.as_ref().unwrap_or(draw);
@@ -463,6 +464,16 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             continue;
         }
         if hidden.is_hidden(index) {
+            continue;
+        }
+        // Blends that need no frame read, and panels of one color per triangle
+        // (core opaque_source `cutout_draw`, flat_color `plan`), as the Vita
+        // draws them: the same picture. (`--no-cutout-sources`,
+        // `--no-flat-sources`, `--no-plain-colors`: all as before.)
+        let way = blend_way(frame, draw, reads_target_alpha);
+        BLEND_WAY.with(|cell| cell.set(way));
+        blend_ways[way as usize] += 1;
+        if way == BlendWay::Nothing {
             continue;
         }
         let before = watched.map(|at| screen[at]);
@@ -613,6 +624,32 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
         if frag_stats::on() && (draw.framebuffer == frame.shown_framebuffer || offscreen.iter().any(|(framebuffer, _, _)| *framebuffer == draw.framebuffer)) {
             let native = NATIVE_DRAW.load(std::sync::atomic::Ordering::Relaxed);
             frag_stats::begin_draw(index, frame, draw, native, hidden.is_depth_only(index) || colourless);
+            if draw.flags & draw_flags::TEXTURED != 0 {
+                let texels = draw_textures.get(draw.texture as usize).and_then(|texture| texture.as_ref());
+                let all = |fits: fn(u32) -> bool| texels.is_some_and(|texture| texture.pixels.iter().all(|&texel| fits(texel >> 24)));
+                let descriptor = &frame.textures()[draw.texture as usize];
+                let grid_name = match &grid {
+                    None => "none",
+                    Some(grid) if grid.is_centre() => "centre",
+                    Some(grid) if grid.turns => "turns",
+                    Some(grid) if grid.is_nearest() => "nearest",
+                    Some(_) => "snap",
+                };
+                let linear = draw.flags & draw_flags::LINEAR_FILTER != 0 && grid_name != "nearest" && grid_name != "turns";
+                let (opaque, cutout) = (all(|alpha| alpha == 255) as u8, all(|alpha| alpha == 0 || alpha == 255) as u8);
+                let (width, height) = (descriptor.width, descriptor.height);
+                let start = descriptor.palette_offset as usize;
+                let palette = frame.palette_words.get(start..start + descriptor.palette_word_count as usize);
+                let by_table = palette.filter(|_| matches!(descriptor.format, 4..=7)).is_some_and(|words| {
+                    let mut table = [0u32; 256];
+                    nativeres_core::texture::palette_rgba(descriptor, words, &mut table);
+                    nativeres_core::opaque_source::palette_texture_cutout(descriptor.format, nativeres_core::opaque_source::opaque_table_entries(&table))
+                }) as u8;
+                frag_stats::note_sampling(
+                    index,
+                    format!("tex {} fmt {} {width}x{height} opaque {opaque} cutout {cutout} table {by_table} linear {} grid {grid_name}", draw.texture, descriptor.format, linear as u8),
+                );
+            }
         }
         if hidden.is_depth_only(index) || colourless {
             // Its depths alone, like the Vita's draw without a fragment
@@ -693,6 +730,10 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 println!("pixel: draw {index} {before:08x} -> {:08x} depth {:?} -> {} tests {:x} texture {} {:x?}", screen[at], depth_before, depth[at], draw.tests, draw.texture, frame.textures().get(draw.texture as usize));
             }
         }
+    }
+    if blend_ways[1..].iter().any(|&draws| draws > 0) {
+        let [_, cutout, nothing, gxm, plain, flat] = blend_ways;
+        println!("blends without a frame read: {cutout} cutout draws, {gxm} of alpha 255, {plain} plain, {nothing} left out; {flat} draws with one-color panels");
     }
     if black_texels {
         println!("black texels: {black_kept} triangles kept, {black_culled} culled");
@@ -1176,6 +1217,65 @@ fn slope_sample(texture: &Texture, draw: &Draw, u: f32, v: f32, q: f32, filter: 
     Some(Color::from_rgba(mixed))
 }
 
+/// How a draw into an 8-bit target blends where not simply as its state says
+/// (`blend_way`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlendWay {
+    AsBefore,
+    /// A sprite cut out by its palette: GXM's blend (core `cutout_draw`).
+    Cutout,
+    /// Core flat_color `Plan`: nothing to draw; GXM's blend; that or no blend
+    /// with the color handed on; the program of one-color triangles.
+    Nothing,
+    Gxm,
+    Plain,
+    Flat,
+}
+
+/// What the Vita's draw.rs decides for `draw` (`draw_textured`, `draw_colored`).
+fn blend_way(frame: &Frame, draw: &Draw, keep_target_alpha: bool) -> BlendWay {
+    use nativeres_core::flat_color::Plan;
+    use nativeres_core::frame::{ReadVariant, ReadWay};
+    let exact = GE_BLEND_FRAME.load(std::sync::atomic::Ordering::Relaxed) && frame.stencil_state_of(draw).is_none();
+    let variant = wide_variant(draw.flags, draw.blend, keep_target_alpha).filter(|_| exact);
+    let range = draw.first_vertex as usize..(draw.first_vertex + draw.vertex_count) as usize;
+    let vertices = || frame.vertices.get(range.clone()).unwrap_or(&[]);
+    if draw.flags & draw_flags::TEXTURED != 0 {
+        let wide = matches!(variant, Some(ReadVariant::Fast { way: ReadWay::Normal | ReadWay::Add, wide: true, keep_alpha: true, .. }));
+        let grid = nativeres_core::texel_grid::grid_sampling(frame, draw);
+        if !wide || draw.tests & test_flags::ALPHA_TEST != 0 || grid.is_some_and(|grid| !grid.is_nearest()) {
+            return BlendWay::AsBefore;
+        }
+        let nearest = Draw { flags: if grid.is_some() { draw.flags & !draw_flags::LINEAR_FILTER } else { draw.flags }, ..*draw };
+        let Some(texture) = frame.textures().get(draw.texture as usize).filter(|texture| matches!(texture.format, 4..=7)) else {
+            return BlendWay::AsBefore;
+        };
+        let start = texture.palette_offset as usize;
+        let Some(words) = frame.palette_words.get(start..start + texture.palette_word_count as usize) else {
+            return BlendWay::AsBefore;
+        };
+        let mut table = [0u32; 256];
+        nativeres_core::texture::palette_rgba(texture, words, &mut table);
+        let entries = nativeres_core::opaque_source::opaque_table_entries(&table);
+        let cutout = nativeres_core::opaque_source::palette_texture_cutout(texture.format, entries)
+            && nativeres_core::opaque_source::cutout_draw(&nearest)
+            && vertices().iter().all(|vertex| vertex.color >> 24 == 0xFF);
+        return if cutout { BlendWay::Cutout } else { BlendWay::AsBefore };
+    }
+    let wide_normal = variant.is_some_and(|variant| variant.for_flat_source().is_some());
+    let whole = nativeres_core::frame::target_channel_bits(draw.flags).is_none() && frame.stencil_state_of(draw).is_none();
+    if draw.flags & (draw_flags::RAW_VERTICES | draw_flags::CACHED_VERTICES) != 0 || draw.transform != 0 || !(wide_normal || (whole && variant.is_none())) {
+        return BlendWay::AsBefore;
+    }
+    match nativeres_core::flat_color::plan(draw, vertices(), frame.stored_list(draw).unwrap_or(&[]), wide_normal) {
+        Plan::AsBefore => BlendWay::AsBefore,
+        Plan::Nothing => BlendWay::Nothing,
+        Plan::NoRead { flat: false } => BlendWay::Gxm,
+        Plan::NoRead { flat: true } => BlendWay::Plain,
+        Plan::Runs(_) => BlendWay::Flat,
+    }
+}
+
 /// Scissor rectangle in screen pixels: [left, right) x [top, bottom).
 fn scissor(draw: &Draw) -> (i32, i32, i32, i32) {
     let left = draw.scissor_left as i32 * 2;
@@ -1267,7 +1367,12 @@ fn draw_triangle(
     // 2 x source alpha: by the Vita's flat sibling (`blend_channels`), and
     // by its generic frame-read program where that one can't.
     let doubles = nativeres_core::blend::doubles_source_alpha(draw.blend) && (draw.flags & draw_flags::FOG != 0 || alpha_test);
-    let ge_exact = (GE_BLEND_FRAME.load(std::sync::atomic::Ordering::Relaxed) || doubles)
+    let way = BLEND_WAY.with(|way| way.get());
+    // A triangle of one color of a draw of such panels: the source's term as
+    // the program gets it (core flat_color).
+    let term = (way == BlendWay::Flat && corners[0].color == corners[1].color && corners[0].color == corners[2].color)
+        .then(|| Color::from_rgba(nativeres_core::flat_color::source_term(corners[0].color)));
+    let ge_exact = !matches!(way, BlendWay::Cutout | BlendWay::Gxm | BlendWay::Plain) && (GE_BLEND_FRAME.load(std::sync::atomic::Ordering::Relaxed) || doubles)
         && target_bits.is_none()
         && match stencil {
             None => wide_variant(draw.flags, draw.blend, true).is_some(),
@@ -1409,7 +1514,8 @@ fn draw_triangle(
                     ge_shade(texel, Color::weighted(colors, linear), specular, fog_at(linear, &corners), draw, color_scale)
                 }
                 None => {
-                    let color = plain_color(Color::weighted(colors, linear));
+                    let color = Color::weighted(colors, linear);
+                    let color = if way == BlendWay::Plain { color } else { plain_color(color) };
                     // Untextured: the specular's whole part added, undoubled
                     // (ppsspp-ref Rasterizer.cpp DoubleSecondaryColor needs
                     // textures).
@@ -1444,7 +1550,10 @@ fn draw_triangle(
             }
             let pixel = &mut screen[index];
             let destination = Color::from_rgba(*pixel);
-            *pixel = if ge_exact {
+            *pixel = if let Some(term) = term {
+                let channel = |term: f32, target: f32| nativeres_core::flat_color::flat_blend(term, source.a, target).clamp(0.0, 255.0) / 255.0;
+                Color { r: channel(term.r, destination.r), g: channel(term.g, destination.g), b: channel(term.b, destination.b), a: destination.a }
+            } else if ge_exact {
                 ge_blend(draw.blend, source, destination)
             } else if ge_16_bit {
                 // The colour from the GE's terms, the alpha as before.
@@ -1810,6 +1919,8 @@ thread_local! {
     /// The separate specular colours of the triangle being drawn's corners
     /// (`SEPARATE_SPECULAR`), in its corner order; None: none.
     static TRIANGLE_SPECULAR: std::cell::Cell<Option<[u32; 3]>> = const { std::cell::Cell::new(None) };
+    /// How the draw being drawn blends (`blend_way`).
+    static BLEND_WAY: std::cell::Cell<BlendWay> = const { std::cell::Cell::new(BlendWay::AsBefore) };
     /// The draw being drawn's GE offsets per triangle on the texel grid
     /// (core `texel_grid::grid_sampling`), and the offset of the triangle
     /// being drawn (in 1/16 texels; [0, 0]: the nearest texel).

@@ -30,18 +30,26 @@ pub const FIRST_16_OPAQUE: u8 = 1;
 /// `opaque_table_entries` bit: all 256 entries are opaque.
 pub const ALL_256_OPAQUE: u8 = 2;
 
+/// `opaque_table_entries` bit: the first 16 entries have alpha 0 or 255.
+pub const FIRST_16_CUTOUT: u8 = 4;
+/// `opaque_table_entries` bit: all 256 entries have alpha 0 or 255.
+pub const ALL_256_CUTOUT: u8 = 8;
+
 /// Which parts of a 256-colour table (RGBA, `texture::palette_rgba`) are
-/// opaque: `FIRST_16_OPAQUE`, `ALL_256_OPAQUE`.
+/// opaque: `FIRST_16_OPAQUE`, `ALL_256_OPAQUE`, and which have no alpha
+/// between 0 and 255: `FIRST_16_CUTOUT`, `ALL_256_CUTOUT`.
 pub fn opaque_table_entries(table: &[u32; 256]) -> u8 {
-    let opaque = |entries: &[u32]| entries.iter().all(|entry| entry >> 24 == 0xFF);
-    if !opaque(&table[..16]) {
-        return 0;
-    }
-    if opaque(&table[16..]) {
-        FIRST_16_OPAQUE | ALL_256_OPAQUE
-    } else {
-        FIRST_16_OPAQUE
-    }
+    // Per entry: 1 if its alpha is below 255, 2 if it is between 0 and 255.
+    let kinds = |entries: &[u32]| {
+        entries.iter().fold(0u32, |kinds, entry| {
+            let alpha = entry >> 24;
+            kinds | (alpha != 0xFF) as u32 | ((alpha.wrapping_sub(1) < 0xFE) as u32) << 1
+        })
+    };
+    let first = kinds(&table[..16]);
+    let all = first | kinds(&table[16..]);
+    let bit = |kinds: u32, kind: u32, bit: u8| if kinds & kind == 0 { bit } else { 0 };
+    bit(first, 1, FIRST_16_OPAQUE) | bit(all, 1, ALL_256_OPAQUE) | bit(first, 2, FIRST_16_CUTOUT) | bit(all, 2, ALL_256_CUTOUT)
 }
 
 /// True if a palette texture of PSP format `format` (4 = 4-bit indices,
@@ -53,6 +61,38 @@ pub fn palette_texture_opaque(format: u8, entries: u8) -> bool {
     } else {
         entries & ALL_256_OPAQUE != 0
     }
+}
+
+/// True if a palette texture of PSP format `format` (as
+/// `palette_texture_opaque`) samples only entries of alpha 0 or 255 of a table
+/// with `opaque_table_entries` result `entries`.
+pub fn palette_texture_cutout(format: u8, entries: u8) -> bool {
+    entries & if format == 4 { FIRST_16_CUTOUT } else { ALL_256_CUTOUT } != 0
+}
+
+/// Normal and additive blends into 8-bit targets of sprites cut out by their
+/// palette (`palette_texture_cutout`, every vertex alpha 255, the nearest
+/// texel) go without a frame read (`cutout_draw`): on by default; off: through
+/// the frame-read program, the same pixels. Debug `cutoutsources`, replay
+/// `--no-cutout-sources`.
+pub static CUTOUT_SOURCES: AtomicBool = AtomicBool::new(true);
+
+/// Whether `draw`, textured from a palette of alphas 0 and 255 only and of
+/// vertex alpha 255 everywhere, has only these two alphas in its fragments
+/// too. The GE's modulate ((p + 1) t) >> 8 gives the texel's alpha t for p =
+/// 255, and the nearest texel is one of the palette's entries: not where the
+/// texture is filtered or has mip levels. The GE's normal blend is then the
+/// source or the target itself (`frame::ge_blend_term` with a factor of 255
+/// gives the color, with 0 nothing), its additive one their sum or the
+/// target, and so are GXM's: s x 1 + d x 0 and s x 0 + d x 1.
+///
+/// Without fog and alpha test only (the programs without a frame read gain
+/// nothing there), and vertices of ours in screen space: the colors of others
+/// cost a read of the game's memory.
+pub fn cutout_draw(draw: &Draw) -> bool {
+    const WANTED: u32 = draw_flags::TEXTURED;
+    const NOT: u32 = draw_flags::LINEAR_FILTER | draw_flags::MIPS | draw_flags::FOG | draw_flags::RAW_VERTICES | draw_flags::CACHED_VERTICES;
+    draw.flags & (WANTED | NOT) == WANTED && draw.transform == 0 && CUTOUT_SOURCES.load(Ordering::Relaxed)
 }
 
 /// Palette textures whose palette has transparent entries no texel uses
@@ -950,14 +990,55 @@ mod tests {
     #[test]
     fn opaque_tables_by_part() {
         let mut table = [0xFF00_0000u32; 256];
-        assert_eq!(opaque_table_entries(&table), FIRST_16_OPAQUE | ALL_256_OPAQUE);
+        assert_eq!(opaque_table_entries(&table), FIRST_16_OPAQUE | ALL_256_OPAQUE | FIRST_16_CUTOUT | ALL_256_CUTOUT);
         table[200] = 0x7F12_3456;
-        assert_eq!(opaque_table_entries(&table), FIRST_16_OPAQUE);
+        assert_eq!(opaque_table_entries(&table), FIRST_16_OPAQUE | FIRST_16_CUTOUT);
         assert!(palette_texture_opaque(4, FIRST_16_OPAQUE));
         assert!(!palette_texture_opaque(5, FIRST_16_OPAQUE));
         table[3] = 0xFE00_0000;
         assert_eq!(opaque_table_entries(&table), 0);
         assert!(!palette_texture_opaque(4, 0));
+    }
+
+    #[test]
+    fn cutout_tables_by_part() {
+        let mut table = [0xFF00_0000u32; 256];
+        table[0] = 0x0012_3456;
+        let entries = opaque_table_entries(&table);
+        assert_eq!(entries, FIRST_16_CUTOUT | ALL_256_CUTOUT);
+        assert!(palette_texture_cutout(4, entries) && palette_texture_cutout(5, entries));
+        assert!(!palette_texture_opaque(4, entries) && !palette_texture_opaque(5, entries));
+        for alpha in [1u32, 127, 254] {
+            table[200] = alpha << 24;
+            let entries = opaque_table_entries(&table);
+            assert_eq!(entries, FIRST_16_CUTOUT, "alpha {alpha}");
+            assert!(palette_texture_cutout(4, entries) && !palette_texture_cutout(5, entries));
+            table[15] = alpha << 24;
+            assert_eq!(opaque_table_entries(&table), 0, "alpha {alpha}");
+            table[15] = 0xFF00_0000;
+        }
+        table[200] = 0;
+        assert_eq!(opaque_table_entries(&table), FIRST_16_CUTOUT | ALL_256_CUTOUT);
+    }
+
+    #[test]
+    fn cutout_sprites_need_no_frame_read() {
+        // The fragment's alpha is the texel's under a vertex alpha of 255.
+        for texel in 0..=255u32 {
+            assert_eq!(((255 + 1) * texel) >> 8, texel);
+        }
+        // The GE's blends of alpha 255 and 0, for every color and target, as
+        // GXM's factors 1 and 0 give them.
+        for color in 0..=255u32 {
+            assert_eq!((ge_blend_term(color, 255), ge_blend_term(color, 0)), (color, 0));
+        }
+        let draw = |flags: u32| Draw { flags, ..Default::default() };
+        assert!(cutout_draw(&draw(draw_flags::TEXTURED | draw_flags::CLAMP_U | draw_flags::DOUBLE_COLOR)));
+        assert!(!cutout_draw(&draw(0)));
+        for not in [draw_flags::LINEAR_FILTER, draw_flags::MIPS, draw_flags::FOG, draw_flags::RAW_VERTICES, draw_flags::CACHED_VERTICES] {
+            assert!(!cutout_draw(&draw(draw_flags::TEXTURED | not)), "{not:x}");
+        }
+        assert!(!cutout_draw(&Draw { transform: 1, ..draw(draw_flags::TEXTURED) }));
     }
 
     #[test]

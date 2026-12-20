@@ -414,6 +414,17 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
     if std::env::args().any(|arg| arg == "--round-plain") {
         raster::WHOLE_PLAIN_COLORS.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-cutout-sources`, `--no-flat-sources`, `--no-plain-colors`: blends
+    // without a frame read and one-color panels as before (the same picture).
+    for (name, switch) in [
+        ("--no-cutout-sources", &nativeres_core::opaque_source::CUTOUT_SOURCES),
+        ("--no-flat-sources", &nativeres_core::flat_color::FLAT_SOURCES),
+        ("--no-plain-colors", &nativeres_core::flat_color::PLAIN_COLORS),
+    ] {
+        if std::env::args().any(|arg| arg == name) {
+            switch.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     // `--exact-blends`: 8-bit targets blend as the GE in every frame (core
     // `game_quirks::exact_blends`; raster `EXACT_BLENDS`).
     if std::env::args().any(|arg| arg == "--exact-blends") {

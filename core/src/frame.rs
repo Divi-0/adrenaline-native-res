@@ -355,6 +355,10 @@ pub enum ReadWay {
     /// full-screen stencil-tested pass (~27 ms of its gameplay frame with
     /// the generic program) and its bloom downsampling.
     FixB,
+    /// 8-bit targets only: `Normal` of untextured triangles of one color each,
+    /// whose vertices bring the source's term in place of the color (core
+    /// `flat_color`): 17 -> ~8 instructions. Persona 2's dark panels.
+    NormalFlat,
 }
 
 /// `ReadWay::AddWhite`'s uniform for source alpha `alpha`: the source's term
@@ -448,6 +452,18 @@ impl ReadVariant {
         match self {
             ReadVariant::Fast { way: ReadWay::Add, keep_alpha: false, dither: false, green6: true, fogless: true, wide: false, stencil_test: false } => {
                 Some(ReadVariant::Fast { way: ReadWay::SpriteAdd, keep_alpha: false, dither: false, green6: true, fogless: true, wide: false, stencil_test: false })
+            }
+            _ => None,
+        }
+    }
+
+    /// The program of untextured triangles of one color each (core
+    /// `flat_color`) in place of this one, if there is one: the normal blend
+    /// into 8-bit targets that keeps the alpha.
+    pub fn for_flat_source(self) -> Option<ReadVariant> {
+        match self {
+            ReadVariant::Fast { way: ReadWay::Normal, keep_alpha: true, dither: false, green6: false, wide: true, stencil_test: false, .. } => {
+                Some(ReadVariant::Fast { way: ReadWay::NormalFlat, keep_alpha: true, dither: false, green6: false, fogless: false, wide: true, stencil_test: false })
             }
             _ => None,
         }
@@ -4758,6 +4774,45 @@ mod tests {
             }
         }
 
+        /// nativeres_textured_read_f.cg WIDE_CUT: as above, the target's term
+        /// half a level further down for the conversion to bytes of a target
+        /// that isn't cut, which rounds to the nearest.
+        #[test]
+        fn wide_blends_round_to_the_ges() {
+            for target in 0..=255u32 {
+                for error in ULPS {
+                    let d = target as f32 / 255.0 * error;
+                    for alpha in 0..=255u32 {
+                        let a = -(alpha as f32) - 0.5;
+                        let [x, y, z, w] = [a * (1.0 / 256.0), a * (255.0 / 256.0) + 255.0, a * (1.0 / 512.0) - 1.0, a * (1.0 / 1048576.0)];
+                        for color in 0..=255u32 {
+                            let c = color as f32 + 0.5;
+                            let value = (d * y + z) - (c * x + w).floor();
+                            let wanted = (ge_blend_term(color, alpha) + ge_blend_term(target, 255 - alpha)).min(255);
+                            assert_eq!(value.round_ties_even().clamp(0.0, 255.0) as u32, wanted, "normal {color} {alpha} {target}: {value}");
+                            // As every frame-read program: nothing below -1/2 into the conversion.
+                            assert!(value > -0.5, "normal {color} {alpha} {target}: {value}");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// nativeres_textured_double_f.cg: the source's term for the factor 2 x
+        /// source alpha, ((2c + 1)(4a + 1)) >> 10, from -(c + 1/2) and -a.
+        #[test]
+        fn doubled_alphas_give_the_ges_term() {
+            for alpha in 0..=255u32 {
+                let k = -(alpha as f32) * (1.0 / 128.0) - 1.0 / 512.0;
+                // Doubled colors reach 510 and are clamped first.
+                for color in (0..=256u32).chain([510]) {
+                    let c = (-0.5 - color as f32).max(-255.5);
+                    let wanted = (((2 * color.min(255) + 1) * (4 * alpha + 1)) >> 10).min(255);
+                    assert_eq!((c * k - 0.5).round_ties_even().clamp(0.0, 255.0) as u32, wanted, "{color} x 2 x {alpha}");
+                }
+            }
+        }
+
         #[test]
         fn blended_values_are_cut_as_the_ges() {
             for value in 0..=255u32 {
@@ -4828,6 +4883,17 @@ mod tests {
             }
         }
         assert_eq!(ReadVariant::Generic.for_white_source(), ReadVariant::Generic);
+    }
+
+    #[test]
+    fn only_wide_normal_blends_have_a_flat_program() {
+        let fast = |way, keep_alpha, wide, stencil_test| ReadVariant::Fast { way, keep_alpha, dither: false, green6: false, fogless: false, wide, stencil_test };
+        let panel = wide_variant(0, crate::blend::BLEND_ENABLED | 4 | 5 << 4, false).unwrap();
+        assert_eq!(panel, fast(ReadWay::Normal, true, true, false));
+        assert_eq!(panel.for_flat_source(), Some(fast(ReadWay::NormalFlat, true, true, false)));
+        for other in [fast(ReadWay::Add, true, true, false), fast(ReadWay::Normal, false, true, false), fast(ReadWay::Normal, true, false, false), fast(ReadWay::Normal, true, true, true), ReadVariant::Generic] {
+            assert_eq!(other.for_flat_source(), None);
+        }
     }
 
     #[test]

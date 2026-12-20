@@ -28,6 +28,13 @@ include!("../shaders/psp_depth_pack.rs");
 #[repr(C, align(16))]
 pub struct Gxp<const BYTES: usize>(pub [u8; BYTES]);
 
+impl<const BYTES: usize> Gxp<BYTES> {
+    /// Its size; 0: an empty file stands for a program not compiled yet.
+    pub const fn bytes(&self) -> usize {
+        BYTES
+    }
+}
+
 /// Something basic_programs::gxp can hand to GXM.
 pub trait Program {
     /// The GXP's first byte.
@@ -471,6 +478,8 @@ embed_twin!(nativeres_textured_read_normalwidekeeptest_f, nativeres_textured_rea
 embed_twin!(nativeres_textured_read_normalwidekeepnofog_f, nativeres_textured_read_normalwidekeepnofog_pspdepth_f);
 embed_twin!(nativeres_textured_read_normalwidekeepnofogtest_f, nativeres_textured_read_normalwidekeepnofogtest_pspdepth_f);
 embed_gxp!(nativeres_color_read_normalwidekeep_f);
+// Its sibling for triangles of one color each (ReadWay::NormalFlat).
+embed_gxp!(nativeres_color_read_normalflatwidekeep_f);
 embed_twin!(nativeres_textured_read_addwidekeep_f, nativeres_textured_read_addwidekeep_pspdepth_f);
 embed_twin!(nativeres_textured_read_addwidekeeptest_f, nativeres_textured_read_addwidekeeptest_pspdepth_f);
 embed_twin!(nativeres_textured_read_addwidekeepnofog_f, nativeres_textured_read_addwidekeepnofog_pspdepth_f);
@@ -538,6 +547,8 @@ embed_gxp!(nativeres_sprite_add565test_f);
 // full-screen quads and textured draws without our textured program.
 embed_gxp!(nativeres_color_v);
 embed_gxp!(nativeres_color_f);
+// The color handed on: opaque draws of one color per triangle (core flat_color).
+embed_gxp!(nativeres_color_plain_f);
 embed_gxp!(nativeres_texture_v);
 embed_gxp!(nativeres_texture_tint_f);
 // Wide copies of off-screen targets (wide_targets.rs).

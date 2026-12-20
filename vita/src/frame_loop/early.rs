@@ -791,7 +791,7 @@ impl FrameLoop {
         } else if textured {
             // Safe: a texture from the cache, alive this frame.
             if let Some(texture) = unsafe { self.textures[t].as_ref() } {
-                draw::draw_textured(frame, draw, indices, texture, self.palettes[t], self.uv_scales[t], self.opaque_rows[t], self.lowest_alpha[t], false, None);
+                draw::draw_textured(frame, draw, indices, texture, self.palettes[t], self.uv_scales[t], self.opaque_rows[t], self.lowest_alpha[t], self.cutout[t], false, None);
             }
         } else {
             draw::draw_colored(frame, draw, indices, None);

@@ -1,0 +1,17 @@
+// NativeRes: fragment program for untextured draws that blend without a frame
+// read and are opaque, each triangle of one color (draw.rs, core flat_color.rs
+// `PLAIN_COLORS`): the vertex color handed on. nativeres_color_f.cg works out
+// the interpolated color's whole part first, as the GE takes it from the
+// color's plane; in a triangle of one color that is the color's byte, and the
+// output's conversion to bytes gives it as well: fp16 holds k / 255 within
+// 1/8 level of k. 7 -> 1 instructions, for the clear of the whole screen too.
+//
+// Without the compile options of nativeres_color_f.cg: with fast precision the
+// program is one instruction.
+//
+// Compiled on the Vita with the shader compiler app (README.md "Shaders").
+
+float4 main(float4 vColor : COLOR) : COLOR
+{
+	return vColor;
+}

@@ -27,6 +27,7 @@ use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BL
 use nativeres_core::lit_tiles::{TileRect, Tiles, COLUMNS, ROWS};
 use nativeres_core::stencil_tiles::{self, Part};
 use nativeres_core::texel_grid::{GridSampling, KeptCorners};
+use nativeres_core::flat_color;
 use nativeres_core::frame::{
     draw_flags, read_variant, test_flags, Draw, Frame, DIRECTIONAL_LIGHT_FLOATS, FrameVertex, GpuLights, GpuTransform, RawCamera, RawColors, RawTransform, ReadVariant,
     ReadWay, NO_RING_INDICES, RING_MEMO, RING_STRIP, STRIP_RUNS, stitched_strip, stitched_strip_count, LIST_STRIPS, strip_list_triangles,
@@ -3765,6 +3766,8 @@ impl Draws {
     /// except for render targets used as textures). `opaque_rows`: rows from
     /// the top of the texture with only opaque texels (frame_loop.rs
     /// `opaque_rows`; `ALL_ROWS_OPAQUE`: every texel the GPU can sample).
+    /// `cutout`: it has only texels of alpha 0 and 255 (core
+    /// `palette_texture_cutout`).
     fn draw_textured(
         &mut self,
         frame: &Frame,
@@ -3775,6 +3778,7 @@ impl Draws {
         uv_scale: [f32; 2],
         opaque_rows: u16,
         lowest_alpha: u8,
+        cutout: bool,
         from_target: bool,
         black: Option<BlackOutside>,
     ) {
@@ -3974,6 +3978,23 @@ impl Draws {
                 }
             }
             stats().opaque_us += draw_clock().wrapping_sub(start);
+        }
+        // Sprites cut out by their palette: every fragment is the source or
+        // the target, which GXM's blend gives as well (core `cutout_draw`).
+        if cutout
+            && unblend
+            && !tested
+            && snap.is_none()
+            && !from_target
+            && !palette.is_null()
+            && choice.is_some_and(wide_normal)
+            && !smooth_textures()
+            && nativeres_core::opaque_source::cutout_draw(draw)
+            && flat_shading(frame, draw)
+            && vertices_opaque(frame, draw, source)
+        {
+            choice = None;
+            stats().cutout_draws += 1;
         }
         // An alpha test that passes every alpha the fragments can have:
         // dropped (`LOWEST_UNTESTED`; the texture's lowest texel alpha and
@@ -4716,7 +4737,7 @@ impl Draws {
                     let choice = wide_choice(frame, &draw, self.keep_target_alpha, self.exact_blends);
                     let (corners, list, count) = tiles.lines;
                     stats().line_tile_draws += 1;
-                    self.draw_color_vertices(frame, &draw, choice, None, None, corners, list, count);
+                    self.draw_color_vertices(frame, &draw, choice, None, None, false, None, corners, list, count);
                 }
                 return;
             }
@@ -4988,6 +5009,47 @@ impl Draws {
         if out.is_null() {
             return;
         }
+        let mut choice = read_choice(frame, draw, self.keep_target_alpha);
+        // An 8-bit target: blended as the GE does (`BLEND_8888`).
+        if choice.is_none() {
+            choice = wide_choice(frame, draw, self.keep_target_alpha, self.exact_blends);
+        }
+        // Triangles of one color, alphas 0 or 255 everywhere: less to do for
+        // the same pixels (core `flat_color`).
+        let mut runs = None;
+        let mut plain = false;
+        let flat_choice = choice.and_then(ReadVariant::for_flat_source);
+        if (choice.is_none() || flat_choice.is_some())
+            && part.is_none()
+            && fade_tiles.is_none()
+            && draw.flags & draw_flags::TARGET_FORMAT_MASK == 0
+            && frame.stencil_state_of(draw).is_none()
+        {
+            let list = match source.stored {
+                Some(stored) if draw.flags & draw_flags::INDEX_RUNS == 0 && !Frame::stored_strip(draw) && stored.len() == index_count as usize => stored,
+                _ => &[],
+            };
+            match flat_color::plan(draw, vertices, list, flat_choice.is_some()) {
+                flat_color::Plan::AsBefore => {}
+                flat_color::Plan::Nothing => {
+                    stats().clear_color_draws += 1;
+                    return;
+                }
+                flat_color::Plan::NoRead { flat } => {
+                    if choice.take().is_some() {
+                        stats().unread_color_draws += 1;
+                    }
+                    plain = flat;
+                }
+                flat_color::Plan::Runs(found) => {
+                    // Both programs, or neither is mixed in.
+                    let made = [flat_choice, choice].map(|variant| variant.and_then(|variant| self.programs.read_program(false, false, variant)).map(|made| made.program));
+                    if let [Some(flat), Some(_)] = made {
+                        runs = Some((found, flat as *const c_void));
+                    }
+                }
+            }
+        }
         // Safe: the pool gave room for them.
         let out_slice = unsafe { core::slice::from_raw_parts_mut(out, vertices.len()) };
         let floor = crate::shaders::psp_depth();
@@ -4998,12 +5060,23 @@ impl Draws {
             let depth = if floor { floored_depth(vertex.z) } else { vertex.z };
             *out = basic_programs::ColorVertex { x: vertex.x * SCALE, y: vertex.y * SCALE, z: gpu_depth(depth), color: vertex.color };
         }
-        stats().convert_us += draw_clock().wrapping_sub(convert_start);
-        let mut choice = read_choice(frame, draw, self.keep_target_alpha);
-        // An 8-bit target: blended as the GE does (`BLEND_8888`).
-        if choice.is_none() {
-            choice = wide_choice(frame, draw, self.keep_target_alpha, self.exact_blends);
+        if let Some((runs, _)) = &runs {
+            // The source's term in place of the color (neighbors mostly share it).
+            let (mut start, mut color, mut term) = (0, 0, 0);
+            for run in runs.as_slice() {
+                let end = (run.vertex_end as usize).min(vertices.len());
+                if run.flat {
+                    for (out, vertex) in out_slice[start..end].iter_mut().zip(&vertices[start..end]) {
+                        if vertex.color != color {
+                            (color, term) = (vertex.color, flat_color::source_term(vertex.color));
+                        }
+                        out.color = term;
+                    }
+                }
+                start = end;
+            }
         }
+        stats().convert_us += draw_clock().wrapping_sub(convert_start);
         // Alpha 0 at every vertex: a normal blend leaves the target as it
         // is (`ReadWay::Invisible`, MHF's full-screen fade quad).
         if INVISIBLE_SOURCES.load(Ordering::Relaxed) != 0 && vertices.iter().all(|vertex| vertex.color >> 24 == 0) {
@@ -5021,12 +5094,15 @@ impl Draws {
                 stats().white_draws += 1;
             }
         }
-        self.draw_color_vertices(frame, draw, choice, fade_tiles, part, out, indices, index_count);
+        self.draw_color_vertices(frame, draw, choice, fade_tiles, part, plain, runs, out, indices, index_count);
     }
 
     /// Untextured `draw`'s triangles: `index_count` `indices` of the corners
     /// `out`, both in the frame pool. `choice`: its frame-read program, if any;
-    /// `part`: as `draw_colored`'s.
+    /// `part`: as `draw_colored`'s. `plain`: opaque, each triangle of one
+    /// color (`Kind::ColorPlain`). `runs`: which triangles take the given
+    /// program of one-color triangles (core `flat_color`), not `choice`'s.
+    #[allow(clippy::too_many_arguments)]
     fn draw_color_vertices(
         &mut self,
         frame: &Frame,
@@ -5034,6 +5110,8 @@ impl Draws {
         mut choice: Option<ReadVariant>,
         fade_tiles: Option<Tiles>,
         part: Option<Part>,
+        plain: bool,
+        runs: Option<(flat_color::Runs, *const c_void)>,
         out: *const basic_programs::ColorVertex,
         indices: *const u16,
         index_count: u32,
@@ -5046,7 +5124,13 @@ impl Draws {
         let fragment = if let Some(program) = read_program {
             program
         } else {
-            self.programs.blend_program_with(Kind::Color, draw.blend, self.keep_target_alpha, alpha_out)
+            let handed_on = if plain { self.programs.blend_program_with(Kind::ColorPlain, draw.blend, self.keep_target_alpha, alpha_out) } else { null_mut() };
+            if handed_on.is_null() {
+                self.programs.blend_program_with(Kind::Color, draw.blend, self.keep_target_alpha, alpha_out)
+            } else {
+                stats().plain_color_draws += 1;
+                handed_on
+            }
         };
         self.use_default_viewport();
         let Some(basic) = basic_programs::get() else {
@@ -5070,6 +5154,25 @@ impl Draws {
                 (None, Some(lit)) if read => self.fade_by_tile(&lit, draw, read_variant, indices, index_count),
                 _ => false,
             };
+            if let Some((runs, flat_program)) = &runs {
+                // A draw per run, in order.
+                let any_color = self.state.fragment_program;
+                let mut first = 0;
+                for run in runs.as_slice() {
+                    self.use_programs(self.state.vertex_program, null(), null(), if run.flat { *flat_program } else { any_color });
+                    note_draw_result(gxm::sceGxmDraw(
+                        context(),
+                        gxm::PRIMITIVE_TRIANGLES,
+                        gxm::INDEX_FORMAT_U16,
+                        indices.add(first as usize) as *const c_void,
+                        run.end - first,
+                    ));
+                    first = run.end;
+                    stats().flat_source_parts += 1;
+                }
+                stats().flat_source_draws += 1;
+                return;
+            }
             if !in_tiles {
                 note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLES, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
             }
@@ -6024,10 +6127,11 @@ pub fn draw_textured(
     uv_scale: [f32; 2],
     opaque_rows: u16,
     lowest_alpha: u8,
+    cutout: bool,
     from_target: bool,
     black: Option<BlackOutside>,
 ) {
-    draws().draw_textured(frame, draw, indices, texture, palette, uv_scale, opaque_rows, lowest_alpha, from_target, black);
+    draws().draw_textured(frame, draw, indices, texture, palette, uv_scale, opaque_rows, lowest_alpha, cutout, from_target, black);
 }
 
 /// The next `draw_textured` adds a glow buffer onto the screen that may hold
