@@ -165,8 +165,10 @@
 // as the vertex color's rgb, the alpha as it is (core flat_color.rs
 // `source_term`): what is left is the target's term (d + 1/2) K with K =
 // (511 - 2a) / 512 as below, half a level down for the conversion to bytes.
-// Interpolation of equal values is off by parts in 10^7, the sum at least
-// 1/1024 from a tie. Core test `the_flat_program_blends_as_the_ge`.
+// That sum is at least 1/1024 from a tie, and the interpolated color of a
+// triangle of one color is further off than that (single pixels came out a
+// level low): its whole levels are taken first. Core test
+// `the_flat_program_blends_as_the_ge`.
 //
 // Needs the compiler's Vita extensions (shadercompiler: on by a hook).
 // Compiled on the Vita with the shader compiler app (README.md "Shaders").
@@ -575,10 +577,14 @@ __nativecolor __regformat unsigned char4 main(
 #endif
 {
 #if defined(READ_FLAT)
-	// The source's term and the alpha (READ_FLAT above); the target as a share of 1.
-	float2 k = vColor.a * float2(-255.0f * 255.0f / 256.0f, -255.0f / 512.0f) + float2(255.0f * 511.0f / 512.0f, 511.0f / 1024.0f - 0.5f);
+	// READ_FLAT above: the source's term and the alpha as whole levels,
+	// negated ("constant - floor(|x|)" is one instruction); the target as a
+	// share of 1.
+#define WHOLE(x) (abs(x) - frac(abs(x)))
+	float4 m = 0.0f - WHOLE(vColor * 255.0f + 0.5f);
+	float2 k = m.a * float2(255.0f / 256.0f, 1.0f / 512.0f) + float2(255.0f * 511.0f / 512.0f, 511.0f / 1024.0f - 0.5f);
 	float4 d = (float4)target * (1.0f / 255.0f);
-	float3 value = d.rgb * k.x + (vColor.rgb * 255.0f + k.y);
+	float3 value = (d.rgb * k.x + k.y) - m.rgb;
 	unsigned char4 blended = (unsigned char4)value.rgbb;
 	blended.a = target.a;
 	return blended;

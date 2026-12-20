@@ -202,11 +202,14 @@ fn covers(vertices: &[FrameVertex], indices: &[u16], runs: &Runs) -> bool {
 /// The target's term (d + 1/2) K, K = (511 - 2a) / 512, is an odd number over
 /// 1024: never whole, at least 1/1024 from it. Half a level down, the
 /// conversion to bytes (nearest, saturating) is its floor, with the whole
-/// source term added as without.
+/// source term added as without. The Vita interpolates a color that is the
+/// same at all corners less exactly than that 1/1024: its whole levels first.
 pub fn flat_blend(term: f32, alpha: f32, target: f32) -> f32 {
-    let slope = alpha * (-255.0 * 255.0 / 256.0) + 255.0 * 511.0 / 512.0;
-    let offset = alpha * (-255.0 / 512.0) + (511.0 / 1024.0 - 0.5);
-    target * slope + (term * 255.0 + offset)
+    let whole = |share: f32| crate::ge_math::floor(share * 255.0 + 0.5);
+    let (term, alpha) = (whole(term), whole(alpha));
+    let slope = alpha * (-255.0 / 256.0) + 255.0 * 511.0 / 512.0;
+    let offset = alpha * (-1.0 / 512.0) + (511.0 / 1024.0 - 0.5);
+    target * slope + offset + term
 }
 
 #[cfg(test)]
@@ -231,15 +234,18 @@ mod tests {
 
     #[test]
     fn the_flat_program_blends_as_the_ge() {
-        // Every source color, alpha and target, each share a few ulp off either way.
+        // Every source color, alpha and target. The interpolated color's shares
+        // are up to 1/100 of a level off either way (a one-color panel on the
+        // Vita showed single pixels a level low along its diagonals), the
+        // target's a few ulp.
         for alpha in 0..=255u32 {
             for color in 0..=255u32 {
                 let term = source_term(alpha << 24 | color) & 0xFF;
                 assert_eq!(term, ge_blend_term(color, alpha));
                 for target in 0..=255u32 {
                     let wanted = (term + ge_blend_term(target, 255 - alpha)).min(255);
-                    for (source, read) in [(1.0f32, 1.0f32), (1.0 - 4.0e-7, 1.0 - 2.0e-7), (1.0 + 4.0e-7, 1.0 + 2.0e-7), (1.0 - 4.0e-7, 1.0 + 2.0e-7), (1.0 + 4.0e-7, 1.0 - 2.0e-7)] {
-                        let value = flat_blend(term as f32 / 255.0 * source, alpha as f32 / 255.0 * source, target as f32 / 255.0 * read);
+                    for (off_term, off_alpha, read) in [(0.0f32, 0.0f32, 1.0f32), (-0.01, -0.01, 1.0 - 2.0e-7), (0.01, 0.01, 1.0 + 2.0e-7), (-0.01, 0.01, 1.0 - 2.0e-7), (0.01, -0.01, 1.0 + 2.0e-7)] {
+                        let value = flat_blend((term as f32 + off_term) / 255.0, (alpha as f32 + off_alpha) / 255.0, target as f32 / 255.0 * read);
                         assert_eq!(to_byte(value), wanted, "{color} alpha {alpha} over {target}: {value}");
                         // As every frame-read program: nothing below -1/2 into the conversion.
                         assert!(value > -0.5, "{color} alpha {alpha} over {target}: {value}");
