@@ -721,6 +721,12 @@ pub static MASKED_TEST: AtomicI32 = AtomicI32::new(1);
 /// PSP writes depth only with the test on; `use_depth` sets ALWAYS
 /// without writes then).
 fn const_color(frame: &Frame, draw: &Draw) -> Option<u32> {
+    nativeres_core::opaque_source::constant_color(const_color_vertices(frame, draw)?)
+}
+
+/// `draw`'s vertices if their colors may go to the constant-color program
+/// (`const_color`).
+fn const_color_vertices<'a>(frame: &'a Frame, draw: &Draw) -> Option<&'a [FrameVertex]> {
     if CONST_COLOR.load(Ordering::Relaxed) == 0
         || draw.tests & test_flags::DEPTH_TEST != 0
         || draw.transform != 0
@@ -729,8 +735,7 @@ fn const_color(frame: &Frame, draw: &Draw) -> Option<u32> {
         return None;
     }
     let first = draw.first_vertex as usize;
-    let vertices = first.checked_add(draw.vertex_count as usize).and_then(|end| frame.vertices.get(first..end))?;
-    nativeres_core::opaque_source::constant_color(vertices)
+    first.checked_add(draw.vertex_count as usize).and_then(|end| frame.vertices.get(first..end))
 }
 
 /// The alpha of raw `draw`'s vertices if they are all white with that one
@@ -4107,6 +4112,9 @@ impl Draws {
         let mut flat = false;
         // The constant-colour program's uTint, if the draw took it.
         let mut const_tint = None;
+        // Several colors, each triangle of one: drawn run by run below if
+        // `const_tint` (the first run's) is still set then.
+        let mut color_runs = None;
         // The stencil value through a BLEND_FIX program, or 0 by GXM's
         // alpha factors (`StencilWay`).
         let mut stencil_value = match stencil_way {
@@ -4143,7 +4151,17 @@ impl Draws {
                 let textured = &self.programs.textured;
                 let have_const = textured.have_const
                     && (!textured.tex_size_const.is_null() || CONST_PLAIN.load(Ordering::Relaxed) != 0);
-                match const_color(frame, draw) {
+                // (Runs of the list as it is: not where triangles are
+                // left out or corners placed anew below.)
+                let mut color = const_color(frame, draw);
+                let as_listed = turns.is_none() && near.is_none() && black.is_none() && self.index_primitive == gxm::PRIMITIVE_TRIANGLES;
+                if color.is_none() && have_const && !fix_b && as_listed {
+                    // Safe: `indices` holds `index_count` indices (draw_indices).
+                    let list = unsafe { core::slice::from_raw_parts(indices, index_count as usize) };
+                    color_runs = const_color_vertices(frame, draw).and_then(|vertices| nativeres_core::opaque_source::color_runs(vertices, list));
+                    color = color_runs.as_ref().and_then(|runs| runs.as_slice().first()).map(|run| run.1);
+                }
+                match color {
                     Some(color) if have_const && !fix_b => {
                         const_tint = Some(nativeres_core::opaque_source::const_tint(color, fog_and_scale(draw)[3]));
                         Kind::TexturedConst
@@ -4700,6 +4718,22 @@ impl Draws {
                     stats().line_tile_draws += 1;
                     self.draw_color_vertices(frame, &draw, choice, None, None, corners, list, count);
                 }
+                return;
+            }
+            if let Some(runs) = color_runs.filter(|_| const_tint.is_some()) {
+                // A draw per run in order (the first one's uniforms are set above).
+                let mut first = 0;
+                for &(end, color) in runs.as_slice() {
+                    if first != 0 {
+                        let tint = nativeres_core::opaque_source::const_tint(color, fog_and_scale(draw)[3]);
+                        self.textured_fragment_uniforms(tested, mask_program, flat, Some(tint), fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
+                    }
+                    issue_draw(primitive, indices.add(first as usize), end - first, draw, out as *const c_void);
+                    first = end;
+                    stats().color_run_parts += 1;
+                }
+                stats().color_run_draws += 1;
+                nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
                 return;
             }
             let in_tiles = match lit_tiles {

@@ -598,6 +598,65 @@ pub fn constant_color(vertices: &[crate::frame::FrameVertex]) -> Option<u32> {
     vertices.iter().all(|vertex| vertex.color == color).then_some(color)
 }
 
+/// Flat draws of a few colors, each triangle of one, through the
+/// constant-color program run by run (`color_runs`; debug `colorruns`,
+/// default on); off: through the flat one as a whole.
+pub static COLOR_RUNS: AtomicBool = AtomicBool::new(true);
+
+/// The most runs a draw is split into.
+pub const MOST_COLOR_RUNS: usize = 16;
+
+/// The PSP pixels a run has to cover on average: 4 fragments each, ~2 ns
+/// less a fragment, against a draw call and uniforms of its own.
+const LEAST_RUN_PIXELS: f32 = 1024.0;
+
+/// The runs of neighboring triangles of one color of a draw, in its order.
+pub struct ColorRuns {
+    /// Where each ends in the draw's list (corners), and its color (0xAABBGGRR).
+    runs: [(u32, u32); MOST_COLOR_RUNS],
+    count: usize,
+}
+
+impl ColorRuns {
+    pub fn as_slice(&self) -> &[(u32, u32)] {
+        &self.runs[..self.count]
+    }
+}
+
+/// The color runs of the triangle list `indices` over a draw's CPU `vertices`,
+/// if every triangle has one color and it pays (`MOST_COLOR_RUNS`,
+/// `LEAST_RUN_PIXELS`; corners flat on the screen). The capture joins sprites
+/// of the same state into one draw: Final Fantasy's fog layers are 128x128
+/// textures over the whole screen, each sprite of a color of its own. Each
+/// run is shaded as a draw of `constant_color`, the same pixels; the same
+/// triangles in the same order.
+pub fn color_runs(vertices: &[crate::frame::FrameVertex], indices: &[u16]) -> Option<ColorRuns> {
+    if !COLOR_RUNS.load(Ordering::Relaxed) || indices.is_empty() || indices.len() % 3 != 0 {
+        return None;
+    }
+    let mut found = ColorRuns { runs: [(0, 0); MOST_COLOR_RUNS], count: 0 };
+    let mut pixels = 0.0;
+    for (triangle, corners) in indices.chunks_exact(3).enumerate() {
+        let [a, b, c] = [vertices.get(corners[0] as usize)?, vertices.get(corners[1] as usize)?, vertices.get(corners[2] as usize)?];
+        if b.color != a.color || c.color != a.color || a.w != 1.0 || b.w != 1.0 || c.w != 1.0 {
+            return None;
+        }
+        let end = 3 * (triangle as u32 + 1);
+        match found.runs[..found.count].last_mut() {
+            Some(run) if run.1 == a.color => run.0 = end,
+            _ => {
+                *found.runs.get_mut(found.count)? = (end, a.color);
+                found.count += 1;
+            }
+        }
+        // Half its box on the screen.
+        let width = a.x.max(b.x).max(c.x).min(480.0) - a.x.min(b.x).min(c.x).max(0.0);
+        let height = a.y.max(b.y).max(c.y).min(272.0) - a.y.min(b.y).min(c.y).max(0.0);
+        pixels += width.max(0.0) * height.max(0.0) * 0.5;
+    }
+    (pixels >= LEAST_RUN_PIXELS * found.count as f32).then_some(found)
+}
+
 /// The constant-colour program's uTint for vertex colour `color`
 /// (0xAABBGGRR) and the draw's colour scale (1, or 2 with colour doubling:
 /// RGB only): (p + 1) x scale / 256 per channel, what the flat program
@@ -652,6 +711,54 @@ mod tests {
                 assert_eq!(ge_blend_term(source, 255) + ge_blend_term(target, 0), source, "source {source}, target {target}");
             }
         }
+    }
+
+    /// A sprite's two triangles, `left..right` x 0..272.
+    fn sprite(left: f32, right: f32, color: u32) -> [crate::frame::FrameVertex; 6] {
+        [(left, 0.0), (right, 0.0), (right, 272.0), (left, 0.0), (right, 272.0), (left, 272.0)]
+            .map(|(x, y)| crate::frame::FrameVertex { x, y, w: 1.0, ..vertex(color) })
+    }
+
+    #[test]
+    fn joined_sprites_of_one_color_each_are_split_into_runs() {
+        // Final Fantasy's fog: two layers' colors in turn, some sprites off the screen.
+        let colors = [0x1DFF_DCFF, 0x7EFF_DCFF, 0x7EFF_DCFF, 0x1DFF_DCFF];
+        let edges = [(-100.0, 300.0), (0.0, 480.0), (300.0, 700.0), (500.0, 900.0)];
+        let vertices: Vec<_> = colors.iter().zip(edges).flat_map(|(&color, (left, right))| sprite(left, right, color)).collect();
+        let indices: Vec<u16> = (0..24).collect();
+        let runs = color_runs(&vertices, &indices).expect("runs");
+        assert_eq!(runs.as_slice(), [(6, colors[0]), (18, colors[1]), (24, colors[3])]);
+        // Every triangle once, in order, in a run of its corners' color.
+        let mut first = 0;
+        for &(end, color) in runs.as_slice() {
+            assert!(end > first && (first..end).all(|corner| vertices[indices[corner as usize] as usize].color == color));
+            first = end;
+        }
+        assert_eq!(first as usize, indices.len());
+    }
+
+    #[test]
+    fn draws_the_constant_color_program_cannot_take_or_that_do_not_pay_stay_whole() {
+        let list: Vec<u16> = (0..6).collect();
+        let whole = sprite(0.0, 480.0, 0x80FF_FFFF);
+        assert!(color_runs(&whole, &list).is_some());
+        // A gradient, a corner with depth, an index outside, no whole triangles.
+        let mut gradient = whole;
+        gradient[4].color = 0x81FF_FFFF;
+        assert!(color_runs(&gradient, &list).is_none());
+        let mut deep = whole;
+        deep[2].w = 2.0;
+        assert!(color_runs(&deep, &list).is_none());
+        assert!(color_runs(&whole[..5], &list).is_none());
+        assert!(color_runs(&whole, &list[..4]).is_none());
+        assert!(color_runs(&whole, &[]).is_none());
+        // Text: many small glyphs; and too many runs of any size.
+        let glyphs: Vec<_> = (0..4).flat_map(|i| sprite(i as f32, i as f32 + 1.0, i)).collect();
+        assert!(color_runs(&glyphs, &(0..24).collect::<Vec<u16>>()).is_none());
+        let many: Vec<_> = (0..=MOST_COLOR_RUNS as u32).flat_map(|color| sprite(0.0, 480.0, color)).collect();
+        let all: Vec<u16> = (0..many.len() as u16).collect();
+        assert!(color_runs(&many, &all).is_none());
+        assert_eq!(color_runs(&many, &all[6..]).expect("as many as fit").as_slice().len(), MOST_COLOR_RUNS);
     }
 
     fn vertex(color: u32) -> crate::frame::FrameVertex {
