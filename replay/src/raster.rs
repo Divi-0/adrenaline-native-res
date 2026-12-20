@@ -929,12 +929,40 @@ fn draw_one_black(
             placed.clear();
         }
     }
+    let moves = MOVES.with(|moves| moves.borrow().iter().filter(|m| m.draws.contains(&index)).cloned().collect::<Vec<_>>());
+    // A window frame's lines as plain color, what is left at the PSP pixel's
+    // centre, as the Vita draws it (core texel_grid `line_tiles`;
+    // `--no-line-tiles`: all of it at the centre).
+    let mask = texture.and_then(|texture| texture.mask.as_ref()).filter(|_| black.is_none() && moves.is_empty() && !placed.is_empty());
+    let split = grid.zip(mask).and_then(|(grid, mask)| nativeres_core::texel_grid::line_tiles::split_tiles(frame, draw, &grid, mask));
+    if let Some(split) = &split {
+        let lines = nativeres_core::texel_grid::line_tiles::untextured(draw);
+        let mut pixels = 0;
+        for line in split.lines() {
+            let [left, top, right, bottom] = line.area.map(f32::from);
+            pixels += (right - left) as u32 * (bottom - top) as u32;
+            let corner = |x: f32, y: f32| FrameVertex { x, y, z: split.z, w: 1.0, color: line.color, fog: 1.0, ..FrameVertex::default() };
+            let (top_right, bottom_left) = (corner(right, top), corner(left, bottom));
+            for corners in [[corner(left, top), top_right, bottom_left], [top_right, corner(right, bottom), bottom_left]] {
+                draw_triangle(screen, depth, &lines, None, corners, frame.dither_matrix, None);
+            }
+        }
+        // Debugging: REPLAY_SHOW_GRID=1.
+        if std::env::var_os("REPLAY_SHOW_GRID").is_some() {
+            let left = split.centre().chunks_exact(6).map(|c| (c[4].x - c[0].x) * (c[4].y - c[0].y)).sum::<f32>();
+            println!("line tiles: draw {index}: {pixels} PSP pixels in {} lines, {left} at the centre in {} triangles", split.lines().len(), split.centre().len() / 3);
+        }
+        placed = split.centre().to_vec();
+    }
+    let parts = split.is_some();
     let mut placed = placed.into_iter();
     let mut corners = std::iter::from_fn(move || {
+        if parts {
+            return placed.next();
+        }
         let corner = corners.next()?;
         Some(placed.next().map_or(corner, |placed| FrameVertex { color: corner.color, ..placed }))
     });
-    let moves = MOVES.with(|moves| moves.borrow().iter().filter(|m| m.draws.contains(&index)).cloned().collect::<Vec<_>>());
     let mut triangle = 0;
     while let (Some(mut a), Some(mut b), Some(mut c)) = (corners.next(), corners.next(), corners.next()) {
         for m in moves.iter().filter(|m| m.triangles.contains(&triangle)) {

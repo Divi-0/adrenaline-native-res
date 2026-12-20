@@ -66,6 +66,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::frame::{draw_flags, Draw, Frame, FrameVertex};
 use crate::ge_math;
 
+pub mod line_tiles;
+
 /// Draws on the texel grid take the nearest texel (debug `texelgrid`,
 /// default on); off: their own filter, as before 2026-11-28.
 pub static TEXEL_GRID: AtomicBool = AtomicBool::new(true);
@@ -840,30 +842,28 @@ pub fn placed_corners(frame: &Frame, draw: &Draw, grid: &GridSampling, kept: Opt
     if !grid.upright || !grid.turns && !(grid.centre && PIXEL_EDGES.load(Ordering::Relaxed)) {
         return false;
     }
-    // Nearest quads put on the grid (`turn`), the texture's size.
-    let turns = match frame.textures().get(draw.texture as usize).filter(|_| grid.turns) {
-        Some(texture) => Some((texture.width as f32, texture.height as f32)),
-        None if grid.turns => return false,
-        None => None,
-    };
+    let Some(texture) = frame.textures().get(draw.texture as usize) else { return false };
+    // The texture's size; nearest quads are put on the grid (`turn`).
+    let size = (texture.width as f32, texture.height as f32);
+    let turns = grid.turns;
     let sprites = draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_SPRITES) != 0;
     let centre = viewport_centre(frame, draw);
     match kept.and_then(|kept| kept.all(out.len())) {
-        Some(kept) => place_all(&mut kept.iter().copied(), sprites, centre, turns, out),
-        None => place_draw(frame, draw, sprites, centre, turns, out),
+        Some(kept) => place_all(&mut kept.iter().copied(), sprites, centre, size, turns, out),
+        None => place_draw(frame, draw, sprites, centre, size, turns, out),
     }
 }
 
 /// `place_all` for the corners of `draw`. (Not inlined: they are read by an
 /// iterator of 2.5 KiB, no part of the caller's stack.)
 #[inline(never)]
-fn place_draw(frame: &Frame, draw: &Draw, sprites: bool, centre: Option<(f32, f32)>, turns: Option<(f32, f32)>, out: &mut [FrameVertex]) -> bool {
-    place_all(&mut frame.screen_corners(draw), sprites, centre, turns, out)
+fn place_draw(frame: &Frame, draw: &Draw, sprites: bool, centre: Option<(f32, f32)>, size: (f32, f32), turns: bool, out: &mut [FrameVertex]) -> bool {
+    place_all(&mut frame.screen_corners(draw), sprites, centre, size, turns, out)
 }
 
 /// `placed_corners` for the draw's `corners`; false if they aren't as many
 /// as `out` holds.
-fn place_all(corners: &mut dyn Iterator<Item = FrameVertex>, sprites: bool, centre: Option<(f32, f32)>, turns: Option<(f32, f32)>, out: &mut [FrameVertex]) -> bool {
+fn place_all(corners: &mut dyn Iterator<Item = FrameVertex>, sprites: bool, centre: Option<(f32, f32)>, size: (f32, f32), turns: bool, out: &mut [FrameVertex]) -> bool {
     // A triangle at a time, a sprite's two together. (`out` is GPU memory,
     // slow to read: worked on here, then written.)
     for slots in out.chunks_mut(if sprites { 6 } else { 3 }) {
@@ -875,11 +875,10 @@ fn place_all(corners: &mut dyn Iterator<Item = FrameVertex>, sprites: bool, cent
                 None => return false,
             }
         }
-        match turns {
-            Some(size) => {
-                turn(part, size, centre);
-            }
-            None => place(part, sprites, centre),
+        if turns {
+            turn(part, size, centre);
+        } else {
+            place(part, sprites, centre, size);
         }
         slots.copy_from_slice(part);
     }
@@ -887,29 +886,52 @@ fn place_all(corners: &mut dyn Iterator<Item = FrameVertex>, sprites: bool, cent
 }
 
 /// `placed_corners` for one triangle (3 corners) or sprite (6).
-fn place(part: &mut [FrameVertex], sprites: bool, centre: Option<(f32, f32)>) {
+fn place(part: &mut [FrameVertex], sprites: bool, centre: Option<(f32, f32)>, size: (f32, f32)) {
     if part.len() % 3 != 0 || !part.chunks_exact(3).all(is_upright) {
         return; // no area (`classify` saw to the others)
     }
-    let (mut x, mut y) = ([0i32; 6], [0i32; 6]);
-    for ((x, y), corner) in x.iter_mut().zip(&mut y).zip(part.iter()) {
-        *x = subpixel(corner.x, centre.map(|centre| centre.0));
-        *y = subpixel(corner.y, centre.map(|centre| centre.1));
+    let placing = Placing::new(part, sprites, centre, size);
+    for (corner, edge) in part.iter_mut().zip(placing.edges) {
+        *corner = placing.corner(corner, edge);
     }
-    let from = if sprites { plane_corners(part) } else { [0, 1, 2] };
-    let (px, py) = (from.map(|k| x[k]), from.map(|k| y[k]));
-    let plane = |t: [f32; 3]| UvPlane::new(px, py, t.map(|t| ge_math::truncate24(t) as f64));
-    let (u, v) = (plane(from.map(|k| part[k].u)), plane(from.map(|k| part[k].v)));
-    for (corner, (x, y)) in part.iter_mut().zip(x.into_iter().zip(y)) {
-        // The first pixel whose centre is at or past the edge.
-        let (edge_x, edge_y) = (x.wrapping_add(7) >> 4, y.wrapping_add(7) >> 4);
-        *corner = FrameVertex {
-            x: edge_x as f32,
-            y: edge_y as f32,
-            u: u.exact(edge_x << 4, edge_y << 4),
-            v: v.exact(edge_x << 4, edge_y << 4),
-            ..*corner
-        };
+}
+
+/// An upright triangle or sprite as the GE draws it.
+struct Placing {
+    /// Per corner the first pixel whose centre is at or past its edges.
+    edges: [(i32, i32); 6],
+    /// The planes of u and v, and what `UvPlane::exact` takes for each.
+    planes: [UvPlane; 2],
+    beside: [i64; 2],
+}
+
+impl Placing {
+    /// (Not inlined: for `place` and `line_tiles`.)
+    #[inline(never)]
+    fn new(part: &[FrameVertex], sprites: bool, centre: Option<(f32, f32)>, size: (f32, f32)) -> Self {
+        let (mut x, mut y) = ([0i32; 6], [0i32; 6]);
+        for ((x, y), corner) in x.iter_mut().zip(&mut y).zip(part.iter()) {
+            *x = subpixel(corner.x, centre.map(|centre| centre.0));
+            *y = subpixel(corner.y, centre.map(|centre| centre.1));
+        }
+        let from = if sprites { plane_corners(part) } else { [0, 1, 2] };
+        let (px, py) = (from.map(|k| x[k]), from.map(|k| y[k]));
+        let plane = |t: [f32; 3]| UvPlane::new(px, py, t.map(|t| ge_math::truncate24(t) as f64));
+        let planes = [plane(from.map(|k| part[k].u)), plane(from.map(|k| part[k].v))];
+        let edge = |p: i32| p.wrapping_add(7) >> 4;
+        let (wide, high) = (ends(&x[..part.len()]), ends(&y[..part.len()]));
+        let first = (edge(wide.0), edge(high.0));
+        let pixels = (edge(wide.1).wrapping_sub(first.0), edge(high.1).wrapping_sub(first.1));
+        let beside = [planes[0].beside(first, pixels, size.0), planes[1].beside(first, pixels, size.1)];
+        Placing { edges: [0, 1, 2, 3, 4, 5].map(|k| (edge(x[k]), edge(y[k]))), planes, beside }
+    }
+
+    /// `like` at a pixel's edges, its texture coordinates on the planes.
+    /// (Not inlined: 64-bit steps, four places.)
+    #[inline(never)]
+    fn corner(&self, like: &FrameVertex, (x, y): (i32, i32)) -> FrameVertex {
+        let [u, v] = [0, 1].map(|axis| self.planes[axis].exact(x << 4, y << 4, self.beside[axis]));
+        FrameVertex { x: x as f32, y: y as f32, u, v, ..*like }
     }
 }
 
@@ -1092,10 +1114,35 @@ impl UvPlane {
     }
 
     /// The plane's value at subpixel (x, y), not floored, for a vertex the
-    /// GPU interpolates from: a 64th of a unit up, so that where the GE's
-    /// value is a whole unit the GPU's float rounding doesn't fall below it.
-    fn exact(&self, x: i32, y: i32) -> f32 {
-        (to_f64(self.value(x, y) + (1 << 8)) / 16384.0 * self.scale) as f32
+    /// GPU interpolates from: `beside` (2^-14 units) off, so that the GPU's
+    /// float rounding doesn't take it across a whole unit.
+    fn exact(&self, x: i32, y: i32, beside: i64) -> f32 {
+        (to_f64(self.value(x, y) + beside) / 16384.0 * self.scale) as f32
+    }
+
+    /// `exact`'s `beside` for an upright part whose first pixel is `first`,
+    /// `pixels` across and down, on a texture `texels` long: a 64th of a unit
+    /// up, as many values are whole units, or down where that moves fewer of
+    /// the part's samples to another sixteenth of a texel. A window frame's 8
+    /// texels on 8 pixels beside a side of 400 all lie less than it below a
+    /// sixteenth (the area's reciprocal is rounded down): up, they came out
+    /// the texels themselves where the GE mixes in some of the one before
+    /// (Final Fantasy's menu, Sony's picture; 2026-12-20).
+    fn beside(&self, first: (i32, i32), pixels: (i32, i32), texels: f32) -> i64 {
+        const BESIDE: i32 = 1 << 8;
+        // A sixteenth of a texel in 2^-14 units (a unit at least), a power of
+        // two: 32 bits hold a value's place in it.
+        let sixteenth = ((1.0 / (self.scale as f32 * 16.0 * texels)) as i32).clamp(1, 1 << 16) << 14;
+        // (Along the axis the plane changes on.)
+        let (step, pixels) = if self.kx != 0 { (self.kx, pixels.0) } else { (self.ky, pixels.1) };
+        let (mut value, step) = (self.value((first.0 << 4) + 8, (first.1 << 4) + 8) as i32, (step as i32) << 4);
+        let mut down = 0;
+        for _ in 0..pixels {
+            let place = value & (sixteenth - 1);
+            down += (place >= sixteenth - BESIDE) as i32 - (place < BESIDE) as i32;
+            value = value.wrapping_add(step);
+        }
+        if down > 0 { -BESIDE as i64 } else { BESIDE as i64 }
     }
 
     /// The plane's value at subpixel (x, y), floored, as a float24.
@@ -1508,7 +1555,7 @@ mod tests {
             assert!(grid.turns && grid.is_placed() && grid.is_nearest() && !grid.is_centre());
             assert_eq!(grid.triangles, 2);
             let mut placed = [FrameVertex::default(); 6];
-            assert!(place_all(&mut quad.iter().copied(), sprites, None, Some(size), &mut placed));
+            assert!(place_all(&mut quad.iter().copied(), sprites, None, size, true, &mut placed));
             for y in 0..24 {
                 for x in 0..20 {
                     assert_eq!(texel_at_2x(&placed, size, 2 * 187 + x, 2 * 43 + y), (156 + x / 2, 48 + y / 2), "2x pixel {x},{y}");
@@ -1517,7 +1564,7 @@ mod tests {
         }
         // Both triangles alike: the corners they share stay shared.
         let mut placed = [FrameVertex::default(); 6];
-        place_all(&mut quad.iter().copied(), false, None, Some(size), &mut placed);
+        place_all(&mut quad.iter().copied(), false, None, size, true, &mut placed);
         assert_eq!((placed[1].x, placed[1].u, placed[2].y, placed[2].v), (placed[3].x, placed[3].u, placed[5].y, placed[5].v));
     }
 
@@ -1527,7 +1574,7 @@ mod tests {
         let quad = nearest_quad(corner(20.0, 10.0, 41.5 / 256.0, 0.0), corner(30.0, 18.0, 32.5 / 256.0, 8.0 / 128.0));
         assert!(nearest_sampling(&quad, size, false).is_some());
         let mut placed = [FrameVertex::default(); 6];
-        place_all(&mut quad.iter().copied(), false, None, Some(size), &mut placed);
+        place_all(&mut quad.iter().copied(), false, None, size, true, &mut placed);
         for x in 0..20 {
             assert_eq!(texel_at_2x(&placed, size, 40 + x, 20).0, 41 - x / 2);
         }
@@ -1551,7 +1598,7 @@ mod tests {
         both[6..].copy_from_slice(&quad(60.0, 16.0, 32.5, 15.0));
         assert!(nearest_sampling(&both, size, false).is_some_and(|grid| grid.triangles == 4));
         let mut placed = [FrameVertex::default(); 12];
-        assert!(place_all(&mut both.iter().copied(), false, None, Some(size), &mut placed));
+        assert!(place_all(&mut both.iter().copied(), false, None, size, true, &mut placed));
         assert_eq!(placed[..6], both[..6]);
         assert_eq!((placed[6].u * 256.0, placed[7].u * 256.0), (32.0, 48.0));
     }
@@ -1582,7 +1629,7 @@ mod tests {
             let [tl, tr, bl, br] = tile;
             for part in [[tl, tr, bl], [bl, tr, br]] {
                 let mut placed = part;
-                place(&mut placed, false, Some((240.0, 136.0)));
+                place(&mut placed, false, Some((240.0, 136.0)), size);
                 for corner in placed {
                     assert!(corner.x == left || corner.x == right, "{}", corner.x);
                     assert!(corner.y == 247.0 || corner.y == 273.0, "{}", corner.y);
@@ -1687,7 +1734,7 @@ mod tests {
             let (plane, wide) = (UvPlane::new(x, y, t), WidePlane::new(wide_x, wide_y, t));
             assert_eq!((plane.base, plane.kx, plane.ky, plane.scale), (wide.base, wide.kx, wide.ky, wide.scale), "{x:?} {y:?} {t:?}");
             for (px, py) in [(x[0], y[0]), (x[1], y[2]), (8, 8), (7672, 4344)] {
-                let ours = [plane.exact(px, py), plane.at(px, py)];
+                let ours = [plane.exact(px, py, 1 << 8), plane.at(px, py)];
                 let wide = [wide.exact(px as i64, py as i64), wide.at(px as i64, py as i64)];
                 assert_eq!(ours.map(f32::to_bits), wide.map(f32::to_bits), "{x:?} {y:?} {t:?} at {px},{py}");
             }

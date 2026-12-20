@@ -235,6 +235,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-whole-sprites") {
         nativeres_core::texel_grid::WHOLE_SPRITES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-line-tiles`: window frames all at the PSP pixel's centre, as
+    // before 2026-12-20 (core `line_tiles::LINE_TILES`, debug `linetiles 0`).
+    if args.iter().any(|arg| arg == "--no-line-tiles") {
+        nativeres_core::texel_grid::line_tiles::LINE_TILES.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-texel-turns`: nearest quads that show one texel after the other
     // keep their own corners, as before 2026-12-19 (core
     // `texel_grid::TEXEL_TURNS`, debug `texelturns 0`).

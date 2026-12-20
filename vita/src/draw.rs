@@ -581,6 +581,14 @@ pub(crate) fn placed_vertices(
     Some((vertices as *const FrameVertex, list as *const u16, count as u32))
 }
 
+/// A window frame in two draws (`Draws::line_tiles`), in the frame pool.
+struct LineTiles {
+    /// What is left at the PSP pixel's centre.
+    centre: Placed,
+    /// The lines: corners, a list of them, how many it has.
+    lines: (*const basic_programs::ColorVertex, *const u16, u32),
+}
+
 /// Triangles that sample only texels of alpha 0 join the zero-alpha cull
 /// (core `zero_alpha::TexelTest`, the textures' `texture::TexelMask`s): God
 /// of War's light streaks. 1 = on (default), 0 = only the vertices' alphas.
@@ -3661,6 +3669,46 @@ impl Draws {
         }
     }
 
+    /// `draw`'s window frame in two parts (core `line_tiles::split_tiles`).
+    /// None: drawn whole, as it isn't one or the pool is full.
+    #[inline(never)]
+    fn line_tiles(&self, frame: &Frame, draw: &Draw, grid: &GridSampling) -> Option<LineTiles> {
+        let mask = crate::textures::texel_mask(draw.texture as usize)?;
+        // (The color program has no clip distances and no whole PSP depth.)
+        if self.state.clip_slot.is_some_and(|slot| slot != 0) || crate::shaders::psp_depth() {
+            return None;
+        }
+        let split = nativeres_core::texel_grid::line_tiles::split_tiles(frame, draw, grid, mask)?;
+        let (corners, lines) = (split.centre(), split.lines());
+        // (The centre's corners, then four a line; six indices each.)
+        let centre = frame_pool_alloc(core::mem::size_of_val(corners) as u32, 16) as *mut FrameVertex;
+        let colors = frame_pool_alloc((4 * lines.len() * core::mem::size_of::<basic_programs::ColorVertex>()) as u32, 16) as *mut [basic_programs::ColorVertex; 4];
+        let list = frame_pool_alloc(2 * (corners.len() + 6 * lines.len()) as u32, 2) as *mut u16;
+        if centre.is_null() || colors.is_null() || list.is_null() {
+            return None;
+        }
+        let z = gpu_depth(split.z);
+        // Safe: room for as many of each, just given.
+        unsafe {
+            core::ptr::copy_nonoverlapping(corners.as_ptr(), centre, corners.len());
+            for i in 0..corners.len() {
+                list.add(i).write(i as u16);
+            }
+            let line_list = list.add(corners.len());
+            for (i, line) in lines.iter().enumerate() {
+                let [left, top, right, bottom] = line.area.map(|at| at as f32 * SCALE);
+                let corner = |x: f32, y: f32| basic_programs::ColorVertex { x, y, z, color: line.color };
+                colors.add(i).write([corner(left, top), corner(right, top), corner(left, bottom), corner(right, bottom)]);
+                let first = 4 * i as u16;
+                (line_list.add(6 * i) as *mut [u16; 6]).write([first, first + 1, first + 2, first + 1, first + 3, first + 2]);
+            }
+            Some(LineTiles {
+                centre: (centre as *const FrameVertex, list as *const u16, corners.len() as u32),
+                lines: (colors as *const basic_programs::ColorVertex, line_list as *const u16, 6 * lines.len() as u32),
+            })
+        }
+    }
+
     /// Fallback without our programs: the basic texture-tint program, with
     /// the first vertex's colour for the whole draw. Sets the programs and
     /// returns the vertices, or null if the frame pool is full.
@@ -3741,6 +3789,12 @@ impl Draws {
         if self.grid_memo.hits != memo_hits {
             stats().texel_grid_memo_hits += 1;
         }
+        // A window frame's lines as plain colors (core `line_tiles`), drawn
+        // after what is left of it, if that takes its program at the centre.
+        let tiles = match grid.filter(|grid| grid.is_centre() && matches!(ahead, Ahead::Unknown)) {
+            Some(grid) if uv_scale == [1.0, 1.0] && !from_target && black.is_none() => self.line_tiles(frame, draw, &grid),
+            _ => None,
+        };
         // A draw a hair off one texel per pixel (`GridSampling::is_centre`)
         // keeps its filter: the TEXEL_SNAP twin samples it at the PSP
         // pixel's centre (below); without a twin it draws as before.
@@ -4336,7 +4390,10 @@ impl Draws {
         // pixels and the GE's planes (core `texel_grid::placed_corners`),
         // drawn as screen-space vertices of ours whatever the draw's own are.
         let placed = match &snap {
-            Some((grid, ..)) if grid.is_centre() => self.placed_vertices(frame, draw, grid, ahead.entry()),
+            Some((grid, ..)) if grid.is_centre() => match &tiles {
+                Some(tiles) => Some(tiles.centre),
+                None => self.placed_vertices(frame, draw, grid, ahead.entry()),
+            },
             // (Without our programs, or cut at the near plane: its own.)
             _ if fragment.is_null() || near.is_some() || self.index_primitive != gxm::PRIMITIVE_TRIANGLES => None,
             _ => turns.as_ref().and_then(|grid| self.placed_vertices(frame, draw, grid, ahead.entry())),
@@ -4611,12 +4668,14 @@ impl Draws {
             if let Some((grid, parameter, size)) = snap {
                 // A draw per run of triangles with the same offset, in order
                 // (blending keeps its order); each after the first with its
-                // own uniforms (the first run's are set above).
+                // own uniforms (the first run's are set above). (At the
+                // centre: one run, of the corners given.)
+                let triangles = if grid.is_centre() { index_count as usize / 3 } else { grid.triangles };
                 let mut first = 0;
-                while first < grid.triangles {
+                while first < triangles {
                     let offset = grid.offset(first);
                     let mut end = first + 1;
-                    while end < grid.triangles && grid.offset(end) == offset {
+                    while end < triangles && grid.offset(end) == offset {
                         end += 1;
                     }
                     if first != 0 {
@@ -4633,6 +4692,13 @@ impl Draws {
                     first = end;
                 }
                 nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
+                if let Some(tiles) = tiles.filter(|_| grid.is_centre()) {
+                    let draw = nativeres_core::texel_grid::line_tiles::untextured(draw);
+                    let choice = wide_choice(frame, &draw, self.keep_target_alpha, self.exact_blends);
+                    let (corners, list, count) = tiles.lines;
+                    stats().line_tile_draws += 1;
+                    self.draw_color_vertices(frame, &draw, choice, None, corners, list, count);
+                }
                 return;
             }
             let in_tiles = match lit_tiles {
@@ -4916,6 +4982,21 @@ impl Draws {
                 stats().white_draws += 1;
             }
         }
+        self.draw_color_vertices(frame, draw, choice, fade_tiles, out, indices, index_count);
+    }
+
+    /// Untextured `draw`'s triangles: `index_count` `indices` of the corners
+    /// `out`, both in the frame pool. `choice`: its frame-read program, if any.
+    fn draw_color_vertices(
+        &mut self,
+        frame: &Frame,
+        draw: &Draw,
+        mut choice: Option<ReadVariant>,
+        fade_tiles: Option<Tiles>,
+        out: *const basic_programs::ColorVertex,
+        indices: *const u16,
+        index_count: u32,
+    ) {
         let (stencil_state, stencil_way) = self.stencil_way(frame, draw, false, false, &mut choice, true);
         let read_variant = choice.unwrap_or(ReadVariant::Generic);
         let read_program = choice.and_then(|variant| self.programs.read_program(false, false, variant).map(|program| program.program));
