@@ -681,9 +681,10 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
             }
         }
         // Nearest draws by `texel_turns` and by `turn` alone: the same.
-        use nativeres_core::texel_turns::{ASKED, PLACED, QUICK_TURNS};
+        use nativeres_core::texel_turns::{ASKED, PLACED, QUICK_TURNS, TRIANGLES, TRIANGLES_ASKED};
         use std::sync::atomic::Ordering::Relaxed;
         let (placed_before, asked_before) = (PLACED.load(Relaxed), ASKED.load(Relaxed));
+        let (triangles_before, triangles_asked_before) = (TRIANGLES.load(Relaxed), TRIANGLES_ASKED.load(Relaxed));
         let (mut turned, mut turned_corners, mut others) = (0, 0, 0);
         for draw in frame.draws() {
             let by = |quick: bool| {
@@ -709,9 +710,11 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
             }
         }
         println!(
-            "quick turns: {turned} draws turned, {turned_corners} corners, {others} draws not by texel_turns, {} sprites there, {} asked turn",
+            "quick turns: {turned} draws turned, {turned_corners} corners, {others} draws not by texel_turns, {} sprites there, {} asked turn, {} triangles there, {} of them asked",
             PLACED.load(Relaxed) - placed_before,
-            ASKED.load(Relaxed) - asked_before
+            ASKED.load(Relaxed) - asked_before,
+            TRIANGLES.load(Relaxed) - triangles_before,
+            TRIANGLES_ASKED.load(Relaxed) - triangles_asked_before
         );
         println!("grid memo check: {} draws twice, {grid} on the grid, {} memo hits, {differ} differ", frame.draws().len(), memo.hits);
     }

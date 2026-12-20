@@ -113,7 +113,7 @@ fn remembered_grid_results_equal_testing_anew() {
     };
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
     std::fs::create_dir_all(&out).unwrap();
-    let (mut checked, mut hits, mut quick) = (0, 0u64, 0u64);
+    let (mut checked, mut hits, mut quick, mut triangles, mut asked) = (0, 0u64, 0u64, 0u64, 0u64);
     for game in games.flatten() {
         let Ok(scenes) = std::fs::read_dir(game.path()) else { continue };
         for scene in scenes.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|e| e == "bin")) {
@@ -137,13 +137,18 @@ fn remembered_grid_results_equal_testing_anew() {
                 // (`differ` counts nearest draws too: placed by core
                 // `texel_turns` and by `turn` alone, debug `quickturns`.)
                 let turns = text.lines().find(|line| line.starts_with("quick turns:")).expect("no quick turns line");
-                quick += turns.split(", ").find_map(|part| part.strip_suffix(" sprites there")).and_then(|count| count.parse::<u64>().ok()).expect(turns);
+                let count = |of: &str| turns.split(", ").find_map(|part| part.strip_suffix(of)).and_then(|count| count.parse::<u64>().ok()).expect(turns);
+                quick += count(" sprites there");
+                triangles += count(" triangles there");
+                asked += count(" of them asked");
                 hits += number("memo");
                 checked += 1;
             }
         }
     }
-    println!("grid memo: {checked} replays checked, {hits} memo hits");
+    println!("grid memo: {checked} replays checked, {hits} memo hits; texel_turns: {quick} sprites, {triangles} triangles, {asked} of them asked turn");
     assert!(checked == 0 || hits > 0, "the memo never answered");
     assert!(!dumps.join("ff1_ULES00986/menu.bin").exists() || quick > 0, "no sprite placed by texel_turns");
+    // (Persona 2's whole picture: none of them needs `turn`.)
+    assert!(!dumps.join("p2_ULJM06081/sushi-menu.bin").exists() || triangles > 0 && asked * 100 < triangles, "{asked} of {triangles} triangles asked turn");
 }
