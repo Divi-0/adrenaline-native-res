@@ -128,6 +128,10 @@ pub struct Capture {
     /// The depth the last frame left everywhere in the depth buffer
     /// (`depth_carry::end_depth`); NaN: unknown.
     depth_carry: f32,
+    /// The framebuffer the last flip showed (physical; 0: none yet this
+    /// session): on the screen while the next frame is drawn
+    /// (`drawn_while_shown`).
+    flip_before: u32,
     /// The last frames' glow sprites, for those the display doesn't draw.
     feedback: crate::feedback::History,
     /// A new session started and the GE's own state hasn't come yet
@@ -173,6 +177,7 @@ impl Capture {
             frames_completed: 0,
             last_screen_offset_x: 0,
             depth_carry: f32::NAN,
+            flip_before: 0,
             feedback: crate::feedback::History::new(),
             waiting_for_ge_state: false,
             vram_waits: false,
@@ -260,6 +265,7 @@ impl Capture {
         self.waiting_for_ge_state = false;
         self.vram_wait = None;
         self.depth_carry = f32::NAN;
+        self.flip_before = 0;
         self.feedback.forget();
         self.sample_at_flip = false;
     }
@@ -304,6 +310,13 @@ impl Capture {
             list.save(out);
         }
         out.u32(self.depth_carry.to_bits());
+        out.u32(self.flip_before);
+    }
+
+    /// The framebuffer the flip before the next frame showed, for a dump of
+    /// a version without it (PC replay `REPLAY_FLIP_BEFORE`).
+    pub fn set_flip_before(&mut self, address: u32) {
+        self.flip_before = physical(address);
     }
 
     /// Restores a state saved by `save_state`. `None` if the data is
@@ -326,6 +339,9 @@ impl Capture {
         self.queue_len = queue_len;
         if version >= 9 {
             self.depth_carry = f32::from_bits(input.u32()?);
+        }
+        if version >= 10 {
+            self.flip_before = input.u32()?;
         }
         Some(())
     }
@@ -745,6 +761,7 @@ impl Capture {
         // The real GE has done this frame's transfers by now.
         self.current_frame.transfers_skipped = self.ge_writes.transfers_skipped;
         self.ge_writes.clear();
+        self.flip_before = physical(displayed.address);
         let mut finished = self.current_frame;
         finished.displayed = Some(displayed);
         finished.lists_pending = self.queue_len as u32;
@@ -819,7 +836,9 @@ impl Capture {
         }
         if let Some(frame) = frame {
             frame.frame_number = self.frames_completed;
-            frame.shown_framebuffer = physical(displayed.address);
+            let flip = physical(displayed.address);
+            frame.shown_framebuffer = crate::drawn_while_shown::picture_framebuffer(flip, self.flip_before, stats.render_targets.as_slice());
+            stats.drawn_while_shown = (frame.shown_framebuffer != flip) as u32;
             // Draws taking the index memo's corners in place read them there,
             // which stay put while this frame may be read (`index_memo`).
             (frame.memo_indices, frame.memo_indices_len) = self.builder.memo_indices();
@@ -1145,6 +1164,58 @@ mod tests {
         assert_eq!((stats.draws, stats.lists_pending), (2, 1));
         let stats = capture.handle(shown(), &mut memory, None).expect("frame ends on flip");
         assert_eq!((stats.draws, stats.lists_finished, stats.lists_pending), (1, 1, 0));
+    }
+
+    /// Phantasy Star Portable's title (2026-12-20): the game flips to a
+    /// buffer, then draws into it (`drawn_while_shown`); the flip that ends
+    /// the frame shows the other one, which holds the frame before.
+    #[test]
+    fn a_frame_drawn_into_the_buffer_on_the_screen_shows_that_buffer() {
+        use crate::frame::new_boxed_frame;
+
+        let mut memory = TestMemory::default();
+        let list = 0x0890_0000;
+        let through_s16_color = (1 << 23) | (7 << 2) | (2 << 7);
+        for (index, framebuffer) in [0x04_4000u32, 0].into_iter().enumerate() {
+            let at = list + 0x100 * index as u32;
+            memory.write(
+                at,
+                &[
+                    cmd(op::BASE, 0x08_0000),
+                    cmd(op::VERTEX_TYPE, through_s16_color),
+                    cmd(op::VERTEX_ADDRESS, 0x91_0000),
+                    cmd(op::FRAMEBUFFER_POINTER, framebuffer),
+                    cmd(op::PRIM, (6 << 16) | 2),
+                    cmd(op::FINISH, 0),
+                    cmd(op::END, 0),
+                ],
+            );
+        }
+        memory.write(0x0891_0000, &[0xFFFF_FFFF, 0, 0, 0xFFFF_FFFF, 0x0010_0010, 0]);
+        let flip = |address: u32| Event::FramebufferShown { address, stride: 512, pixel_format: 1 };
+
+        let mut frame = new_boxed_frame();
+        let mut capture = Capture::new();
+        capture.handle(flip(0x0404_4000), &mut memory, Some(&mut frame));
+        capture.handle(Event::ListEnqueued { list, stall: 0, id: 0, context: 0 }, &mut memory, Some(&mut frame));
+        capture.handle(flip(0x0400_0000), &mut memory, Some(&mut frame)).unwrap();
+        assert_eq!(frame.draws()[0].framebuffer, 0x0404_4000);
+        assert_eq!(frame.shown_framebuffer, 0x0404_4000, "the frame's own drawing, on the screen while it was drawn");
+
+        capture.handle(Event::ListEnqueued { list: list + 0x100, stall: 0, id: 1, context: 0 }, &mut memory, Some(&mut frame));
+        capture.handle(flip(0x0404_4000), &mut memory, Some(&mut frame)).unwrap();
+        assert_eq!(frame.shown_framebuffer, 0x0400_0000);
+
+        // The flip before is part of the state a dump's frame starts from.
+        let mut bytes = vec![0u8; 64 * 1024];
+        let mut writer = Writer::new(&mut bytes);
+        capture.save_state(&mut writer);
+        let len = writer.len();
+        let mut restored = Capture::new();
+        restored.load_state(&mut Reader::new(&bytes[..len])).unwrap();
+        restored.handle(Event::ListEnqueued { list, stall: 0, id: 0, context: 0 }, &mut memory, Some(&mut frame));
+        restored.handle(flip(0x0400_0000), &mut memory, Some(&mut frame)).unwrap();
+        assert_eq!(frame.shown_framebuffer, 0x0404_4000);
     }
 
     #[test]

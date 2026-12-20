@@ -193,6 +193,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-depth-carry") {
         nativeres_core::depth_carry::DEPTH_CARRY.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-drawn-shown`: a frame's picture is always its closing flip's
+    // buffer, as before 2026-12-20 (core `drawn_while_shown`, debug
+    // `drawnshown 0`).
+    if args.iter().any(|arg| arg == "--no-drawn-shown") {
+        nativeres_core::drawn_while_shown::DRAWN_WHILE_SHOWN.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-copy-back`: the run the game copies to RAM drawn into its
     // framebuffer, the copy's RAM bytes as the texture, as before 2026-12-09
     // (core `copy_back::COPY_BACK`, debug `copyback 0`).
@@ -529,6 +535,12 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
                 capture
                     .load_state(&mut Reader::new(&dump.snapshot))
                     .ok_or("the dump's capture state can't be restored (other version?)")?;
+                // REPLAY_FLIP_BEFORE=<hex>: the framebuffer the flip before the
+                // frame showed, for dumps from before it was saved (snapshot
+                // version 10, core `drawn_while_shown`).
+                if let Some(address) = std::env::var("REPLAY_FLIP_BEFORE").ok().and_then(|text| u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()) {
+                    capture.set_flip_before(address);
+                }
                 frame.clear();
                 let tracer = if round + 1 == rounds { &mut tracer } else { &mut silent };
                 // REPLAY_QUEUE=1: the lists the dump's frame starts with.

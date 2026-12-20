@@ -78,5 +78,6 @@ impl<'a> Reader<'a> {
 /// saved states themselves are not in the snapshot); 7: the texture
 /// generation matrix (`ge_state::Matrices::texgen`); 8: each list's PAUSE
 /// signal and pause (`DisplayList::paused`); 9: the depth the last frame
-/// left (`depth_carry`). Dumps of older versions still load.
-pub const SNAPSHOT_VERSION: u32 = 9;
+/// left (`depth_carry`); 10: the framebuffer the last flip showed
+/// (`drawn_while_shown`). Dumps of older versions still load.
+pub const SNAPSHOT_VERSION: u32 = 10;

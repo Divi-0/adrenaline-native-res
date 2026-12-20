@@ -133,6 +133,9 @@ pub struct FrameStats {
     /// 1 if the frame starts with a depth the frame before left
     /// (`Frame::start_depth`, core depth_carry).
     pub depth_start: u32,
+    /// 1 if the frame's picture is the buffer it drew into while that was on
+    /// the screen, not its flip's (`drawn_while_shown`).
+    pub drawn_while_shown: u32,
     pub commands: u32,
     /// PRIM commands, i.e. draw calls.
     pub draws: u32,
@@ -303,6 +306,7 @@ impl FrameStats {
             flips_resumed: 0,
             copy_back: 0,
             depth_start: 0,
+            drawn_while_shown: 0,
             commands: 0,
             draws: 0,
             vertices: 0,

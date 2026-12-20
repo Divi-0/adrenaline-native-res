@@ -44,6 +44,7 @@ pub mod command;
 pub mod display_list;
 pub mod display_loop;
 pub mod draw_stream;
+pub mod drawn_while_shown;
 pub mod depth_carry;
 pub mod dump;
 pub mod early_frame;
