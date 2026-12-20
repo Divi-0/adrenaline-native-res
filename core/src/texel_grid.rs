@@ -65,6 +65,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::frame::{draw_flags, Draw, Frame, FrameVertex};
 use crate::ge_math;
+use crate::texel_turns::Sprites;
 
 /// Draws on the texel grid take the nearest texel (debug `texelgrid`,
 /// default on); off: their own filter, as before 2026-11-28.
@@ -221,6 +222,9 @@ impl GridSampling {
 /// `samples_texel_centres` with the GE's offset of each triangle
 /// (`GridSampling`), or None if the draw isn't on the grid.
 pub fn grid_sampling(frame: &Frame, draw: &Draw) -> Option<GridSampling> {
+    if let Some(quick) = quick_turns(frame, draw) {
+        return quick;
+    }
     let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false, turns: false };
     if !walk(frame, draw, Some(&mut sampling)) {
         return None;
@@ -268,8 +272,28 @@ impl Default for KeptCorners {
     }
 }
 
+/// The grid test of a nearest draw whose sprites `texel_turns` takes, the
+/// same as `classify_nearest`'s; None: another draw.
+fn quick_turns(frame: &Frame, draw: &Draw) -> Option<Option<GridSampling>> {
+    if draw.flags & draw_flags::LINEAR_FILTER != 0 {
+        return None;
+    }
+    let setup = setup(frame, draw)?;
+    let sprites = Sprites::of(frame, draw, setup.size)?;
+    Some(sprites.any_turns().then(|| GridSampling {
+        triangles: sprites.corner_count() / 3,
+        offsets: [[0; 2]; MAX_TRIANGLES],
+        centre: false,
+        upright: true,
+        turns: true,
+    }))
+}
+
 /// `grid_sampling`, the corners it came across into `kept` (a new one).
 pub fn grid_sampling_keeping(frame: &Frame, draw: &Draw, kept: &mut KeptCorners) -> Option<GridSampling> {
+    if let Some(quick) = quick_turns(frame, draw) {
+        return quick; // (`placed_corners` reads them as quickly.)
+    }
     let setup = setup(frame, draw)?;
     let offsets = TEXEL_SNAP.load(Ordering::Relaxed);
     let centre = offsets && UV_CENTRE.load(Ordering::Relaxed);
@@ -292,6 +316,9 @@ pub fn grid_sampling_keeping(frame: &Frame, draw: &Draw, kept: &mut KeptCorners)
 pub fn grid_sampling_memo(frame: &Frame, draw: &Draw, memo: &mut GridMemo) -> Option<GridSampling> {
     if !GRID_MEMO.load(Ordering::Relaxed) {
         return grid_sampling(frame, draw);
+    }
+    if let Some(quick) = quick_turns(frame, draw) {
+        return quick;
     }
     let setup = setup(frame, draw)?;
     let offsets = TEXEL_SNAP.load(Ordering::Relaxed);
@@ -630,7 +657,7 @@ fn classify_nearest(corners: &mut dyn Iterator<Item = FrameVertex>, setup: &Setu
 /// Parts with much fewer or more texels than pixels never do this, but on one
 /// or two pixels any scale can: a texel more or less is the limit, so that
 /// texture detail only 2x shows stays.
-fn turn(part: &mut [FrameVertex], (width, height): (f32, f32), centre: Option<(f32, f32)>) -> bool {
+pub(crate) fn turn(part: &mut [FrameVertex], (width, height): (f32, f32), centre: Option<(f32, f32)>) -> bool {
     if !part.chunks_exact(3).all(is_upright) || part.iter().any(|c| (c.w - part[0].w).abs() > SCALE_TOLERANCE * part[0].w.abs()) {
         return false;
     }
@@ -846,6 +873,9 @@ pub fn placed_corners(frame: &Frame, draw: &Draw, grid: &GridSampling, kept: Opt
         None if grid.turns => return false,
         None => None,
     };
+    if let Some(sprites) = turns.and_then(|size| Sprites::of(frame, draw, size)) {
+        return sprites.place(out);
+    }
     let sprites = draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_SPRITES) != 0;
     let centre = viewport_centre(frame, draw);
     match kept.and_then(|kept| kept.all(out.len())) {

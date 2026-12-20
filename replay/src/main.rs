@@ -241,6 +241,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-texel-turns") {
         nativeres_core::texel_grid::TEXEL_TURNS.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-quick-turns`: every corner of them by `turn` (core
+    // `texel_turns::QUICK_TURNS`, debug `quickturns 0`).
+    if args.iter().any(|arg| arg == "--no-quick-turns") {
+        nativeres_core::texel_turns::QUICK_TURNS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-pixel-edges`: their triangles cover the 2x pixels of their own
     // edges, as before 2026-12-11 (core `texel_grid::PIXEL_EDGES`, debug
     // `pixeledges 0`).
@@ -670,6 +675,39 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
                 differ += (placed(None) != placed(Some(&kept))) as u32;
             }
         }
+        // Nearest draws by `texel_turns` and by `turn` alone: the same.
+        use nativeres_core::texel_turns::{ASKED, PLACED, QUICK_TURNS};
+        use std::sync::atomic::Ordering::Relaxed;
+        let (placed_before, asked_before) = (PLACED.load(Relaxed), ASKED.load(Relaxed));
+        let (mut turned, mut turned_corners, mut others) = (0, 0, 0);
+        for draw in frame.draws() {
+            let by = |quick: bool| {
+                QUICK_TURNS.store(quick, Relaxed);
+                let sampling = nativeres_core::texel_grid::grid_sampling(&frame, draw);
+                let placed = sampling.filter(|sampling| sampling.turns).map(|sampling| {
+                    let mut out = vec![nativeres_core::frame::FrameVertex::default(); 3 * sampling.triangles];
+                    let whole = nativeres_core::texel_grid::placed_corners(&frame, draw, &sampling, None, &mut out);
+                    (whole, out.iter().map(|corner| [corner.x, corner.y, corner.z, corner.w, corner.u, corner.v, corner.fog, f32::from_bits(corner.color)].map(f32::to_bits)).collect::<Vec<_>>())
+                });
+                (sampling, placed)
+            };
+            let before = PLACED.load(Relaxed);
+            let quick = by(true);
+            let taken = PLACED.load(Relaxed) != before;
+            let old = by(false);
+            QUICK_TURNS.store(true, Relaxed);
+            differ += (quick != old) as u32;
+            if let Some((_, corners)) = &quick.1 {
+                turned += 1;
+                turned_corners += corners.len();
+                others += !taken as u32;
+            }
+        }
+        println!(
+            "quick turns: {turned} draws turned, {turned_corners} corners, {others} draws not by texel_turns, {} sprites there, {} asked turn",
+            PLACED.load(Relaxed) - placed_before,
+            ASKED.load(Relaxed) - asked_before
+        );
         println!("grid memo check: {} draws twice, {grid} on the grid, {} memo hits, {differ} differ", frame.draws().len(), memo.hits);
     }
     let broken = frame.unfogged_draws_with_fog();
