@@ -80,6 +80,16 @@ impl Tiles {
         }
     }
 
+    /// Whether the tile in column `x` of row `y` is marked.
+    pub fn contains(&self, x: usize, y: usize) -> bool {
+        self.0.get(y).is_some_and(|word| word >> x & 1 != 0)
+    }
+
+    /// Marks the tiles of row `y` whose bits are set in `tiles` (bit x: column x).
+    pub(crate) fn set_row(&mut self, y: usize, tiles: u32) {
+        self.0[y] |= tiles & Self::ROW;
+    }
+
     pub fn add(&mut self, other: &Tiles) {
         self.0.iter_mut().zip(&other.0).for_each(|(word, other)| *word |= other);
     }

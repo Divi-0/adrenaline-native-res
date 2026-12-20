@@ -24,6 +24,7 @@ use nativeres_core::zero_alpha;
 use nativeres_core::covered_tiles;
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
+use nativeres_core::stencil_tiles;
 use nativeres_core::texture::{data_size, decode_texture, format, ALL_ROWS_OPAQUE};
 
 use crate::dump_file::{DumpMemory, OriginalPicture};
@@ -71,6 +72,9 @@ thread_local! {
     // `HOLE`: the 2x pixels [left, right) x [top, bottom) the draw leaves out (core
     // covered_tiles: a later draw covers them), as their depth test does on the Vita.
     static HOLE: std::cell::Cell<Option<[i32; 4]>> = const { std::cell::Cell::new(None) };
+    // `PART`: the tiles a draw that tests or writes the stencil is drawn in, with
+    // and without the test (core stencil_tiles, as the Vita's draw loop).
+    static PART: std::cell::Cell<Option<stencil_tiles::Part>> = const { std::cell::Cell::new(None) };
     // Debugging: REPLAY_REGION_CLIP=<pixels>: the scissor rounded out to tiles
     // of that many 2x pixels, as GXM's region clip applies it (the Vita: 32);
     // the pixels this changes are drawn past the PSP's scissor on the Vita.
@@ -393,6 +397,10 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             (*framebuffer, known)
         })
         .collect();
+    // REPLAY_STENCIL_TILES=0: windows tested against the stencil, its clears and
+    // marks drawn whole, not by tile (core stencil_tiles): the same picture.
+    let by_tile = frame.tests_stencil() && !asks_for_exact_blends && std::env::var("REPLAY_STENCIL_TILES").map_or(true, |value| value != "0");
+    let stencil_needed = by_tile.then(|| stencil_tiles::needed(frame)).flatten();
     let (mut black_kept, mut black_culled) = (0u32, 0u32);
     for (index, draw) in frame.draws().iter().enumerate().take(max_draws) {
         let resolved = nativeres_core::target_alpha::resolved(draw, constant_alpha);
@@ -570,6 +578,11 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             let hole = cover.hole;
             [hole.x * tile, hole.y * tile, (hole.x + hole.width) * tile, (hole.y + hole.height) * tile].map(|edge| edge as i32)
         };
+        let part = stencil_needed.as_ref().and_then(|needed| stencil_tiles::part(frame, index, needed));
+        if let Some(part) = &part {
+            println!("stencil tiles: draw {index} as it is in {}, untested in {}", part.as_is.count(), part.untested.count());
+        }
+        PART.with(|cell| cell.set(part));
         HOLE.with(|cell| cell.set(cover.filter(|cover| draw.framebuffer == frame.shown_framebuffer && cover.covers(index)).map(|cover| hole_pixels(&cover))));
         if let Some(cover) = cover.filter(|cover| covered_mode == 2 && cover.draw == index) {
             let [left, top, right, bottom] = hole_pixels(&cover);
@@ -1241,10 +1254,22 @@ fn draw_triangle(
         && SIXTEEN_BIT_GE_BLEND.load(std::sync::atomic::Ordering::Relaxed);
     let native = NATIVE_DRAW.load(std::sync::atomic::Ordering::Relaxed);
     let hole = HOLE.with(|hole| hole.get());
+    let part = PART.with(|part| part.get());
+    let state = stencil;
     for y in min_y..max_y {
         for x in min_x..max_x {
             if hole.is_some_and(|[left, top, right, bottom]| x >= left && x < right && y >= top && y < bottom) {
                 continue;
+            }
+            let mut stencil = state;
+            if let Some(part) = &part {
+                let tile = nativeres_core::scissor::TILE as i32;
+                let (column, row) = ((x / tile) as usize, (y / tile) as usize);
+                if part.untested.contains(column, row) {
+                    stencil = None;
+                } else if !part.as_is.contains(column, row) {
+                    continue;
+                }
             }
             let center = if native {
                 ((x & !1) as f32 + 1.0, (y & !1) as f32 + 1.0) // REPLAY_NATIVE: the PSP pixel's centre

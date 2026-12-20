@@ -25,6 +25,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use nativeres_core::black_texels::BlackOutside;
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use nativeres_core::lit_tiles::{TileRect, Tiles, COLUMNS, ROWS};
+use nativeres_core::stencil_tiles::{self, Part};
 use nativeres_core::texel_grid::{GridSampling, KeptCorners};
 use nativeres_core::frame::{
     draw_flags, read_variant, test_flags, Draw, Frame, DIRECTIONAL_LIGHT_FLOATS, FrameVertex, GpuLights, GpuTransform, RawCamera, RawColors, RawTransform, ReadVariant,
@@ -4858,9 +4859,13 @@ impl Draws {
         true
     }
 
-    /// An untextured draw: the basic colour program, per-vertex colour.
-    fn draw_colored(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices) {
+    /// An untextured draw: the basic colour program, per-vertex colour; only
+    /// in the tiles `part` names (core `stencil_tiles`; None: everywhere).
+    fn draw_colored(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, part: Option<Part>) {
         let fade_tiles = self.lit_tiles.take();
+        if part == Some(Part::default()) {
+            return; // seen nowhere
+        }
         // The basic program has no clip distances: under a scissor the
         // region clip can't give exactly, it may draw past it (counted).
         if self.state.clip_slot.is_some_and(|slot| slot != 0) {
@@ -4943,14 +4948,44 @@ impl Draws {
         // Safe: vertices and indices in the frame pool, the programs set.
         unsafe {
             gxm::sceGxmSetVertexStream(context(), 0, out as *const c_void);
-            let in_tiles = match fade_tiles {
-                Some(lit) if read => self.fade_by_tile(&lit, draw, read_variant, indices, index_count),
+            let in_tiles = match (part, fade_tiles) {
+                (Some(part), _) => self.draw_part(&part, indices, index_count),
+                (None, Some(lit)) if read => self.fade_by_tile(&lit, draw, read_variant, indices, index_count),
                 _ => false,
             };
             if !in_tiles {
                 note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLES, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
             }
         }
+    }
+
+    /// An untextured draw into the screen (its state set) in `part`'s tiles:
+    /// with the program set, and without the stencil test where it passes
+    /// (core `stencil_tiles`). Always true: drawn.
+    ///
+    /// # Safety
+    /// As the sceGxmDraw it stands for: inside the scene, the draw's vertex
+    /// stream set, `count` indices at `indices`.
+    unsafe fn draw_part(&mut self, part: &Part, indices: *const u16, count: u32) -> bool {
+        const TILE: u32 = nativeres_core::scissor::TILE;
+        // (There: `can_draw_part`.)
+        let untested = self.programs.read_program(false, false, stencil_tiles::UNTESTED).map_or(null(), |program| program.program as *const c_void);
+        for (tiles, program) in [(part.as_is, self.state.fragment_program), (part.untested, untested)] {
+            for rect in tiles.rects() {
+                self.use_programs(self.state.vertex_program, null(), null(), program);
+                let (left, top) = (rect.x as u32 * TILE, rect.y as u32 * TILE);
+                let (right, bottom) = (left + rect.width as u32 * TILE - 1, top + rect.height as u32 * TILE - 1);
+                gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_OUTSIDE, left, top, right, bottom);
+                note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLES, gxm::INDEX_FORMAT_U16, indices as *const c_void, count));
+            }
+        }
+        self.state.scissor = None; // the next draw sets its own
+        if part.untested != Tiles::NONE {
+            stats().stencil_tile_draws += 1;
+            stats().stencil_tested_tiles += part.as_is.count();
+            stats().stencil_free_tiles += part.untested.count();
+        }
+        true
     }
 
     /// The fade of a glow buffer (its state set, its target PSP pixels 1:1):
@@ -5884,9 +5919,19 @@ pub fn glow_tiles(lit: Tiles) {
     draws().lit_tiles = Some(lit);
 }
 
-/// Untextured draw `draw` of `frame` (its indices: `indices`). Inside a target scene.
-pub fn draw_colored(frame: &Frame, draw: &Draw, indices: DrawIndices) {
-    draws().draw_colored(frame, draw, indices);
+/// Untextured draw `draw` of `frame` (its indices: `indices`), in `part`'s
+/// tiles of the screen only, if any (core `stencil_tiles`). Inside a target scene.
+pub fn draw_colored(frame: &Frame, draw: &Draw, indices: DrawIndices, part: Option<Part>) {
+    draws().draw_colored(frame, draw, indices, part);
+}
+
+/// Whether this frame's stencil tests can go by tile (core `stencil_tiles`):
+/// both programs made, the region clip free.
+pub fn can_draw_part() -> bool {
+    let draws = draws();
+    draws.choose_programs();
+    GPU_CLIP_ROWS.load(Ordering::Relaxed) <= 0
+        && [stencil_tiles::UNTESTED, ReadVariant::Generic].iter().all(|&variant| draws.programs.read_program(false, false, variant).is_some())
 }
 
 /// Draw `draw` of `frame` (its indices: `indices`) for its depths alone (core `hidden_draws`
