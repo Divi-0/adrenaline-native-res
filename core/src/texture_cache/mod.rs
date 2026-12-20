@@ -153,6 +153,13 @@ pub static KEEP_DRAWN: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// crystals were their palettes, `early_palettes::STILL_EARLY`), and Need for
 /// Speed's race has up to 90 a frame: 0.6-1.1 ms of the capture.
 pub static KEEP_DRAWN_SMALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Small VRAM textures not used for a while are re-checked at their first use
+/// whatever the frame's budget and deadline (debug `recheckreturned`, default
+/// on). Off: when the budget had room, as before 2026-12-20. Final Fantasy
+/// loads its two fog layers again as the menu closes, now and then each where
+/// the other was: a 128 KiB tile set used the budget up first, and the field
+/// came back for a frame with the old layers in the new ones' palettes.
+pub static RECHECK_RETURNED: AtomicBool = AtomicBool::new(true);
 /// Texture work per frame: once this long has passed since the display loop
 /// started, new textures wait for the next frame and re-checks are skipped.
 /// Final Fantasy's battle start brings ~25 new textures at once (a 50 ms
@@ -397,6 +404,8 @@ pub struct TextureStats {
     /// (`TextureCache::moved_on_from`), and watched RAM ones
     /// (`TextureCache::rewritten_since`).
     pub kept_drawn: u32,
+    /// Small VRAM textures back in use re-checked (`RECHECK_RETURNED`).
+    pub returned_checks: u32,
     /// Textures kept although their whole sample changed: the frame reads
     /// only their top rows, which hadn't (`TextureCache::moved_on`).
     pub top_rows_kept: u32,
@@ -714,6 +723,7 @@ impl TextureCache {
                 scans: 0,
                 moved_on: 0,
                 kept_drawn: 0,
+                returned_checks: 0,
                 top_rows_kept: 0,
                 top_row_decodes: 0,
                 staged_into_textures: 0,
@@ -1585,6 +1595,12 @@ impl TextureCache {
             }
             let entry = &mut self.entries[slot];
             let used_lately = render_count.wrapping_sub(entry.last_used) < crate::vram_requests::RECENT_FRAMES;
+            // (Big ones are sampled below. Nothing else tells these ones'
+            // old pixels: the capture takes no sample of them.)
+            let returned = !big
+                && is_in_vram(wanted)
+                && render_count.wrapping_sub(entry.last_used) > VERIFY_INTERVAL
+                && RECHECK_RETURNED.load(Ordering::Relaxed);
             entry.last_used = render_count;
             // Changed at its last re-check: re-checked now, past the budgets.
             let mut changing = entry.changes > 0 && !vram_pending;
@@ -1642,10 +1658,13 @@ impl TextureCache {
                 // One texture per frame may exceed the budget, otherwise
                 // textures bigger than the budget would never be re-checked.
                 let fits_budget = size <= self.verify_budget || self.verify_budget == VERIFY_BYTES_PER_FRAME;
-                if !fits_budget || self.past_deadline(host) {
+                if returned {
+                    self.stats.returned_checks += 1;
+                } else if !fits_budget || self.past_deadline(host) {
                     return self.ready(slot);
+                } else {
+                    self.verify_budget = self.verify_budget.saturating_sub(size);
                 }
-                self.verify_budget = self.verify_budget.saturating_sub(size);
             }
             if used_lately
                 && self.lookup_sample != 0

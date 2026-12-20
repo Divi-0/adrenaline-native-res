@@ -407,6 +407,7 @@ pub struct SharedTextureStats {
     finds: AtomicU32,
     scans: AtomicU32,
     kept_drawn: AtomicU32,
+    returned_checks: AtomicU32,
     top_rows_kept: AtomicU32,
     top_row_decodes: AtomicU32,
     staged_into_textures: AtomicU32,
@@ -426,6 +427,7 @@ pub static STATS: SharedTextureStats = SharedTextureStats {
     finds: AtomicU32::new(0),
     scans: AtomicU32::new(0),
     kept_drawn: AtomicU32::new(0),
+    returned_checks: AtomicU32::new(0),
     top_rows_kept: AtomicU32::new(0),
     top_row_decodes: AtomicU32::new(0),
     staged_into_textures: AtomicU32::new(0),
@@ -445,6 +447,7 @@ impl SharedTextureStats {
         add(&self.finds, stats.finds as u64);
         add(&self.scans, stats.scans as u64);
         add(&self.kept_drawn, stats.kept_drawn as u64);
+        add(&self.returned_checks, stats.returned_checks as u64);
         add(&self.top_rows_kept, stats.top_rows_kept as u64);
         add(&self.top_row_decodes, stats.top_row_decodes as u64);
         add(&self.staged_into_textures, stats.staged_into_textures as u64);
@@ -473,6 +476,7 @@ pub struct Counters {
     /// Big VRAM textures kept as the frame drew them, rewritten since
     /// (core `TextureStats::kept_drawn`).
     pub kept_drawn: u32,
+    pub returned_checks: u32,
     /// Textures shown although their whole sample changed: the frame reads
     /// only their top rows, which hadn't (`TextureCache::moved_on`).
     pub top_rows_kept: u32,
@@ -500,6 +504,7 @@ pub fn take_counters() -> Counters {
         finds: take(&STATS.finds),
         scans: take(&STATS.scans),
         kept_drawn: take(&STATS.kept_drawn),
+        returned_checks: take(&STATS.returned_checks),
         top_rows_kept: take(&STATS.top_rows_kept),
         top_row_decodes: take(&STATS.top_row_decodes),
         staged_into_textures: take(&STATS.staged_into_textures),

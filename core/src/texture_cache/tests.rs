@@ -955,6 +955,48 @@ fn a_vram_texture_unused_for_a_while_waits_for_its_copy() {
     assert_eq!(test.host.shows(new), test.host.data_hash(&bolt));
 }
 
+/// The fog as Final Fantasy's menu closes (filmed 2026-12-20, 1 of 12): its
+/// two layers come back each where the other was, beside a tile set that uses
+/// the frame's budget up. Both have to be the new ones at once.
+#[test]
+fn small_vram_textures_coming_back_are_rechecked_past_the_budget() {
+    let mut test = Test::new();
+    let tiles = texture(VRAM_START + 0x10_0000, 512, 256, format::CLUT8);
+    let fog = [0x1D_C800, 0x1D_E800].map(|offset| texture(VRAM_START + offset, 128, 128, format::CLUT4));
+    let field = [tiles, fog[0], fog[1]];
+    test.host.write(fog[0].address, 0x1111);
+    test.host.write(fog[1].address, 0x2222);
+    test.frame(&field);
+    test.idle_frames(VERIFY_INTERVAL + 1);
+    test.host.write(fog[0].address, 0x2222);
+    test.host.write(fog[1].address, 0x1111);
+    test.host.vram.generation += 1;
+    assert_eq!(test.frame(&field)[1..], [Lookup::Waiting; 2]);
+    test.host.vram.copied_generation = test.host.vram.generation;
+    let lookups = test.frame(&field);
+    for (lookup, fog) in lookups[1..].iter().zip(&fog) {
+        assert_eq!(test.host.shows(*lookup), test.host.data_hash(fog));
+    }
+    assert_eq!(test.cache.take_stats().returned_checks, 2);
+    // In use again, they keep to the budget and the interval.
+    test.frame(&field);
+    assert_eq!(test.cache.take_stats().returned_checks, 0);
+}
+
+/// The same past the deadline: a frame that waited for the plugin's copy
+/// looks them up late.
+#[test]
+fn a_small_vram_texture_coming_back_is_rechecked_past_the_deadline() {
+    let mut test = Test::new();
+    let fog = texture(VRAM_START + 0x1D_C800, 128, 128, format::CLUT4);
+    test.use_texture(&fog);
+    test.idle_frames(VERIFY_INTERVAL + 1);
+    test.host.write(fog.address, 0xABCD);
+    test.late_us = TEXTURE_DEADLINE_US as u64 + 1;
+    let lookup = test.use_texture(&fog);
+    assert_eq!(test.host.shows(lookup), test.host.data_hash(&fog));
+}
+
 #[test]
 fn a_vram_texture_used_recently_stays_while_a_copy_is_pending() {
     let mut test = Test::new();
