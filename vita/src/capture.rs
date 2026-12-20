@@ -136,14 +136,21 @@ fn vram_table() -> *mut VramRequestTable {
     sys::psp_to_vita(VRAM_REQUESTS_ADDRESS) as *mut VramRequestTable
 }
 
+/// A frame is published, its VRAM plan not yet (the bookkeeping after the
+/// publish): the display's lookups may come first, and a VRAM texture new to
+/// the table then counted as copied, as no request was on its way.
+static PLAN_COMING: AtomicBool = AtomicBool::new(false);
+
 /// The VRAM copy state for the display thread's texture cache.
 pub fn vram_state() -> VramState {
     let table = vram_table();
+    // Before the generation: once it is off, that is the plan's.
+    let coming = PLAN_COMING.load(Ordering::Acquire);
     // Safe: the table is mapped PSP memory the plugin also uses; all
     // accesses are volatile.
     unsafe {
         VramState {
-            generation: read_volatile(addr_of!((*table).generation)),
+            generation: read_volatile(addr_of!((*table).generation)).wrapping_add(coming as u32),
             copied_generation: read_volatile(addr_of!((*table).copied_generation)),
             changes: read_volatile(addr_of!((*table).changes)),
         }
@@ -2829,12 +2836,14 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     // (frames.rs, triple buffer).
                     let published: *const Frame = frame;
                     debug_hooks::call(debug_hooks::Point::FrameEnd, 7, 0);
+                    PLAN_COMING.store(true, Ordering::Relaxed);
                     frames::publish();
                     // Safe: see above; no reference to the building frame is
                     // used after the publish.
                     let frame = unsafe { &*published };
                     note_copy_reads(Some(frame.frame_number));
                     state.request_vram(Some(frame));
+                    PLAN_COMING.store(false, Ordering::Release);
                     ext::dump_finish(state, frame);
                 } else {
                     note_copy_reads(None);

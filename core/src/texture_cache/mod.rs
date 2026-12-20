@@ -929,6 +929,55 @@ impl TextureCache {
         }
     }
 
+    /// `prefetch` for a texture known from the recorded frame's list alone
+    /// (`early_frame::EarlyCursor::listed_textures`): `texture` as the
+    /// capture wrote it (its palette hash still an index), `words` where the
+    /// frame's palette words go. They may not be there yet, so an index
+    /// texture only (or one without a palette): its pixels don't depend on
+    /// them. `Entry::opaque_with` does: it names the palette by its words'
+    /// hash, so both are taken from one copy of whatever the words are now,
+    /// and another palette in the frame itself just doesn't match it.
+    ///
+    /// Big direct-colour ones are left to the frame: pictures a game makes
+    /// itself, mostly made again every frame (Final Fantasy's copies of the
+    /// screen at a battle's start).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn prefetch_listed<H: Host>(
+        &mut self,
+        host: &mut H,
+        staging: &mut [u8],
+        words: &[u32],
+        textures: &[TextureDescriptor],
+        texture: &TextureDescriptor,
+        levels: &crate::frame::TextureLevels,
+        start: &FrameStart,
+    ) -> Prefetched {
+        let uses_palette = texture::is_palette_format(texture.format);
+        if (uses_palette && !self.is_index_texture(texture)) || is_big_direct_colour(texture) || is_in_vram(texture) {
+            return Prefetched::Skipped;
+        }
+        // Most of a list, in every frame: before its palette is copied.
+        if self.find(texture).is_some() {
+            return Prefetched::Cached;
+        }
+        let mut wanted = *texture;
+        let mut palette = [0u32; 256];
+        let mut count = 0;
+        if uses_palette {
+            for (copy, word) in palette.iter_mut().zip(texture_palette(texture, words)) {
+                // Safe: a plain word; the copier may write it right now.
+                *copy = unsafe { core::ptr::read_volatile(word) };
+                count += 1;
+            }
+            wanted.palette_hash = texture::hash_words(&palette[..count]);
+        }
+        // The copy is the texture's palette alone.
+        wanted.palette_offset = 0;
+        // (No sample: the frame's lookup compares the capture's.)
+        self.prefetch(host, staging, &palette[..count], textures, &wanted, levels, 0, start)
+    }
+
     /// Re-checks one of the textures the next frame's lookups would re-check
     /// (used by the last frame, `VERIFY_INTERVAL` old by then), while the
     /// display thread has nothing else to do. Unchanged: it counts as
@@ -1511,11 +1560,7 @@ impl TextureCache {
             }
         }
 
-        // Its own blocks only: where the game asks for new ones all the time
-        // (NFS's race) some request is nearly always on its way.
-        let vram_pending = is_in_vram(wanted)
-            && host.vram().copy_pending()
-            && !(OWN_VRAM_COPY.load(Ordering::Relaxed) && host.vram_texture_copied(wanted));
+        let vram_pending = misses_vram_copy(host, wanted);
         // Compared by `sample_hash` at every use (palette textures too).
         let big = is_sampled_at_every_use(wanted);
         // Decoded on the worker, and new ones not hashed first.
@@ -2248,8 +2293,17 @@ fn largest_sampled_v_of_quads<'a>(mut corners: impl Iterator<Item = &'a crate::f
     }
 }
 
+/// True while a VRAM texture waits for the plugin's copy of its blocks. Its
+/// own blocks only: where the game asks for new ones all the time (NFS's
+/// race) some request is nearly always on its way.
+pub fn misses_vram_copy<H: Host>(host: &H, texture: &TextureDescriptor) -> bool {
+    is_in_vram(texture)
+        && host.vram().copy_pending()
+        && !(OWN_VRAM_COPY.load(Ordering::Relaxed) && host.vram_texture_copied(texture))
+}
+
 /// True if `texture` lies in PSP VRAM (any mirror's address).
-fn is_in_vram(texture: &TextureDescriptor) -> bool {
+pub fn is_in_vram(texture: &TextureDescriptor) -> bool {
     let address = texture.address & 0x0FFF_FFFF;
     (VRAM_START..VRAM_START + VRAM_SIZE).contains(&address)
 }

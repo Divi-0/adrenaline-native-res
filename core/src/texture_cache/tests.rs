@@ -2707,3 +2707,142 @@ fn a_sheet_rewritten_before_its_decode_shows_the_step_the_ge_drew() {
     assert!(wrong >= 30 && left_out > 0, "before: {wrong} of 80 frames wrong, {left_out} of them left out");
     assert_eq!(play(true, &steps), (0, 0, 40), "every frame its own step, a copy for each of the 40 changes");
 }
+
+/// Final Fantasy's battle textures (2026-12-20, frame 5394 of a render log):
+/// up to 16 in RAM, most 256x128 with 4- or 8-bit indices, one 512x512
+/// background.
+fn battle_textures() -> Vec<TextureDescriptor> {
+    let mut address = RAM_START;
+    let sizes = [(512, 512, format::CLUT8)].into_iter().chain([(256, 128, format::CLUT4); 8]).chain([(256, 128, format::CLUT8); 7]);
+    let make = |(width, height, texture_format): (u16, u16, u8)| {
+        let mut wanted = texture(address, width, height, texture_format);
+        address += texture::data_size(&wanted).unwrap();
+        wanted.clut_format = 3 | 0xFF << 8; // 8888 entries
+        (wanted.palette_word_count, wanted.palette_hash) = (if texture_format == format::CLUT4 { 16 } else { 256 }, 7);
+        wanted
+    };
+    sizes.map(make).collect()
+}
+
+impl Test {
+    /// The display waits for a frame that lists `textures` (as the capture
+    /// wrote them) and decodes the new ones, the frame's palette words being
+    /// `words` just now.
+    fn prefetch_list(&mut self, textures: &[TextureDescriptor], words: &[u32]) -> Vec<Prefetched> {
+        let start = FrameStart { render_count: self.render_count + 1, loop_start_us: self.host.now as u32, ..Default::default() };
+        let levels = crate::frame::TextureLevels::default();
+        let look = |wanted: &TextureDescriptor| self.cache.prefetch_listed(&mut self.host, &mut self.staging, words, textures, wanted, &levels, &start);
+        textures.iter().map(look).collect()
+    }
+}
+
+/// The battle appears: its textures left the arena since the last battle and
+/// take more than the deadline, so the frame was held, and lost as the next
+/// one was there a refresh later. Decoded in the wait before (the capture
+/// had walked the frame ~11 ms before its flip), they are all there, the
+/// same pixels.
+#[test]
+fn a_battles_first_frame_finds_its_textures_decoded_in_the_wait_before() {
+    let textures = battle_textures();
+    let run = |listed: bool| {
+        let mut test = Test::new();
+        load_new_picture(&mut test, 3);
+        test.idle_frames(1);
+        test.host.decode_us = 1_000;
+        if listed {
+            assert!(test.prefetch_list(&textures, &[]).iter().all(|&result| result == Prefetched::Decoded));
+            assert!(test.prefetch_list(&textures, &[]).iter().all(|&result| result == Prefetched::Cached));
+        }
+        let lookups = test.frame(&textures);
+        for (wanted, &lookup) in textures.iter().zip(&lookups).filter(|(_, &lookup)| lookup != Lookup::Waiting) {
+            assert_eq!(test.host.shows(lookup), test.host.data_hash(wanted));
+        }
+        (lookups.iter().filter(|&&lookup| lookup == Lookup::Waiting).count(), test.host.decodes)
+    };
+    assert_eq!(run(false), (3, 13), "held past the deadline");
+    assert_eq!(run(true), (0, 16), "shown, nothing decoded twice");
+}
+
+/// The list gives a texture before its palette's words are there for sure.
+/// The index texture is the same either way; "opaque with this palette" is
+/// only said of the words it was worked out from.
+#[test]
+fn a_listed_texture_is_called_opaque_only_with_the_palette_seen() {
+    let mut sky = texture(RAM_START, 32, 32, format::CLUT8);
+    (sky.clut_format, sky.palette_word_count, sky.palette_offset) = (3 | 0xFF << 8, 256, 16);
+    sky.palette_hash = 2; // the palette's index while the frame is recorded
+    let palette = |transparent: usize| (0..256).map(|i| if i == transparent { 0xFF } else { 0xFF00_0000 | i as u32 }).collect::<Vec<u32>>();
+    let opaque_rows = |seen: &[u32], drawn: &[u32]| {
+        let mut test = Test::new();
+        for word in 0..32 * 32 / 4 {
+            test.host.write(RAM_START + 4 * word, 0x0102_0304);
+        }
+        test.idle_frames(1);
+        let seen: Vec<u32> = [0; 16].iter().chain(seen).copied().collect();
+        assert_eq!(test.prefetch_list(&[sky], &seen), [Prefetched::Decoded]);
+        test.frame(&[]);
+        // The finished frame's: the hash of its words.
+        let finished = TextureDescriptor { palette_hash: texture::hash_words(drawn), palette_offset: 0, ..sky };
+        let start = FrameStart { render_count: test.cache.render_count, ..Default::default() };
+        let levels = crate::frame::TextureLevels::default();
+        let lookup = test.cache.look_up_one(&mut test.host, &mut test.staging, drawn, &[finished], &finished, &levels, (0, 0), TextureCopy::NONE, 0, &start, None);
+        assert!(matches!(lookup, Lookup::Ready(_)));
+        assert_eq!(test.host.decodes, 1);
+        test.cache.opaque_rows(0)
+    };
+    assert_eq!(opaque_rows(&palette(200), &palette(200)), texture::ALL_ROWS_OPAQUE, "the words were there");
+    assert_eq!(opaque_rows(&palette(200), &palette(3)), 0, "another palette by the frame's end (texels use entry 3)");
+    assert_eq!(opaque_rows(&[], &palette(200)), 0, "no words yet: not known");
+}
+
+/// Left to the frame: pictures the game makes itself (rewritten nearly
+/// every frame), what isn't kept as indices under the smooth filter, VRAM.
+#[test]
+fn listed_textures_left_to_their_frame() {
+    let mut test = Test::new();
+    let copy = texture(RAM_START, 512, 512, format::ABGR5551);
+    let sheet = texture(RAM_START, 64, 64, format::CLUT8);
+    let tiles = texture(VRAM_START, 64, 64, format::CLUT8);
+    test.idle_frames(1);
+    assert_eq!(test.prefetch_list(&[copy, sheet, tiles], &[]), [Prefetched::Skipped, Prefetched::Decoded, Prefetched::Skipped]);
+    test.smooth = true;
+    test.idle_frames(1);
+    let start = FrameStart { smooth: true, ..Default::default() };
+    let levels = crate::frame::TextureLevels::default();
+    assert_eq!(test.cache.prefetch_listed(&mut test.host, &mut test.staging, &[], &[sheet], &sheet, &levels, &start), Prefetched::Skipped);
+}
+
+/// Final Fantasy's battles load a message window's 64 KiB into VRAM and draw
+/// it at once. The frame's plan asks for the copy, which is there ~4 ms
+/// later. The frame waits for that (the Vita's `wait_for_copies`) and looks
+/// the texture up again: this frame's pixels, the other textures looked up
+/// once.
+#[test]
+fn a_frame_takes_its_new_vram_texture_once_the_copy_is_there() {
+    let window = texture(VRAM_START + 0x17_8000, 512, 128, format::CLUT8);
+    let wanted = [small_texture(RAM_START), window, small_texture(RAM_START + 0x1_0000)];
+    let mut frame = crate::frame::new_boxed_frame();
+    for texture in wanted {
+        frame.add_texture(texture);
+    }
+    let mut test = Test::new();
+    let mut out = [Lookup::Unavailable; MAX_TEXTURES];
+    let start = FrameStart { frame_number: 1, render_count: 1, loop_start_us: test.host.now as u32, ..Default::default() };
+    // Published, its plan not yet: the plan on its way counts as a request
+    // (`capture::vram_state`). Then the request itself, then the copy.
+    test.host.vram.generation = 1;
+    test.cache.textures_for_frame(&mut test.host, &mut test.staging, &frame, start, &mut out);
+    assert!(matches!(out[0], Lookup::Ready(_)) && matches!(out[2], Lookup::Ready(_)));
+    assert_eq!(out[1], Lookup::Waiting);
+    assert!(misses_vram_copy(&test.host, &window) && !misses_vram_copy(&test.host, &wanted[0]));
+    test.host.write(window.address, 0xABCD); // what the copy brings
+    test.host.now += 4_000;
+    test.host.vram.copied_generation = 1;
+    assert!(!misses_vram_copy(&test.host, &window));
+    let others = (out[0], out[2]);
+    test.cache.resume_lookups(&test.host, start.loop_start_us);
+    test.cache.look_up_rest(&mut test.host, &mut test.staging, &frame, &start, &mut out);
+    assert_eq!(test.host.shows(out[1]), test.host.data_hash(&window));
+    assert_eq!((out[0], out[2]), others);
+    assert_eq!((test.host.decodes, test.cache.take_stats().finds), (3, 4), "the others not looked up again");
+}

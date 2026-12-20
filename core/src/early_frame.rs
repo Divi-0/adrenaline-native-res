@@ -34,6 +34,12 @@
 //! ready draws in final order. The board's generation changes when the next
 //! frame starts: a cursor of an older frame gets `Poll::Gone`. Nothing here
 //! runs unless `ENABLED` (debug `stagec`) was on when the frame started.
+//!
+//! **A frame the recorder makes alone** (2D games: Final Fantasy) has no
+//! direct draw, so no checkpoint and no ready draw before its end. Its
+//! textures' descriptors are known all the same as the capture walks it:
+//! after such a frame the capture notes how many the next one has so far
+//! (`note_textures`), enough to decode new ones ahead (`listed_textures`).
 
 use core::ops::Range;
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -153,6 +159,10 @@ pub struct EarlyBoard {
     slots: [Slot; CHECKPOINTS],
     /// Checkpoints published this frame.
     published: AtomicU32,
+    /// The last frame had no checkpoint: this one's textures are noted, and
+    /// how many it has so far (`note_textures`).
+    lists_textures: AtomicBool,
+    textures: AtomicU32,
     /// The frame slot the capture records into (`set_frame`; null: none),
     /// the number the frame will get at its end, and its vertex bases.
     frame: AtomicPtr<Frame>,
@@ -181,6 +191,8 @@ impl EarlyBoard {
             close_jobs: [const { AtomicU32::new(0) }; MAX_BOARD_SEGMENTS],
             slots: [const { Slot::EMPTY }; CHECKPOINTS],
             published: AtomicU32::new(0),
+            lists_textures: AtomicBool::new(false),
+            textures: AtomicU32::new(0),
             frame: AtomicPtr::new(core::ptr::null_mut()),
             frame_number: AtomicU32::new(0),
             raw_vertices: AtomicPtr::new(core::ptr::null_mut()),
@@ -201,6 +213,8 @@ impl EarlyBoard {
         // Odd first: a reader in the middle of the old frame sees it change.
         self.generation.store(generation | 1, Ordering::Relaxed);
         fence(Ordering::Release);
+        self.lists_textures.store(generation != 0 && self.published.load(Ordering::Relaxed) == 0, Ordering::Relaxed);
+        self.textures.store(0, Ordering::Relaxed);
         self.published.store(0, Ordering::Relaxed);
         self.stream.store(stream as *const DrawStream as *mut DrawStream, Ordering::Relaxed);
         self.direct_draws.store(draws as *mut Draw, Ordering::Relaxed);
@@ -286,6 +300,16 @@ impl EarlyBoard {
         slot.seq.store(number.wrapping_add(1), Ordering::Release);
         self.published.store(number.wrapping_add(1), Ordering::Release);
         crate::debug_hooks::call(crate::debug_hooks::Point::EarlyCheckpoint, self.generation.load(Ordering::Relaxed), number.wrapping_add(1));
+    }
+
+    /// The frame has `count` textures so far, their descriptors and mip
+    /// levels written (release: seen by a reader that sees the count). Only
+    /// after a frame without checkpoints: the others' textures come with
+    /// their ready draws, and their palettes.
+    pub fn note_textures(&self, count: u32) {
+        if self.lists_textures.load(Ordering::Relaxed) && self.textures.load(Ordering::Relaxed) != count {
+            self.textures.store(count, Ordering::Release);
+        }
     }
 
     // ---- Readers.
@@ -462,6 +486,16 @@ impl EarlyCursor {
         board.generation.load(Ordering::Acquire) == self.generation
     }
 
+    /// How many textures of the cursor's frame (`EarlyBoard::frame`) may be
+    /// read: their descriptors (the palette hash still the palette's index)
+    /// and mip levels, not their palettes' words. 0 for a frame that doesn't
+    /// list them (`EarlyBoard::note_textures`). What was read is this
+    /// frame's only if `still_open` says so afterwards.
+    pub fn listed_textures(&self, board: &EarlyBoard) -> u32 {
+        let count = board.textures.load(Ordering::Acquire);
+        if self.current(board) { count } else { 0 }
+    }
+
     /// The next ready draws in final order (moving on past them), `Wait`
     /// if none are ready yet, `Gone` if the board holds another frame now.
     pub fn poll(&mut self, board: &EarlyBoard) -> Poll {
@@ -627,6 +661,38 @@ mod tests {
         board.begin(&stream, core::ptr::null(), core::ptr::null());
         assert_eq!(cursor.poll(&board), Poll::Gone);
         assert!(EarlyCursor::start(&board).is_some(), "the new frame can be followed");
+    }
+
+    /// Final Fantasy: every draw is the recorder's, so no draw is ready before
+    /// the frame's end (`prefetch_decodes` stood at 0 through four battles).
+    /// Its textures are listed instead, from the second such frame on.
+    #[test]
+    fn a_frame_without_checkpoints_lists_its_textures() {
+        let stream = Box::new(DrawStream::new());
+        let board = board_for(&stream);
+        board.note_textures(3);
+        let cursor = EarlyCursor::start(&board).unwrap();
+        assert_eq!(cursor.listed_textures(&board), 0, "nothing known about the game yet");
+        board.begin(&stream, core::ptr::null(), core::ptr::null());
+        assert_eq!(cursor.listed_textures(&board), 0, "another frame's");
+        let mut cursor = EarlyCursor::start(&board).unwrap();
+        assert_eq!(cursor.listed_textures(&board), 0);
+        for count in [1, 1, 2, 15] {
+            board.note_textures(count);
+            assert_eq!(cursor.poll(&board), Poll::Wait(Stall::NoCheckpoint), "no draw is ready");
+            assert_eq!(cursor.listed_textures(&board), count);
+        }
+        assert!(cursor.still_open(&board));
+        board.close();
+        assert_eq!(cursor.listed_textures(&board), 0, "its end rewrites the descriptors");
+        assert!(!cursor.still_open(&board));
+        // A frame with checkpoints: the next one's textures come with its draws.
+        board.begin(&stream, core::ptr::null(), core::ptr::null());
+        board.set_direct(0, 0);
+        board.checkpoint(counts(1, 1));
+        board.begin(&stream, core::ptr::null(), core::ptr::null());
+        board.note_textures(4);
+        assert_eq!(EarlyCursor::start(&board).unwrap().listed_textures(&board), 0);
     }
 
     #[test]
