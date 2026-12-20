@@ -2888,3 +2888,121 @@ fn a_frame_takes_its_new_vram_texture_once_the_copy_is_there() {
     assert_eq!((out[0], out[2]), others);
     assert_eq!((test.host.decodes, test.cache.take_stats().finds), (3, 4), "the others not looked up again");
 }
+
+/// Persona 2's movies (2026-12-20): two 512x512 8888 buffers in turn, each
+/// one's rows from 272 on the other's first rows, drawn one texel to a pixel
+/// in 64-pixel strips. A frame drawing `movie` as the memory is now, and
+/// `others` beside it.
+fn movie_strips(host: &FakeHost, movie: TextureDescriptor, others: &[TextureDescriptor]) -> Box<Frame> {
+    use crate::frame::{draw_flags, Draw, FrameVertex};
+    let mut frame = crate::frame::new_boxed_frame();
+    let index = frame.add_texture(movie).unwrap();
+    for x in (0..480).step_by(64) {
+        let corner = |x: u32, y: u32| FrameVertex { x: x as f32, y: y as f32, u: x as f32 / 512.0, v: y as f32 / 512.0, w: 1.0, color: !0, ..Default::default() };
+        let (first_vertex, first_index) = (frame.vertices().len() as u32, frame.indices().len() as u32);
+        for at in [corner(x, 0), corner(x + 64, 0), corner(x, 272), corner(x, 272), corner(x + 64, 0), corner(x + 64, 272)] {
+            frame.add_corner(first_vertex, at).unwrap();
+        }
+        let flags = draw_flags::TEXTURED | draw_flags::LINEAR_FILTER | draw_flags::CLAMP_U | draw_flags::CLAMP_V;
+        frame.finish_draw(Draw { first_vertex, first_index, texture: index, flags, scissor_right: 479, scissor_bottom: 271, ..Default::default() });
+    }
+    frame.texture_samples[0] = staging::quick_hash(host, &movie);
+    frame.texture_samples[MAX_TEXTURES] = staging::top_hash(host, &movie);
+    for &other in others {
+        frame.add_texture(other).unwrap();
+    }
+    frame
+}
+
+/// For the tests that need `KEEP_TURNS` as it is: one switches it off.
+static KEEP_TURNS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Persona 2's ending movie (2026-12-20): a new picture a frame, now and then
+/// the last one again, other textures using the arena so that it holds four
+/// of the movie's. Five are in use at a time, so every fifth lies in main
+/// memory, which is short: it was given up while the other buffer was drawn
+/// and decoded whole as a new one in the next frame. The Vita's counters
+/// said so: decodes = top row decodes + evictions in each of 31 seconds
+/// (874 of 980 top rows only, 106 evictions). Kept, every picture is
+/// decoded once, down to its drawn rows, with no more memory.
+#[test]
+fn a_movies_other_buffer_stays_cached_while_main_memory_is_short() {
+    let _lock = KEEP_TURNS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    // `hold`: how many frames draw each picture; `short`: main memory free
+    // without the movie. Per 200 frames after the start: pictures, decodes,
+    // top row decodes, evictions; then the most bytes of textures at a time.
+    let play = |keep: bool, hold: u32, short: u32| {
+        KEEP_TURNS.store(keep, Ordering::Relaxed);
+        let mut test = Test::new();
+        test.host.arena_bytes = 6 * 1024 * 1024;
+        test.host.memory = short;
+        let others: Vec<_> = (0..96).map(|i| small_texture(RAM_START + 0x20_0000 + i * 0x100)).collect();
+        let (mut pictures, mut buffer, mut most) = (0u32, 0, 0);
+        for n in 0..300u32 {
+            if n == 100 {
+                test.cache.take_stats();
+                pictures = 0;
+            }
+            if n % hold == 0 && n % 14 != 13 {
+                pictures += 1;
+                buffer ^= 1;
+                for word in 0..512 * 272 {
+                    test.host.write(RAM_START + buffer * 0x8_8000 + 4 * word, (n + 1) << 20 ^ word);
+                }
+            }
+            let movie = texture(RAM_START + buffer * 0x8_8000, 512, 512, format::ABGR8888);
+            let frame = movie_strips(&test.host, movie, &others);
+            test.render_count += 1;
+            let start = FrameStart { frame_number: test.render_count, render_count: test.render_count, loop_start_us: test.host.now as u32, ..Default::default() };
+            let mut out = [Lookup::Unavailable; MAX_TEXTURES];
+            test.cache.textures_for_frame(&mut test.host, &mut test.staging, &frame, start, &mut out);
+            assert_eq!(test.cache.moved_on(&frame), 0);
+            // The picture drawn is this frame's: its top rows, or all.
+            let Lookup::Ready(drawn) = out[0] else { panic!("frame {n}: {:?}", out[0]) };
+            let shown = TextureDescriptor { height: test.host.rows[&drawn.handle], ..movie };
+            assert_eq!(test.host.contents[&drawn.handle], test.host.data_hash(&shown), "frame {n}");
+            most = most.max(test.cache.bytes());
+        }
+        KEEP_TURNS.store(true, Ordering::Relaxed);
+        let stats = test.cache.take_stats();
+        assert_eq!(stats.create_failures, 0);
+        ((pictures, stats.decodes, stats.top_row_decodes, stats.evictions), most)
+    };
+    let mib = 1024 * 1024;
+    let (before, most_before) = play(false, 1, 5 * mib);
+    let (after, most_after) = play(true, 1, 5 * mib);
+    println!("per 200 frames: pictures, decodes, top rows, evictions: before {before:?}, after {after:?}");
+    let (pictures, decodes, top_rows, evictions) = before;
+    assert!(decodes == pictures && evictions > pictures / 8 && top_rows + evictions == decodes, "before: {before:?}");
+    assert_eq!(after, (pictures, pictures, pictures, 0), "every picture's drawn rows, once");
+    assert!(most_after <= most_before, "no more memory: {most_after} and {most_before}");
+    // Each picture in two frames (a 60 fps display loop): the other buffer
+    // was last used three frames ago when its turn comes.
+    let (twice, _) = play(true, 2, 5 * mib);
+    assert!(twice.1 == twice.2 && twice.3 == 0, "{twice:?}");
+}
+
+/// The other side of it: a picture no frame draws any more leaves main
+/// memory a few frames later, a picture less tall than that at once, and
+/// with less than `MEMORY_MINIMUM` free both at once, as before.
+#[test]
+fn a_movie_that_ended_gives_its_main_memory_back() {
+    let _lock = KEEP_TURNS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    // `memory`: free without the movie, from the frame after it on.
+    let leaves_after = |height: u16, memory: u32| {
+        let mut test = Test::new();
+        test.use_texture(&texture(RAM_START, 512, height, format::ABGR8888));
+        test.cache.take_stats();
+        test.host.memory = memory;
+        (1..20).find(|_| {
+            test.idle_frames(1);
+            test.cache.take_stats().evictions == 1
+        })
+    };
+    let mib = 1024 * 1024;
+    assert_eq!(leaves_after(512, 5 * mib), Some(RETIRE_FRAMES + 1));
+    assert_eq!(leaves_after(256, 5 * mib), Some(2));
+    // (1 MiB of it the movie's own.)
+    assert_eq!(leaves_after(512, 3 * mib - 1), Some(2));
+    assert_eq!(leaves_after(512, 64 * mib), None, "memory enough: it stays");
+}

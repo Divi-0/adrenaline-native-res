@@ -23,8 +23,10 @@
 //!   Only textures of this kind are given up for main memory: arena
 //!   textures don't use any.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use super::gpu::{GpuTexture, TextureShape};
-use super::{Host, TextureCache, CACHE_SIZE};
+use super::{is_in_vram, Entry, Host, TextureCache, CACHE_SIZE};
 
 /// Memory for decoded textures, cached and retired (RGBA8888: a 256x256
 /// texture is 256 KiB). 24 MiB ran the PSP emulator out of memory in Final
@@ -45,6 +47,20 @@ pub const ARENA_SLACK: u32 = 1024 * 1024;
 /// Textures leave a full arena only when no frame used them for this long:
 /// fewer (or none) leave rather than ones that come back right away.
 pub const ARENA_IDLE_FRAMES: u32 = 30;
+
+/// Whether pictures of the screen that take turns stay cached while main
+/// memory is short (`TextureCache::takes_turns`; debug `keepturns`, on by
+/// default; off: given up as soon as a frame doesn't use them, as before
+/// 2026-12-20).
+///
+/// Persona 2's movies draw two 1 MiB buffers in turn. Five such textures are
+/// in use at a time (the two buffers', and three the GPU may still read);
+/// where the arena holds four, every fifth one is a block of its own, and
+/// with 5 MiB of main memory free `trim` gave it up while the other buffer
+/// was drawn. Its turn came in that very frame: decoded as a new texture,
+/// so whole (1 MiB) instead of down to the rows drawn (544 KiB), 1-6 times
+/// a second.
+pub static KEEP_TURNS: AtomicBool = AtomicBool::new(true);
 
 /// A texture taken out of the cache, see the module description.
 #[derive(Clone, Copy)]
@@ -152,11 +168,29 @@ impl TextureCache {
         evicted
     }
 
+    /// True if the texture of `entry` is a picture of the screen (a movie
+    /// frame, a copy of the framebuffer: taller than the screen, in RAM)
+    /// that a frame used so lately that its turn may come now: games draw
+    /// such buffers in turn, rewriting the one not shown.
+    ///
+    /// Kept, it takes no more memory than given up: rewritten, its next use
+    /// retires it in the same frame `trim` would have. One that isn't used
+    /// again is given up once its last use is more than `RETIRE_FRAMES`
+    /// frames ago (two frames later than without this). Not longer: a scene
+    /// change needs the memory (kept 8 frames, textures coming in over a few
+    /// frames found none up to half as often again).
+    fn takes_turns(&self, entry: &Entry) -> bool {
+        entry.last_used + RETIRE_FRAMES >= self.render_count
+            && crate::texture::top_sample_words(&entry.key).is_some()
+            && !is_in_vram(&entry.key)
+            && KEEP_TURNS.load(Ordering::Relaxed)
+    }
+
     /// Retires the least recently used texture in `memory` that no frame
-    /// used for `idle_frames` frames. False if there is none (or the
-    /// retired list is full).
-    fn evict_idle(&mut self, memory: Memory, idle_frames: u32) -> bool {
-        let Some(oldest) = self.least_recently_used(memory) else {
+    /// used for `idle_frames` frames; with `keep_turns` not one that
+    /// `takes_turns`. False if there is none (or the retired list is full).
+    fn evict_idle(&mut self, memory: Memory, idle_frames: u32, keep_turns: bool) -> bool {
+        let Some(oldest) = self.least_recently_used(memory, keep_turns) else {
             return false;
         };
         if self.entries[oldest].last_used + idle_frames >= self.render_count {
@@ -170,7 +204,7 @@ impl TextureCache {
     /// with it) right away, for room now (`evict_idle` retires it, for room
     /// a few frames on). False if there is none.
     fn free_idle<H: Host>(&mut self, host: &mut H, memory: Memory, idle_frames: u32) -> bool {
-        let Some(oldest) = self.least_recently_used(memory) else {
+        let Some(oldest) = self.least_recently_used(memory, false) else {
             return false;
         };
         let entry = self.entries[oldest];
@@ -243,7 +277,9 @@ impl TextureCache {
         while host.free_memory() < MEMORY_RESERVE && self.free_one_retired(host, Memory::OwnBlock) {}
         for _ in 0..8 {
             // Only textures the last frame didn't use: the current one may need the rest.
-            if host.free_memory() >= MEMORY_RESERVE || !self.evict_idle(Memory::OwnBlock, 1) {
+            // (With next to nothing free, those that take turns too.)
+            let free = host.free_memory();
+            if free >= MEMORY_RESERVE || !self.evict_idle(Memory::OwnBlock, 1, free >= MEMORY_MINIMUM) {
                 break;
             }
         }
@@ -252,7 +288,7 @@ impl TextureCache {
         // then textures unused for a while leave it.
         while self.arena.free_bytes() < ARENA_SLACK && self.free_one_retired(host, Memory::Arena) {}
         for _ in 0..8 {
-            if !self.arena_short() || !self.evict_idle(Memory::Arena, ARENA_IDLE_FRAMES) {
+            if !self.arena_short() || !self.evict_idle(Memory::Arena, ARENA_IDLE_FRAMES, false) {
                 break;
             }
         }
@@ -306,13 +342,15 @@ impl TextureCache {
     }
 
     /// The least recently used cached texture in `memory` that this frame
-    /// doesn't need.
-    pub(super) fn least_recently_used(&self, memory: Memory) -> Option<usize> {
+    /// doesn't need; with `keep_turns` none that `takes_turns`.
+    #[inline(never)]
+    pub(super) fn least_recently_used(&self, memory: Memory, keep_turns: bool) -> Option<usize> {
         let mut oldest: Option<usize> = None;
         for (slot, entry) in self.entries.iter().enumerate() {
             if entry.texture.is_some_and(|texture| memory.holds(texture))
                 && entry.last_used != self.render_count
                 && oldest.map_or(true, |oldest| entry.last_used < self.entries[oldest].last_used)
+                && !(keep_turns && self.takes_turns(entry))
             {
                 oldest = Some(slot);
             }
@@ -329,7 +367,7 @@ impl TextureCache {
             if self.free_one_retired(host, Memory::Any) {
                 continue;
             }
-            let Some(oldest) = self.least_recently_used(Memory::Any) else {
+            let Some(oldest) = self.least_recently_used(Memory::Any, false) else {
                 break; // everything is needed this frame: go over budget
             };
             if !self.evict_old(oldest) {
@@ -339,7 +377,7 @@ impl TextureCache {
         if let Some(free) = self.entries.iter().position(|entry| entry.texture.is_none()) {
             return Some(free);
         }
-        let oldest = self.least_recently_used(Memory::Any)?;
+        let oldest = self.least_recently_used(Memory::Any, false)?;
         self.evict_old(oldest).then_some(oldest)
     }
 }
