@@ -1010,21 +1010,12 @@ fn viewport_centre(frame: &Frame, draw: &Draw) -> Option<(f32, f32)> {
     frame.transform_of(draw).map(|transform| (transform.viewport[0], transform.viewport[1])).or_else(|| draw.screen_centre())
 }
 
-/// A screen coordinate in subpixels as the GE has it. Transformed vertices
-/// (`centre`: the viewport's centre, screen offset taken off): the GE adds
-/// the scaled coordinate to the centre register (in 2048 .. 4096, a
-/// multiple of 1/16) with its adder, which truncates the smaller term to
-/// 1/16 toward zero (`ge_math::add`): left of and above the centre the
-/// position rounds up, right of and below it down (Kenka Bancho's button
-/// hints at y 11.98 are at 12, its stamp at y 215.98 at 215.94: measured
-/// against Sony's picture). Through mode: floor(x x 16). (In 32 bits: the
-/// GE's screen coordinates end at 4096, and the A9 converts to 64 only in
-/// software.)
+/// A screen coordinate in subpixels as the GE has it (`ge_math::
+/// screen_subpixel`: toward the viewport's centre for transformed vertices,
+/// Kenka Bancho's button hints at y 11.98 are at 12, its stamp at y 215.98
+/// at 215.94, measured against Sony's picture; through mode floors).
 fn subpixel(value: f32, centre: Option<f32>) -> i32 {
-    match centre {
-        Some(centre) => ((centre * 16.0) as i32).wrapping_add(((value - centre) * 16.0) as i32),
-        None => ge_math::floor(value * 16.0) as i32,
-    }
+    ge_math::screen_subpixel(value, centre)
 }
 
 /// Whether the draw's w is the same for every vertex: through mode, or a

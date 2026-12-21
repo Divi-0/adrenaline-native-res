@@ -281,6 +281,30 @@ pub fn add(a: f32, b: f32) -> f32 {
     f32::from_bits(ba) + f32::from_bits(bb)
 }
 
+/// A screen coordinate in 1/16 pixels as the GE has it, from our float
+/// position `value` (PSP pixels, screen offset taken off). A transformed
+/// vertex (`centre`: its viewport's centre, screen offset taken off): the GE
+/// adds the scaled coordinate to the centre register with its adder (`add`;
+/// the register lies in 2048 .. 4096, where a float24 steps by 1/16), which
+/// truncates the smaller term to 1/16 toward zero; the rasterizer then floors
+/// the exact sum to 1/16 (ppsspp-ref GEMath.h `GEAdd`, `GEViewport`;
+/// TransformUnit.cpp `ClipToScreenInternal`). So left of and above the centre
+/// a position rounds up, right of and below it down. Through mode (`None`):
+/// floor(x x 16). (In 32 bits: the GE's screen coordinates end at 4096, and
+/// the A9 converts to 64 only in software.)
+pub fn screen_subpixel(value: f32, centre: Option<f32>) -> i32 {
+    match centre {
+        Some(centre) => ((centre * 16.0) as i32).wrapping_add(((value - centre) * 16.0) as i32),
+        None => floor(value * 16.0) as i32,
+    }
+}
+
+/// `screen_subpixel` of a transformed vertex, back in pixels: the position
+/// the GE rasterizes and interpolates from.
+pub fn screen_position(value: f32, centre: f32) -> f32 {
+    screen_subpixel(value, Some(centre)) as f32 * (1.0 / 16.0)
+}
+
 /// A screen coordinate (`GEViewport`): component / w as component x the
 /// reciprocal, truncated, then scaled and offset; `None` where the GE's
 /// arithmetic isn't modelled (w zero, denormal, huge or not finite).
@@ -966,6 +990,33 @@ mod tests {
         assert_eq!(recip(1.0), 1.0);
         assert_eq!(recip(4.0), 0.25);
         assert_eq!(recip(-2.0), -0.5);
+    }
+
+    /// Phantasy Star Portable's character creator: the bottom bar's dark
+    /// border strip (texels 44, 45 opaque of a 1.52 texels per pixel column,
+    /// v 44 .. 76 over y 239.99947 .. 260.99936, viewport centre (240, 136)).
+    /// The GE has its top at 239.9375 and its left at 0.0625, not at 240 and
+    /// 0: at the centre of PSP row 241 it samples t = 44 + 1.5625 x 32 / 21 =
+    /// 46.381 texels, 1/16 texel cut: 45 + 14/16, so 2/16 of the opaque
+    /// texel 45; Sony's picture 123 = 132 - 2/16 x (132 - 62). From 240 it
+    /// would be 46.286, 45 + 12/16: 4/16 of it, 115 (the replay without
+    /// `--ge-positions`).
+    #[test]
+    fn the_ge_puts_transformed_positions_on_sixteenths_toward_the_viewport_centre() {
+        assert_eq!(screen_position(239.99947, 136.0), 239.9375);
+        assert_eq!(screen_position(260.99936, 136.0), 260.9375);
+        assert_eq!(screen_position(0.0027770996, 240.0), 0.0625);
+        assert_eq!(screen_position(479.99677, 240.0), 479.9375);
+        // Above the centre up, below it down; on a sixteenth unchanged.
+        assert_eq!(screen_position(11.981895, 136.0), 12.0);
+        assert_eq!(screen_position(215.97878, 136.0), 215.9375);
+        assert_eq!(screen_position(100.25, 136.0), 100.25);
+        // Through mode floors.
+        assert_eq!(screen_subpixel(11.981895, None), 191);
+        let t = |top: f32| 44.0 + (241.5 - top) * 32.0 / 21.0;
+        let cut = |t: f32| floor(t * 16.0) as i32 - 8;
+        assert_eq!(cut(t(screen_position(239.99947, 136.0))) & 15, 14);
+        assert_eq!(cut(t(240.0)) & 15, 12);
     }
 
     #[test]

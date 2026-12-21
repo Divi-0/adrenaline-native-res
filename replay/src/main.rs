@@ -444,6 +444,11 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
     if std::env::args().any(|arg| arg == "--float-blend16") || std::env::var_os("REPLAY_FLOAT_BLEND16").is_some() {
         raster::SIXTEEN_BIT_GE_BLEND.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--ge-positions` (model): transformed corners on the GE's 1/16 pixel
+    // grid (raster `GE_POSITIONS`; also REPLAY_GE_POSITIONS=1).
+    if std::env::args().any(|arg| arg == "--ge-positions") || std::env::var_os("REPLAY_GE_POSITIONS").is_some() {
+        raster::GE_POSITIONS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // Like the Vita once its alpha-test program exists: textured draws are
     // alpha-tested in the shader (this rasterizer tests every draw).
     // NATIVERES_BLEND_ALPHA_TEST=1: blending stands in as before (A/B).
