@@ -449,6 +449,18 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
     if std::env::args().any(|arg| arg == "--ge-positions") || std::env::var_os("REPLAY_GE_POSITIONS").is_some() {
         raster::GE_POSITIONS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    // Its rules, each on with it (raster `SAMPLE_LINES`, `TEXEL_CUT`,
+    // `NEAREST_TIE`, `CENTRE_TEXELS`): `--no-<rule>` leaves one out.
+    for (flag, rule) in [
+        ("--no-sample-lines", &raster::SAMPLE_LINES),
+        ("--no-texel-cut", &raster::TEXEL_CUT),
+        ("--no-nearest-tie", &raster::NEAREST_TIE),
+        ("--no-centre-texels", &raster::CENTRE_TEXELS),
+    ] {
+        if std::env::args().any(|arg| arg == flag) {
+            rule.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     // Like the Vita once its alpha-test program exists: textured draws are
     // alpha-tested in the shader (this rasterizer tests every draw).
     // NATIVERES_BLEND_ALPHA_TEST=1: blending stands in as before (A/B).

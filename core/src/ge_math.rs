@@ -305,6 +305,85 @@ pub fn screen_position(value: f32, centre: f32) -> f32 {
     screen_subpixel(value, Some(centre)) as f32 * (1.0 / 16.0)
 }
 
+/// Whether a 2x sample lying exactly on a triangle's edge is inside it.
+/// Our 2x samples sit a quarter pixel either side of a PSP pixel's centre,
+/// and with positions on the GE's 1/16 grid (`screen_position`) edges often
+/// run exactly through a row or column of them; a fill rule would then give
+/// the whole row to one side, where the GE, which samples only the centre,
+/// covers the pixel or not (Need for Speed's billboard: its lower edge at y
+/// 126.25 took 2x row 252, half of PSP row 126, which the GE leaves out; a
+/// HUD bar ending at 208.75 left out 2x row 417, which the GE covers in PSP
+/// row 208). Such a sample takes the side of its PSP pixel's centre:
+/// `at_centre` is the edge function there (positive inside); where that is
+/// on the edge too, the GE's own rule decides (`top_left`: the edge is a
+/// top or left one; ppsspp-ref Rasterizer.cpp `IsRightSideOrFlatBottomLine`
+/// leaves out flat bottom and right edges).
+pub fn sample_on_edge_inside(at_centre: f32, top_left: bool) -> bool {
+    if at_centre != 0.0 { at_centre > 0.0 } else { top_left }
+}
+
+/// A texture coordinate in texels as the GE's sampler takes it, in 1/16
+/// texels truncated toward zero (ppsspp-ref GPU/Software/Sampler.cpp
+/// `TexelFixed`, probed: gpu/probe exp57); the nearest filter takes the
+/// texel `>> 4`, the bilinear one moves it half a texel back (- 8) and
+/// mixes by the last four bits. Out of i32 range (and NaN) `i32::MIN`, as
+/// the GE (exp5: s >= 2^18 on a 512 wide repeating texture reads texel 0).
+pub fn texel_fixed(texels: f32) -> i32 {
+    let fixed = texels * 16.0;
+    if fixed >= -2147483648.0 && fixed < 2147483648.0 { fixed as i32 } else { i32::MIN }
+}
+
+/// `texel_fixed` back in texels: where the GE samples (Kenka Bancho's word
+/// game: a steep band of one texel column whose rows Sony's picture shows
+/// 1/32 of a texel above ours, the mean of the cut).
+pub fn texel_cut(texels: f32) -> f32 {
+    texel_fixed(texels) as f32 * (1.0 / 16.0)
+}
+
+/// How far below an exact texel edge the GE's nearest sample lands: its
+/// texture planes have floored gradients from an approximate reciprocal and
+/// floored values (ppsspp-ref Rasterizer.cpp `ComputePlane`, `PlaneSpan`),
+/// so a sample our float arithmetic puts on an edge the GE has a hair
+/// before it.
+pub const NEAREST_TIE: f32 = 1.0 / 4096.0;
+
+/// The texel the GE's nearest filter takes at `texels` (`texel_fixed >> 4`),
+/// a sample on an exact texel edge the texel before it (`NEAREST_TIE`).
+/// Kenka Bancho's move list: a glyph quad at one texel per pixel from x
+/// 19.5 (the GE's position of 19.4834), u from texel 35: every PSP centre
+/// lies on a texel edge (u 36.0 at x 20.5), and Sony's picture shows the
+/// texel before it in each.
+pub fn nearest_texel(texels: f32) -> i32 {
+    texel_fixed(texels - NEAREST_TIE) >> 4
+}
+
+/// The most texels per PSP pixel at which a nearest-filtered texture is
+/// magnified: each of its texels is on the PSP's whole pixels.
+pub const NEAREST_CENTRE_LIMIT: f32 = 1.0;
+
+/// The same for the bilinear filter: the GE's 1/16 texel steps
+/// (`texel_fixed`) each a pixel or more.
+pub const LINEAR_CENTRE_LIMIT: f32 = 1.0 / 16.0;
+
+/// Along which screen axes (x, y) a texture is sampled at the PSP pixel's
+/// centre rather than at our 2x pixel's: where it is magnified so far that
+/// the GE's sample positions (whole texels for the nearest filter,
+/// `NEAREST_CENTRE_LIMIT`; sixteenths for the bilinear one,
+/// `LINEAR_CENTRE_LIMIT`) are a pixel apart or more, the PSP's picture
+/// shows them on its pixel grid: each 2x2 block of ours takes what the GE
+/// takes at its centre. Where they are closer (minified textures, the
+/// bilinear filter's smooth range) our 2x samples keep their own
+/// position, the detail of 2x. `along_x` and `along_y`: the texture
+/// coordinates' change in texels per PSP pixel along the screen's x and y
+/// (u and v). Final Fantasy's world map: 32-texel tiles with the nearest
+/// filter on 22 pixels near the horizon keep 2x; on 40 pixels at the
+/// bottom they show the PSP's texel edges (airship scene 1.96 -> 1.15).
+pub fn psp_centre_axes(along_x: [f32; 2], along_y: [f32; 2], linear: bool) -> [bool; 2] {
+    let limit = if linear { LINEAR_CENTRE_LIMIT } else { NEAREST_CENTRE_LIMIT };
+    let within = |d: [f32; 2]| d[0].abs().max(d[1].abs()) <= limit;
+    [within(along_x), within(along_y)]
+}
+
 /// A screen coordinate (`GEViewport`): component / w as component x the
 /// reciprocal, truncated, then scaled and offset; `None` where the GE's
 /// arithmetic isn't modelled (w zero, denormal, huge or not finite).
@@ -1017,6 +1096,70 @@ mod tests {
         let cut = |t: f32| floor(t * 16.0) as i32 - 8;
         assert_eq!(cut(t(screen_position(239.99947, 136.0))) & 15, 14);
         assert_eq!(cut(t(240.0)) & 15, 12);
+    }
+
+    /// ppsspp-ref Sampler.cpp `TexelFixed`: x 16, truncated toward zero.
+    /// The bottom bar's row 241 above: t 46.381 is 742 sixteenths (45 +
+    /// 14/16 after the bilinear filter's half texel). Toward zero, not down:
+    /// a sample a hair left of texel 0 takes texel 0 (floor: -1).
+    #[test]
+    fn the_ge_cuts_texture_coordinates_to_sixteenths_toward_zero() {
+        assert_eq!(texel_fixed(46.381), 742);
+        assert_eq!(texel_fixed(46.381) - 8, 45 * 16 + 14);
+        assert_eq!(texel_cut(5.99), 5.9375);
+        assert_eq!(texel_cut(5.9375), 5.9375);
+        assert_eq!(texel_fixed(-0.03), 0);
+        assert_eq!(texel_fixed(-1.03), -16);
+        assert_eq!(nearest_texel(-0.03), 0);
+        assert_eq!(texel_fixed(f32::NAN), i32::MIN);
+    }
+
+    /// Kenka Bancho's move list: a glyph at one texel per pixel from the
+    /// GE's x 19.5, u from texel 35. At PSP centre 20.5 our float plane
+    /// gives u = 36.0 (or a float step either side); the GE's floored planes
+    /// a hair below: texel 35, as Sony's picture shows (the replay without
+    /// the tie: the glyphs one texel off, move list text 1.88 -> 8.21).
+    #[test]
+    fn a_nearest_sample_on_a_texel_edge_takes_the_texel_before() {
+        assert_eq!(nearest_texel(36.0), 35);
+        assert_eq!(nearest_texel(36.0 + 1.0 / 16384.0), 35);
+        assert_eq!(nearest_texel(35.999996), 35);
+        assert_eq!(nearest_texel(36.001), 36);
+        assert_eq!(nearest_texel(35.5), 35);
+    }
+
+    /// Need for Speed's billboard: its lower edge at the GE's y 126.25 runs
+    /// through 2x row 252's samples (y 126.25); PSP row 126's centre (126.5)
+    /// lies a quarter pixel outside it: the sample is outside too. A bar
+    /// ending at 208.75: 2x row 417's samples on it, PSP row 208's centre a
+    /// quarter inside: inside. An edge through the centre itself: the GE's
+    /// top-left rule.
+    #[test]
+    fn a_2x_sample_on_an_edge_takes_its_psp_centres_side() {
+        // Edge functions of a horizontal edge at y = e, inside above it.
+        let at = |e: f32, y: f32| e - y;
+        assert!(!sample_on_edge_inside(at(126.25, 126.5), true));
+        assert!(!sample_on_edge_inside(at(126.25, 126.5), false));
+        assert!(sample_on_edge_inside(at(208.75, 208.5), false));
+        assert!(sample_on_edge_inside(0.0, true));
+        assert!(!sample_on_edge_inside(0.0, false));
+    }
+
+    /// Final Fantasy's world map (airship scene): 32-texel tiles, nearest
+    /// filter, 22.2 pixels wide near the horizon (1.44 texels per pixel:
+    /// minified, 2x keeps its detail) and 40 at the bottom (0.8: the PSP
+    /// shows its texel edges on whole pixels). Need for Speed's billboard
+    /// behind the street lamp, bilinear: 0.99 texels on 276 pixels, the
+    /// GE's sixteenths 4.4 pixels apart. Per axis: a tile 0.8 wide but 2.3
+    /// tall (rows squeezed by the tilt) takes the centre's x only.
+    #[test]
+    fn magnified_texels_are_sampled_at_the_psp_pixel_centre() {
+        assert_eq!(psp_centre_axes([1.44, 0.0], [0.0, 2.3], false), [false, false]);
+        assert_eq!(psp_centre_axes([0.8, 0.0], [0.0, 0.8], false), [true, true]);
+        assert_eq!(psp_centre_axes([0.8, 0.0], [0.0, 2.3], false), [true, false]);
+        assert_eq!(psp_centre_axes([-0.8, 0.3], [0.1, -1.0], false), [true, true]);
+        assert_eq!(psp_centre_axes([0.0036, 0.0], [0.0, 0.002], true), [true, true]);
+        assert_eq!(psp_centre_axes([0.5, 0.0], [0.0, 0.5], true), [false, false]);
     }
 
     #[test]

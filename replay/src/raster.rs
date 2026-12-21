@@ -1409,6 +1409,9 @@ fn draw_triangle(
         && channel_mask(draw.blend).rgb
         && SIXTEEN_BIT_GE_BLEND.load(std::sync::atomic::Ordering::Relaxed);
     let native = NATIVE_DRAW.load(std::sync::atomic::Ordering::Relaxed);
+    // Off the texel grid (core texel_grid, which samples its draws itself).
+    let centre_texels = ge_rule(&CENTRE_TEXELS) && !POINT_DRAW.load(std::sync::atomic::Ordering::Relaxed);
+    let sample_lines = ge_rule(&SAMPLE_LINES);
     let hole = HOLE.with(|hole| hole.get());
     let part = PART.with(|part| part.get());
     let state = stencil;
@@ -1427,6 +1430,7 @@ fn draw_triangle(
                     continue;
                 }
             }
+            let (psp_x, psp_y) = ((x & !1) as f32 + 1.0, (y & !1) as f32 + 1.0);
             let center = if native {
                 ((x & !1) as f32 + 1.0, (y & !1) as f32 + 1.0) // REPLAY_NATIVE: the PSP pixel's centre
             } else {
@@ -1435,7 +1439,15 @@ fn draw_triangle(
             let w0 = edge(p1, p2, center);
             let w1 = edge(p2, p0, center);
             let w2 = edge(p0, p1, center);
-            if !(inside(w0, p1, p2) && inside(w1, p2, p0) && inside(w2, p0, p1)) {
+            // `SAMPLE_LINES`: a 2x sample on an edge takes its PSP pixel
+            // centre's side (core ge_math `sample_on_edge_inside`).
+            let covers = |w: f32, a: (f32, f32), b: (f32, f32)| {
+                if w == 0.0 && sample_lines {
+                    return nativeres_core::ge_math::sample_on_edge_inside(edge(a, b, (psp_x, psp_y)), inside(0.0, a, b));
+                }
+                inside(w, a, b)
+            };
+            if !(covers(w0, p1, p2) && covers(w1, p2, p0) && covers(w2, p0, p1)) {
                 continue;
             }
             // Screen-space weights of the three corners.
@@ -1518,17 +1530,39 @@ fn draw_triangle(
                     // there, as the TEXEL_SNAP programs take them (uv +
                     // ddx(uv) dx + ddy(uv) dy).
                     let at_centre = !native && SNAP_OFFSET.with(|cell| cell.get()) == [nativeres_core::texel_grid::CENTRE_OFFSET; 2];
-                    let texture_weights = if at_centre {
-                        let psp_center = ((x & !1) as f32 + 1.0, (y & !1) as f32 + 1.0);
-                        [edge(p1, p2, psp_center) / area, edge(p2, p0, psp_center) / area, edge(p0, p1, psp_center) / area]
-                    } else {
-                        linear
+                    let psp_center = ((x & !1) as f32 + 1.0, (y & !1) as f32 + 1.0);
+                    let uv_at = |point: (f32, f32)| {
+                        let weights = [edge(p1, p2, point) / area, edge(p2, p0, point) / area, edge(p0, p1, point) / area];
+                        let over_w = [0, 1, 2].map(|i| weights[i] / corners[i].w);
+                        let total: f32 = over_w.iter().sum();
+                        let b = over_w.map(|weight| weight / total);
+                        (b[0] * corners[0].u + b[1] * corners[1].u + b[2] * corners[2].u, b[0] * corners[0].v + b[1] * corners[1].v + b[2] * corners[2].v, total)
                     };
-                    let over_w = [0, 1, 2].map(|i| texture_weights[i] / corners[i].w);
-                    let total: f32 = over_w.iter().sum();
-                    let b = over_w.map(|weight| weight / total);
-                    let u = b[0] * corners[0].u + b[1] * corners[1].u + b[2] * corners[2].u;
-                    let v = b[0] * corners[0].v + b[1] * corners[1].v + b[2] * corners[2].v;
+                    let (u, v, total) = if at_centre {
+                        uv_at(psp_center)
+                    } else if !native && centre_texels {
+                        // `CENTRE_TEXELS`: along each screen axis where the
+                        // texture is magnified past the GE's sample steps,
+                        // the PSP centre's coordinate, as a fragment program
+                        // has it: uv + ddx(uv) dx + ddy(uv) dy (one 2x pixel
+                        // on, in its 2x2 block; dx, dy = +-1/2).
+                        let here = uv_at(center);
+                        let right = uv_at((center.0 + 1.0, center.1));
+                        let below = uv_at((center.0, center.1 + 1.0));
+                        let (dx, dy) = ((right.0 - here.0, right.1 - here.1), (below.0 - here.0, below.1 - here.1));
+                        // Texels per PSP pixel (two 2x pixels).
+                        let (w, h) = (2.0 * texture.width as f32, 2.0 * texture.height as f32);
+                        let [cx, cy] = nativeres_core::ge_math::psp_centre_axes(
+                            [dx.0 * w, dx.1 * h],
+                            [dy.0 * w, dy.1 * h],
+                            draw.flags & draw_flags::LINEAR_FILTER != 0,
+                        );
+                        let ox = if cx { psp_center.0 - center.0 } else { 0.0 };
+                        let oy = if cy { psp_center.1 - center.1 } else { 0.0 };
+                        (here.0 + dx.0 * ox + dy.0 * oy, here.1 + dx.1 * ox + dy.1 * oy, here.2)
+                    } else {
+                        uv_at(center)
+                    };
                     // `total` is the pixel's 1/w, linear on the screen (the GE's q).
                     let texel = slope_sample(texture, draw, u, v, total, draw_filter())
                         .unwrap_or_else(|| sample(texture, draw, u, v, draw_filter()));
@@ -1740,6 +1774,13 @@ fn inside(w: f32, a: (f32, f32), b: (f32, f32)) -> bool {
         return w > 0.0;
     }
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    if ge_rule(&SAMPLE_LINES) {
+        // The GE's top-left rule (ppsspp-ref Rasterizer.cpp
+        // `IsRightSideOrFlatBottomLine`: flat bottom and right edges left
+        // out), in this loop's winding: for samples on an edge through the
+        // PSP pixel's centre too (`draw_triangle`).
+        return (dy == 0.0 && dx > 0.0) || dy < 0.0;
+    }
     (dy == 0.0 && dx < 0.0) || dy > 0.0
 }
 
@@ -1941,8 +1982,38 @@ pub static SIXTEEN_BIT_GE_BLEND: std::sync::atomic::AtomicBool = std::sync::atom
 /// Model (`--ge-positions`, default off): the corners of transformed draws
 /// on the GE's 1/16 pixel grid, rounded toward the viewport's centre (core
 /// ge_math `screen_position`), as the GE rasterizes them and anchors their
-/// texture planes; the Vita draws them at the float position.
+/// texture planes; the Vita draws them at the float position. With it the
+/// rules that keep its 2x picture on the GE's 1x one: `SAMPLE_LINES`,
+/// `TEXEL_CUT`, `NEAREST_TIE`, `CENTRE_TEXELS` (without them, at 2x, Final
+/// Fantasy's airship 1.96 -> 2.05, Kenka Bancho's word game 1.22 -> 1.31,
+/// Need for Speed's street lamp 3.35 -> 5.02 against Sony's pictures).
 pub static GE_POSITIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// With `GE_POSITIONS`: a 2x sample exactly on an edge takes the side of its
+/// PSP pixel's centre, the GE's top-left rule where that is on it too (core
+/// ge_math `sample_on_edge_inside`); `--no-sample-lines`: the rule before.
+pub static SAMPLE_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// With `GE_POSITIONS`: texture coordinates of draws off the texel grid
+/// cut to the GE's 1/16 texel toward zero (core ge_math `texel_fixed`) before
+/// the filter; `--no-texel-cut`: as they are.
+pub static TEXEL_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// With `GE_POSITIONS`: the nearest filter's samples of draws off the texel
+/// grid on an exact texel edge take the texel before it (core ge_math
+/// `nearest_texel`); `--no-nearest-tie`: the one after.
+pub static NEAREST_TIE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// With `GE_POSITIONS`: textures magnified past the GE's sample steps
+/// sampled at the PSP pixel's centre along that axis (core ge_math
+/// `psp_centre_axes`), for draws off the texel grid; `--no-centre-texels`:
+/// at our 2x pixel's.
+pub static CENTRE_TEXELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// `GE_POSITIONS` and its rule `rule` both on.
+fn ge_rule(rule: &std::sync::atomic::AtomicBool) -> bool {
+    GE_POSITIONS.load(std::sync::atomic::Ordering::Relaxed) && rule.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 thread_local! {
     /// The separate specular colours of the triangle being drawn's corners
@@ -2069,6 +2140,25 @@ fn sample(texture: &Texture, draw: &Draw, u: f32, v: f32, filter: Filter) -> Col
 
     let x = u * texture.width as f32;
     let y = v * texture.height as f32;
+    // Off the texel grid: where the GE's sampler takes the coordinate, in
+    // 1/16 texels toward zero (`TEXEL_CUT`); the nearest texel with a sample
+    // on a texel edge the one before (`NEAREST_TIE`); core ge_math.
+    let off_grid = !POINT_DRAW.load(std::sync::atomic::Ordering::Relaxed);
+    if off_grid && draw.flags & draw_flags::LINEAR_FILTER == 0 && ge_rule(&TEXEL_CUT) {
+        let fixed = |value: f32| {
+            if ge_rule(&NEAREST_TIE) {
+                nativeres_core::ge_math::nearest_texel(value) as i64
+            } else {
+                (nativeres_core::ge_math::texel_fixed(value) >> 4) as i64
+            }
+        };
+        return texel(fixed(x), fixed(y));
+    }
+    let (x, y) = if off_grid && ge_rule(&TEXEL_CUT) {
+        (nativeres_core::ge_math::texel_cut(x), nativeres_core::ge_math::texel_cut(y))
+    } else {
+        (x, y)
+    };
     if draw.flags & draw_flags::LINEAR_FILTER == 0 || POINT_DRAW.load(std::sync::atomic::Ordering::Relaxed) {
         let offset = SNAP_OFFSET.with(|cell| cell.get());
         if draw.flags & draw_flags::LINEAR_FILTER == 0 || offset == [0, 0] {
