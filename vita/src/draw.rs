@@ -73,6 +73,49 @@ const PRIM_SPRITES: u16 = 6;
 /// bench runs (pictures are wrong then).
 pub static REDRAW_SKIP: AtomicU32 = AtomicU32::new(0);
 
+/// Raw draws' clip coordinates x and y divided by this power of two, their
+/// viewport's x and y scale multiplied by it (`use_raw_viewport`,
+/// `raw_matrix`): the same pixels, but the GPU's clip band reaches this
+/// many times farther across the screen. 1 = as before 2026-12-21. Debug
+/// `clipspread`.
+///
+/// The GPU clips a triangle that reaches past a band around the screen
+/// (measured: the band is in clip space, a smaller viewport left it where
+/// it was), and the clipped triangle's depth can come out one float step
+/// off, though all its corners have the same z and w: Phantasy Star
+/// Portable draws its title's layers all at one depth with ">=" and depth
+/// writes, and where the blue ring's quads (up to -286..819 x -374..655
+/// PSP pixels) were clipped, the stored depth was 0.7897014 instead of
+/// 0.78970134, so every later layer failed there: tile-shaped holes in the
+/// logo and the menu (the PSP compares 16-bit depth, where the two tie;
+/// nor does the GE clip at such a band). Spread 4 and 2: no holed ring
+/// frame in 11-second films (1: 28-31); a frozen ring frame's error
+/// against Sony's picture where it changed 26.8 -> 8.4; GPU time the same
+/// (30.5 ms frozen). Elsewhere only triangles the GPU clipped are rounded
+/// anew, a level up or down (MHF's fly-over, the God of War and MTX
+/// titles: ~400-1,200 PSP pixels, as many closer to Sony's as farther).
+///
+/// Bit for bit before the clip: x / w times the scale, both changed by a
+/// power of two. Kept within `MAX_VIEWPORT_HALF` (`raw_clip_spread`).
+pub static RAW_CLIP_SPREAD: AtomicU32 = AtomicU32::new(4);
+
+/// The largest viewport half-size `RAW_CLIP_SPREAD` may make: half of GXM's
+/// largest target (4096 pixels), which the GPU's clip band must hold for any
+/// viewport.
+const MAX_VIEWPORT_HALF: f32 = 2048.0;
+
+/// The clip spread for a target of `half_width` x `half_height` (pixels):
+/// `RAW_CLIP_SPREAD` taken down to a power of two, then halved until the
+/// viewport fits `MAX_VIEWPORT_HALF`; at least 1.
+fn raw_clip_spread(half_width: f32, half_height: f32) -> f32 {
+    let wanted = RAW_CLIP_SPREAD.load(Ordering::Relaxed).max(1);
+    let mut spread = 1u32 << (31 - wanted.leading_zeros());
+    while spread > 1 && half_width.max(half_height) * spread as f32 > MAX_VIEWPORT_HALF {
+        spread /= 2;
+    }
+    spread as f32
+}
+
 /// What a draw's preparation takes over from the draws before it instead of
 /// working it out again (`memos`, a bit each): a race frame of Need for Speed
 /// has ~800 draws of 23 kinds of state, ~250 objects and ~160 textures.
@@ -1829,9 +1872,12 @@ struct GxmState {
     /// The bones the raw program's uniforms were set for (`Draw::bones`; 0:
     /// none, u32::MAX: unknown).
     bones: u32,
-    /// The viewport's z offset and scale while raw draws set it; None: GXM's
-    /// default.
-    raw_viewport: Option<[f32; 2]>,
+    /// The viewport's z offset and scale and the clip spread
+    /// (`raw_clip_spread`) while raw draws set it; None: GXM's default.
+    raw_viewport: Option<[f32; 3]>,
+    /// The clip spread of the matrix in the raw programs' uniforms
+    /// (`raw_matrix`; 0: not set yet).
+    raw_spread: f32,
     /// The dither matrix whose texture is on texture unit 1
     /// (`use_dither_texture`).
     dither_matrix: Option<u64>,
@@ -1908,6 +1954,7 @@ const FORGOTTEN: GxmState = GxmState {
     raw_colors: null(),
     bones: 0,
     raw_viewport: None,
+    raw_spread: 0.0,
     dither_matrix: None,
     textured_far: 0.0,
     read_uniforms: None,
@@ -1971,6 +2018,9 @@ pub struct Draws {
     /// The 960x544 projection with the doubling and the depth folded in
     /// (`native_matrix`); None until made.
     native_matrix: Option<[f32; 16]>,
+    /// `native_matrix` with x and y divided by a clip spread
+    /// (`raw_matrix`): the spread and the matrix.
+    raw_matrix: (f32, [f32; 16]),
     /// The bones of the raw program's uniform (24 rows of 4).
     bones: [f32; 24 * 4],
     /// The mip/index test block (`test_block`); null until made.
@@ -2016,6 +2066,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     alpha_log: [(0, 0, 0); ALPHA_LOG_KINDS],
     alpha_log_kinds: 0,
     native_matrix: None,
+    raw_matrix: (0.0, [0.0; 16]),
     bones: [0.0; 24 * 4],
     test_block: null_mut(),
     test_block_tried: false,
@@ -2351,6 +2402,23 @@ impl Draws {
             matrix
         });
         matrix.as_ptr()
+    }
+
+    /// `native_matrix` with its x and y columns divided by `spread` (a power
+    /// of two, `raw_clip_spread`): the raw programs' matrix, made again only
+    /// when the spread changes.
+    fn raw_matrix(&mut self, spread: f32) -> *const f32 {
+        if self.raw_matrix.0 != spread {
+            let native = self.native_matrix();
+            // Safe: `native_matrix` points at its 16 floats.
+            let native = unsafe { core::slice::from_raw_parts(native, 16) };
+            let mut matrix = [0.0f32; 16];
+            for (index, (out, value)) in matrix.iter_mut().zip(native).enumerate() {
+                *out = if index % 4 < 2 { value / spread } else { *value };
+            }
+            self.raw_matrix = (spread, matrix);
+        }
+        self.raw_matrix.1.as_ptr()
     }
 
     pub fn use_programs(&mut self, vertex: *const c_void, wvp: *const ProgramParameter, matrix: *const f32, fragment: *const c_void) {
@@ -3073,16 +3141,18 @@ impl Draws {
     /// plane): depth = offset + scale * that = 0.5 + 0.5 * the PSP depth,
     /// what every other draw writes (measured on the Vita,
     /// 2026-11-08). x and y as GXM's default for our 960x544 targets.
-    fn use_raw_viewport(&mut self, camera: &RawCamera) {
+    /// x and y scales times the clip spread (`RAW_CLIP_SPREAD`; the raw
+    /// matrix divides by it).
+    fn use_raw_viewport(&mut self, camera: &RawCamera, spread: f32) {
         let (center, scale) = (camera.depth[0], camera.depth[1]);
         let offset = 0.5 + 0.5 * (center + scale);
-        if self.state.raw_viewport == Some([offset, scale]) {
+        if self.state.raw_viewport == Some([offset, scale, spread]) {
             return;
         }
         let (half_width, half_height) = (self.target_size.0 as f32 / 2.0, self.target_size.1 as f32 / 2.0);
         // Safe: the display's context.
-        unsafe { set_viewport(context(), half_width + self.origin_x as f32, half_width, half_height, -half_height, offset, scale) };
-        self.state.raw_viewport = Some([offset, scale]);
+        unsafe { set_viewport(context(), half_width + self.origin_x as f32, half_width * spread, half_height, -half_height * spread, offset, scale) };
+        self.state.raw_viewport = Some([offset, scale, spread]);
     }
 
     /// GXM's default viewport again after raw draws (measured: x 480, 480,
@@ -3123,11 +3193,13 @@ impl Draws {
             RawSetChoice::FactorSprites => (self.programs.factor_sprites.uniforms, None),
         };
         let switched = program as *const c_void != self.state.vertex_program;
-        let matrix = self.native_matrix();
+        let spread = raw_clip_spread(self.target_size.0 as f32 / 2.0, self.target_size.1 as f32 / 2.0);
+        let matrix = self.raw_matrix(spread);
         // A switch reserves below (`switched`).
         self.set_programs(program, uniforms.wvp, matrix, fragment, false);
         let bones_changed = !set.is_sprites() && draw.bones != self.state.bones;
         if switched
+            || spread != self.state.raw_spread
             || !core::ptr::eq(transform, self.state.raw_transform)
             || !core::ptr::eq(colors, self.state.raw_colors)
             || bones_changed
@@ -3157,8 +3229,9 @@ impl Draws {
             // Sprites have no bones: the raw programs set theirs again.
             self.state.bones = if set.is_sprites() { u32::MAX } else { draw.bones };
             self.state.uv_scale = uv_scale;
+            self.state.raw_spread = spread;
         }
-        self.use_raw_viewport(camera);
+        self.use_raw_viewport(camera, spread);
     }
 
     /// The smallest raw program that takes `draw`'s weights and lights, and its
