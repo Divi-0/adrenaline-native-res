@@ -1032,6 +1032,8 @@ fn draw_one_black(
     } else {
         None
     };
+    // The nearest filter's tie (`NEAREST_TIE`) for transformed draws only.
+    TIE_DRAW.store(ge_centre.is_some(), std::sync::atomic::Ordering::Relaxed);
     let on_ge_grid = |corner: &mut FrameVertex| {
         if let Some((x, y)) = ge_centre {
             corner.x = nativeres_core::ge_math::screen_position(corner.x, x);
@@ -1999,10 +2001,16 @@ pub static SAMPLE_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// the filter; `--no-texel-cut`: as they are.
 pub static TEXEL_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// With `GE_POSITIONS`: the nearest filter's samples of draws off the texel
-/// grid on an exact texel edge take the texel before it (core ge_math
-/// `nearest_texel`); `--no-nearest-tie`: the one after.
+/// With `GE_POSITIONS`: the nearest filter's samples of transformed draws
+/// off the texel grid on an exact texel edge take the texel before it (core
+/// ge_math `nearest_texel`); `--no-nearest-tie`: the one after. Not through
+/// mode: Persona 2's sprites take the texel after (velvet room at the PSP's
+/// pixel centres 0.012 without the tie, 0.079 with it), where Kenka
+/// Bancho's transformed glyphs take the one before.
 pub static NEAREST_TIE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The draw being drawn takes `NEAREST_TIE` (a transformed one).
+static TIE_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// With `GE_POSITIONS`: textures magnified past the GE's sample steps
 /// sampled at the PSP pixel's centre along that axis (core ge_math
@@ -2146,7 +2154,7 @@ fn sample(texture: &Texture, draw: &Draw, u: f32, v: f32, filter: Filter) -> Col
     let off_grid = !POINT_DRAW.load(std::sync::atomic::Ordering::Relaxed);
     if off_grid && draw.flags & draw_flags::LINEAR_FILTER == 0 && ge_rule(&TEXEL_CUT) {
         let fixed = |value: f32| {
-            if ge_rule(&NEAREST_TIE) {
+            if ge_rule(&NEAREST_TIE) && TIE_DRAW.load(std::sync::atomic::Ordering::Relaxed) {
                 nativeres_core::ge_math::nearest_texel(value) as i64
             } else {
                 (nativeres_core::ge_math::texel_fixed(value) >> 4) as i64

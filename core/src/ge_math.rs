@@ -344,7 +344,9 @@ pub fn texel_cut(texels: f32) -> f32 {
 /// texture planes have floored gradients from an approximate reciprocal and
 /// floored values (ppsspp-ref Rasterizer.cpp `ComputePlane`, `PlaneSpan`),
 /// so a sample our float arithmetic puts on an edge the GE has a hair
-/// before it.
+/// before it. Seen in transformed draws; Persona 2's through-mode sprites
+/// take the texel after (the replay's `NEAREST_TIE` leaves them out; the
+/// exact side is the GE's plane arithmetic, texel_grid `UvPlane`).
 pub const NEAREST_TIE: f32 = 1.0 / 4096.0;
 
 /// The texel the GE's nearest filter takes at `texels` (`texel_fixed >> 4`),
