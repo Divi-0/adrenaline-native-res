@@ -307,8 +307,13 @@ pub fn screen_position(value: f32, centre: f32) -> f32 {
 
 /// Where the Vita and the replay put a draw's corners (debug `gepositions`,
 /// replay `--ge-positions`; the bits of `positions`). 0: our float
-/// positions, as before 2026-12-21.
-pub static GE_POSITIONS: AtomicU8 = AtomicU8::new(0);
+/// positions, as before 2026-12-21; both since then, per game (game_quirks
+/// `ge_positions`). Measured on the Vita against Sony's pictures of the
+/// same frames: Phantasy Star's creator 2.062 -> 2.005, Monster Hunter's
+/// fly-over 3.580 -> 3.542, Mototrax's title 1.693 -> 1.638, Need for
+/// Speed's race 5.332 -> 5.285, God of War's title 2.026 -> 1.941; no GPU
+/// time measured.
+pub static GE_POSITIONS: AtomicU8 = AtomicU8::new(positions::GRID | positions::SAMPLE_LINES);
 
 /// The bits of `GE_POSITIONS`.
 pub mod positions {

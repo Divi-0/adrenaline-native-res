@@ -46,6 +46,9 @@ fn replayed_box(dump: &Path, picture: &Path, area: &str, extra: &[&str], native:
         .expect("no box line")
 }
 
+/// Every rule off (`--no-...`): our float positions and coordinates.
+const FLOAT: [&str; 5] = ["--no-ge-grid", "--no-sample-lines", "--no-texel-cut", "--no-nearest-tie", "--no-centre-texels"];
+
 #[test]
 fn the_creator_bars_sample_from_the_ges_sixteenth_pixel_positions() {
     let dump = tests_dir().join("dumps/psp1_ULES01218/creator.bin");
@@ -58,7 +61,7 @@ fn the_creator_bars_sample_from_the_ges_sixteenth_pixel_positions() {
     // The HUMAN bar's left end, rows 216 .. 241 (its borders and the bottom
     // bar's first rows), left of the letters.
     let bar = "0,216,30,26";
-    let float = box_difference(&dump, &out.join("psp1-creator-float-positions.png"), bar, &[]);
+    let float = box_difference(&dump, &out.join("psp1-creator-float-positions.png"), bar, &FLOAT);
     let ge = box_difference(&dump, &out.join("psp1-creator-ge-positions.png"), bar, &["--ge-positions"]);
     assert!(float > 0.25, "float positions: {float}, the bottom bar's border row a step off expected");
     assert!(ge < 0.01, "GE positions: {ge}, the stored picture expected");
@@ -115,20 +118,14 @@ fn texture_coordinates_are_cut_to_the_ges_sixteenths() {
     rule_at_2x("kb_ULUS10442/words", "0,136,480,136", false, "--no-texel-cut", 1.17, 1.25);
 }
 
-/// Need for Speed's race start: a billboard's lower edge at the GE's y
-/// 126.25 runs through 2x row 252's samples, which took the billboard for
-/// half of PSP row 126; the GE leaves the row out, and the samples take
-/// their PSP centre's side (core ge_math `sample_on_edge_inside`). The
-/// street lamp's box: 5.02 -> 3.15.
+/// Need for Speed's race start: the HUD below the speedometer has bars
+/// ending at y 208.75, which run through 2x row 417's samples (PSP row 208's
+/// lower half). The GE covers row 208 (its centre 208.5 lies inside); the
+/// Vita's top-left rule leaves a bottom edge's samples out. The corners on
+/// such a line move 1/32 pixel down (core ge_math `sample_line`): the HUD's
+/// box 1.30 -> 1.19. (A billboard's lower edge at 126.25 runs through the
+/// upper samples of row 126, which top-left leaves out as the GE does.)
 #[test]
 fn edges_on_a_row_of_2x_samples_leave_it_to_the_psp_centres_side() {
-    rule_at_2x("nfs_ULES00025/race-start", "160,104,16,24", true, "--no-sample-lines", 3.4, 4.5);
-    // The HUD below the speedometer: bars ending at y 208.75, which the
-    // GE's top-left rule alone would leave out of 2x row 417 (1.30).
-    let dump = tests_dir().join("dumps/nfs_ULES00025/race-start.bin");
-    if dump.exists() {
-        let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression/nfs-race-start-hud-ge-rules.png");
-        let hud = replayed_box(&dump, &out, "345,175,129,94", &["--ge-positions", "--raw", "--twice"], false);
-        assert!(hud < 1.22, "race-start HUD with the GE's rules: {hud}, below 1.22 expected");
-    }
+    rule_at_2x("nfs_ULES00025/race-start", "345,175,129,94", true, "--no-sample-lines", 1.22, 1.28);
 }

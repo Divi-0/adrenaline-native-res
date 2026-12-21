@@ -37,13 +37,31 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::frame::{Draw, Frame};
 use crate::ge_math::{LINEAR_CENTRE_LIMIT, NEAREST_CENTRE_LIMIT, NEAREST_TIE};
 
-/// The texel cut (`TEXEL_CUT` above). Debug `texelcut`; off until the
-/// Vita's pictures are measured with the GE's positions.
+/// The texel cut (`TEXEL_CUT` above). Debug `texelcut`. Off: measured on
+/// the Vita against Sony's pictures with the GE's positions (2026-12-21) it
+/// moves Final Fantasy's field (0.602 -> 0.627), Monster Hunter's fly-over
+/// (3.355 -> 3.376), Mototrax's title (1.972 -> 1.979) and God of War's
+/// title (1.990 -> 1.992) farther, Phantasy Star's creator (1.794 -> 1.770)
+/// and Need for Speed's race (5.318 -> 5.317) closer, and costs 25-40 % of
+/// a frozen frame's GPU time; Kenka Bancho's pins need it (replay).
 pub static TEXEL_CUT: AtomicBool = AtomicBool::new(false);
 /// The nearest tie, with the cut (`NEAREST_TIE` above). Debug `nearesttie`.
 pub static NEAREST_TIE_RULE: AtomicBool = AtomicBool::new(false);
-/// Centre texels (`CENTRE_TEXELS` above). Debug `centretexels`.
-pub static CENTRE_TEXELS: AtomicBool = AtomicBool::new(false);
+/// The texel cut also for the bilinear filter (true) or for the nearest
+/// one only (false; `cut_for`). Debug `texelcutlinear`.
+pub static CUT_LINEAR: AtomicBool = AtomicBool::new(true);
+
+/// Whether the texel cut applies to a draw with the bilinear filter
+/// (`linear`) or the nearest one, as switched (`TEXEL_CUT`, `CUT_LINEAR`).
+pub fn cut_for(rules: Rules, linear: bool) -> bool {
+    rules.cut && (!linear || CUT_LINEAR.load(Ordering::Relaxed))
+}
+
+/// Centre texels (`CENTRE_TEXELS` above). Debug `centretexels`. On since
+/// 2026-12-21 (no GPU time measured; Persona 2's Velvet Room 1.781 -> 1.263
+/// against Sony's picture); per game with the positions (game_quirks
+/// `ge_positions`).
+pub static CENTRE_TEXELS: AtomicBool = AtomicBool::new(true);
 
 /// The fragment uniform buffer the programs read `uGeGrid` from
 /// (`BUFFER[0]`).
@@ -94,6 +112,7 @@ pub fn transformed(frame: &Frame, draw: &Draw) -> bool {
 /// texels (the GPU texture's), its filter bilinear (`linear`: the draw's,
 /// or every draw's by the smooth setting) or nearest, `transformed`.
 pub fn uniform(width: u32, height: u32, linear: bool, transformed: bool, rules: Rules) -> [f32; 8] {
+    let rules = Rules { cut: cut_for(rules, linear), ..rules };
     if !rules.cut && !rules.centre {
         return OFF;
     }

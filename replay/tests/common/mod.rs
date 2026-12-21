@@ -49,6 +49,8 @@ pub fn scene_flags(name: &str) -> &'static [&'static str] {
         "gow_UCES00842/title" | "gow_UCES00842/upgrade-menu" => &["--ge-filter", "--ge-light", "--ge-depth", "--reference-vram"],
         _ if name.starts_with("gow_UCES00842/") => &["--ge-filter", "--ge-light", "--ge-depth"],
         _ if name.starts_with("p2_ULJM06081/") => &["--exact-blends"],
+        // core game_quirks `ge_positions`.
+        _ if name.starts_with("kb_ULUS10442/") => &["--no-ge-grid", "--no-sample-lines", "--no-centre-texels"],
         _ => &[],
     }
 }
