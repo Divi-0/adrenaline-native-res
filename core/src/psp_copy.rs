@@ -255,6 +255,108 @@ impl SyncStall {
     }
 }
 
+/// Lists in VRAM followed at once by [`StallCopies`] (the GE's queue holds
+/// a few; one list a frame is usual).
+pub const STALL_LISTS: usize = 8;
+/// At most this many bytes released by one enqueue or stall update are
+/// copied (in the game's thread, ~6.8 us per KiB): a bigger step is left to
+/// the copy's other ways, as before.
+pub const STALL_COPY_MAX_BYTES: u32 = WHOLE_AT_ENQUEUE_BYTES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StallList {
+    id: i32,
+    /// Physical address up to which the list's words were copied.
+    copied_to: u32,
+}
+
+/// The words of a display list in VRAM that the GE may run, copied as the
+/// game releases them. The GE runs a list up to its stall address, so once
+/// the game moves the stall (sceGeListUpdateStallAddr) or enqueues a list
+/// with one, the words before it are final for this run of the list: the
+/// plugin copies the newly released range `[previous stall, new stall)` into
+/// the copy before the Vita side hears of the update, and the walk reads
+/// what the GE runs.
+///
+/// Why: the copy keeps a list's VRAM blocks current only at enqueues (the
+/// whole copy, taken before the game writes the list's commands), at GE
+/// syncs (2 samples per KiB) and in the copy thread. A game that writes its
+/// list at the same VRAM address every frame (Phantasy Star Portable,
+/// 0x04130000) is walked through the previous frame's words, which is
+/// harmless while they are the same. When the title's list became the
+/// menu's, shorter by 0x144 bytes, the new FINISH/END lay where the copy
+/// still held the title's commands: the walk ran to the final stall, never
+/// saw an END, and the list stayed pending (with every list after it) until
+/// the GE reused its id 64 lists later: the picture froze for ~2.1 s at
+/// every title start (2026-12-21).
+#[derive(Clone, Copy, Debug)]
+pub struct StallCopies {
+    lists: [Option<StallList>; STALL_LISTS],
+    next: usize,
+}
+
+impl Default for StallCopies {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StallCopies {
+    pub const fn new() -> Self {
+        StallCopies { lists: [None; STALL_LISTS], next: 0 }
+    }
+
+    /// sceGeListEnQueue(Head) returned `id` for `list` with `stall` (0: no
+    /// stall, the whole list runs): the VRAM range to copy now, as
+    /// (offset in VRAM, bytes), if any. A list in VRAM with a stall is
+    /// followed from here on.
+    pub fn enqueued(&mut self, id: i32, list: u32, stall: u32) -> Option<(u32, u32)> {
+        if id < 0 {
+            return None;
+        }
+        let followed = (stall != 0 && in_vram(physical(list))).then(|| StallList { id, copied_to: physical(stall) });
+        // The slot this id had, else the next one in turn. (No indexing: the
+        // PSP plugin links no panic path.)
+        let slot = match self.lists.iter_mut().find(|list| list.is_some_and(|list| list.id == id)) {
+            Some(slot) => slot,
+            None => {
+                let next = self.next;
+                self.next = (next + 1) % STALL_LISTS;
+                self.lists.get_mut(next)?
+            }
+        };
+        *slot = followed;
+        followed.and_then(|_| released(physical(list), physical(stall)))
+    }
+
+    /// sceGeListUpdateStallAddr(`id`, `stall`): the VRAM range the update
+    /// releases, as (offset in VRAM, bytes), if the list is followed and the
+    /// stall moved on within VRAM. A stall that went back or elsewhere (the
+    /// list jumped) is followed from there without a copy.
+    pub fn stall_moved(&mut self, id: i32, stall: u32) -> Option<(u32, u32)> {
+        let list = self.lists.iter_mut().flatten().find(|list| list.id == id)?;
+        let stall = physical(stall);
+        let range = released(list.copied_to, stall);
+        list.copied_to = stall;
+        range
+    }
+}
+
+fn physical(address: u32) -> u32 {
+    address & 0x0FFF_FFFF
+}
+
+fn in_vram(address: u32) -> bool {
+    (crate::vram_requests::VRAM_START..crate::vram_requests::VRAM_START + VRAM_SIZE).contains(&address)
+}
+
+/// `[from, to)` (physical) as a VRAM range to copy: inside VRAM, not empty,
+/// at most [`STALL_COPY_MAX_BYTES`].
+fn released(from: u32, to: u32) -> Option<(u32, u32)> {
+    let start = crate::vram_requests::VRAM_START;
+    (to > from && in_vram(from) && to <= start + VRAM_SIZE && to - from <= STALL_COPY_MAX_BYTES).then(|| (from - start, to - from))
+}
+
 /// Whether the copy thread starves: it runs below every thread of the game
 /// and gets its time when the game idles, once a frame in most games. Need
 /// for Speed Underground Rivals never idles in a race: requests stayed
@@ -581,6 +683,67 @@ pub fn plugins_txt_with(existing: &[u8], out: &mut [u8], entry: &PluginsTxtEntry
 mod tests {
     use super::*;
     use crate::psp_link::copy_method;
+
+    /// Phantasy Star Portable's list at 0x44130000 (uncached VRAM): enqueued
+    /// with its stall at the start, then released in steps (the ring of
+    /// 2026-12-21, list 35ab7ec4).
+    #[test]
+    fn stall_updates_release_the_words_before_the_stall() {
+        let mut copies = StallCopies::new();
+        let id = 0x35ab_7ec4;
+        assert_eq!(copies.enqueued(id, 0x4413_0000, 0x4413_0000), None, "nothing released yet");
+        assert_eq!(copies.stall_moved(id, 0x4413_06a8), Some((0x13_0000, 0x6a8)));
+        assert_eq!(copies.stall_moved(id, 0x4413_8198), Some((0x13_06a8, 0x8198 - 0x6a8)));
+        // The menu's first list: its END lies before the title's last stall.
+        assert_eq!(copies.stall_moved(id, 0x4413_9ca8), Some((0x13_8198, 0x9ca8 - 0x8198)));
+        assert_eq!(copies.stall_moved(id, 0x4413_b4c8), Some((0x13_9ca8, 0xb4c8 - 0x9ca8)));
+        assert_eq!(copies.stall_moved(id, 0x4413_b4c8), None, "the same stall again");
+        assert_eq!(copies.stall_moved(0x35ab_7e84, 0x4413_0510), None, "a list not followed");
+    }
+
+    #[test]
+    fn an_enqueue_with_its_stall_ahead_releases_up_to_it() {
+        let mut copies = StallCopies::new();
+        assert_eq!(copies.enqueued(1, 0x0413_0000, 0x0413_0100), Some((0x13_0000, 0x100)));
+        assert_eq!(copies.stall_moved(1, 0x0413_0180), Some((0x13_0100, 0x80)));
+        // The id comes back for a new list: followed from its own start.
+        assert_eq!(copies.enqueued(1, 0x0414_0000, 0x0414_0040), Some((0x14_0000, 0x40)));
+        assert_eq!(copies.stall_moved(1, 0x0414_0080), Some((0x14_0040, 0x40)));
+    }
+
+    #[test]
+    fn lists_without_a_stall_in_vram_are_not_followed() {
+        let mut copies = StallCopies::new();
+        assert_eq!(copies.enqueued(1, 0x0890_0000, 0x0890_0000), None, "main RAM: the Vita reads it directly");
+        assert_eq!(copies.stall_moved(1, 0x0890_0100), None);
+        assert_eq!(copies.enqueued(2, 0x0413_0000, 0), None, "no stall: runs to its END");
+        assert_eq!(copies.stall_moved(2, 0x0413_0100), None);
+        assert_eq!(copies.enqueued(-1, 0x0413_0000, 0x0413_0100), None, "the enqueue failed");
+    }
+
+    #[test]
+    fn a_stall_that_goes_back_or_jumps_far_is_followed_without_a_copy() {
+        let mut copies = StallCopies::new();
+        copies.enqueued(1, 0x0413_0000, 0x0413_0000);
+        assert_eq!(copies.stall_moved(1, 0x0413_0400), Some((0x13_0000, 0x400)));
+        // The list jumped back to its buffer's start (a ring of lists).
+        assert_eq!(copies.stall_moved(1, 0x0410_0040), None);
+        assert_eq!(copies.stall_moved(1, 0x0410_0080), Some((0x10_0040, 0x40)), "on from the new place");
+        // A step bigger than the bound, or out of VRAM.
+        assert_eq!(copies.stall_moved(1, 0x0410_0080 + STALL_COPY_MAX_BYTES + 4), None);
+        assert_eq!(copies.stall_moved(1, 0x0420_0040), None, "past VRAM");
+    }
+
+    #[test]
+    fn more_lists_than_slots_replace_the_oldest() {
+        let mut copies = StallCopies::new();
+        for id in 0..STALL_LISTS as i32 + 1 {
+            copies.enqueued(id, 0x0410_0000 + 0x1000 * id as u32, 0x0410_0000 + 0x1000 * id as u32);
+        }
+        assert_eq!(copies.stall_moved(0, 0x0410_0040), None, "the first list's slot went to the last");
+        assert_eq!(copies.stall_moved(STALL_LISTS as i32, 0x0410_0000 + 0x1000 * STALL_LISTS as u32 + 0x40).map(|r| r.1), Some(0x40));
+        assert_eq!(copies.stall_moved(1, 0x0410_1040), Some((0x10_1000, 0x40)));
+    }
 
     #[test]
     fn a_copier_that_got_no_time_since_the_last_flip_starves() {

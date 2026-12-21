@@ -379,6 +379,7 @@ unsafe extern "C" fn ge_list_enqueue_hook(list: u32, stall: u32, callback: i32, 
     let original: EnqueueFn = core::mem::transmute(original(&ORIGINAL_ENQUEUE));
     let result = original(list, stall, callback, args);
     copy::refresh_before_walk();
+    copy::list_enqueued(result, list, stall);
     send_called_lists_of_new(result, list, stall);
     push_event(EVENT_LIST_ENQUEUE, [list, stall, result as u32, list_context(args)]);
     result
@@ -388,6 +389,7 @@ unsafe extern "C" fn ge_list_enqueue_head_hook(list: u32, stall: u32, callback: 
     let original: EnqueueFn = core::mem::transmute(original(&ORIGINAL_ENQUEUE_HEAD));
     let result = original(list, stall, callback, args);
     copy::refresh_before_walk();
+    copy::list_enqueued(result, list, stall);
     send_called_lists_of_new(result, list, stall);
     push_event(EVENT_LIST_ENQUEUE_HEAD, [list, stall, result as u32, list_context(args)]);
     result
@@ -410,6 +412,9 @@ unsafe extern "C" fn ge_restore_context_hook(context: u32) -> i32 {
 unsafe extern "C" fn ge_list_update_stall_addr_hook(queue: i32, stall: u32) -> i32 {
     let original: StallFn = core::mem::transmute(original(&ORIGINAL_UPDATE_STALL));
     let result = original(queue, stall);
+    if result >= 0 {
+        copy::stall_moved(queue, stall);
+    }
     send_called_lists(queue, stall);
     push_stall_update([queue as u32, stall, result as u32, 0]);
     result

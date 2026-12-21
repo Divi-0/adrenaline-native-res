@@ -1013,6 +1013,63 @@ mod tests {
         assert_eq!(stats.stall_updates, 1);
     }
 
+    /// Phantasy Star Portable's title -> menu (2026-12-21) in small: the game
+    /// writes its list at the same VRAM address every frame, after the
+    /// enqueue, and releases it with stall updates. The walk reads the PSP
+    /// plugin's copy of VRAM, taken whole at the enqueue (the title's longer
+    /// list still); with `follow_stalls` the plugin also copies what each
+    /// stall update releases (`psp_copy::StallCopies`). Returns the menu
+    /// frame's statistics.
+    fn menu_after_title(follow_stalls: bool) -> FrameStats {
+        use crate::psp_copy::StallCopies;
+        const LIST: u32 = 0x4413_0000;
+        let title = [cmd(op::PRIM, 3), cmd(op::PRIM, 3), cmd(op::PRIM, 3), cmd(op::PRIM, 3), cmd(op::FINISH, 0), cmd(op::END, 0)];
+        let menu = [cmd(op::PRIM, 6), cmd(op::PRIM, 6), cmd(op::FINISH, 0), cmd(op::END, 0)];
+        // The game's VRAM and our copy of it, as words from LIST on.
+        let mut vram = [0u32; 8];
+        let mut copy = TestMemory::default();
+        let copy_range = |vram: &[u32; 8], copy: &mut TestMemory, (offset, size): (u32, u32)| {
+            let first = ((offset - (LIST & 0x0FFF_FFFF - 0x0400_0000)) / 4) as usize;
+            copy.write(0x0400_0000 + offset, &vram[first..first + size as usize / 4]);
+        };
+        let whole = (LIST & 0x0FFF_FFFF) - 0x0400_0000;
+        let mut capture = Capture::new();
+        let mut stalls = StallCopies::new();
+
+        // The title frame, the same list as the frame before (in the copy).
+        vram[..title.len()].copy_from_slice(&title);
+        copy_range(&vram, &mut copy, (whole, 32));
+        capture.handle(Event::ListEnqueued { list: LIST, stall: LIST, id: 7, context: 0 }, &mut copy, None);
+        stalls.enqueued(7, LIST, LIST);
+        if let Some(range) = stalls.stall_moved(7, LIST + 24).filter(|_| follow_stalls) {
+            copy_range(&vram, &mut copy, range);
+        }
+        capture.handle(Event::StallUpdated { id: 7, stall: LIST + 24 }, &mut copy, None);
+        let stats = capture.handle(shown(), &mut copy, None).unwrap();
+        assert_eq!((stats.lists_finished, stats.lists_pending), (1, 0), "the title's frame");
+
+        // The menu's: enqueued (the whole copy: the title's list), written and released in steps.
+        copy_range(&vram, &mut copy, (whole, 32));
+        capture.handle(Event::ListEnqueued { list: LIST, stall: LIST, id: 8, context: 0 }, &mut copy, None);
+        stalls.enqueued(8, LIST, LIST);
+        for (written, stall) in [(2, LIST + 8), (4, LIST + 16)] {
+            vram[..written].copy_from_slice(&menu[..written]);
+            if let Some(range) = stalls.stall_moved(8, stall).filter(|_| follow_stalls) {
+                copy_range(&vram, &mut copy, range);
+            }
+            capture.handle(Event::StallUpdated { id: 8, stall }, &mut copy, None);
+        }
+        capture.handle(shown(), &mut copy, None).unwrap()
+    }
+
+    #[test]
+    fn a_vram_list_shorter_than_the_frame_befores_is_read_as_released() {
+        let stale = menu_after_title(false);
+        assert_eq!((stale.lists_finished, stale.lists_pending), (0, 1), "the fault: the title's commands where the menu's END is");
+        let menu = menu_after_title(true);
+        assert_eq!((menu.lists_finished, menu.lists_pending, menu.draws), (1, 0, 2));
+    }
+
     /// NFS Underground Rivals (2026-12-12): the frame's list calls a list of
     /// two words on the game's stack. By the time the capture walked it, the
     /// stack held floats and heap pointers, and the walk ran through them

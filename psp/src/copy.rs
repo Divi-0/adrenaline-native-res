@@ -60,6 +60,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering
 
 use nativeres_core::psp_copy::{
     best_method, cache_line_span, copy_pieces, copy_span, ge_probe_list, hold_needed, reached, BlockStability, CopierWatch, CopyHold, KnownRanges, Refresh,
+    StallCopies,
     CACHE_LINE_BYTES, CHECK_BLOCK_BYTES, GE_PROBE_LIST_WORDS, HOLD_TIMEOUT_US, REFRESH_BYTES_PER_FRAME,
 };
 use nativeres_core::psp_link::{copy_method, SpanTable, VRAM_CACHED, VRAM_COPY_ADDRESS, VRAM_COPY_CACHED_ADDRESS, VRAM_UNCACHED};
@@ -790,6 +791,56 @@ pub fn refresh_before_walk() {
     check_ranges_for_changes(recent & !whole, true);
     add!(enqueue_checks, 1);
     set!(last_enqueue_check_us, now_us().wrapping_sub(start));
+}
+
+/// Debug `copyverify` bit 9: the list words an enqueue or a stall update
+/// releases are not copied (`copy_released`), as before 2026-12-21 (A/B).
+const VERIFY_NO_STALL_COPIES: u32 = 512;
+
+/// The lists in VRAM followed for the words they release (core
+/// `psp_copy::StallCopies`; game threads, interrupts off).
+static STALL_COPIES: Global<StallCopies> = Global::new(StallCopies::new());
+
+/// At sceGeListEnQueue(Head), after the GE took the list as `id`, before
+/// the Vita side hears of it: a list in VRAM with a stall is followed, and
+/// what its stall already releases is copied.
+pub fn list_enqueued(id: i32, list: u32, stall: u32) {
+    // Safe: interrupts off (see `STALL_COPIES`).
+    let range = without_interrupts(|| unsafe { STALL_COPIES.get() }.enqueued(id, list, stall));
+    copy_released(range);
+}
+
+/// At sceGeListUpdateStallAddr, before the Vita side hears of it: the
+/// words the GE may run now, from the list's previous stall on, copied.
+pub fn stall_moved(id: i32, stall: u32) {
+    // Safe: as in `list_enqueued`.
+    let range = without_interrupts(|| unsafe { STALL_COPIES.get() }.stall_moved(id, stall));
+    copy_released(range);
+}
+
+/// Copies a list's released words into the copy (core
+/// `psp_copy::StallCopies`: the walk reads what the GE runs, not the words
+/// of the frame before that the enqueue's whole copy holds there). Their
+/// blocks count as changed (the walk keeps no older read of them). Under
+/// the copy hold only the pieces that differ, each after the hold, as the
+/// whole copies at the enqueue.
+fn copy_released(range: Option<(u32, u32)>) {
+    let Some((offset, size)) = range else { return };
+    if known().count == 0 || get!(verify_copies) & VERIFY_NO_STALL_COPIES != 0 {
+        return;
+    }
+    if hold_active() {
+        for (offset, size) in copy_pieces(offset, size) {
+            if copy_differs(offset, size) {
+                hold_for_gpu(offset, size);
+                copy_vram(offset, size);
+                mark_changed(offset, size);
+            }
+        }
+    } else {
+        copy_vram(offset, size);
+        mark_changed(offset, size);
+    }
 }
 
 /// At the game's GE sync (its thread): the recent ranges' changed blocks.
