@@ -771,6 +771,27 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
             }
         }
     }
+    // Debugging: REPLAY_PLANES=1, per draw that tests depth its one floored
+    // depth (core `plane_depth::plane`, which the Vita takes from the
+    // viewport) and its corners' depths in 16-bit units, lowest and highest.
+    if std::env::var_os("REPLAY_PLANES").is_some() {
+        for (index, draw) in frame.draws().iter().enumerate().filter(|(_, draw)| draw.tests & nativeres_core::frame::test_flags::DEPTH_TEST != 0) {
+            let depths: Vec<f32> = frame.screen_corners(draw).map(|corner| corner.z * 65535.0).collect();
+            let low = depths.iter().copied().fold(f32::INFINITY, f32::min);
+            let high = depths.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let list: Vec<u16> = frame.stored_indices(draw).map(|stored| nativeres_core::frame::Frame::corners_of_stored(draw, stored).collect()).unwrap_or_default();
+            let mut runs = [(0u32, 0u16); nativeres_core::plane_depth::MOST_RUNS];
+            let count = nativeres_core::plane_depth::layers(&frame, draw, &list, &mut runs);
+            println!(
+                "plane: draw {index} flags {:08x} transform {} corners {} plane {:?} layers {:?} depth {low}..{high}",
+                draw.flags,
+                draw.transform,
+                depths.len(),
+                nativeres_core::plane_depth::plane(&frame, draw),
+                &runs[..count]
+            );
+        }
+    }
     // Debugging: REPLAY_DEPTH_CARRY=1, the screen's scenes as the Vita draws
     // a frame in GE order (frame_loop `draw_runs`: off-screen runs that can't
     // go first) and which of them load / store its depth (core

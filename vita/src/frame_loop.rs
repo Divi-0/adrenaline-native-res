@@ -1561,6 +1561,7 @@ impl FrameLoop {
                 barrier = false;
             }
             draw::draw_state(frame.vertices(), draw, draw::DrawIndices::of_frame(frame, draw, i)); // scissor, depth, cull
+            draw::draw_plane(frame, draw);
             if skip & 16 != 0 {
                 continue;
             }

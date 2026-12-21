@@ -87,6 +87,7 @@ pub mod options_menu;
 pub mod palette_tables;
 pub mod patch;
 pub mod phase;
+pub mod plane_depth;
 pub mod psp_copy;
 pub mod psp_link;
 pub mod raw_arena;

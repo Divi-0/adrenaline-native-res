@@ -2032,6 +2032,10 @@ pub struct Draws {
     /// The depth bias levels of the frame's flat draws so far (core
     /// `tie_levels`; `begin_frame_ties` starts them anew).
     ties: nativeres_core::tie_levels::TieLevels,
+    /// The one floored PSP depth of the draw being drawn's corners, if it
+    /// has one (core `plane_depth::plane`; `draw_plane`): its depth comes
+    /// from the viewport then (`use_draw_viewport`, `use_raw_viewport`).
+    plane: Option<u16>,
     /// The alpha-test program's range uniform as last set (bits).
     alpha_test_cache: [u32; 4],
     /// The draw's SLOPE_LOD sibling (setting `slopemip`): its uTexSize and
@@ -2087,6 +2091,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     keep_target_alpha: false,
     exact_blends: false,
     ties: nativeres_core::tie_levels::TieLevels::new(),
+    plane: None,
     alpha_test_cache: [0; 4],
     slope_uniform: None,
     alpha_log: [(0, 0, 0); ALPHA_LOG_KINDS],
@@ -3169,9 +3174,15 @@ impl Draws {
     /// 2026-11-08). x and y as GXM's default for our 960x544 targets.
     /// x and y scales times the clip spread (`RAW_CLIP_SPREAD`; the raw
     /// matrix divides by it).
+    ///
+    /// A draw at one floored depth (`plane`) takes that depth from the
+    /// offset alone, scale 0 (core `plane_depth`).
     fn use_raw_viewport(&mut self, camera: &RawCamera, spread: f32) {
         let (center, scale) = (camera.depth[0], camera.depth[1]);
-        let offset = 0.5 + 0.5 * (center + scale);
+        let (offset, scale) = match self.plane {
+            Some(depth) => (nativeres_core::plane_depth::window(depth), 0.0),
+            None => (0.5 + 0.5 * (center + scale), scale),
+        };
         if self.state.raw_viewport == Some([offset, scale, spread]) {
             return;
         }
@@ -3179,6 +3190,25 @@ impl Draws {
         // Safe: the display's context.
         unsafe { set_viewport(context(), half_width + self.origin_x as f32, half_width * spread, half_height, -half_height * spread, offset, scale) };
         self.state.raw_viewport = Some([offset, scale, spread]);
+    }
+
+    /// The viewport for a draw of the game's corners on our targets: GXM's
+    /// default (`use_default_viewport`), or for a draw at one floored depth
+    /// (`plane`) its depth as the z offset, z scale 0 (core `plane_depth`):
+    /// every pixel at that float, whatever the corners' clip z and w.
+    fn use_draw_viewport(&mut self) {
+        let Some(depth) = self.plane else {
+            self.use_default_viewport();
+            return;
+        };
+        let wanted = [nativeres_core::plane_depth::window(depth), 0.0, 1.0];
+        if self.state.raw_viewport == Some(wanted) {
+            return;
+        }
+        let (half_width, half_height) = (self.target_size.0 as f32 / 2.0, self.target_size.1 as f32 / 2.0);
+        // Safe: the display's context.
+        unsafe { set_viewport(context(), half_width + self.origin_x as f32, half_width, half_height, -half_height, wanted[0], 0.0) };
+        self.state.raw_viewport = Some(wanted);
     }
 
     /// GXM's default viewport again after raw draws (measured: x 480, 480,
@@ -4716,7 +4746,7 @@ impl Draws {
                 check_tail = check_stride;
             }
             stats().convert_us += draw_clock().wrapping_sub(convert_start);
-            self.use_default_viewport();
+            self.use_draw_viewport();
             if !skip(2) {
                 match transform {
                     Some(transform) => self.use_transform(frame, transform, uv_scale, fragment),
@@ -4740,7 +4770,7 @@ impl Draws {
                 }
             }
         } else {
-            self.use_default_viewport();
+            self.use_draw_viewport();
             out = self.use_basic_texture_tint(frame, draw, uv_scale);
             if out.is_null() {
                 return; // the frame pool is full
@@ -4858,6 +4888,57 @@ impl Draws {
                 nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
                 return;
             }
+            // Raw layers facing the screen at several depths, each triangle at
+            // one: a draw per run of one depth, each with its depth from the
+            // viewport (core `plane_depth::layers`).
+            // (A strip, the raw draws' stitched strips: as its triangle list.)
+            if self.plane.is_none()
+                && near.is_none()
+                && lit_tiles.is_none()
+                && !sprites
+                && index_count != 0
+                && draw.flags & draw_flags::RAW_VERTICES != 0
+                && draw.flags & draw_flags::RAW_PSP_RAM == 0
+                && !crate::shaders::psp_depth()
+                && frame.raw_transform_of(draw).is_some_and(|(transform, camera)| draw.bones == 0 && nativeres_core::facing::faces_screen(transform, camera))
+            {
+                let given = core::slice::from_raw_parts(indices, index_count as usize);
+                let (list, list_count) = match primitive {
+                    gxm::PRIMITIVE_TRIANGLES => (indices, index_count),
+                    gxm::PRIMITIVE_TRIANGLE_STRIP
+                        if nativeres_core::frame::strip_list_triangles(given) as usize <= nativeres_core::plane_depth::MOST_TRIANGLES =>
+                    {
+                        let corners = 3 * nativeres_core::frame::strip_list_triangles(given);
+                        let place = frame_pool_alloc(2 * corners.max(1), 16) as *mut u16;
+                        if place.is_null() {
+                            (null(), 0)
+                        } else {
+                            let written = nativeres_core::frame::write_strip_list(given, core::slice::from_raw_parts_mut(place, corners as usize));
+                            (place as *const u16, written as u32)
+                        }
+                    }
+                    _ => (null(), 0),
+                };
+                let mut runs = [(0u32, 0u16); nativeres_core::plane_depth::MOST_RUNS];
+                let count = if list.is_null() {
+                    0
+                } else {
+                    nativeres_core::plane_depth::layers(frame, draw, core::slice::from_raw_parts(list, list_count as usize), &mut runs)
+                };
+                if let (true, Some((_, camera))) = (count != 0, frame.raw_transform_of(draw)) {
+                    let spread = self.state.raw_spread;
+                    for (k, &(first, depth)) in runs[..count].iter().enumerate() {
+                        let end = if k + 1 < count { runs[k + 1].0 } else { list_count / 3 };
+                        self.plane = Some(depth);
+                        self.use_raw_viewport(camera, spread);
+                        issue_draw(gxm::PRIMITIVE_TRIANGLES, list.add(3 * first as usize), 3 * (end - first), draw, out as *const c_void);
+                    }
+                    self.plane = None;
+                    stats().plane_layer_draws += 1;
+                    nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
+                    return;
+                }
+            }
             let in_tiles = match lit_tiles {
                 Some(lit) if read && !tested && near.is_none() => self.draw_by_tile(&lit, draw, read_variant, primitive, indices, index_count),
                 _ => false,
@@ -4868,7 +4949,7 @@ impl Draws {
             nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
             if let Some(near) = near.filter(|near| near.corner_count != 0) {
                 // The pieces: screen-space corners of ours, the same fragment program.
-                self.use_default_viewport();
+                self.use_draw_viewport();
                 let (vertex, wvp) = (self.programs.textured.vertex, self.programs.textured.wvp);
                 let matrix = self.native_matrix();
                 self.use_programs(vertex, wvp, matrix, fragment);
@@ -5247,7 +5328,7 @@ impl Draws {
                 handed_on
             }
         };
-        self.use_default_viewport();
+        self.use_draw_viewport();
         let Some(basic) = basic_programs::get() else {
             return;
         };
@@ -5377,7 +5458,7 @@ impl Draws {
             let depth = if floor { floored_depth(vertex.z) } else { vertex.z };
             *out = basic_programs::ColorVertex { x: vertex.x * SCALE, y: vertex.y * SCALE, z: gpu_depth(depth), color: 0 };
         }
-        self.use_default_viewport();
+        self.use_draw_viewport();
         // A fragment program must be set; disabled, it doesn't run.
         self.use_programs(basic.color_vertex, basic.color_wvp, basic_programs::ORTHO.as_ptr(), basic.color_fragment);
         // Safe: vertices and indices in the frame pool, the programs set.
@@ -6227,7 +6308,18 @@ pub fn draw_state(vertices: &[FrameVertex], draw: &Draw, indices: DrawIndices) {
     draws.set_scissor(draw);
     draws.use_depth(vertices, draw, indices.stored);
     draws.use_cull(draw);
+    draws.plane = None;
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
+}
+
+/// After `draw_state`: whether `draw` lies at one floored depth (core
+/// `plane_depth::plane`), which it then takes from the viewport. Not with
+/// the PSP-depth programs (God of War): they floor every vertex and pixel
+/// themselves.
+pub fn draw_plane(frame: &Frame, draw: &Draw) {
+    let draws = draws();
+    draws.plane = if crate::shaders::psp_depth() { None } else { nativeres_core::plane_depth::plane(frame, draw) };
+    stats().plane_draws += draws.plane.is_some() as u32;
 }
 
 /// Textured draw `draw` of `frame` (its indices: `indices`) with `texture` (one of our texture
