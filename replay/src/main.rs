@@ -787,7 +787,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
                 draw.flags,
                 draw.transform,
                 depths.len(),
-                nativeres_core::plane_depth::plane(&frame, draw),
+                nativeres_core::plane_depth::plane(&frame, draw, None),
                 &runs[..count]
             );
         }

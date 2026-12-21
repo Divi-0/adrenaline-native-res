@@ -88,22 +88,91 @@ pub fn of_corners(corners: impl Iterator<Item = f32>, most: usize) -> Option<u16
 /// The one floored depth of `draw`'s corners on the screen, if it has one
 /// and tests depth (`PLANE_DEPTH` on): CPU-made corners as they are, a
 /// transform's corners transformed, raw draws facing the screen
-/// (`facing::faces_screen`, no bones; decoded from the frame's copy, not
-/// from PSP RAM) decoded. Other raw draws never lie at one depth but by
-/// chance: not checked.
-pub fn plane(frame: &Frame, draw: &Draw) -> Option<u16> {
+/// (`facing::faces_screen`, no bones) decoded from the frame's copy or, read
+/// in place (`draw_flags::RAW_PSP_RAM`), from `psp_ram` (the bytes the GPU
+/// reads, vertex 0 at the start; None: no plane). Other raw draws never lie
+/// at one depth but by chance: not checked.
+pub fn plane(frame: &Frame, draw: &Draw, psp_ram: Option<&[u8]>) -> Option<u16> {
     if !PLANE_DEPTH.load(Ordering::Relaxed) || draw.tests & test_flags::DEPTH_TEST == 0 {
         return None;
     }
     if draw.flags & draw_flags::RAW_VERTICES != 0 {
         let (transform, camera) = frame.raw_transform_of(draw)?;
-        if draw.flags & draw_flags::RAW_PSP_RAM != 0 || draw.bones != 0 || !crate::facing::faces_screen(transform, camera) {
+        if draw.bones != 0 || !crate::facing::faces_screen(transform, camera) {
             return None;
         }
+        // The vertices: the frame's copy, or those the GPU reads in PSP RAM
+        // (`psp_ram`, vertex 0 at its start).
+        let (bytes, window) = match draw.flags & draw_flags::RAW_PSP_RAM {
+            0 => (frame.raw_bytes(), draw.first_vertex as usize),
+            _ => (psp_ram?, 0),
+        };
+        let corners = crate::raw_vertex::RawCorners::new(
+            frame,
+            draw.first_vertex,
+            draw.vertex_format,
+            (*transform, *camera),
+            crate::frame::RawColors::default(),
+            &[],
+            Frame::corners_of_stored(draw, frame.stored_indices(draw)?),
+            draw.flags & draw_flags::RAW_SPRITES != 0,
+        )
+        .over(&bytes[window.min(bytes.len())..]);
+        // Facing the screen, every vertex at one model z: one depth, worked
+        // out from one triangle, however many there are.
+        if one_model_z(frame, draw, bytes, window) {
+            return of_corners(corners.take(3).map(|corner| corner.z), 3);
+        }
+        return of_corners(corners.map(|corner| corner.z), MOST_CORNERS);
     } else if draw.transform == 0 {
         return of_corners(frame.draw_corners(draw).map(|corner| corner.z), usize::MAX);
     }
     of_corners(frame.screen_corners(draw).map(|corner| corner.z), MOST_CORNERS)
+}
+
+/// Vertices `one_model_z` reads, at most.
+pub const MOST_VERTICES: usize = 4096;
+
+/// Whether every vertex of raw `draw` (its indices; read from `bytes`, its
+/// vertex 0 at `window`) has one model z, bit for bit (at most
+/// `MOST_VERTICES` read). For a draw facing the
+/// screen that is one depth for all of them, also past `MOST_CORNERS`:
+/// Phantasy Star Portable's title backdrop, 1218 corners at model z -79, is
+/// one draw with the beam and the layers over it at its depth; left with its
+/// float depth it lay over their floored one and they failed ">=".
+fn one_model_z(frame: &Frame, draw: &Draw, bytes: &[u8], window: usize) -> bool {
+    let Some(stored) = frame.stored_indices(draw) else {
+        return false;
+    };
+    let layout = crate::vertex::VertexFormat(draw.vertex_format).layout();
+    let stride = layout.size as usize;
+    // Sprites: corner index i is the pair of vertices 2i (A) and 2i + 1 (B).
+    let (step, per_index) = if draw.flags & draw_flags::RAW_SPRITES != 0 { (2 * stride, 2) } else { (stride, 1) };
+    // The position's z field as it lies in memory (s8, s16 or float: 1, 2 or
+    // 4 bytes after x and y): equal bytes, equal model z. Only those bytes
+    // are read (the vertices may be uncached PSP RAM).
+    let size = [0usize, 1, 2, 4][(draw.vertex_format >> 7 & 3) as usize];
+    let at = layout.position_offset as usize + 2 * size;
+    if size == 0 {
+        return false;
+    }
+    let mut first: Option<u32> = None;
+    for (count, index) in Frame::corners_of_stored(draw, stored).enumerate() {
+        if count >= MOST_VERTICES {
+            return false;
+        }
+        for vertex in 0..per_index {
+            let offset = window + index as usize * step + vertex * stride + at;
+            let Some(field) = bytes.get(offset..offset + size) else {
+                return false;
+            };
+            let z = field.iter().rev().fold(0u32, |z, &byte| z << 8 | byte as u32);
+            if *first.get_or_insert(z) != z {
+                return false;
+            }
+        }
+    }
+    first.is_some()
 }
 
 /// Triangles a draw is checked by for `layers`, at most.

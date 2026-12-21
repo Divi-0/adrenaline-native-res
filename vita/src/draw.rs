@@ -6318,7 +6318,14 @@ pub fn draw_state(vertices: &[FrameVertex], draw: &Draw, indices: DrawIndices) {
 /// themselves.
 pub fn draw_plane(frame: &Frame, draw: &Draw) {
     let draws = draws();
-    draws.plane = if crate::shaders::psp_depth() { None } else { nativeres_core::plane_depth::plane(frame, draw) };
+    // Raw vertices read in place: the bytes the GPU reads, from the draw's
+    // first vertex to the end of its mapped block.
+    let psp_ram = (draw.flags & draw_flags::RAW_PSP_RAM != 0 && draw.flags & draw_flags::RAW_VERTICES != 0)
+        .then(|| arenas::psp_ram_for_gpu(draw.first_vertex))
+        .flatten()
+        // Safe: `place` lies in the mapped block of `bytes` at `region`, which stays mapped.
+        .map(|(place, region, bytes)| unsafe { core::slice::from_raw_parts(place as *const u8, region + bytes as usize - place) });
+    draws.plane = if crate::shaders::psp_depth() { None } else { nativeres_core::plane_depth::plane(frame, draw, psp_ram) };
     stats().plane_draws += draws.plane.is_some() as u32;
 }
 
