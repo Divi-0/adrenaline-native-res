@@ -35,7 +35,7 @@ use std::path::Path;
 use std::process::Command;
 
 mod common;
-use common::{scene_flags, tests_dir, MODES};
+use common::{in_parallel, scene_flags, tests_dir, MODES};
 
 /// A score may move this much without counting as better or worse.
 const TOLERANCE: f64 = 0.05;
@@ -141,7 +141,8 @@ fn write_pins(path: &Path, lines: &[std::result::Result<Pin, String>]) {
 fn replay_boxes(scene: &str, dump: &Path, moved: Option<&str>, mode: usize, areas: &[[usize; 4]]) -> std::result::Result<Vec<(f64, String)>, String> {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
     std::fs::create_dir_all(&out).unwrap();
-    let picture = out.join(format!("pin-{}{}.png", scene.replace('/', "-"), MODES[mode].suffix));
+    let layers = moved.map(|moved| format!("-moved{}", moved.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))).unwrap_or_default();
+    let picture = out.join(format!("pin-{}{layers}{}.png", scene.replace('/', "-"), MODES[mode].suffix));
     let output = Command::new(env!("CARGO_BIN_EXE_replay"))
         .arg(dump)
         .arg(&picture)
@@ -190,16 +191,27 @@ fn pinned_scores_never_get_worse() {
         }
     }
 
+    // Every replay the pins need, then the verdicts in the file's order.
+    let areas_of = |indices: &[usize]| -> Vec<[usize; 4]> { indices.iter().map(|&index| lines[index].as_ref().unwrap().area()).collect() };
+    let jobs: Vec<_> = scenes
+        .iter()
+        .filter(|((scene, _), _)| tests.join(format!("dumps/{scene}.bin")).exists())
+        .flat_map(|((scene, moved), indices)| (0..MODES.len()).map(|mode| (scene.clone(), moved.clone(), mode, areas_of(indices))))
+        .collect();
+    let mut replays = in_parallel(&jobs, |(scene, moved, mode, areas)| {
+        replay_boxes(scene, &tests.join(format!("dumps/{scene}.bin")), moved.as_deref(), *mode, areas)
+    })
+    .into_iter();
+
     let mut problems = Vec::new();
-    for ((scene, moved), indices) in &scenes {
+    for ((scene, _), indices) in &scenes {
         let dump = tests.join(format!("dumps/{scene}.bin"));
         if !dump.exists() {
             problems.push(format!("{scene}: pinned, but {} is missing", dump.display()));
             continue;
         }
-        let areas: Vec<[usize; 4]> = indices.iter().map(|&index| lines[index].as_ref().unwrap().area()).collect();
         for mode in 0..MODES.len() {
-            let scores = match replay_boxes(scene, &dump, moved.as_deref(), mode, &areas) {
+            let scores = match replays.next().expect("one replay per scene and mode") {
                 Ok(scores) => scores,
                 Err(error) => {
                     problems.push(format!("{scene}{}: {error}", MODES[mode].suffix));

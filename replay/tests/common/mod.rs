@@ -4,6 +4,8 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// `NATIVERES_TESTS`, or `tests/` at the repository root.
 pub fn tests_dir() -> PathBuf {
@@ -53,4 +55,30 @@ pub fn scene_flags(name: &str) -> &'static [&'static str] {
         _ if name.starts_with("kb_ULUS10442/") => &["--no-ge-grid", "--no-sample-lines", "--no-centre-texels"],
         _ => &[],
     }
+}
+
+/// `work` for every job, on `NATIVERES_JOBS` threads (default: one per CPU);
+/// the results in the jobs' order. Each replay is a process of its own that
+/// reads one dump and writes its own pictures, so they don't meet.
+pub fn in_parallel<J: Sync, R: Send>(jobs: &[J], work: impl Fn(&J) -> R + Sync) -> Vec<R> {
+    let threads = std::env::var("NATIVERES_JOBS")
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+        .clamp(1, jobs.len().max(1));
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<R>>> = jobs.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(index) else { break };
+                    let result = work(job);
+                    *results[index].lock().unwrap() = Some(result);
+                }
+            });
+        }
+    });
+    results.into_iter().map(|result| result.into_inner().unwrap().expect("every job ran")).collect()
 }

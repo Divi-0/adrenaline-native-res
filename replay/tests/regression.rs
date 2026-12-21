@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod common;
-use common::{scene_flags, tests_dir, Mode, MODES};
+use common::{in_parallel, scene_flags, tests_dir, Mode, MODES};
 
 /// The difference to the original may move this much without counting as
 /// better or worse (the dumps' original pictures are from the same frame,
@@ -215,8 +215,9 @@ fn check_mode(tests: &Path, dumps: &[(String, PathBuf)], out_dir: &Path, mode: &
     let expected = read_expected(&expected_path);
     let mut results = BTreeMap::new();
     let mut problems = Vec::new();
-    for (name, path) in dumps {
-        match replay(name, path, out_dir, mode) {
+    let replays = in_parallel(dumps, |(name, path)| replay(name, path, out_dir, mode));
+    for ((name, _), replayed) in dumps.iter().zip(replays) {
+        match replayed {
             Ok(result) => {
                 let line = match expected.get(name) {
                     None => {
