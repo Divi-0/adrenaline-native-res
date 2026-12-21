@@ -1917,6 +1917,9 @@ struct GxmState {
     clip_slot: Option<usize>,
     /// The last raw draw's program (`memos::PROGRAM`).
     raw_choice: Option<RawChoice>,
+    /// The textured programs' `uGeGrid` as bound (`bind_ge_grid`, as bits;
+    /// None: not known).
+    ge_grid: Option<[u32; 8]>,
 }
 
 /// A raw draw's program with all it was chosen by (the numbers: entries of
@@ -1986,6 +1989,7 @@ const FORGOTTEN: GxmState = GxmState {
     read_uniforms: None,
     clip_slot: None,
     raw_choice: None,
+    ge_grid: None,
 };
 
 /// The scissor clip slots' use (`clip_slot_for`): the scene each was last
@@ -2648,6 +2652,56 @@ impl Draws {
             ring.used[slot] = ring.scene;
         }
         self.state.clip_slot = Some(slot);
+    }
+
+    /// The GE's texel rules (core ge_grid) for textured draw `draw` with
+    /// `texture`: `uGeGrid` as the rules are switched, off for draws they
+    /// leave out (`ge_grid::applies`; `on_grid`: on the texel grid).
+    fn use_ge_grid(&mut self, frame: &Frame, draw: &Draw, texture: &TextureObject, on_grid: bool, from_target: bool) {
+        let rules = nativeres_core::ge_grid::rules();
+        let values = if rules == nativeres_core::ge_grid::Rules::NONE {
+            nativeres_core::ge_grid::OFF
+        } else {
+            // Safe: a texture description of ours.
+            let (width, height, levels) = unsafe {
+                (gxm::sceGxmTextureGetWidth(&texture.gxm), gxm::sceGxmTextureGetHeight(&texture.gxm), gxm::sceGxmTextureGetMipmapCount(&texture.gxm))
+            };
+            if nativeres_core::ge_grid::applies(on_grid, from_target, levels) {
+                let linear = draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures();
+                nativeres_core::ge_grid::uniform(width, height, linear, nativeres_core::ge_grid::transformed(frame, draw), rules)
+            } else {
+                nativeres_core::ge_grid::OFF
+            }
+        };
+        self.bind_ge_grid(&values);
+    }
+
+    /// Binds `values` (core ge_grid `uniform`) as the textured fragment
+    /// programs' uniform buffer `ge_grid::BUFFER` (`uGeGrid`, GeGridUv in
+    /// nativeres_textured_f.cg) unless bound already: the rules off from the
+    /// clear triangle's page, other values in the frame pool (the GPU reads
+    /// them while it draws the frame; the state is forgotten when a scene
+    /// begins, so a later frame binds its own). Without room in the pool: off.
+    fn bind_ge_grid(&mut self, values: &[f32; 8]) {
+        let bits = values.map(f32::to_bits);
+        if self.state.ge_grid == Some(bits) {
+            return;
+        }
+        let off = nativeres_core::ge_grid::OFF.map(f32::to_bits);
+        let pooled = if bits == off { null_mut() } else { frame_pool_alloc(32, UNIFORM_ALIGN) as *mut [f32; 8] };
+        let (buffer, bound) = if pooled.is_null() {
+            (basic_programs::ge_grid_off(), off)
+        } else {
+            // Safe: 32 bytes of the frame pool, ours this frame, GPU-readable.
+            unsafe { pooled.write(*values) };
+            (pooled as *const c_void, bits)
+        };
+        if buffer.is_null() {
+            return; // no clear triangle's page: nothing to bind
+        }
+        // Safe: GPU-readable memory that lives as long as the GPU reads it; the display's context.
+        unsafe { gxm::sceGxmSetFragmentUniformBuffer(context(), nativeres_core::ge_grid::BUFFER, buffer) };
+        self.state.ge_grid = Some(bound);
     }
 
     /// No scissor (GXM's region clip off) and no clip distances, for our own
@@ -3949,6 +4003,7 @@ impl Draws {
             }
             draw
         };
+        self.use_ge_grid(frame, draw, texture, grid.is_some(), from_target);
         // Triangles the GE samples off the texel's centre (core
         // `GridSampling`): the TEXEL_SNAP program, drawn per run of triangles
         // with the same offset (below), from a triangle list in the core's
@@ -5538,6 +5593,8 @@ impl Draws {
     /// The GPU tests asked for (debug `indextest`, `miptest`, `shadetest`, `depthtest`).
     fn run_gpu_tests(&mut self) {
         let due = |frames: &AtomicI32| frames.load(Ordering::Relaxed) > 0 && frames.fetch_sub(1, Ordering::Relaxed) > 0;
+        // The tests' textured draws without the GE's texel rules.
+        self.bind_ge_grid(&nativeres_core::ge_grid::OFF);
         if due(&INDEX_TEST_FRAMES) {
             self.draw_index_test();
         }
@@ -6453,9 +6510,11 @@ pub fn make_programs() {
     draws.choose_programs();
     draws.programs.textured_ready();
     // Uniform buffer 1 (the scissor's clip distances) bound before any
-    // program reads it.
+    // program reads it; the textured programs' `uGeGrid` likewise.
     draws.state.clip_slot = None;
     draws.bind_clip_slot(0);
+    draws.state.ge_grid = None;
+    draws.bind_ge_grid(&nativeres_core::ge_grid::OFF);
 }
 
 /// The scissor clip slot holding `planes`: one that has them already, or
