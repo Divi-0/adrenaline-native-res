@@ -793,6 +793,8 @@ impl FrameLoop {
             if let Some(texture) = unsafe { self.textures[t].as_ref() } {
                 draw::draw_textured(frame, draw, indices, texture, self.palettes[t], self.uv_scales[t], self.opaque_rows[t], self.lowest_alpha[t], self.cutout[t], false, None);
             }
+        } else if draw.flags & draw_flags::RAW_VERTICES != 0 {
+            draw::draw_raw_colored(frame, draw, indices);
         } else {
             draw::draw_colored(frame, draw, indices, None);
         }

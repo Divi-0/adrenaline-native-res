@@ -6248,6 +6248,32 @@ pub fn draw_textured(
     draws().draw_textured(frame, draw, indices, texture, palette, uv_scale, opaque_rows, lowest_alpha, cutout, from_target, black);
 }
 
+/// Raw untextured `draw` (core `recorder::RAW_UNTEXTURED`): drawn as a
+/// textured raw draw of a white texture, so with the raw programs (the
+/// textured ones' alpha test, fog, frame-read blends) and the textured raw
+/// draws' own depth arithmetic. The GE's untextured colour is the vertex
+/// colour; modulated by white (1.0, exact in the precise programs) it stays
+/// that. The texture index lies past the frame's textures (no texture of the
+/// frame is asked); the texels are 8 white ones in the frame pool.
+pub fn draw_raw_colored(frame: &Frame, draw: &Draw, indices: DrawIndices) {
+    let texels = frame_pool_alloc(32, 64) as *mut u32;
+    if texels.is_null() {
+        return; // the frame pool is full
+    }
+    let mut gxm_texture = gxm::Texture { control_words: [0; 4] };
+    // Safe: 32 bytes of the frame pool, ours this frame, GPU-readable.
+    unsafe {
+        for i in 0..8 {
+            texels.add(i).write(!0);
+        }
+        gxm::sceGxmTextureInitLinear(&mut gxm_texture, texels as *const c_void, gxm::TEXTURE_FORMAT_U8U8U8U8_ABGR, 1, 1, 0);
+    }
+    let white = TextureObject::view(gxm_texture);
+    let textured = Draw { flags: draw.flags | draw_flags::TEXTURED, texture: u32::MAX, ..*draw };
+    stats().raw_colored_draws += 1;
+    draws().draw_textured(frame, &textured, indices, &white, null(), [1.0, 1.0], ALL_ROWS_OPAQUE, 0xFF, false, false, None);
+}
+
 /// The next `draw_textured` adds a glow buffer onto the screen that may hold
 /// light in the tiles `lit` only.
 pub fn glow_tiles(lit: Tiles) {

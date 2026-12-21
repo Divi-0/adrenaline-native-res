@@ -193,6 +193,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-depth-carry") {
         nativeres_core::depth_carry::DEPTH_CARRY.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-raw-colored`: untextured 3D draws on the CPU route, as before
+    // 2026-12-21 (core `recorder::RAW_UNTEXTURED`, debug `rawcolored 0`).
+    if args.iter().any(|arg| arg == "--no-raw-colored") {
+        nativeres_core::recorder::RAW_UNTEXTURED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-drawn-shown`: a frame's picture is always its closing flip's
     // buffer, as before 2026-12-20 (core `drawn_while_shown`, debug
     // `drawnshown 0`).

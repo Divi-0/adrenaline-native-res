@@ -1596,6 +1596,9 @@ impl FrameLoop {
                         draw::draw_textured(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), texture, self.palettes[t], uv_scale, self.opaque_rows[t], self.lowest_alpha[t], self.cutout[t], self.from_targets[t], black);
                     }
                 }
+            } else if draw.flags & draw_flags::RAW_VERTICES != 0 {
+                // Raw untextured: as textured raw draws, of a white texture.
+                draw::draw_raw_colored(frame, draw, draw::DrawIndices::of_frame(frame, draw, i));
             } else {
                 // The glow buffer's fade, by its light (as of before it).
                 if i == frame.feedback.fade as usize && framebuffer == frame.feedback.framebuffer && LIT_TILES.load(Ordering::Relaxed) {

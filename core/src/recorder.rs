@@ -325,7 +325,7 @@ fn fallback_reason(
         fallback::MORPH
     } else if prepared.texgen.is_some_and(|texgen| !texgen.goes_raw(format, inputs.lighting().is_some())) {
         fallback::TEXGEN
-    } else if !prepared.gpu_transform {
+    } else if !prepared.gpu_transform && !prepared.raw_colored {
         fallback::UNTEXTURED
     } else if !may_go_raw(prepared, inputs.lighting().map(|lighting| lighting.raw_ready(format)), format) {
         fallback::LIGHTS
@@ -1854,6 +1854,10 @@ pub(crate) struct Prepared {
     /// The GPU transforms this draw's vertices where the fast path can
     /// (`DrawStateCache::gpu_transform`; textured 3D draws only, so far).
     gpu_transform: bool,
+    /// An untextured 3D draw that may go raw (`RAW_UNTEXTURED`): only as raw
+    /// vertices, never the GPU-transform runs (the display draws those
+    /// textured only); else the CPU route.
+    raw_colored: bool,
     /// Lit 3D draws without lights: their colours (`AmbientLighting`).
     ambient_lighting: Option<AmbientLighting>,
     /// Generated texture coordinates (TEXTURE_MAP_MODE 1, `Texgen`): the
@@ -1936,6 +1940,7 @@ impl Prepared {
         function: 0,
         uses_texture_alpha: false,
         gpu_transform: false,
+        raw_colored: false,
         ambient_lighting: None,
         texgen: None,
     };
@@ -2119,6 +2124,11 @@ fn prepare_now(
             && textured
             && !format.is_through()
             && texgen.is_none_or(|texgen| texgen.goes_raw(format, lit_with_lights)),
+        raw_colored: draw_states.gpu_transform
+            && !textured
+            && !format.is_through()
+            && !lit_with_lights
+            && RAW_UNTEXTURED.load(core::sync::atomic::Ordering::Relaxed),
         ambient_lighting,
         texgen,
     })
@@ -3580,9 +3590,22 @@ fn may_go_raw(prepared: &Prepared, lights_gpu_ready: Option<bool>, format: Verte
     }
     match lights_gpu_ready {
         Some(gpu_ready) => prepared.gpu_lighting().is_some() && gpu_ready && format.has_normals(),
-        None => prepared.gpu_transform,
+        None => prepared.gpu_transform || prepared.raw_colored,
     }
 }
+
+/// Untextured 3D draws as raw vertices (`Prepared::raw_colored`; the display
+/// draws them as textured with a white texture, the same programs and the
+/// same depth arithmetic as the textured raw draws). Phantasy Star
+/// Portable's character creator draws its gray bars untextured at the very
+/// depth of the raw background layers under them with ">=": on the CPU
+/// route their depth came out a float step below the raw layers' (two
+/// arithmetics for one PSP depth), and from the right half on the bars
+/// failed the test (the background showed through; Sony draws them whole).
+/// Unlit or lit without lights only (lights: the CPU route), never 3D
+/// rectangles (`record_raw_sprites`). false = the CPU route, as before
+/// 2026-12-21. Debug `rawcolored`.
+pub static RAW_UNTEXTURED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Whether a batch queued now will be recorded raw (see `may_go_raw`): raw
 /// vertices on (`raw_arena::ENABLED`) and a draw that allows them. Runs may
@@ -3672,7 +3695,8 @@ fn record_raw_sprites(
 ) -> bool {
     let sprites = call.count / 2;
     let drawable = crate::raw_arena::SPRITES.load(core::sync::atomic::Ordering::Relaxed);
-    if !drawable || !sprites_suit_raw(format, sprites) {
+    // Untextured: the CPU route (the sprite programs are drawn textured only).
+    if !drawable || !sprites_suit_raw(format, sprites) || prepared.draw.flags & draw_flags::TEXTURED == 0 {
         return false;
     }
     let Some(colors) = raw_colors_if_enabled(prepared, material_color, inputs.lighting(), format) else {
@@ -7561,6 +7585,35 @@ mod tests {
         assert!(record_raw_converted(&mut geometry, &mut memory, format, &layout, &inputs, &calls, &colors, &mut raw, (2, 5), false).is_none());
         let mut memory = Lending { base: VERTICES, words };
         assert!(record_raw_gathered(&mut geometry, &mut memory, format, &layout, &inputs, (&calls, Some((2, 5))), &colors, &mut raw).is_none());
+    }
+
+    /// Phantasy Star Portable's character creator (2026-12-21): its gray
+    /// bars are untextured 3D quads at the very depth of the raw background
+    /// layers under them, drawn with ">=". On the CPU route their depth came
+    /// out a float step below the raw layers' and the right halves failed the
+    /// test. An untextured 3D draw must go raw (colour rules without the
+    /// texture's replace), yet never take the GPU-transform runs: the
+    /// display draws those model-space vertices textured only.
+    #[test]
+    fn untextured_3d_draws_go_raw_but_never_take_the_gpu_transform_runs() {
+        let ge = ge_for_3d();
+        let format = ge.vertex_format();
+        let inputs = crate::transform::TransformInputs::of(&ge, format);
+        let mut frame = new_boxed_frame();
+        let (_, mut catalog) = frame.split();
+        let mut states = DrawStateCache::new();
+        states.gpu_transform = true;
+        let bar = prepare(&mut catalog, &mut FrameStats::new(), &mut LoadedPalette::new(), &mut states, &ge).expect("a state");
+        assert_eq!(bar.draw.flags & draw_flags::TEXTURED, 0, "the test's draw is untextured");
+        assert!(!bar.gpu_transform, "untextured draws must not take the GPU-transform runs");
+        assert!(may_go_raw(&bar, None, format), "untextured 3D draws stay on the CPU route");
+        let colors = raw_color_fields(&bar, 0xFF63_6363, inputs.lighting(), format).expect("raw");
+        assert_eq!(colors.rules[2], crate::raw_vertex::replace::NONE);
+        assert_eq!(colors.material, [99.0, 99.0, 99.0, 255.0]);
+        // Without the switch (`RAW_UNTEXTURED`): the CPU route, for its own reason.
+        let off = Prepared { raw_colored: false, ..bar };
+        assert!(!may_go_raw(&off, None, format));
+        assert_eq!(fallback_reason(&off, Some(&inputs), format, primitive::TRIANGLES, None, None), fallback::UNTEXTURED);
     }
 
     /// MTX's puddle squares (a savestate, 2026-11-10): the water is

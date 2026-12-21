@@ -622,8 +622,10 @@ impl FrameBuilder {
         } else if all_triangles {
             out.indexed(format, layout, inputs, calls, &colors, draw, index_words)
         } else if let [call] = calls {
-            if call.primitive_type == primitive::RECTANGLES {
+            if call.primitive_type == primitive::RECTANGLES && draw.flags & draw_flags::TEXTURED != 0 {
                 out.sprites(format, layout, inputs, *call, &colors, draw)
+            } else if call.primitive_type == primitive::RECTANGLES {
+                Err(fallback::SPRITES) // untextured: `recorder::record_raw_sprites`
             } else {
                 Err(fallback::REFUSED)
             }
