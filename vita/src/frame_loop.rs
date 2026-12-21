@@ -1560,8 +1560,9 @@ impl FrameLoop {
             if draw.tests & (always | 7 << test_flags::DEPTH_FUNCTION_SHIFT | test_flags::DEPTH_WRITE_DISABLED) == always {
                 barrier = false;
             }
-            draw::draw_state(frame.vertices(), draw, draw::DrawIndices::of_frame(frame, draw, i)); // scissor, depth, cull
-            draw::draw_plane(frame, draw);
+            let indices = draw::DrawIndices::of_frame(frame, draw, i);
+            draw::draw_state(frame.vertices(), draw, indices); // scissor, depth, cull
+            draw::draw_plane(frame, draw, indices);
             if skip & 16 != 0 {
                 continue;
             }

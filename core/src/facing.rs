@@ -36,6 +36,16 @@ use crate::frame::{RawCamera, RawTransform};
 /// ring, the beam that sweeps over it after the logo's flash) at model z
 /// -79 with identity world and view matrices and a perspective projection.
 pub fn faces_screen(transform: &RawTransform, camera: &RawCamera) -> bool {
+    // Most draws don't, and w along model x or y says so: with a projection
+    // whose w row takes view z alone, view z along them (a term of 0 x a
+    // finite number is 0, of a NaN or an infinity a NaN: not facing either).
+    let w = &camera.projection[3];
+    if w[0] == 0.0 && w[1] == 0.0 {
+        let (view, world) = (&camera.view[2], &transform.world);
+        if (0..2).any(|column| w[2] * (view[0] * world[0][column] + view[1] * world[1][column] + view[2] * world[2][column]) != 0.0) {
+            return false;
+        }
+    }
     // view x world, rows x, y, z over the model's (x, y, z, 1); only the
     // x and y columns matter.
     let mut view_world = [[0.0f32; 2]; 3];
@@ -120,5 +130,35 @@ mod tests {
         let mut nan = IDENTITY;
         nan[2][0] = f32::NAN;
         assert!(!faces_screen(&world(nan), &title_camera()));
+    }
+
+    /// The early "no" says no only where the whole product does: matrices of
+    /// zeros, ones, small and huge numbers, infinities and NaNs.
+    #[test]
+    fn the_early_no_agrees_with_the_whole_product() {
+        let whole = |transform: &RawTransform, camera: &RawCamera| {
+            (0..2).all(|column| {
+                let view: [f32; 3] = core::array::from_fn(|r| (0..3).map(|k| camera.view[r][k] * transform.world[k][column]).fold(-0.0, |a, b| a + b));
+                [2, 3].iter().all(|&row| (0..3).map(|k| camera.projection[row][k] * view[k]).fold(-0.0, |a, b| a + b) == 0.0)
+            })
+        };
+        let values = [0.0, 0.0, 0.0, 0.0, -0.0, 1.0, -1.0, 0.6, -0.8, 1e-30, 1e30, f32::INFINITY, f32::NAN];
+        let mut seed = 0x9E37_79B9u32;
+        let mut value = |most: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            values[(seed >> 5) as usize % most]
+        };
+        let mut facing = 0;
+        for round in 0..200_000 {
+            let most = if round % 4 == 0 { values.len() } else { 7 };
+            let mut camera = RawCamera::default();
+            camera.view.iter_mut().chain(&mut camera.projection).flatten().for_each(|number| *number = value(most));
+            let transform = world(core::array::from_fn(|_| core::array::from_fn(|_| value(most))));
+            assert_eq!(faces_screen(&transform, &camera), whole(&transform, &camera), "{:?} {:?} {:?}", transform.world, camera.view, camera.projection);
+            facing += faces_screen(&transform, &camera) as u32;
+        }
+        assert!(facing > 1_000, "{facing}");
     }
 }

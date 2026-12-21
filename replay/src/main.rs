@@ -41,6 +41,7 @@ mod compare;
 mod dump_file;
 mod early_check;
 mod frag_stats;
+mod plane_check;
 mod png;
 mod raster;
 mod sublists;
@@ -811,7 +812,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         }
     }
     // Debugging: REPLAY_PLANES=1, per draw that tests depth its one floored
-    // depth (core `plane_depth::plane`, which the Vita takes from the
+    // depth (core `plane_depth::depths`, which the Vita takes from the
     // viewport) and its corners' depths in 16-bit units, lowest and highest.
     if std::env::var_os("REPLAY_PLANES").is_some() {
         for (index, draw) in frame.draws().iter().enumerate().filter(|(_, draw)| draw.tests & nativeres_core::frame::test_flags::DEPTH_TEST != 0) {
@@ -820,16 +821,22 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
             let high = depths.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let list: Vec<u16> = frame.stored_indices(draw).map(|stored| nativeres_core::frame::Frame::corners_of_stored(draw, stored).collect()).unwrap_or_default();
             let mut runs = [(0u32, 0u16); nativeres_core::plane_depth::MOST_RUNS];
-            let count = nativeres_core::plane_depth::layers(&frame, draw, &list, &mut runs);
+            let (found, count) = plane_check::depths(&frame, draw, frame.stored_indices(draw).unwrap_or_default(), plane_check::vertices(&frame, draw, None), &list, &mut runs);
             println!(
                 "plane: draw {index} flags {:08x} transform {} corners {} plane {:?} layers {:?} depth {low}..{high}",
                 draw.flags,
                 draw.transform,
                 depths.len(),
-                nativeres_core::plane_depth::plane(&frame, draw, None),
+                found.one(),
                 &runs[..count]
             );
         }
+    }
+    // REPLAY_PLANE_CHECK=1: the draws' depths found from their positions
+    // alone (core `plane_depth::POSITIONS_ONLY`) against those of their
+    // corners (test plane_depth).
+    if std::env::var_os("REPLAY_PLANE_CHECK").is_some() {
+        plane_check::report(&frame);
     }
     // Debugging: REPLAY_DEPTH_CARRY=1, the screen's scenes as the Vita draws
     // a frame in GE order (frame_loop `draw_runs`: off-screen runs that can't

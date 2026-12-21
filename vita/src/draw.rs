@@ -898,13 +898,13 @@ fn raw_vertices_of(frame: &Frame) -> (*const u8, u32) {
     }
 }
 
-/// The frame's vertex cache arena (as `raw_vertices_of`).
+/// The frame's vertex cache arena (base, length; as `raw_vertices_of`).
 #[inline]
-fn vertex_cache_of(frame: &Frame) -> *const FrameVertex {
+fn vertex_cache_of(frame: &Frame) -> (*const FrameVertex, u32) {
     // Safe: as above.
     match unsafe { *EARLY_FRAME_END.get() } {
-        Some(end) => end.bases.vertex_cache,
-        None => frame.vertex_cache,
+        Some(end) => (end.bases.vertex_cache, end.bases.vertex_cache_len),
+        None => (frame.vertex_cache, frame.vertex_cache_len),
     }
 }
 
@@ -2041,9 +2041,13 @@ pub struct Draws {
     /// `tie_levels`; `begin_frame_ties` starts them anew).
     ties: nativeres_core::tie_levels::TieLevels,
     /// The one floored PSP depth of the draw being drawn's corners, if it
-    /// has one (core `plane_depth::plane`; `draw_plane`): its depth comes
+    /// has one (core `plane_depth::depths`; `draw_plane`): its depth comes
     /// from the viewport then (`use_draw_viewport`, `use_raw_viewport`).
     plane: Option<u16>,
+    /// The draw being drawn is raw, tests depth and faces the screen, not at
+    /// one depth (core `plane_depth::Depths::Facing`; `draw_plane`): looked
+    /// through for layers.
+    layered: bool,
     /// Where the draw being drawn puts its corners (core ge_math
     /// `draw_positions`: on the GE's 1/16 grid, off the sample lines), set
     /// as it begins (`draw_textured`, `draw_colored`, `draw_depth_only`).
@@ -2104,6 +2108,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     exact_blends: false,
     ties: nativeres_core::tie_levels::TieLevels::new(),
     plane: None,
+    layered: false,
     positions: (false, false),
     alpha_test_cache: [0; 4],
     slope_uniform: None,
@@ -4791,7 +4796,7 @@ impl Draws {
                 check_tail = check_stride;
             } else if draw.flags & draw_flags::CACHED_VERTICES != 0 {
                 // In the vertex cache (GPU memory): drawn from there, no copy.
-                let vertex_cache = vertex_cache_of(frame);
+                let (vertex_cache, _) = vertex_cache_of(frame);
                 if transform.is_none() || vertex_cache.is_null() {
                     return; // can't happen: cached draws always have both
                 }
@@ -4977,15 +4982,13 @@ impl Draws {
             // one: a draw per run of one depth, each with its depth from the
             // viewport (core `plane_depth::layers`).
             // (A strip, the raw draws' stitched strips: as its triangle list.)
-            if self.plane.is_none()
+            if self.layered
                 && near.is_none()
                 && lit_tiles.is_none()
                 && !sprites
                 && index_count != 0
                 && draw.flags & draw_flags::RAW_VERTICES != 0
                 && draw.flags & draw_flags::RAW_PSP_RAM == 0
-                && !crate::shaders::psp_depth()
-                && frame.raw_transform_of(draw).is_some_and(|(transform, camera)| draw.bones == 0 && nativeres_core::facing::faces_screen(transform, camera))
             {
                 let given = core::slice::from_raw_parts(indices, index_count as usize);
                 let (list, list_count) = match primitive {
@@ -5005,10 +5008,12 @@ impl Draws {
                     _ => (null(), 0),
                 };
                 let mut runs = [(0u32, 0u16); nativeres_core::plane_depth::MOST_RUNS];
-                let count = if list.is_null() {
-                    0
-                } else {
-                    nativeres_core::plane_depth::layers(frame, draw, core::slice::from_raw_parts(list, list_count as usize), &mut runs)
+                let count = match raw_window(frame, draw) {
+                    Some((base, end)) if !list.is_null() => {
+                        let bytes = core::slice::from_raw_parts(base as *const u8, end - base);
+                        nativeres_core::plane_depth::layers(frame, draw, bytes, core::slice::from_raw_parts(list, list_count as usize), &mut runs)
+                    }
+                    _ => 0,
                 };
                 if let (true, Some((_, camera))) = (count != 0, frame.raw_transform_of(draw)) {
                     let spread = self.state.raw_spread;
@@ -6404,23 +6409,43 @@ pub fn draw_state(vertices: &[FrameVertex], draw: &Draw, indices: DrawIndices) {
     draws.use_depth(vertices, draw, indices.stored);
     draws.use_cull(draw);
     draws.plane = None;
+    draws.layered = false;
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
 }
 
-/// After `draw_state`: whether `draw` lies at one floored depth (core
-/// `plane_depth::plane`), which it then takes from the viewport. Not with
-/// the PSP-depth programs (God of War): they floor every vertex and pixel
-/// themselves.
-pub fn draw_plane(frame: &Frame, draw: &Draw) {
+/// After `draw_state`: whether `draw` (its indices: `indices`) lies at one
+/// floored depth (core `plane_depth::depths`), which it then takes from the
+/// viewport. Not with the PSP-depth programs (God of War): they floor every
+/// vertex and pixel themselves. A draw of a frame still being recorded gets
+/// the answer it has in the finished one (`raw_window`, `indices`): one drawn
+/// with its float depth would not tie with the later ones at its depth.
+pub fn draw_plane(frame: &Frame, draw: &Draw, indices: DrawIndices) {
+    use nativeres_core::plane_depth::{depths, Burst, Depths, Vertices};
+    if draw.tests & test_flags::DEPTH_TEST == 0 || crate::shaders::psp_depth() {
+        return; // (`draw_state` said none)
+    }
+    let vertices = if draw.flags & draw_flags::RAW_VERTICES != 0 {
+        let burst: Option<Burst> = if draw.flags & draw_flags::RAW_PSP_RAM != 0 { Some(crate::platform::psp_copy) } else { None };
+        // Safe: from the draw's first vertex to the end of the block the GPU
+        // reads it from, which stays mapped.
+        raw_window(frame, draw).map(|(base, end)| Vertices::Raw { bytes: unsafe { core::slice::from_raw_parts(base as *const u8, end - base) }, burst })
+    } else if draw.flags & draw_flags::CACHED_VERTICES != 0 {
+        let (corners, count) = vertex_cache_of(frame);
+        // Safe: the cache's arena, which outlives the frames that use it.
+        let corners = if corners.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(corners, count as usize) } };
+        corners.get(draw.first_vertex as usize..).map(Vertices::Corners)
+    } else {
+        Vertices::of(frame, draw, None)
+    };
+    let (Some(stored), Some(vertices)) = (indices.stored, vertices) else {
+        return;
+    };
     let draws = draws();
-    // Raw vertices read in place: the bytes the GPU reads, from the draw's
-    // first vertex to the end of its mapped block.
-    let psp_ram = (draw.flags & draw_flags::RAW_PSP_RAM != 0 && draw.flags & draw_flags::RAW_VERTICES != 0)
-        .then(|| arenas::psp_ram_for_gpu(draw.first_vertex))
-        .flatten()
-        // Safe: `place` lies in the mapped block of `bytes` at `region`, which stays mapped.
-        .map(|(place, region, bytes)| unsafe { core::slice::from_raw_parts(place as *const u8, region + bytes as usize - place) });
-    draws.plane = if crate::shaders::psp_depth() { None } else { nativeres_core::plane_depth::plane(frame, draw, psp_ram) };
+    match depths(frame, draw, stored, vertices) {
+        Depths::One(depth) => draws.plane = Some(depth),
+        Depths::Facing => draws.layered = true,
+        Depths::Several => {}
+    }
     stats().plane_draws += draws.plane.is_some() as u32;
 }
 
