@@ -1018,7 +1018,30 @@ fn draw_one_black(
         Some(placed.next().map_or(corner, |placed| FrameVertex { color: corner.color, ..placed }))
     });
     let mut triangle = 0;
+    // `--ge-positions`: transformed corners where the GE rasterizes them, on
+    // its 1/16 pixel grid toward the viewport's centre (core ge_math
+    // `screen_position`); the Vita and the replay otherwise keep the float
+    // position. Not for draws on the texel grid (core texel_grid), whose
+    // sampling models the GE's positions already (`ge_offset`, `placed_corners`).
+    let ge_centre = if GE_POSITIONS.load(std::sync::atomic::Ordering::Relaxed) && grid.is_none() {
+        if draw.flags & draw_flags::RAW_VERTICES != 0 {
+            frame.raw_transform_of(draw).map(|(_, camera)| (camera.viewport[0], camera.viewport[1]))
+        } else {
+            frame.transform_of(draw).map(|transform| (transform.viewport[0], transform.viewport[1])).or_else(|| draw.screen_centre())
+        }
+    } else {
+        None
+    };
+    let on_ge_grid = |corner: &mut FrameVertex| {
+        if let Some((x, y)) = ge_centre {
+            corner.x = nativeres_core::ge_math::screen_position(corner.x, x);
+            corner.y = nativeres_core::ge_math::screen_position(corner.y, y);
+        }
+    };
     while let (Some(mut a), Some(mut b), Some(mut c)) = (corners.next(), corners.next(), corners.next()) {
+        on_ge_grid(&mut a);
+        on_ge_grid(&mut b);
+        on_ge_grid(&mut c);
         for m in moves.iter().filter(|m| m.triangles.contains(&triangle)) {
             m.apply(&mut a);
             m.apply(&mut b);
@@ -1914,6 +1937,12 @@ pub static SEPARATE_SPECULAR: std::sync::atomic::AtomicBool = std::sync::atomic:
 /// (vita draw.rs `TARGET_CUT` 1, core `read_variant`); off
 /// (`--float-blend16`): blended in floats as GXM would, as before 2026-12-11.
 pub static SIXTEEN_BIT_GE_BLEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Model (`--ge-positions`, default off): the corners of transformed draws
+/// on the GE's 1/16 pixel grid, rounded toward the viewport's centre (core
+/// ge_math `screen_position`), as the GE rasterizes them and anchors their
+/// texture planes; the Vita draws them at the float position.
+pub static GE_POSITIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
     /// The separate specular colours of the triangle being drawn's corners
