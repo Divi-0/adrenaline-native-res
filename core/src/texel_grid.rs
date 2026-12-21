@@ -1003,7 +1003,7 @@ fn half_rectangle([a, b, c]: [f32; 3]) -> bool {
 
 /// The viewport centre (screen offset taken off) of a draw the GE
 /// transforms (raw, GPU- or CPU-transformed), None in through mode.
-fn viewport_centre(frame: &Frame, draw: &Draw) -> Option<(f32, f32)> {
+pub fn viewport_centre(frame: &Frame, draw: &Draw) -> Option<(f32, f32)> {
     if draw.flags & draw_flags::RAW_VERTICES != 0 {
         return frame.raw_transform_of(draw).map(|(_, camera)| (camera.viewport[0], camera.viewport[1]));
     }

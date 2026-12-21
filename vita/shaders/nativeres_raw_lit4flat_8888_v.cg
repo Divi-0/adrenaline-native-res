@@ -22,7 +22,7 @@
 //   (measured on the Vita, 2026-11-08), bytes come out right.
 // aColor32: an 8888 colour, 0..1 per channel.
 // uFormat: x = the position scale, y = the colour format (VERTEX_TYPE bits
-//   2..4): 0 none, 4 5650, 5 5551, 6 4444, 7 8888.
+//   2..4): 0 none, 4 5650, 5 5551, 6 4444, 7 8888; z, w: GePosition's mode.
 // aNormal: the raw normal (s8, s16 or float, as numbers; (byte 0..2) for
 //   formats without one, unused then): only for lighting 3.
 // aWeights0, aWeights1: the raw skinning weights 1-4 and 5-8 (u8, u16 or
@@ -416,6 +416,24 @@ float GeFogFactor(float f)
 	return min(floor(max(f, 0.0f) * 256.0f), 255.0f) * (1.0f / 256.0f);
 }
 
+// The GE's screen position (core ge_math `corner_position`) of `screen`
+// (PSP pixels), `mode` from uniforms set per draw (draw.rs `ge_positions`):
+// x 1: on the GE's 1/16 pixel grid toward the viewport's centre `centre`
+// (`screen_position`: the GE adds the scaled coordinate, cut to 1/16 toward
+// zero, to its centre register, itself on that grid); y 1: a position on a
+// 2x sample line right of or below its PSP pixel's centre (x.75) moved 1/32
+// pixel on (`sample_line`: the Vita fills a sample on an edge by the top-left
+// rule, the GE by the side of the PSP pixel's centre). 0, 0: `screen` as it
+// is. Selected, not jumped over (nativeres_raw_v.cg "No per-vertex jumps").
+float2 GePosition(float2 screen, float2 centre, float2 mode)
+{
+	float2 sixteenths = (screen - centre) * 16.0f;
+	float2 cut = centre + sign(sixteenths) * floor(abs(sixteenths)) * (1.0f / 16.0f);
+	float2 grid = mode.x > 0.5f ? cut : screen;
+	float2 onLine = 1.0f - abs(sign(frac(grid) - 0.75f));
+	return mode.y > 0.5f ? grid + onLine * (1.0f / 32.0f) : grid;
+}
+
 // The GE's scissor where GXM's region clip (per 32-pixel tile) isn't exact (core
 // scissor.rs): four user clip distances from the PSP pixel position times w,
 // d = (X, Y, -X, -Y) + W * k with uScissorClip = k = (-left, -top, right + 1,
@@ -548,6 +566,9 @@ void main(
 	float4 clipPos = float4(dot(uProj[0], view), dot(uProj[1], view), dot(uProj[2], view), dot(uProj[3], view));
 	// As nativeres_3d_v.cg's screen position times w (linear in clip space).
 	float2 screenTimesW = uViewport.xy * clipPos.w + uViewport.zw * clipPos.xy;
+	// The GE's position (GePosition, uFormat z, w) in front of the camera.
+	float2 placed = GePosition(uViewport.xy + uViewport.zw * clipPos.xy / clipPos.w, uViewport.xy, uFormat.zw) * clipPos.w;
+	screenTimesW = (uFormat.z + uFormat.w > 0.5f && clipPos.w > 0.0f) ? placed : screenTimesW;
 	vPosition = mul(float4(screenTimesW, 0.0f, clipPos.w), wvp);
 #ifdef SCISSOR_CLIP
 	float4 scissorDistance = float4(screenTimesW.x, screenTimesW.y, -(screenTimesW.x), -(screenTimesW.y)) + clipPos.w * uScissorClip;

@@ -445,14 +445,29 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
         raster::SIXTEEN_BIT_GE_BLEND.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     // `--ge-positions` (model): transformed corners on the GE's 1/16 pixel
-    // grid (raster `GE_POSITIONS`; also REPLAY_GE_POSITIONS=1).
+    // grid, off the sample lines (core ge_math `GE_POSITIONS`), with the
+    // texel rules (raster `GE_POSITIONS`; also REPLAY_GE_POSITIONS=1).
     if std::env::args().any(|arg| arg == "--ge-positions") || std::env::var_os("REPLAY_GE_POSITIONS").is_some() {
         raster::GE_POSITIONS.store(true, std::sync::atomic::Ordering::Relaxed);
+        nativeres_core::ge_math::GE_POSITIONS.store(
+            nativeres_core::ge_math::positions::GRID | nativeres_core::ge_math::positions::SAMPLE_LINES,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
-    // Its rules, each on with it (raster `SAMPLE_LINES`, `TEXEL_CUT`,
+    // `--no-ge-grid`, `--no-sample-lines`: the core's position rules one by
+    // one (debug `gepositions`); REPLAY_EXACT_SAMPLE_LINES=1: the samples on
+    // an edge by the GE's rule (raster `SAMPLE_LINES`), not moved off.
+    for (flag, bit) in [("--no-ge-grid", nativeres_core::ge_math::positions::GRID), ("--no-sample-lines", nativeres_core::ge_math::positions::SAMPLE_LINES)] {
+        if std::env::args().any(|arg| arg == flag) {
+            nativeres_core::ge_math::GE_POSITIONS.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if std::env::var_os("REPLAY_EXACT_SAMPLE_LINES").is_some() {
+        raster::SAMPLE_LINES.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // The texel rules, each on with `--ge-positions` (raster `TEXEL_CUT`,
     // `NEAREST_TIE`, `CENTRE_TEXELS`): `--no-<rule>` leaves one out.
     for (flag, rule) in [
-        ("--no-sample-lines", &raster::SAMPLE_LINES),
         ("--no-texel-cut", &raster::TEXEL_CUT),
         ("--no-nearest-tie", &raster::NEAREST_TIE),
         ("--no-centre-texels", &raster::CENTRE_TEXELS),

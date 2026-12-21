@@ -305,6 +305,72 @@ pub fn screen_position(value: f32, centre: f32) -> f32 {
     screen_subpixel(value, Some(centre)) as f32 * (1.0 / 16.0)
 }
 
+/// Where the Vita and the replay put a draw's corners (debug `gepositions`,
+/// replay `--ge-positions`; the bits of `positions`). 0: our float
+/// positions, as before 2026-12-21.
+pub static GE_POSITIONS: AtomicU8 = AtomicU8::new(0);
+
+/// The bits of `GE_POSITIONS`.
+pub mod positions {
+    /// Transformed corners on the GE's 1/16 pixel grid toward the viewport
+    /// centre (`screen_position`): the vertex programs of transformed draws
+    /// (uniform z of uFormat / uDepth), the CPU's screen-space corners.
+    /// Not for draws on the texel grid (`texel_grid`, which places their
+    /// pixels itself).
+    pub const GRID: u8 = 1;
+    /// Corners on a 2x sample line right of or below a PSP pixel's centre
+    /// moved 1/32 pixel on (`sample_line`; uniform w), every draw's.
+    pub const SAMPLE_LINES: u8 = 2;
+}
+
+/// What a draw takes of `GE_POSITIONS`: (corners on the 1/16 grid,
+/// sample lines moved off), `transformed` (a viewport centre) and not on
+/// the texel grid for the first.
+pub fn draw_positions(transformed: bool, on_texel_grid: bool) -> (bool, bool) {
+    let bits = GE_POSITIONS.load(Ordering::Relaxed);
+    (bits & positions::GRID != 0 && transformed && !on_texel_grid, bits & positions::SAMPLE_LINES != 0)
+}
+
+/// The Vita's fill rule (probed 2026-12-21, debug/lab/gegrid/rastlab.py:
+/// every one of ~4,000 pixel centres lying exactly on an edge of random
+/// triangles, through w 0.31..200 and clip spreads 1..4): top-left, the
+/// GE's own (ppsspp-ref Rasterizer.cpp `IsRightSideOrFlatBottomLine`).
+/// But our 2x samples sit a quarter pixel either side of the PSP pixel's
+/// centre, the only point the GE samples: a sample on an edge should take
+/// its centre's side. For a sample left of or above the centre (x.25) the
+/// top-left rule gives that already (a left edge through it keeps the
+/// centre inside, a right one leaves it out); for one right of or below it
+/// (x.75) it gives the opposite. So a corner on such a line moves 1/32
+/// pixel on, away from the centre: an upright edge through it then leaves
+/// the sample on the centre's side. 1/32: the GPU places corners on a 1/16
+/// Vita pixel grid (rounded; finer offsets are lost), so this is the
+/// smallest move it keeps, and it lands on that grid exactly. Need for
+/// Speed's billboard lower edge at y 126.25 (left out, as the GE: row
+/// 126.5 lies below it) and a HUD bar ending at 208.75 (covered: 208.5
+/// lies above it) in `sample_on_edge_inside`. `value`: a screen
+/// coordinate in PSP pixels, on the GE's 1/16 grid.
+pub fn sample_line(value: f32) -> f32 {
+    if value - floor(value) == 0.75 {
+        value + 1.0 / 32.0
+    } else {
+        value
+    }
+}
+
+/// A corner's screen x, y where the Vita draws it (`draw_positions`):
+/// on the GE's grid toward `centre` (`screen_position`) with `grid`, then
+/// off its sample line (`sample_line`) with `lines`.
+pub fn corner_position(x: f32, y: f32, centre: Option<(f32, f32)>, (grid, lines): (bool, bool)) -> (f32, f32) {
+    let (mut x, mut y) = (x, y);
+    if let Some((cx, cy)) = centre.filter(|_| grid) {
+        (x, y) = (screen_position(x, cx), screen_position(y, cy));
+    }
+    if lines {
+        (x, y) = (sample_line(x), sample_line(y));
+    }
+    (x, y)
+}
+
 /// Whether a 2x sample lying exactly on a triangle's edge is inside it.
 /// Our 2x samples sit a quarter pixel either side of a PSP pixel's centre,
 /// and with positions on the GE's 1/16 grid (`screen_position`) edges often
@@ -1098,6 +1164,29 @@ mod tests {
         let cut = |t: f32| floor(t * 16.0) as i32 - 8;
         assert_eq!(cut(t(screen_position(239.99947, 136.0))) & 15, 14);
         assert_eq!(cut(t(240.0)) & 15, 12);
+    }
+
+    /// The Vita fills a sample on an edge by the top-left rule. Need for
+    /// Speed's billboard: its lower edge at 126.25 runs through the top
+    /// sample of PSP row 126 (top-left: a bottom edge leaves it out, as the
+    /// GE, whose centre 126.5 lies below it): stays. A HUD bar ending at
+    /// 208.75 runs through row 208's lower sample, which the GE covers
+    /// (208.5 lies above it) and top-left would leave out: the corner moves
+    /// to 208.78125, below the sample. Off the lines nothing moves.
+    #[test]
+    fn corners_on_a_sample_line_past_the_centre_move_off_it() {
+        assert_eq!(sample_line(126.25), 126.25);
+        assert_eq!(sample_line(208.75), 208.78125);
+        assert_eq!(sample_line(-0.25), -0.21875);
+        assert_eq!(sample_line(100.5), 100.5);
+        assert_eq!(sample_line(100.0), 100.0);
+        assert_eq!(sample_line(100.8125), 100.8125);
+        // On the grid first (left of the centre x up, below it y down), then off the line.
+        assert_eq!(corner_position(239.99947, 208.79, Some((240.0, 136.0)), (true, true)), (240.0, 208.78125));
+        assert_eq!(corner_position(239.99947, 208.79, Some((240.0, 136.0)), (true, false)), (240.0, 208.75));
+        // Through mode: off the line only.
+        assert_eq!(corner_position(239.99947, 208.75, None, (true, true)), (239.99947, 208.78125));
+        assert_eq!(corner_position(239.99947, 208.79, Some((240.0, 136.0)), (false, false)), (239.99947, 208.79));
     }
 
     /// ppsspp-ref Sampler.cpp `TexelFixed`: x 16, truncated toward zero.
