@@ -3058,3 +3058,41 @@ fn a_vram_texture_running_past_vram_end_reads_on_from_vram_start() {
     assert_eq!(test.use_texture(&sheet), lookup);
     assert_eq!(test.host.decodes, 1);
 }
+
+/// The display's check of the UI sheet above against PSP memory as it is now
+/// (`staging::quick_hash`, `rewritten_since`) read the texture as one block
+/// past VRAM's end: refused every frame (`badread=..@041f50c0+10000` in the
+/// capture log), so the check could never tell. It reads on from VRAM's start
+/// as the decode does and gives the sample of the wrapped data; so do
+/// `sample_hash`, `small_vram_sample` and `stage` (the hashes that verify
+/// a cached texture now and then).
+#[test]
+fn the_quick_hash_of_a_vram_texture_running_past_vram_end_reads_on_from_vram_start() {
+    let mut test = Test::new();
+    let mut sheet = texture(0x041F_50C0, 256, 256, format::CLUT8);
+    sheet.swizzled = 1;
+    let size = texture::data_size(&sheet).unwrap();
+    let inside = VRAM_START + VRAM_SIZE - 0x041F_50C0;
+    let mut wrapped = Vec::new();
+    for word in 0..inside / 4 {
+        test.host.write(0x041F_50C0 + 4 * word, 0x1000_0000 | word);
+        wrapped.push(0x1000_0000 | word);
+    }
+    for word in 0..(size - inside) / 4 {
+        test.host.write(VRAM_START + 4 * word, 0x2000_0000 | word);
+        wrapped.push(0x2000_0000 | word);
+    }
+    let positions = texture::quick_sample_positions(&sheet).unwrap();
+    let expected = texture::quick_sample(&positions.map(|position| wrapped[position]));
+    assert_ne!(expected, 0);
+    assert_eq!(staging::quick_hash(&test.host, &sheet), expected);
+    // The other checks against PSP memory as it is now read it the same way.
+    assert_ne!(staging::sample_hash(&test.host, &sheet), 0);
+    assert_ne!(staging::small_vram_sample(&test.host, &sheet), 0);
+    // Staged outside a lookup's copy (the verify hashes): the wrapped bytes.
+    let layout = staging::StagedLayout::of(&sheet);
+    let mut staged = vec![0u8; layout.size as usize];
+    assert_eq!(staging::stage(&test.host, &sheet, &layout, &mut staged), size);
+    let bytes: Vec<u8> = wrapped.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert_eq!(staged, bytes);
+}

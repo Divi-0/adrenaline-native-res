@@ -69,14 +69,36 @@ pub fn stage<H: Host>(host: &H, texture: &TextureDescriptor, layout: &StagedLayo
     if layout.size == 0 || layout.size as usize > staging.len() {
         return 0;
     }
-    let Some(source) = host.psp_memory(texture.address & 0x0FFF_FFFF, layout.span()) else {
+    let address = texture.address & 0x0FFF_FFFF;
+    let piece_bytes = layout.piece_bytes as usize;
+    // Past VRAM's end: on from VRAM's start, as the GE reads it
+    // (`memory::vram_wrap`; asked as one run it would be refused).
+    let Some(inside) = crate::memory::vram_wrap(address, layout.span()) else {
+        let Some(source) = host.psp_memory(address, layout.span()) else {
+            return 0;
+        };
+        for piece in 0..layout.pieces as usize {
+            let from = piece * layout.source_step as usize;
+            let to = piece * piece_bytes;
+            host.copy(&mut staging[to..to + piece_bytes], &source[from..from + piece_bytes]);
+        }
+        return layout.size;
+    };
+    let (Some(head), Some(tail)) = (host.psp_memory(address, inside), host.psp_memory(crate::memory::VRAM_START, layout.span() - inside)) else {
         return 0;
     };
-    let piece_bytes = layout.piece_bytes as usize;
     for piece in 0..layout.pieces as usize {
         let from = piece * layout.source_step as usize;
         let to = piece * piece_bytes;
-        host.copy(&mut staging[to..to + piece_bytes], &source[from..from + piece_bytes]);
+        // Bytes from..split lie before VRAM's end, split..from + piece_bytes after it.
+        let split = (inside as usize).clamp(from, from + piece_bytes);
+        if split > from {
+            host.copy(&mut staging[to..to + split - from], &head[from..split]);
+        }
+        if split < from + piece_bytes {
+            let at = split - inside as usize;
+            host.copy(&mut staging[to + split - from..to + piece_bytes], &tail[at..at + from + piece_bytes - split]);
+        }
     }
     layout.size
 }
@@ -93,12 +115,11 @@ pub fn stage<H: Host>(host: &H, texture: &TextureDescriptor, layout: &StagedLayo
 /// different. Changes the samples miss are still found by those re-checks.
 pub fn sample_hash<H: Host>(host: &H, texture: &TextureDescriptor) -> u32 {
     let size = texture::data_size(texture).unwrap_or(0);
-    let Some(words) = host.psp_words(texture.address & 0x0FFF_FFFF, size) else {
+    let Some(words) = WordsAsRead::of(host, texture.address & 0x0FFF_FFFF, size) else {
         return 0;
     };
     fold_samples(size, &mut |positions, out| {
-        out.iter_mut().zip(positions).for_each(|(out, &position)| *out = words[position]);
-        true
+        out.iter_mut().zip(positions).all(|(out, &position)| words.get(position).map(|word| *out = word).is_some())
     })
 }
 
@@ -179,11 +200,11 @@ fn fold(words: &[u32]) -> u32 {
 /// `drawn_sample` of small VRAM `texture` as the plugin's copy is now.
 pub fn small_vram_sample<H: Host>(host: &H, texture: &TextureDescriptor) -> u32 {
     let layout = StagedLayout::of(texture);
-    let Some(source) = (layout.size != 0).then(|| host.psp_words(texture.address & 0x0FFF_FFFF, layout.span())).flatten() else {
+    let Some(source) = (layout.size != 0).then(|| WordsAsRead::of(host, texture.address & 0x0FFF_FFFF, layout.span())).flatten() else {
         return 0;
     };
     small_sample(&layout, &mut |positions, out| {
-        out.iter_mut().zip(positions).for_each(|(out, &position)| *out = source.get(position).copied().unwrap_or(0));
+        out.iter_mut().zip(positions).for_each(|(out, &position)| *out = source.get(position).unwrap_or(0));
         true
     })
 }
@@ -235,16 +256,46 @@ pub fn top_hash<H: Host>(host: &H, texture: &TextureDescriptor) -> u32 {
 }
 
 /// `texture::quick_sample` of the texture's data words at `positions`, as
-/// they are now (0 if one can't be read).
+/// they are now (0 if one can't be read). Data running past VRAM's end is
+/// read on from VRAM's start, as the GE and the decode read it
+/// (`memory::vram_wrap`).
 fn hash_now_at<H: Host>(host: &H, texture: &TextureDescriptor, positions: &[usize; texture::QUICK_SAMPLES]) -> u32 {
     let size = texture::data_size(texture).unwrap_or(0);
-    let Some(data) = host.psp_words(texture.address & 0x0FFF_FFFF, size) else {
+    let Some(data) = WordsAsRead::of(host, texture.address & 0x0FFF_FFFF, size) else {
         return 0;
     };
-    if positions.iter().any(|&position| position >= data.len()) {
-        return 0;
+    let mut words = [0u32; texture::QUICK_SAMPLES];
+    for (out, &position) in words.iter_mut().zip(positions.iter()) {
+        match data.get(position) {
+            Some(value) => *out = value,
+            None => return 0,
+        }
     }
-    texture::quick_sample(&positions.map(|position| data[position]))
+    texture::quick_sample(&words)
+}
+
+/// Texture data words as the GE reads them: up to VRAM's end, then on from
+/// VRAM's start (`memory::vram_wrap`; `tail` empty for data that doesn't run
+/// past it). Phantasy Star Portable's UI sheet at 0x041F50C0 runs 20672 bytes
+/// past the end: read as one block it was refused at every check
+/// (`badread=..@041f50c0+10000` in the capture log).
+struct WordsAsRead<'a> {
+    head: &'a [u32],
+    tail: &'a [u32],
+}
+
+impl<'a> WordsAsRead<'a> {
+    /// `size` bytes at physical `address`; None if they can't be read.
+    fn of<H: Host>(host: &'a H, address: u32, size: u32) -> Option<WordsAsRead<'a>> {
+        Some(match crate::memory::vram_wrap(address, size) {
+            Some(inside) => WordsAsRead { head: host.psp_words(address, inside)?, tail: host.psp_words(crate::memory::VRAM_START, size - inside)? },
+            None => WordsAsRead { head: host.psp_words(address, size)?, tail: &[] },
+        })
+    }
+
+    fn get(&self, position: usize) -> Option<u32> {
+        self.head.get(position).or_else(|| self.tail.get(position.wrapping_sub(self.head.len()))).copied()
+    }
 }
 
 /// `quick_hash` of the data staged for `texture` (by [`stage`] with
