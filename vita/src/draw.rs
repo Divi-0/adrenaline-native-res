@@ -97,18 +97,37 @@ pub static REDRAW_SKIP: AtomicU32 = AtomicU32::new(0);
 ///
 /// Bit for bit before the clip: x / w times the scale, both changed by a
 /// power of two. Kept within `MAX_VIEWPORT_HALF` (`raw_clip_spread`).
+/// Draws that face the screen take `FACING_CLIP_SPREAD` instead.
 pub static RAW_CLIP_SPREAD: AtomicU32 = AtomicU32::new(4);
 
-/// The largest viewport half-size `RAW_CLIP_SPREAD` may make: half of GXM's
-/// largest target (4096 pixels), which the GPU's clip band must hold for any
-/// viewport.
-const MAX_VIEWPORT_HALF: f32 = 2048.0;
+/// The clip spread of unskinned raw draws whose layers face the screen
+/// (core `facing::faces_screen`: one depth and one w per model plane), in
+/// place of `RAW_CLIP_SPREAD`. 4 = as before 2026-12-21. Debug
+/// `facingspread`.
+///
+/// The band sits ~1.2-1.3 clip units out (the ring above: clean at x 1.2
+/// with spread 2; the beam below: holed at x 1.32 with spread 4).
+/// Phantasy Star Portable's first title after a boot has a beam sweep over
+/// its layers after the logo's flash, one quad of -1024..1490 x -871..1103
+/// PSP pixels (5.3 x 7.4 half-screens) at the layers' depth: with spread 4
+/// it lost tile-shaped pieces in 5-6 game frames of each sweep (two runs),
+/// with 8 and 16 in none (three). The GE draws within its 4096-pixel screen
+/// space, at most ~2048 PSP pixels from a centred viewport, 8.5 x 15
+/// half-screens: 16 takes that to 0.53 x 0.94, inside the band. Perspective
+/// draws keep 4 (core `facing` says why).
+pub static FACING_CLIP_SPREAD: AtomicU32 = AtomicU32::new(16);
 
-/// The clip spread for a target of `half_width` x `half_height` (pixels):
-/// `RAW_CLIP_SPREAD` taken down to a power of two, then halved until the
-/// viewport fits `MAX_VIEWPORT_HALF`; at least 1.
-fn raw_clip_spread(half_width: f32, half_height: f32) -> f32 {
-    let wanted = RAW_CLIP_SPREAD.load(Ordering::Relaxed).max(1);
+/// The largest viewport half-size a clip spread may make. 8192 holds
+/// `FACING_CLIP_SPREAD` 16 for our 960x544 targets (half 7680; measured on
+/// the Vita 2026-12-21: the same pixels as spread 4 in Monster Hunter's
+/// fly-over and the Need for Speed and God of War titles, the beam whole).
+const MAX_VIEWPORT_HALF: f32 = 8192.0;
+
+/// The clip spread `wanted` for a target of `half_width` x `half_height`
+/// (pixels): taken down to a power of two, then halved until the viewport
+/// fits `MAX_VIEWPORT_HALF`; at least 1.
+fn raw_clip_spread(wanted: u32, half_width: f32, half_height: f32) -> f32 {
+    let wanted = wanted.max(1);
     let mut spread = 1u32 << (31 - wanted.leading_zeros());
     while spread > 1 && half_width.max(half_height) * spread as f32 > MAX_VIEWPORT_HALF {
         spread /= 2;
@@ -3199,7 +3218,9 @@ impl Draws {
             RawSetChoice::FactorSprites => (self.programs.factor_sprites.uniforms, None),
         };
         let switched = program as *const c_void != self.state.vertex_program;
-        let spread = raw_clip_spread(self.target_size.0 as f32 / 2.0, self.target_size.1 as f32 / 2.0);
+        let facing = draw.bones == 0 && nativeres_core::facing::faces_screen(transform, camera);
+        let wanted = if facing { &FACING_CLIP_SPREAD } else { &RAW_CLIP_SPREAD };
+        let spread = raw_clip_spread(wanted.load(Ordering::Relaxed), self.target_size.0 as f32 / 2.0, self.target_size.1 as f32 / 2.0);
         let matrix = self.raw_matrix(spread);
         // A switch reserves below (`switched`).
         self.set_programs(program, uniforms.wvp, matrix, fragment, false);
