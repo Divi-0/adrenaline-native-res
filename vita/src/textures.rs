@@ -781,13 +781,17 @@ impl Host for VitaHost {
     #[inline(never)]
     fn vram_texture_copied(&self, texture: &TextureDescriptor) -> bool {
         use nativeres_core::vram_requests::{VRAM_SIZE, VRAM_START};
-        // As the capture asks for it (`CaptureState::request_vram`).
+        // As the capture asks for it (`CaptureState::request_vram`): data
+        // past VRAM's end from its start (`memory::vram_wrap`).
         let address = nativeres_core::memory::fold_vram_mirror(texture.address & 0x0FFF_FFFF);
         let offset = address.wrapping_sub(VRAM_START);
         let size = nativeres_core::texture::data_size(texture).unwrap_or(0);
-        offset < VRAM_SIZE
-            && size <= VRAM_SIZE - offset
-            && nativeres_core::raw_arena::ADDED_BLOCKS.is_copied(offset, size, capture::vram_state().copied_generation)
+        let copied = capture::vram_state().copied_generation;
+        let is_copied = |offset: u32, size: u32| nativeres_core::raw_arena::ADDED_BLOCKS.is_copied(offset, size, copied);
+        match nativeres_core::memory::vram_wrap(address, size) {
+            Some(inside) => is_copied(offset, inside) && is_copied(0, size - inside),
+            None => offset < VRAM_SIZE && size <= VRAM_SIZE - offset && is_copied(offset, size),
+        }
     }
 
     fn captured_frame_number(&self) -> u32 {

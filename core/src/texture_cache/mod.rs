@@ -1271,6 +1271,27 @@ impl TextureCache {
         wanted: &TextureDescriptor,
         readers: Readers<'_>,
     ) -> Lookup {
+        // Data running past VRAM's end: read through a copy of it as the GE
+        // reads it, the part past the end from VRAM's start (`vram_wrap`),
+        // made at the top of the staging buffer.
+        if let Some((copy, rest)) = wrapped_vram_copy(host, wanted, staging) {
+            host.use_copy(copy);
+            let lookup = self.texture_reading_as_is(host, rest, palette_words, wanted, readers);
+            host.use_copy(TextureCopy::NONE);
+            return lookup;
+        }
+        self.texture_reading_as_is(host, staging, palette_words, wanted, readers)
+    }
+
+    /// `texture_reading` with PSP memory as the host reads it.
+    fn texture_reading_as_is<H: Host>(
+        &mut self,
+        host: &mut H,
+        staging: &mut [u8],
+        palette_words: &[u32],
+        wanted: &TextureDescriptor,
+        readers: Readers<'_>,
+    ) -> Lookup {
         let traced = match self.trace_address {
             0 => false,
             TRACE_VRAM => false, // traced inside look_up, see trace_vram
@@ -2325,6 +2346,38 @@ pub fn misses_vram_copy<H: Host>(host: &H, texture: &TextureDescriptor) -> bool 
 pub fn is_in_vram(texture: &TextureDescriptor) -> bool {
     let address = texture.address & 0x0FFF_FFFF;
     (VRAM_START..VRAM_START + VRAM_SIZE).contains(&address)
+}
+
+/// Whether `texture`'s data runs past VRAM's end (`memory::vram_wrap`).
+pub(crate) fn wraps_vram_end(texture: &TextureDescriptor) -> bool {
+    texture::data_size(texture).is_some_and(|size| crate::memory::vram_wrap(texture.address, size).is_some())
+}
+
+/// For a texture whose data runs past VRAM's end (`wraps_vram_end`, no mip
+/// levels): its data as the GE reads it, up to VRAM's end and then from
+/// VRAM's start, copied into the top of `staging`, as a copy for
+/// `Host::use_copy`, and the rest of `staging`. None for other textures,
+/// one bigger than half the staging buffer, or if VRAM can't be read. (The
+/// refresh worker and the GPU unswizzle read PSP memory themselves: not for
+/// such a texture.)
+fn wrapped_vram_copy<'a, H: Host>(host: &H, texture: &TextureDescriptor, staging: &'a mut [u8]) -> Option<(TextureCopy, &'a mut [u8])> {
+    let address = texture.address & 0x0FFF_FFFF;
+    // (At every lookup: textures outside VRAM and its mirrors leave first.)
+    if address & 0x0F00_0000 != VRAM_START || crate::frame::texture_level_count(texture) != 1 {
+        return None;
+    }
+    let size = texture::data_size(texture)?;
+    let inside = crate::memory::vram_wrap(address, size)? as usize;
+    let at = staging.len().checked_sub(size as usize)? & !15;
+    if at < staging.len() / 2 {
+        return None;
+    }
+    let first = host.psp_memory(address, inside as u32)?;
+    let second = host.psp_memory(VRAM_START, size - inside as u32)?;
+    let (rest, copy) = staging.split_at_mut(at);
+    host.copy(&mut copy[..inside], first);
+    host.copy(&mut copy[inside..size as usize], second);
+    Some((TextureCopy { address, bytes: size, data: copy.as_ptr() }, rest))
 }
 
 fn is_big_direct_colour(texture: &TextureDescriptor) -> bool {

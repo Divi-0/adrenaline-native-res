@@ -35,8 +35,15 @@ impl DumpMemory {
         self.blocks.len()
     }
 
-    /// `size` bytes starting at `address`, if they were all dumped.
+    /// `size` bytes starting at `address`, if they were all dumped. Bytes
+    /// running past VRAM's end come from VRAM's start, as the GE reads them
+    /// (`nativeres_core::memory::vram_wrap`).
     pub fn bytes(&self, address: u32, size: u32) -> Option<Vec<u8>> {
+        if let Some(inside) = nativeres_core::memory::vram_wrap(address, size) {
+            let mut out = self.bytes(address, inside)?;
+            out.extend(self.bytes(nativeres_core::memory::VRAM_START, size - inside)?);
+            return Some(out);
+        }
         let mut out = Vec::with_capacity(size as usize);
         let mut at = physical(address);
         let end = at.checked_add(size)?;
@@ -244,6 +251,17 @@ mod tests {
             blocks.insert(address + index as u32 * BLOCK_SIZE, block);
         }
         DumpMemory { blocks }
+    }
+
+    /// Phantasy Star Portable's UI sheet (256x256 CLUT8 at 0x041F50C0) runs
+    /// past VRAM's end: read on from VRAM's start, as on the Vita.
+    #[test]
+    fn bytes_past_vram_end_come_from_vram_start() {
+        let mut memory = memory_with(0x041F_F000, &[7u8; 0x1000]);
+        memory.blocks.extend(memory_with(0x0400_0000, &[9u8; 0x1000]).blocks);
+        let bytes = memory.bytes(0x041F_FFF0, 0x20).unwrap();
+        assert_eq!(bytes, [[7u8; 0x10], [9u8; 0x10]].concat());
+        assert_eq!(memory.bytes(0x441F_FFF0, 0x20).unwrap(), bytes, "uncached");
     }
 
     #[test]

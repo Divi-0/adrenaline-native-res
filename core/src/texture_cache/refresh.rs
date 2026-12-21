@@ -126,6 +126,7 @@ impl TextureCache {
             && texture.format < format::CLUT4
             && crate::frame::texture_level_count(texture) == 1 // the worker decodes level 0 only
             && texture::data_size(texture).unwrap_or(0) >= BACKGROUND_MIN_BYTES
+            && !super::wraps_vram_end(texture) // read through the lookup's copy
     }
 
     /// Hands cache entry `slot` (whose texture is `wanted`) to the worker.

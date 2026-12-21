@@ -211,10 +211,45 @@ fn sample_vram_texture(catalog: &mut Catalog, stats: &mut FrameStats, stream: &D
     {
         return;
     }
-    let sample = crate::texture_cache::drawn_sample(texture, &mut |positions, out| (reader.sample)(address, positions, out));
+    let inside_words = ((crate::memory::VRAM_END - address) / 4) as usize;
+    let sample =
+        crate::texture_cache::drawn_sample(texture, &mut |positions, out| sample_vram_wrapping(reader.sample, address, inside_words, positions, out));
     // (Marked sampled also with 0: not tried again in this frame.)
     catalog.set_texture_sample(index, sample);
     stats.texture_samples_taken += (sample != 0) as u32;
+}
+
+/// `sample` (a reader's) of the words at `positions` from VRAM `address`,
+/// whose first `inside_words` lie before VRAM's end: those past it from
+/// VRAM's start, as the GE reads them (`memory::vram_wrap`). The positions
+/// rise (the samples' do); false if not.
+fn sample_vram_wrapping(
+    sample: fn(address: u32, positions: &[usize], out: &mut [u32]) -> bool,
+    address: u32,
+    inside_words: usize,
+    positions: &[usize],
+    out: &mut [u32],
+) -> bool {
+    let split = positions.partition_point(|&position| position < inside_words);
+    if split == positions.len() {
+        return sample(address, positions, out);
+    }
+    if !positions.windows(2).all(|pair| pair[0] <= pair[1]) || (split != 0 && !sample(address, &positions[..split], &mut out[..split])) {
+        return false;
+    }
+    let mut rebased = [0usize; 64];
+    let mut done = split;
+    while done < positions.len() {
+        let count = (positions.len() - done).min(rebased.len());
+        for (rebased, &position) in rebased.iter_mut().zip(&positions[done..done + count]) {
+            *rebased = position - inside_words;
+        }
+        if !sample(crate::memory::VRAM_START, &rebased[..count], &mut out[done..done + count]) {
+            return false;
+        }
+        done += count;
+    }
+    true
 }
 
 /// The frame's texture `index` (sampled just now, PSP RAM `address`): its
@@ -6912,6 +6947,63 @@ mod tests {
         let frame = unsafe { &*frame };
         assert!(!wanted.contains(&0));
         assert_eq!([big_at, small_at].map(|index| frame.texture_sample(index as usize)), wanted);
+    }
+
+    /// Phantasy Star Portable's UI sheet (256x256 CLUT8 at 0x041F50C0) runs
+    /// past VRAM's end. Its sample was read as one run past the end, which
+    /// the Vita's reader refuses (`badread=..@041f50c0+fcc0`): unsampled.
+    /// Sampled as the GE reads it, on from VRAM's start, it is the sample the
+    /// display takes of its copy (`texture_cache` wraps it the same way).
+    #[test]
+    fn a_vram_texture_running_past_vram_end_is_sampled_on_from_vram_start() {
+        use crate::draw_stream::DeferredReader;
+        use crate::memory::{VRAM_END, VRAM_START};
+        const SHEET: u32 = 0x041F_50C0;
+        fn word(address: u32) -> u32 {
+            address.wrapping_mul(0x9E37_79B9) | 1
+        }
+        fn read(_: u32, _: &mut [u32]) -> bool {
+            false
+        }
+        fn bytes(_: u32, _: &mut [u8]) -> bool {
+            false
+        }
+        // As the Vita's: a run past VRAM's end is refused.
+        fn sample(address: u32, positions: &[usize], out: &mut [u32]) -> bool {
+            let last = positions.iter().copied().max().unwrap_or(0) as u32;
+            if address < VRAM_START || address + 4 * (last + 1) > VRAM_END {
+                return false;
+            }
+            out.iter_mut().zip(positions).for_each(|(out, &position)| *out = word(address + 4 * position as u32));
+            true
+        }
+        let sheet = TextureDescriptor {
+            address: SHEET,
+            buffer_width: 256,
+            width: 256,
+            height: 256,
+            format: crate::texture::format::CLUT8,
+            swizzled: 1,
+            ..Default::default()
+        };
+        let mut frame = new_boxed_frame();
+        let frame: *mut Frame = &mut *frame;
+        // Safe: the catalog is only used by this thread.
+        let mut catalog = unsafe { Frame::catalog_raw(frame) };
+        let index = catalog.add_texture(sheet).unwrap();
+        let mut stream = Box::new(DrawStream::new());
+        stream.set_reader(Some(DeferredReader { read, sample, copy_bytes: bytes }));
+        let (mut stats, mut memory) = (FrameStats::new(), TestMemory::default());
+        sample_texture_at(&mut catalog, &mut stats, &mut memory, &mut stream, index);
+        let wrapped = |address: u32| if address >= VRAM_END { address - (VRAM_END - VRAM_START) } else { address };
+        let wanted = crate::texture_cache::drawn_sample(&sheet, &mut |positions, out| {
+            out.iter_mut().zip(positions).for_each(|(out, &position)| *out = word(wrapped(SHEET + 4 * position as u32)));
+            true
+        });
+        // Safe: as above.
+        let frame = unsafe { &*frame };
+        assert_ne!(wanted, 0);
+        assert_eq!(frame.texture_sample(index as usize), wanted);
     }
 
     /// The capture thread notes the textures of a frame it queues for the

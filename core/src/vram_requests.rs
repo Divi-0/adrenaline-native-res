@@ -136,6 +136,21 @@ pub struct VramRange {
     pub size: u32,
 }
 
+/// The VRAM a texture's `size` bytes at PSP `address` (also in a mirror)
+/// are read from: one range, or two where they run past VRAM's end (the
+/// rest from VRAM's start, `memory::vram_wrap`); unused ones have size 0,
+/// both outside VRAM.
+pub fn texture_ranges(address: u32, size: u32) -> [VramRange; 2] {
+    let folded = crate::memory::fold_vram_mirror(address & 0x0FFF_FFFF);
+    let Some(offset) = folded.checked_sub(VRAM_START).filter(|&offset| offset < VRAM_SIZE) else {
+        return [VramRange::default(); 2];
+    };
+    match crate::memory::vram_wrap(folded, size) {
+        Some(inside) => [VramRange { offset, size: inside }, VramRange { offset: 0, size: size - inside }],
+        None => [VramRange { offset, size }, VramRange::default()],
+    }
+}
+
 /// The table the plugin should have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -2359,5 +2374,26 @@ mod tests {
         assert!(texture_needs_copy(&screen(0x0408_8000), &[0x0400_0000, 0, 0, 0], 0x0408_8000, true), "no target there (yet)");
         let clut8 = TextureDescriptor { format: 5, ..screen(0x0400_0000) };
         assert!(texture_needs_copy(&clut8, &targets, 0x0400_0000, true), "indices, not the screen's colours");
+    }
+
+    /// Phantasy Star Portable's UI sheet (256x256 CLUT8 at 0x041F50C0) runs
+    /// past VRAM's end, and the GE reads on from VRAM's start
+    /// (`memory::vram_wrap`). Asked for as one range it was dropped (past
+    /// the end), and the texture was refused.
+    #[test]
+    fn a_texture_running_past_vram_end_asks_for_vram_start_too() {
+        let ranges = texture_ranges(0x041F_50C0, 0x1_0000);
+        assert_eq!(ranges, [VramRange { offset: 0x1F_50C0, size: 0xAF40 }, VramRange { offset: 0, size: 0x50C0 }]);
+        assert_eq!(texture_ranges(0x445F_50C0, 0x1_0000), ranges, "uncached, in a mirror");
+        assert_eq!(texture_ranges(0x0410_0000, 0x1000), [VramRange { offset: 0x10_0000, size: 0x1000 }, VramRange::default()]);
+        assert_eq!(texture_ranges(0x0890_0000, 0x1000), [VramRange::default(); 2]);
+        let mut requests = Box::new(VramRequests::new());
+        requests.plan(Some(&mut ranges.into_iter()), 0);
+        requests.published(1);
+        let plan = requests.plan(Some(&mut ranges.into_iter()), 1);
+        let asked = &plan.ranges[..plan.count];
+        let covers = |offset: u32, size: u32| asked.iter().any(|range| range.offset <= offset && offset + size <= range.offset + range.size);
+        assert!(covers(0x1F_50C0, 0xAF40), "{asked:x?}");
+        assert!(covers(0, 0x50C0), "{asked:x?}");
     }
 }

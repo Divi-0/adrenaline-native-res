@@ -236,4 +236,5 @@ pub fn can_unswizzle_on_gpu(texture: &TextureDescriptor, smooth: bool) -> bool {
         && bytes % GPU_UNSWIZZLE_SLICE_BYTES == 0
         && texture::data_size(texture) == Some(bytes)
         && texture_level_count(texture) == 1
+        && !super::wraps_vram_end(texture) // read through the lookup's copy
 }
