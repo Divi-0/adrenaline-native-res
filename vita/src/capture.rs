@@ -1800,13 +1800,10 @@ impl CaptureState {
                     .textures()
                     .iter()
                     .filter(|texture| nativeres_core::vram_requests::texture_needs_copy(texture, &targets, shown, screen_from_target))
-                    .filter_map(|texture| {
-                    // Textures in a VRAM mirror need the VRAM itself copied.
-                    let address = nativeres_core::memory::fold_vram_mirror(texture.address & 0x0FFF_FFFF);
-                    let offset = address.checked_sub(VRAM_START).filter(|&offset| offset < VRAM_SIZE)?;
-                    let size = texture::data_size(texture).unwrap_or(0);
-                    Some(VramRange { offset, size })
-                });
+                    // Textures in a VRAM mirror need the VRAM itself copied,
+                    // data past VRAM's end its start too.
+                    .flat_map(|texture| nativeres_core::vram_requests::texture_ranges(texture.address, texture::data_size(texture).unwrap_or(0)))
+                    .filter(|range| range.size != 0);
                 self.vram.plan(Some(&mut textures), copied)
             }
             None => self.vram.plan(None, copied),

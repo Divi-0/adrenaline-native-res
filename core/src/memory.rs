@@ -232,6 +232,27 @@ pub fn fold_vram_mirror(address: u32) -> u32 {
     }
 }
 
+/// Of `size` bytes at physical `address` in VRAM (or a mirror) that run past
+/// VRAM's end: how many lie before the end; the GE reads the rest on at
+/// 0x04200000, the next mirror, i.e. from VRAM's start (PPSSPP maps the
+/// mirrors linearly and counts 0x04000000..0x04800000 as one valid range,
+/// Memory::IsValidRange; the texture decode reads on through it,
+/// TextureCacheCommon.cpp DecodeTextureLevel). `None` if the bytes don't run
+/// past the end, aren't in VRAM, or are more than VRAM holds.
+///
+/// Phantasy Star Portable keeps its UI sheet at 0x041F50C0 as a 256x256
+/// CLUT8 texture: 44864 bytes of it lie in VRAM, its declared rows run
+/// 20672 bytes past the end. Read as one block the texture was refused and
+/// the message box frame drawn with it was left out.
+pub fn vram_wrap(address: u32, size: u32) -> Option<u32> {
+    let folded = fold_vram_mirror(physical(address));
+    if !(VRAM_START..VRAM_END).contains(&folded) || size > VRAM_END - VRAM_START {
+        return None;
+    }
+    let inside = VRAM_END - folded;
+    (size > inside).then_some(inside)
+}
+
 /// The PSP scratchpad (16 KiB), readable like RAM.
 pub const SCRATCHPAD_START: u32 = 0x0001_0000;
 pub const SCRATCHPAD_END: u32 = 0x0001_4000;
@@ -290,6 +311,19 @@ mod tests {
     fn crash_20261106_texture_in_vram_mirror_reads_vram() {
         assert_eq!(place_read(0x0480_66E0, 128), Some(PspPlace::Vram(0x66E0)));
         assert_eq!(place_read(0x0480_66E1, 128), Some(PspPlace::Vram(0x66E1)));
+    }
+
+    #[test]
+    fn vram_reads_past_its_end_wrap_to_its_start() {
+        // Phantasy Star Portable's UI sheet: 256x256 CLUT8 at 0x041F50C0.
+        assert_eq!(vram_wrap(0x041F_50C0, 0x1_0000), Some(0xAF40));
+        assert_eq!(vram_wrap(0x441F_50C0, 0x1_0000), Some(0xAF40), "uncached address");
+        assert_eq!(vram_wrap(0x045F_50C0, 0x1_0000), Some(0xAF40), "in a mirror");
+        // Up to the end exactly, before it, outside VRAM, more than VRAM.
+        assert_eq!(vram_wrap(0x041F_50C0, 0xAF40), None);
+        assert_eq!(vram_wrap(0x0400_0000, 0x1000), None);
+        assert_eq!(vram_wrap(0x0890_0000, 0x1_0000), None);
+        assert_eq!(vram_wrap(0x041F_F000, 0x20_1000), None);
     }
 
     #[test]

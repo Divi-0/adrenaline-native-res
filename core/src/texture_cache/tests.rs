@@ -3006,3 +3006,55 @@ fn a_movie_that_ended_gives_its_main_memory_back() {
     assert_eq!(leaves_after(512, 3 * mib - 1), Some(2));
     assert_eq!(leaves_after(512, 64 * mib), None, "memory enough: it stays");
 }
+
+/// Phantasy Star Portable's "Checking Memory Stick Duo" box at every boot:
+/// its frame comes from the game's UI sheet, a 256x256 CLUT8 texture at
+/// 0x041F50C0 whose declared rows run 20672 bytes past VRAM's end (the
+/// sheet's own pixels end inside VRAM). Read as one block it was refused
+/// (`badread=` in the capture log) and the frame was left out. The GE reads
+/// on from VRAM's start (`memory::vram_wrap`): the texture is the bytes up
+/// to VRAM's end and then those at its start.
+#[test]
+fn a_vram_texture_running_past_vram_end_reads_on_from_vram_start() {
+    let mut test = Test::new();
+    let mut sheet = texture(0x041F_50C0, 256, 256, format::CLUT8);
+    sheet.swizzled = 1;
+    sheet.clut_format = 3 | 0xFF << 8;
+    sheet.palette_word_count = 256;
+    sheet.palette_hash = 1;
+    let size = texture::data_size(&sheet).unwrap();
+    assert_eq!(size, 0x1_0000);
+    let inside = VRAM_START + VRAM_SIZE - 0x041F_50C0;
+    for word in 0..inside / 4 {
+        test.host.write(0x041F_50C0 + 4 * word, 0x1000_0000 | word);
+    }
+    for word in 0..(size - inside) / 4 {
+        test.host.write(VRAM_START + 4 * word, 0x2000_0000 | word);
+    }
+    let palette: Vec<u32> = (0..256).map(|i| 0xFF00_0000 | i).collect();
+    let start = FrameStart {
+        frame_number: 0,
+        render_count: 1,
+        smooth: false,
+        wide: false,
+        trace_address: 0,
+        loop_start_us: 0,
+        render_targets: [0; MAX_RENDER_TARGETS],
+    };
+    test.cache.begin_frame(&mut test.host, start);
+    let levels = crate::frame::TextureLevels::default();
+    let lookup = test.cache.look_up_one(&mut test.host, &mut test.staging, &palette, &[sheet], &sheet, &levels, (0, 0), TextureCopy::NONE, 0, &start, None);
+    let mut wrapped = Vec::new();
+    for word in 0..inside / 4 {
+        wrapped.extend_from_slice(&(0x1000_0000 | word).to_le_bytes());
+    }
+    for word in 0..(size - inside) / 4 {
+        wrapped.extend_from_slice(&(0x2000_0000 | word).to_le_bytes());
+    }
+    assert!(matches!(lookup, Lookup::Ready(_)), "{:?}", lookup);
+    assert_eq!(test.host.shows(lookup), texture::hash_texture(&wrapped));
+    // Read from the cache in the next frames, whatever they look up.
+    test.cache.end_frame(false);
+    assert_eq!(test.use_texture(&sheet), lookup);
+    assert_eq!(test.host.decodes, 1);
+}
