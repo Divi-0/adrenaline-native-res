@@ -17,8 +17,11 @@
 //! is no longer clipped, and its texels move by a level here and there
 //! (Mototrax's title, the dirt wall at the left: ~12,000 PSP pixels, 0.05
 //! to 0.08 levels farther from Sony's picture at spreads 8 and 16 than at
-//! 4, 2026-12-21). So the widest spread is kept for draws that face the
-//! screen (`faces_screen`).
+//! 4, 2026-12-21). So draws that face the screen (`faces_screen`) take a
+//! spread of their own. A band too wide doesn't help either: what the GPU
+//! no longer clips it has to rasterize, and corners ~2,000 Vita pixels or
+//! more out came out wrong (Phantasy Star Portable's beam, not drawn at
+//! all with 8 or 16).
 
 use crate::frame::{RawCamera, RawTransform};
 
@@ -27,7 +30,7 @@ use crate::frame::{RawCamera, RawTransform};
 /// one depth at one w on the screen, a layer facing the screen. Turns about
 /// the screen's axis keep it; a world or camera turned any other way, or a
 /// NaN, doesn't. Exact zeros only: a matrix that is nearly but not quite
-/// facing keeps the narrower spread, as before.
+/// facing keeps the other raw draws' spread.
 ///
 /// Phantasy Star Portable's title draws every layer (the backdrop, the
 /// ring, the beam that sweeps over it after the logo's flash) at model z

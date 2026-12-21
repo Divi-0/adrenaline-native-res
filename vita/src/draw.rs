@@ -102,25 +102,26 @@ pub static RAW_CLIP_SPREAD: AtomicU32 = AtomicU32::new(4);
 
 /// The clip spread of unskinned raw draws whose layers face the screen
 /// (core `facing::faces_screen`: one depth and one w per model plane), in
-/// place of `RAW_CLIP_SPREAD`. 4 = as before 2026-12-21. Debug
-/// `facingspread`.
+/// place of `RAW_CLIP_SPREAD`. Debug `facingspread`.
 ///
 /// The band sits ~1.2-1.3 clip units out (the ring above: clean at x 1.2
-/// with spread 2; the beam below: holed at x 1.32 with spread 4).
-/// Phantasy Star Portable's first title after a boot has a beam sweep over
-/// its layers after the logo's flash, one quad of -1024..1490 x -871..1103
-/// PSP pixels (5.3 x 7.4 half-screens) at the layers' depth: with spread 4
-/// it lost tile-shaped pieces in 5-6 game frames of each sweep (two runs),
-/// with 8 and 16 in none (three). The GE draws within its 4096-pixel screen
-/// space, at most ~2048 PSP pixels from a centred viewport, 8.5 x 15
-/// half-screens: 16 takes that to 0.53 x 0.94, inside the band. Perspective
-/// draws keep 4 (core `facing` says why).
-pub static FACING_CLIP_SPREAD: AtomicU32 = AtomicU32::new(16);
+/// with spread 2). A wider band is no gain past a point: the GPU then
+/// rasterizes what it no longer clips, and corners some ~2,000 Vita pixels
+/// or more from the screen's centre come out wrong. Phantasy Star
+/// Portable's first title after a boot has a beam sweep over its layers
+/// after the logo's flash, an additive quad of up to -1024..1490 x
+/// -871..1103 PSP pixels (~2,500 Vita pixels left and right of the centre)
+/// at the layers' depth. Clipped at the band of spread 1 or 2 it is drawn
+/// as Sony draws it (a frozen sweep frame 2.2-2.3 levels from Sony's
+/// picture); with 4 (band ~2,400 pixels out) it showed a hard band with
+/// tile-shaped edges in the lower right; with 8 and 16 (not clipped at all)
+/// it was not drawn: 11.8-16.7 levels from Sony, the whole diagonal glow
+/// missing. The ring needs 2 (1: holed frames). Perspective draws keep
+/// `RAW_CLIP_SPREAD` (core `facing` says why).
+pub static FACING_CLIP_SPREAD: AtomicU32 = AtomicU32::new(2);
 
-/// The largest viewport half-size a clip spread may make. 8192 holds
-/// `FACING_CLIP_SPREAD` 16 for our 960x544 targets (half 7680; measured on
-/// the Vita 2026-12-21: the same pixels as spread 4 in Monster Hunter's
-/// fly-over and the Need for Speed and God of War titles, the beam whole).
+/// The largest viewport half-size a clip spread may make (a spread of 16
+/// for our 960x544 targets, half 7680, as `facingspread 16` can still ask).
 const MAX_VIEWPORT_HALF: f32 = 8192.0;
 
 /// The clip spread `wanted` for a target of `half_width` x `half_height`
