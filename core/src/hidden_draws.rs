@@ -196,20 +196,7 @@ pub fn surely_passes(function: u32, z: f32, stored: f32) -> bool {
 
 /// True if the GE's alpha test of `tests` passes alpha 255.
 fn alpha_test_passes_255(tests: u32) -> bool {
-    let function = (tests >> test_flags::ALPHA_FUNCTION_SHIFT) & 0xF;
-    let reference = (tests >> test_flags::ALPHA_REFERENCE_SHIFT) & 0xFF;
-    let mask = (tests >> test_flags::ALPHA_MASK_SHIFT) & 0xFF;
-    let (value, reference) = (0xFF & mask, reference & mask);
-    match function & 7 {
-        0 => false,
-        1 => true,
-        2 => value == reference,
-        3 => value != reference,
-        4 => value < reference,
-        5 => value <= reference,
-        6 => value > reference,
-        _ => value >= reference,
-    }
+    crate::zero_alpha::alpha_test_passes(tests | test_flags::ALPHA_TEST, 255)
 }
 
 /// How far inside the screen's edge a covering draw's edge may lie, in PSP

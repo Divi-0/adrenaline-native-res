@@ -79,6 +79,44 @@ pub fn rejecting_zero_changes_nothing(draw: &Draw) -> bool {
         && (destination == 5 || destination == 1) // one minus source alpha, one
 }
 
+/// The GE's alpha test of `tests` (`test_flags`) on a fragment of alpha
+/// `alpha`: both sides ANDed with the mask, then compared (0 never, 1
+/// always, 2 equal, 3 not equal, 4 less, 5 less or equal, 6 greater, 7
+/// greater or equal; ppsspp-ref GPU/Software/DrawPixel.cpp
+/// AlphaTestPassed). Without a test every alpha passes.
+pub fn alpha_test_passes(tests: u32, alpha: u8) -> bool {
+    if tests & test_flags::ALPHA_TEST == 0 {
+        return true;
+    }
+    let mask = (tests >> test_flags::ALPHA_MASK_SHIFT) & 0xFF;
+    let (value, reference) = (alpha as u32 & mask, (tests >> test_flags::ALPHA_REFERENCE_SHIFT) & mask);
+    match (tests >> test_flags::ALPHA_FUNCTION_SHIFT) & 7 {
+        0 => false,
+        1 => true,
+        2 => value == reference,
+        3 => value != reference,
+        4 => value < reference,
+        5 => value <= reference,
+        6 => value > reference,
+        _ => value >= reference,
+    }
+}
+
+/// True if the alpha test of `tests` fails every alpha from `lowest` to
+/// `highest`: the alphas an untextured draw's fragments can have when its
+/// vertices' alphas lie there (Gouraud between them, or the provoking
+/// vertex's). The GE then writes nothing for any fragment of the draw: the
+/// test comes before stencil, depth, blend, dither and the write
+/// (DrawPixel.cpp DrawSinglePixel, the `return` after AlphaTestPassed), so
+/// the draw can be left out. Not the same as a source alpha of 0 under a
+/// normal blend (what the fast untextured programs stand on): into a
+/// 16-bit target that still adds the dither and cuts again. Phantasy Star
+/// Portable's character creator draws a full-screen white quad of alpha 0,
+/// dithered, "alpha > 0": drawn, it took the whole screen ~4 levels darker.
+pub fn alpha_test_rejects_all(tests: u32, lowest: u8, highest: u8) -> bool {
+    tests & test_flags::ALPHA_TEST != 0 && (lowest..=highest).all(|alpha| !alpha_test_passes(tests, alpha))
+}
+
 /// True if a raw vertex whose own alpha is 0 ends up with alpha 0 under
 /// colour rules `colors` (`RawColors::color`: lit without lights
 /// ((2 x 0 + 1)(2a + 1)) >> 10 = 0, doubled 0; not the texture function
@@ -634,6 +672,56 @@ mod tests {
                 let cut = Draw { flags: draw.flags | format << draw_flags::TARGET_FORMAT_SHIFT, ..draw };
                 assert!(rejecting_zero_changes_nothing(&cut));
                 assert!(!rejecting_zero_changes_nothing(&Draw { flags: cut.flags | draw_flags::DITHER, ..cut }));
+            }
+        }
+    }
+
+    #[test]
+    fn an_alpha_test_failed_by_every_vertex_alpha_draws_nothing() {
+        let test = |function: u32, reference: u32, mask: u32| {
+            test_flags::ALPHA_TEST
+                | function << test_flags::ALPHA_FUNCTION_SHIFT
+                | reference << test_flags::ALPHA_REFERENCE_SHIFT
+                | mask << test_flags::ALPHA_MASK_SHIFT
+        };
+        // Phantasy Star Portable's character creator: a white quad of alpha
+        // 0, dithered into 565, "alpha > 0" with depth ">=" (Draw::tests
+        // ff006703): the GE writes none of it.
+        assert_eq!(test(6, 0, 0xFF) | test_flags::DEPTH_TEST | 7 << test_flags::DEPTH_FUNCTION_SHIFT, 0xFF00_6703);
+        assert!(alpha_test_rejects_all(0xFF00_6703, 0, 0));
+        assert!(!alpha_test_rejects_all(0xFF00_6703, 0, 1));
+        assert!(!alpha_test_rejects_all(0xFF00_6703, 255, 255));
+        // No test, "always": everything passes; "never": nothing does.
+        assert!(!alpha_test_rejects_all(0, 0, 0));
+        assert!(!alpha_test_rejects_all(test(1, 0, 0xFF), 0, 0));
+        assert!(alpha_test_rejects_all(test(0, 0, 0xFF), 0, 255));
+        // ">= 128" of alphas 0..127, both ends; "< 64" of 64..255.
+        assert!(alpha_test_rejects_all(test(7, 128, 0xFF), 0, 127));
+        assert!(!alpha_test_rejects_all(test(7, 128, 0xFF), 0, 128));
+        assert!(alpha_test_rejects_all(test(4, 64, 0xFF), 64, 255));
+        assert!(!alpha_test_rejects_all(test(4, 64, 0xFF), 63, 255));
+        // "== 16" under mask F0: 5..15 are all 0 there; 31 is 16.
+        assert!(alpha_test_rejects_all(test(2, 0x10, 0xF0), 5, 15));
+        assert!(!alpha_test_rejects_all(test(2, 0x10, 0xF0), 5, 31));
+        // "!= 0" passes only what the mask keeps above 0.
+        assert!(alpha_test_rejects_all(test(3, 0, 0x80), 0, 127));
+        assert!(!alpha_test_rejects_all(test(3, 0, 0x80), 0, 128));
+        // Every alpha against the plain compare.
+        for function in 0..8 {
+            for alpha in 0..=255u8 {
+                let passes = alpha_test_passes(test(function, 100, 0xFF), alpha);
+                let expected = match function {
+                    0 => false,
+                    1 => true,
+                    2 => alpha == 100,
+                    3 => alpha != 100,
+                    4 => alpha < 100,
+                    5 => alpha <= 100,
+                    6 => alpha > 100,
+                    _ => alpha >= 100,
+                };
+                assert_eq!(passes, expected, "function {function} alpha {alpha}");
+                assert_eq!(alpha_test_rejects_all(test(function, 100, 0xFF), alpha, alpha), !expected);
             }
         }
     }

@@ -1442,6 +1442,12 @@ pub static LOWEST_UNTESTED: AtomicI32 = AtomicI32::new(1);
 /// maths; the same picture). 1 = on (default), 0 = the normal one.
 pub static INVISIBLE_SOURCES: AtomicI32 = AtomicI32::new(1);
 
+/// Untextured draws whose alpha test fails every alpha their vertices span
+/// are left out (core `zero_alpha::alpha_test_rejects_all`: the GE writes
+/// none of their fragments). 1 = on (default); 0 = drawn as before
+/// 2026-12-21, the test left to the blend (a dithered one moved the pixels).
+pub static REJECTED_COLORS: AtomicI32 = AtomicI32::new(1);
+
 /// Untextured dithered normal alpha blends into 5551 whose vertices are all
 /// white with alphas of at most 15 get the white-source frame-read program
 /// (core frame.rs `ReadWay::NormalWhite`: the same picture without the
@@ -5074,6 +5080,20 @@ impl Draws {
         let Some(vertices) = first.checked_add(draw.vertex_count as usize).and_then(|end| frame.vertices.get(first..end)) else {
             return;
         };
+        // An alpha test that fails every alpha between the vertices' lowest
+        // and highest: the GE writes nothing (core `alpha_test_rejects_all`).
+        // Our untextured programs have no alpha test; dithered into a 16-bit
+        // target, alpha 0 under a normal blend still moves the pixels.
+        if draw.tests & test_flags::ALPHA_TEST != 0 && REJECTED_COLORS.load(Ordering::Relaxed) != 0 {
+            let (lowest, highest) = vertices.iter().fold((255u8, 0u8), |(low, high), vertex| {
+                let alpha = (vertex.color >> 24) as u8;
+                (low.min(alpha), high.max(alpha))
+            });
+            if lowest <= highest && zero_alpha::alpha_test_rejects_all(draw.tests, lowest, highest) {
+                stats().rejected_color_draws += 1;
+                return;
+            }
+        }
         let out = frame_pool_alloc(draw.vertex_count * core::mem::size_of::<basic_programs::ColorVertex>() as u32, 16)
             as *mut basic_programs::ColorVertex;
         let Some((indices, index_count)) = indices else {
