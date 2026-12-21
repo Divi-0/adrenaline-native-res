@@ -534,6 +534,20 @@ pub fn ge_recip_table() -> *const c_void {
     }
 }
 
+/// Where the GE's texel rules switched off lie in the clear triangle's page
+/// (`ge_grid_off`), between its vertices and the reciprocal table.
+const GE_GRID_OFF_OFFSET: usize = 512;
+
+/// The textured fragment programs' `uGeGrid` with every rule off (core
+/// ge_grid `OFF`, draw.rs `bind_ge_grid`): bound when the rules are off for
+/// a draw, and before any program reads it; null without memory.
+pub fn ge_grid_off() -> *const c_void {
+    match get() {
+        Some(basic) if !basic.clear_triangle.is_null() => (basic.clear_triangle as *const u8).wrapping_add(GE_GRID_OFF_OFFSET) as *const c_void,
+        _ => null(),
+    }
+}
+
 /// Where the scissor's clip slots lie in the clear triangle's page
 /// (`scissor_slots`), after the reciprocal table.
 const SCISSOR_SLOTS_OFFSET: usize = GE_RECIP_OFFSET + 1024;
@@ -552,10 +566,12 @@ pub fn scissor_slots() -> *mut nativeres_core::scissor::ClipPlanes {
 
 /// The clear's triangle in GPU memory: (-1, -1), (3, -1), (-1, 3) after
 /// the projection, twice the screen in both directions; opaque black. The
-/// GE's reciprocal table and the scissor's clip slots go into the same page
-/// (`ge_recip_table`, `scissor_slots`).
+/// GE's reciprocal table, the scissor's clip slots and the texel rules
+/// switched off go into the same page (`ge_recip_table`, `scissor_slots`,
+/// `ge_grid_off`).
 fn make_clear_triangle() -> *mut ColorVertex {
     const _: () = assert!(GE_RECIP_OFFSET + 1024 <= SCISSOR_SLOTS_OFFSET && 3 * core::mem::size_of::<ColorVertex>() <= GE_RECIP_OFFSET);
+    const _: () = assert!(3 * core::mem::size_of::<ColorVertex>() <= GE_GRID_OFF_OFFSET && GE_GRID_OFF_OFFSET + 32 <= GE_RECIP_OFFSET);
     const _: () = assert!(SCISSOR_SLOTS >= 8 && SCISSOR_SLOTS_OFFSET + SCISSOR_SLOTS * core::mem::size_of::<nativeres_core::scissor::ClipPlanes>() <= 4096);
     let Some(block) = crate::gpu_memory::gpu_input(b"NativeResClearTriangle\0", sys::pages(3 * core::mem::size_of::<ColorVertex>())) else {
         return null_mut();
@@ -579,5 +595,8 @@ fn make_clear_triangle() -> *mut ColorVertex {
         // Safe: SCISSOR_SLOTS slots from SCISSOR_SLOTS_OFFSET fit the page (checked above).
         unsafe { slots.add(i).write(nativeres_core::scissor::NO_CLIP) };
     }
+    let off = block.base.wrapping_add(GE_GRID_OFF_OFFSET) as *mut [f32; 8];
+    // Safe: 32 bytes from GE_GRID_OFF_OFFSET fit before the table (checked above).
+    unsafe { off.write(nativeres_core::ge_grid::OFF) };
     vertices
 }
