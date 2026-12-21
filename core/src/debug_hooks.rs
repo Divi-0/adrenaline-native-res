@@ -36,6 +36,7 @@
 //! | `Viewport` | display thread, a frame's draws are about to set the GXM viewport (`draw::set_viewport`); a tool may change its values | address of the six floats (x offset, x scale, y offset, y scale, z offset, z scale) | 0 | - |
 //! | `DrawJoined` | capture thread, a memo draw joined to the draw before (`frame::Geometry::finish_raw_memo_draw`); also the memo cleared (`index_memo::IndexMemo::clear`) | the joined draw's first corner in the index memo; `u32::MAX`: the memo was cleared (its places are used anew) | the joining part's first corner \| the words between them (0, or a strip bridge) << 24 | - |
 //! | `DrawIssue` | display thread, a textured frame draw about to be issued (`draw.rs`, before its `sceGxmDraw`) | address of six words: the index address, the index count, the primitive type, `Draw::first_index`, the vertex stream (stream 0, set), `Draw::vertex_format` | 0 | 0, or not 0 if the tool issued the draw itself (the renderer then doesn't) |
+//! | `GpuLab` | display thread, a frame's draws done, its target scene still open (`draw::draw_tests`): a tool may draw test geometry with GXM itself (then `draw::forget_gxm_state`) | the target's width | its height | - |
 //!
 //! Times are the process time in us (low 32 bits). A hook on `PartStart` /
 //! `PartEnd` takes over the `cycles` parts that are measured
@@ -69,9 +70,10 @@ pub enum Point {
     Viewport,
     DrawJoined,
     DrawIssue,
+    GpuLab,
 }
 
-pub const POINTS: usize = 24;
+pub const POINTS: usize = 25;
 /// The callers of `sceGxmFinish`, `a` of [`Point::GpuDrain`].
 pub mod drain {
     /// Debug `scenefinish 1`: after every scene of our frames.

@@ -419,6 +419,7 @@ extern "C" {
     pub fn sceGxmSetFragmentTexture(context: *mut Context, index: u32, texture: *const Texture) -> i32;
     pub fn sceGxmSetVertexStream(context: *mut Context, index: u32, data: *const c_void) -> i32;
     pub fn sceGxmSetVertexUniformBuffer(context: *mut Context, buffer_index: u32, data: *const c_void) -> i32;
+    pub fn sceGxmSetFragmentUniformBuffer(context: *mut Context, buffer_index: u32, data: *const c_void) -> i32;
     pub fn sceGxmDraw(context: *mut Context, primitive: u32, index_format: u32, indices: *const c_void, count: u32) -> i32;
 
     pub fn sceGxmTextureSetMinFilter(texture: *mut Texture, filter: u32) -> i32;

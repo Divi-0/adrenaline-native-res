@@ -14,7 +14,7 @@
 // uRows: projection x view x world (bone, position scale folded in), row by row.
 // uFogRow: fog factor = uFogRow . position; (0, 0, 0, 1) without fog.
 // uViewport: origin x, y and scale x, y, in PSP pixels.
-// uDepth: x = depth centre, y = depth scale (PSP depth / 65535).
+// uDepth: x = depth centre, y = depth scale (PSP depth / 65535); z, w: GePosition's mode.
 // vDepth: the PSP depth for the fragment programs' depth writes (nativeres_textured_f.cg "PSP
 //   depth"): the vertex's depth floored to a whole 16-bit unit, as the GE does, sent as its
 //   distance from the far end (x; far = 65535 with a positive depth scale, 0 otherwise: after
@@ -115,6 +115,24 @@ float GeFogFactor(float f)
 	return min(floor(max(f, 0.0f) * 256.0f), 255.0f) * (1.0f / 256.0f);
 }
 
+// The GE's screen position (core ge_math `corner_position`) of `screen`
+// (PSP pixels), `mode` from uniforms set per draw (draw.rs `ge_positions`):
+// x 1: on the GE's 1/16 pixel grid toward the viewport's centre `centre`
+// (`screen_position`: the GE adds the scaled coordinate, cut to 1/16 toward
+// zero, to its centre register, itself on that grid); y 1: a position on a
+// 2x sample line right of or below its PSP pixel's centre (x.75) moved 1/32
+// pixel on (`sample_line`: the Vita fills a sample on an edge by the top-left
+// rule, the GE by the side of the PSP pixel's centre). 0, 0: `screen` as it
+// is. Selected, not jumped over (nativeres_raw_v.cg "No per-vertex jumps").
+float2 GePosition(float2 screen, float2 centre, float2 mode)
+{
+	float2 sixteenths = (screen - centre) * 16.0f;
+	float2 cut = centre + sign(sixteenths) * floor(abs(sixteenths)) * (1.0f / 16.0f);
+	float2 grid = mode.x > 0.5f ? cut : screen;
+	float2 onLine = 1.0f - abs(sign(frac(grid) - 0.75f));
+	return mode.y > 0.5f ? grid + onLine * (1.0f / 32.0f) : grid;
+}
+
 // The GE's scissor where GXM's region clip (per 32-pixel tile) isn't exact (core
 // scissor.rs): four user clip distances from the PSP pixel position times w,
 // d = (X, Y, -X, -Y) + W * k with uScissorClip = k = (-left, -top, right + 1,
@@ -156,6 +174,8 @@ void main(
 	float4 clipPos = float4(dot(uRows[0], p), dot(uRows[1], p), dot(uRows[2], p), dot(uRows[3], p));
 	float overW = 1.0f / clipPos.w;
 	float3 screen = float3(uViewport.xy + uViewport.zw * clipPos.xy * overW, saturate(uDepth.x + uDepth.y * clipPos.z * overW));
+	// uDepth z, w: GePosition's mode.
+	screen.xy = GePosition(screen.xy, uViewport.xy, uDepth.zw);
 	// As nativeres_textured_v.cg: times w, so the GPU interpolates with perspective.
 	vPosition = mul(float4(screen, 1.0f), wvp) * clipPos.w;
 	float4 scissorDistance = float4(screen.x * clipPos.w, screen.y * clipPos.w, -(screen.x * clipPos.w), -(screen.y * clipPos.w)) + clipPos.w * uScissorClip;

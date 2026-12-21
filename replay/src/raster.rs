@@ -573,6 +573,9 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             );
         }
         POINT_DRAW.store(grid.is_some(), std::sync::atomic::Ordering::Relaxed);
+        // The texel rules as the Vita takes them (core ge_grid `applies`;
+        // the mip levels in `draw_one_black`).
+        RULES_APPLY.store(nativeres_core::ge_grid::applies(grid.is_some(), from_target.is_some(), 1), std::sync::atomic::Ordering::Relaxed);
         GRID_SAMPLING.with(|cell| cell.set(grid));
         // Debugging: REPLAY_LIST_TARGET_READS=1 lists the draws sampling one
         // of our targets (the GE-filtered ones).
@@ -1018,27 +1021,28 @@ fn draw_one_black(
         Some(placed.next().map_or(corner, |placed| FrameVertex { color: corner.color, ..placed }))
     });
     let mut triangle = 0;
-    // `--ge-positions`: transformed corners where the GE rasterizes them, on
-    // its 1/16 pixel grid toward the viewport's centre (core ge_math
-    // `screen_position`); the Vita and the replay otherwise keep the float
-    // position. Not for draws on the texel grid (core texel_grid), whose
-    // sampling models the GE's positions already (`ge_offset`, `placed_corners`).
-    let ge_centre = if GE_POSITIONS.load(std::sync::atomic::Ordering::Relaxed) && grid.is_none() {
-        if draw.flags & draw_flags::RAW_VERTICES != 0 {
-            frame.raw_transform_of(draw).map(|(_, camera)| (camera.viewport[0], camera.viewport[1]))
-        } else {
-            frame.transform_of(draw).map(|transform| (transform.viewport[0], transform.viewport[1])).or_else(|| draw.screen_centre())
-        }
-    } else {
-        None
-    };
-    // The nearest filter's tie (`NEAREST_TIE`) for transformed draws only.
-    TIE_DRAW.store(ge_centre.is_some(), std::sync::atomic::Ordering::Relaxed);
+    // The corners where the Vita draws them (core ge_math `GE_POSITIONS`,
+    // `draw_positions`, `corner_position`, as vita draw.rs and its vertex
+    // programs): transformed ones on the GE's 1/16 pixel grid toward the
+    // viewport's centre, not for draws on the texel grid (core texel_grid),
+    // whose sampling models the GE's positions already (`ge_offset`,
+    // `placed_corners`); corners on a 2x sample line past the PSP pixel's
+    // centre moved off it. (`REPLAY_EXACT_SAMPLE_LINES=1`: not moved, the
+    // samples on an edge decided by the GE's rule instead, `SAMPLE_LINES`.)
+    let centre = nativeres_core::texel_grid::viewport_centre(frame, draw);
+    let (on_grid, on_lines) = nativeres_core::ge_math::draw_positions(centre.is_some(), grid.is_some());
+    let positions = (on_grid, on_lines && !exact_sample_lines());
+    // The texel rules this draw takes, as the Vita's programs (core ge_grid
+    // `rules`, `applies`: not on the texel grid, not of our targets, no mip
+    // levels; the nearest tie for transformed draws only, `transformed`).
+    let levels = texture.map_or(1, |texture| 1 + texture.levels.len() as u32);
+    let applies = RULES_APPLY.load(std::sync::atomic::Ordering::Relaxed) && grid.is_none() && nativeres_core::ge_grid::applies(false, false, levels);
+    let mut rules = if applies { nativeres_core::ge_grid::rules() } else { nativeres_core::ge_grid::Rules::NONE };
+    rules.cut = nativeres_core::ge_grid::cut_for(rules, draw.flags & draw_flags::LINEAR_FILTER != 0);
+    rules.tie &= rules.cut && nativeres_core::ge_grid::transformed(frame, draw);
+    DRAW_RULES.with(|cell| cell.set(rules));
     let on_ge_grid = |corner: &mut FrameVertex| {
-        if let Some((x, y)) = ge_centre {
-            corner.x = nativeres_core::ge_math::screen_position(corner.x, x);
-            corner.y = nativeres_core::ge_math::screen_position(corner.y, y);
-        }
+        (corner.x, corner.y) = nativeres_core::ge_math::corner_position(corner.x, corner.y, centre, positions);
     };
     while let (Some(mut a), Some(mut b), Some(mut c)) = (corners.next(), corners.next(), corners.next()) {
         on_ge_grid(&mut a);
@@ -1412,8 +1416,8 @@ fn draw_triangle(
         && SIXTEEN_BIT_GE_BLEND.load(std::sync::atomic::Ordering::Relaxed);
     let native = NATIVE_DRAW.load(std::sync::atomic::Ordering::Relaxed);
     // Off the texel grid (core texel_grid, which samples its draws itself).
-    let centre_texels = ge_rule(&CENTRE_TEXELS) && !POINT_DRAW.load(std::sync::atomic::Ordering::Relaxed);
-    let sample_lines = ge_rule(&SAMPLE_LINES);
+    let centre_texels = DRAW_RULES.with(|cell| cell.get()).centre;
+    let sample_lines = exact_sample_lines();
     let hole = HOLE.with(|hole| hole.get());
     let part = PART.with(|part| part.get());
     let state = stencil;
@@ -1768,22 +1772,19 @@ fn edge(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
     (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
 }
 
-/// Top-left rule: pixels exactly on an edge belong to the triangle only for
-/// top edges (horizontal, going right... in screen space with y down) and
-/// left edges.
+/// The top-left rule: a sample exactly on an edge belongs to the triangle
+/// only for top edges (horizontal, the triangle below) and left edges (the
+/// triangle right of it), in this loop's winding. The Vita's GPU fills so
+/// (probed 2026-12-21: debug/lab/gegrid/rastlab.py, every one of ~4,000
+/// centres on edges of random triangles), and the GE too (ppsspp-ref
+/// Rasterizer.cpp `IsRightSideOrFlatBottomLine`: flat bottom and right edges
+/// left out). (Before 2026-12-21: bottom and right edges.)
 fn inside(w: f32, a: (f32, f32), b: (f32, f32)) -> bool {
     if w != 0.0 {
         return w > 0.0;
     }
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    if ge_rule(&SAMPLE_LINES) {
-        // The GE's top-left rule (ppsspp-ref Rasterizer.cpp
-        // `IsRightSideOrFlatBottomLine`: flat bottom and right edges left
-        // out), in this loop's winding: for samples on an edge through the
-        // PSP pixel's centre too (`draw_triangle`).
-        return (dy == 0.0 && dx > 0.0) || dy < 0.0;
-    }
-    (dy == 0.0 && dx < 0.0) || dy > 0.0
+    (dy == 0.0 && dx > 0.0) || dy < 0.0
 }
 
 /// GPU blending as the Vita does it: `equation(source * source_factor,
@@ -1981,49 +1982,34 @@ pub static SEPARATE_SPECULAR: std::sync::atomic::AtomicBool = std::sync::atomic:
 /// (`--float-blend16`): blended in floats as GXM would, as before 2026-12-11.
 pub static SIXTEEN_BIT_GE_BLEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Model (`--ge-positions`, default off): the corners of transformed draws
-/// on the GE's 1/16 pixel grid, rounded toward the viewport's centre (core
-/// ge_math `screen_position`), as the GE rasterizes them and anchors their
-/// texture planes; the Vita draws them at the float position. With it the
-/// rules that keep its 2x picture on the GE's 1x one: `SAMPLE_LINES`,
-/// `TEXEL_CUT`, `NEAREST_TIE`, `CENTRE_TEXELS` (without them, at 2x, Final
-/// Fantasy's airship 1.96 -> 2.05, Kenka Bancho's word game 1.22 -> 1.31,
-/// Need for Speed's street lamp 3.35 -> 5.02 against Sony's pictures).
-pub static GE_POSITIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Model (`REPLAY_EXACT_SAMPLE_LINES=1`, with the core's sample lines on,
+/// ge_math `positions::SAMPLE_LINES`): a 2x sample exactly on an edge takes
+/// the side of its PSP pixel's centre, the GE's top-left rule where that is
+/// on it too (core ge_math `sample_on_edge_inside`), in place of the Vita's
+/// way (corners moved off the sample lines, `sample_line`).
+pub static SAMPLE_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// With `GE_POSITIONS`: a 2x sample exactly on an edge takes the side of its
-/// PSP pixel's centre, the GE's top-left rule where that is on it too (core
-/// ge_math `sample_on_edge_inside`); `--no-sample-lines`: the rule before.
-pub static SAMPLE_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// With `GE_POSITIONS`: texture coordinates of draws off the texel grid
-/// cut to the GE's 1/16 texel toward zero (core ge_math `texel_fixed`) before
-/// the filter; `--no-texel-cut`: as they are.
-pub static TEXEL_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// With `GE_POSITIONS`: the nearest filter's samples of transformed draws
-/// off the texel grid on an exact texel edge take the texel before it (core
-/// ge_math `nearest_texel`); `--no-nearest-tie`: the one after. Not through
-/// mode: Persona 2's sprites take the texel after (velvet room at the PSP's
-/// pixel centres 0.012 without the tie, 0.079 with it), where Kenka
-/// Bancho's transformed glyphs take the one before.
-pub static NEAREST_TIE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// The draw being drawn takes `NEAREST_TIE` (a transformed one).
-static TIE_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// With `GE_POSITIONS`: textures magnified past the GE's sample steps
-/// sampled at the PSP pixel's centre along that axis (core ge_math
-/// `psp_centre_axes`), for draws off the texel grid; `--no-centre-texels`:
-/// at our 2x pixel's.
-pub static CENTRE_TEXELS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// `GE_POSITIONS` and its rule `rule` both on.
-fn ge_rule(rule: &std::sync::atomic::AtomicBool) -> bool {
-    GE_POSITIONS.load(std::sync::atomic::Ordering::Relaxed) && rule.load(std::sync::atomic::Ordering::Relaxed)
+/// `SAMPLE_LINES` and the core's sample lines both on.
+fn exact_sample_lines() -> bool {
+    SAMPLE_LINES.load(std::sync::atomic::Ordering::Relaxed)
+        && nativeres_core::ge_math::GE_POSITIONS.load(std::sync::atomic::Ordering::Relaxed) & nativeres_core::ge_math::positions::SAMPLE_LINES != 0
 }
 
+/// The texel rules (core ge_grid `TEXEL_CUT`, `NEAREST_TIE_RULE`,
+/// `CENTRE_TEXELS`, as the Vita's debug `texelcut`, `nearesttie`,
+/// `centretexels`; on with `--ge-positions`, `--no-texel-cut`,
+/// `--no-nearest-tie`, `--no-centre-texels` leave one out) as the draw being
+/// drawn takes them (`draw_one_black`): the texture coordinates cut to the
+/// GE's 1/16 texel toward zero before the filter (ge_math `texel_fixed`), a
+/// nearest sample of a transformed draw on an exact texel edge the texel
+/// before it (`nearest_texel`; Persona 2's through-mode sprites take the one
+/// after), textures magnified past the GE's sample steps sampled at the PSP
+/// pixel's centre along that axis (`psp_centre_axes`).
+static RULES_APPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 thread_local! {
+    /// The texel rules of the draw being drawn (`RULES_APPLY`).
+    static DRAW_RULES: std::cell::Cell<nativeres_core::ge_grid::Rules> = const { std::cell::Cell::new(nativeres_core::ge_grid::Rules::NONE) };
     /// The separate specular colours of the triangle being drawn's corners
     /// (`SEPARATE_SPECULAR`), in its corner order; None: none.
     static TRIANGLE_SPECULAR: std::cell::Cell<Option<[u32; 3]>> = const { std::cell::Cell::new(None) };
@@ -2151,10 +2137,10 @@ fn sample(texture: &Texture, draw: &Draw, u: f32, v: f32, filter: Filter) -> Col
     // Off the texel grid: where the GE's sampler takes the coordinate, in
     // 1/16 texels toward zero (`TEXEL_CUT`); the nearest texel with a sample
     // on a texel edge the one before (`NEAREST_TIE`); core ge_math.
-    let off_grid = !POINT_DRAW.load(std::sync::atomic::Ordering::Relaxed);
-    if off_grid && draw.flags & draw_flags::LINEAR_FILTER == 0 && ge_rule(&TEXEL_CUT) {
+    let rules = DRAW_RULES.with(|cell| cell.get());
+    if draw.flags & draw_flags::LINEAR_FILTER == 0 && rules.cut {
         let fixed = |value: f32| {
-            if ge_rule(&NEAREST_TIE) && TIE_DRAW.load(std::sync::atomic::Ordering::Relaxed) {
+            if rules.tie {
                 nativeres_core::ge_math::nearest_texel(value) as i64
             } else {
                 (nativeres_core::ge_math::texel_fixed(value) >> 4) as i64
@@ -2162,7 +2148,7 @@ fn sample(texture: &Texture, draw: &Draw, u: f32, v: f32, filter: Filter) -> Col
         };
         return texel(fixed(x), fixed(y));
     }
-    let (x, y) = if off_grid && ge_rule(&TEXEL_CUT) {
+    let (x, y) = if rules.cut {
         (nativeres_core::ge_math::texel_cut(x), nativeres_core::ge_math::texel_cut(y))
     } else {
         (x, y)

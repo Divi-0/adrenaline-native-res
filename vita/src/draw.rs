@@ -1904,6 +1904,9 @@ struct GxmState {
     /// The clip spread of the matrix in the raw programs' uniforms
     /// (`raw_matrix`; 0: not set yet).
     raw_spread: f32,
+    /// The corner positions (`Draws::positions`) the raw or 3D program's
+    /// uniforms were set for.
+    positions: (bool, bool),
     /// The dither matrix whose texture is on texture unit 1
     /// (`use_dither_texture`).
     dither_matrix: Option<u64>,
@@ -1917,6 +1920,9 @@ struct GxmState {
     clip_slot: Option<usize>,
     /// The last raw draw's program (`memos::PROGRAM`).
     raw_choice: Option<RawChoice>,
+    /// The textured programs' `uGeGrid` as bound (`bind_ge_grid`, as bits;
+    /// None: not known).
+    ge_grid: Option<[u32; 8]>,
 }
 
 /// A raw draw's program with all it was chosen by (the numbers: entries of
@@ -1981,11 +1987,13 @@ const FORGOTTEN: GxmState = GxmState {
     bones: 0,
     raw_viewport: None,
     raw_spread: 0.0,
+    positions: (false, false),
     dither_matrix: None,
     textured_far: 0.0,
     read_uniforms: None,
     clip_slot: None,
     raw_choice: None,
+    ge_grid: None,
 };
 
 /// The scissor clip slots' use (`clip_slot_for`): the scene each was last
@@ -2036,6 +2044,10 @@ pub struct Draws {
     /// has one (core `plane_depth::plane`; `draw_plane`): its depth comes
     /// from the viewport then (`use_draw_viewport`, `use_raw_viewport`).
     plane: Option<u16>,
+    /// Where the draw being drawn puts its corners (core ge_math
+    /// `draw_positions`: on the GE's 1/16 grid, off the sample lines), set
+    /// as it begins (`draw_textured`, `draw_colored`, `draw_depth_only`).
+    positions: (bool, bool),
     /// The alpha-test program's range uniform as last set (bits).
     alpha_test_cache: [u32; 4],
     /// The draw's SLOPE_LOD sibling (setting `slopemip`): its uTexSize and
@@ -2092,6 +2104,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     exact_blends: false,
     ties: nativeres_core::tie_levels::TieLevels::new(),
     plane: None,
+    positions: (false, false),
     alpha_test_cache: [0; 4],
     slope_uniform: None,
     alpha_log: [(0, 0, 0); ALPHA_LOG_KINDS],
@@ -2650,6 +2663,56 @@ impl Draws {
         self.state.clip_slot = Some(slot);
     }
 
+    /// The GE's texel rules (core ge_grid) for textured draw `draw` with
+    /// `texture`: `uGeGrid` as the rules are switched, off for draws they
+    /// leave out (`ge_grid::applies`; `on_grid`: on the texel grid).
+    fn use_ge_grid(&mut self, frame: &Frame, draw: &Draw, texture: &TextureObject, on_grid: bool, from_target: bool) {
+        let rules = nativeres_core::ge_grid::rules();
+        let values = if rules == nativeres_core::ge_grid::Rules::NONE {
+            nativeres_core::ge_grid::OFF
+        } else {
+            // Safe: a texture description of ours.
+            let (width, height, levels) = unsafe {
+                (gxm::sceGxmTextureGetWidth(&texture.gxm), gxm::sceGxmTextureGetHeight(&texture.gxm), gxm::sceGxmTextureGetMipmapCount(&texture.gxm))
+            };
+            if nativeres_core::ge_grid::applies(on_grid, from_target, levels) {
+                let linear = draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures();
+                nativeres_core::ge_grid::uniform(width, height, linear, nativeres_core::ge_grid::transformed(frame, draw), rules)
+            } else {
+                nativeres_core::ge_grid::OFF
+            }
+        };
+        self.bind_ge_grid(&values);
+    }
+
+    /// Binds `values` (core ge_grid `uniform`) as the textured fragment
+    /// programs' uniform buffer `ge_grid::BUFFER` (`uGeGrid`, GeGridUv in
+    /// nativeres_textured_f.cg) unless bound already: the rules off from the
+    /// clear triangle's page, other values in the frame pool (the GPU reads
+    /// them while it draws the frame; the state is forgotten when a scene
+    /// begins, so a later frame binds its own). Without room in the pool: off.
+    fn bind_ge_grid(&mut self, values: &[f32; 8]) {
+        let bits = values.map(f32::to_bits);
+        if self.state.ge_grid == Some(bits) {
+            return;
+        }
+        let off = nativeres_core::ge_grid::OFF.map(f32::to_bits);
+        let pooled = if bits == off { null_mut() } else { frame_pool_alloc(32, UNIFORM_ALIGN) as *mut [f32; 8] };
+        let (buffer, bound) = if pooled.is_null() {
+            (basic_programs::ge_grid_off(), off)
+        } else {
+            // Safe: 32 bytes of the frame pool, ours this frame, GPU-readable.
+            unsafe { pooled.write(*values) };
+            (pooled as *const c_void, bits)
+        };
+        if buffer.is_null() {
+            return; // no clear triangle's page: nothing to bind
+        }
+        // Safe: GPU-readable memory that lives as long as the GPU reads it; the display's context.
+        unsafe { gxm::sceGxmSetFragmentUniformBuffer(context(), nativeres_core::ge_grid::BUFFER, buffer) };
+        self.state.ge_grid = Some(bound);
+    }
+
     /// No scissor (GXM's region clip off) and no clip distances, for our own
     /// passes.
     fn clip_none(&mut self) {
@@ -3146,14 +3209,16 @@ impl Draws {
         let matrix = self.native_matrix();
         // A switch reserves below (`switched`).
         self.set_programs(textured_vertex_3d, wvp_3d, matrix, fragment, false);
-        if switched || !core::ptr::eq(transform, self.state.transform) || uv_scale != self.state.uv_scale {
+        if switched || !core::ptr::eq(transform, self.state.transform) || uv_scale != self.state.uv_scale || self.positions != self.state.positions {
             let textured = &self.programs.textured;
             let buffer = reserve_vertex_uniforms();
             set_uniform(buffer, textured.wvp_3d, 16, matrix);
             set_uniform(buffer, textured.rows_3d, 16, floats(&transform.rows));
             set_uniform(buffer, textured.fog_row_3d, 4, floats(&transform.fog_row));
             set_uniform(buffer, textured.viewport_3d, 4, floats(&transform.viewport));
-            set_uniform(buffer, textured.depth_3d, 4, floats(&transform.depth));
+            // z, w: the corners' positions (nativeres_3d_v.cg GePosition).
+            let depth = [transform.depth[0], transform.depth[1], self.positions.0 as u32 as f32, self.positions.1 as u32 as f32];
+            set_uniform(buffer, textured.depth_3d, 4, depth.as_ptr());
             set_uniform(buffer, textured.uv_scale_3d, 2, uv_scale.as_ptr());
             // GPU lighting: the normal rows and the light set number always
             // (0 = the vertex colour as it is; 16 floats: the three rows and
@@ -3164,6 +3229,7 @@ impl Draws {
             }
             self.state.transform = transform;
             self.state.uv_scale = uv_scale;
+            self.state.positions = self.positions;
         }
     }
 
@@ -3262,10 +3328,12 @@ impl Draws {
             || !core::ptr::eq(colors, self.state.raw_colors)
             || bones_changed
             || uv_scale != self.state.uv_scale
+            || self.positions != self.state.positions
         {
             let buffer = reserve_vertex_uniforms();
             let format = VertexFormat(draw.vertex_format);
-            let format_uniform = [format.position_scale(), ((draw.vertex_format >> 2) & 7) as f32, 0.0, 0.0];
+            // z, w: the corners' positions (nativeres_raw_v.cg GePosition).
+            let format_uniform = [format.position_scale(), ((draw.vertex_format >> 2) & 7) as f32, self.positions.0 as u32 as f32, self.positions.1 as u32 as f32];
             // Texgen draws gone raw: their own (`RawColors::texgen`).
             let raw_uv = nativeres_core::raw_blocks::raw_uv_of(camera, format, colors);
             set_raw_uniforms(buffer, &uniforms, matrix, (transform, camera), uv_scale, &format_uniform, &raw_uv, colors);
@@ -3288,6 +3356,7 @@ impl Draws {
             self.state.bones = if set.is_sprites() { u32::MAX } else { draw.bones };
             self.state.uv_scale = uv_scale;
             self.state.raw_spread = spread;
+            self.state.positions = self.positions;
         }
         self.use_raw_viewport(camera, spread);
     }
@@ -3712,8 +3781,10 @@ impl Draws {
     /// can read them (our programs' matrix does the scaling and the depth);
     /// only textures from our render targets need their texture coordinates
     /// scaled. Draws without fog have fog 1 in every vertex (the core makes
-    /// sure). None if the pool is full.
-    fn textured_vertices(frame: &Frame, draw: &Draw, uv_scale: [f32; 2]) -> Option<&'static mut [FrameVertex]> {
+    /// sure). Screen-space corners where the GE puts them with `positions`
+    /// (the viewport centre and `Draws::positions`, core ge_math
+    /// `corner_position`). None if the pool is full.
+    fn textured_vertices(frame: &Frame, draw: &Draw, uv_scale: [f32; 2], positions: Option<(Option<(f32, f32)>, (bool, bool))>) -> Option<&'static mut [FrameVertex]> {
         let first = draw.first_vertex as usize;
         let vertices = frame.vertices.get(first..first.checked_add(draw.vertex_count as usize)?)?;
         let out = frame_pool_alloc(draw.vertex_count * core::mem::size_of::<FrameVertex>() as u32, 16) as *mut FrameVertex;
@@ -3727,6 +3798,11 @@ impl Draws {
             for vertex in out.iter_mut() {
                 vertex.u *= uv_scale[0];
                 vertex.v *= uv_scale[1];
+            }
+        }
+        if let Some((centre, ways)) = positions.filter(|(_, (grid, lines))| *grid || *lines) {
+            for vertex in out.iter_mut() {
+                (vertex.x, vertex.y) = nativeres_core::ge_math::corner_position(vertex.x, vertex.y, centre, ways);
             }
         }
         Some(out)
@@ -3862,10 +3938,12 @@ impl Draws {
         }
         // Safe: the pool gave room for them.
         let out_slice = unsafe { core::slice::from_raw_parts_mut(out, vertices.len()) };
+        let centre = nativeres_core::texel_grid::viewport_centre(frame, draw);
         for (out, vertex) in out_slice.iter_mut().zip(vertices) {
+            let (x, y) = nativeres_core::ge_math::corner_position(vertex.x, vertex.y, centre, self.positions);
             *out = basic_programs::TextureVertex {
-                x: vertex.x * SCALE,
-                y: vertex.y * SCALE,
+                x: x * SCALE,
+                y: y * SCALE,
                 z: gpu_depth(vertex.z),
                 w: 1.0,
                 u: vertex.u * uv_scale[0],
@@ -3930,6 +4008,10 @@ impl Draws {
         if self.grid_memo.hits != memo_hits {
             stats().texel_grid_memo_hits += 1;
         }
+        // Where its corners go (core ge_math `draw_positions`; not on the
+        // GE's grid for a draw on the texel grid, which places its pixels).
+        let ge_centre = nativeres_core::texel_grid::viewport_centre(frame, draw);
+        self.positions = nativeres_core::ge_math::draw_positions(ge_centre.is_some(), grid.is_some());
         // A window frame's lines as plain colors (core `line_tiles`), drawn
         // after what is left of it, if that takes its program at the centre.
         let tiles = match grid.filter(|grid| grid.is_centre() && matches!(ahead, Ahead::Unknown)) {
@@ -3949,6 +4031,7 @@ impl Draws {
             }
             draw
         };
+        self.use_ge_grid(frame, draw, texture, grid.is_some(), from_target);
         // Triangles the GE samples off the texel's centre (core
         // `GridSampling`): the TEXEL_SNAP program, drawn per run of triangles
         // with the same offset (below), from a triangle list in the core's
@@ -4722,7 +4805,9 @@ impl Draws {
                 check_tail = check_stride;
             } else {
                 // The 3D program scales texture coordinates itself (uUvScale).
-                let Some(vertices) = Self::textured_vertices(frame, draw, if transform.is_some() { [1.0, 1.0] } else { uv_scale })
+                // (Screen-space corners only: the 3D program places its own.)
+                let positions = transform.is_none().then_some((ge_centre, self.positions));
+                let Some(vertices) = Self::textured_vertices(frame, draw, if transform.is_some() { [1.0, 1.0] } else { uv_scale }, positions)
                 else {
                     return; // the frame pool is full
                 };
@@ -5166,6 +5251,8 @@ impl Draws {
     /// in the tiles `part` names (core `stencil_tiles`; None: everywhere).
     fn draw_colored(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, part: Option<Part>) {
         let fade_tiles = self.lit_tiles.take();
+        let centre = nativeres_core::texel_grid::viewport_centre(frame, draw);
+        self.positions = nativeres_core::ge_math::draw_positions(centre.is_some(), false);
         if part == Some(Part::default()) {
             return; // seen nowhere
         }
@@ -5254,7 +5341,8 @@ impl Draws {
             // whole PSP unit, as the GE does; the basic colour program doesn't
             // floor the pixel (nativeres_textured_f.cg).
             let depth = if floor { floored_depth(vertex.z) } else { vertex.z };
-            *out = basic_programs::ColorVertex { x: vertex.x * SCALE, y: vertex.y * SCALE, z: gpu_depth(depth), color: vertex.color };
+            let (x, y) = nativeres_core::ge_math::corner_position(vertex.x, vertex.y, centre, self.positions);
+            *out = basic_programs::ColorVertex { x: x * SCALE, y: y * SCALE, z: gpu_depth(depth), color: vertex.color };
         }
         if let Some((runs, _)) = &runs {
             // The source's term in place of the color (neighbors mostly share it).
@@ -5453,10 +5541,15 @@ impl Draws {
         // Safe: the pool gave room for them.
         let out_slice = unsafe { core::slice::from_raw_parts_mut(out, vertices.len()) };
         let floor = crate::shaders::psp_depth();
+        // Where its colour draw puts them (`draw_textured`; a draw on the
+        // texel grid takes its own corners there, not drawn depth-only).
+        let centre = nativeres_core::texel_grid::viewport_centre(frame, draw);
+        self.positions = nativeres_core::ge_math::draw_positions(centre.is_some(), false);
         for (out, vertex) in out_slice.iter_mut().zip(vertices) {
             // The vertex depth floored as in `draw_colored` (no fragment program here).
             let depth = if floor { floored_depth(vertex.z) } else { vertex.z };
-            *out = basic_programs::ColorVertex { x: vertex.x * SCALE, y: vertex.y * SCALE, z: gpu_depth(depth), color: 0 };
+            let (x, y) = nativeres_core::ge_math::corner_position(vertex.x, vertex.y, centre, self.positions);
+            *out = basic_programs::ColorVertex { x: x * SCALE, y: y * SCALE, z: gpu_depth(depth), color: 0 };
         }
         self.use_draw_viewport();
         // A fragment program must be set; disabled, it doesn't run.
@@ -5538,6 +5631,8 @@ impl Draws {
     /// The GPU tests asked for (debug `indextest`, `miptest`, `shadetest`, `depthtest`).
     fn run_gpu_tests(&mut self) {
         let due = |frames: &AtomicI32| frames.load(Ordering::Relaxed) > 0 && frames.fetch_sub(1, Ordering::Relaxed) > 0;
+        // The tests' textured draws without the GE's texel rules.
+        self.bind_ge_grid(&nativeres_core::ge_grid::OFF);
         if due(&INDEX_TEST_FRAMES) {
             self.draw_index_test();
         }
@@ -6415,6 +6510,7 @@ pub fn draw_tests() {
     if nativeres_core::bench::INSTRUMENTED {
         draws.run_gpu_tests();
     }
+    nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::GpuLab, draws.target_size.0, draws.target_size.1);
     if ALPHA_LOG.load(Ordering::Relaxed) != 0 {
         draws.write_alpha_log();
         ALPHA_LOG.store(0, Ordering::Relaxed);
@@ -6453,9 +6549,11 @@ pub fn make_programs() {
     draws.choose_programs();
     draws.programs.textured_ready();
     // Uniform buffer 1 (the scissor's clip distances) bound before any
-    // program reads it.
+    // program reads it; the textured programs' `uGeGrid` likewise.
     draws.state.clip_slot = None;
     draws.bind_clip_slot(0);
+    draws.state.ge_grid = None;
+    draws.bind_ge_grid(&nativeres_core::ge_grid::OFF);
 }
 
 /// The scissor clip slot holding `planes`: one that has them already, or

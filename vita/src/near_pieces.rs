@@ -363,9 +363,14 @@ fn cut_out(
                 return None;
             }
         }
+        // Where the GE puts them (core ge_math `corner_position`), as the
+        // draw's own corners in its program.
+        let centre = nativeres_core::texel_grid::viewport_centre(frame, draw);
+        let positions = nativeres_core::ge_math::draw_positions(centre.is_some(), false);
         for (number, (slot, corner)) in numbers_out.iter_mut().zip(corners_out.iter_mut()).take(made).enumerate() {
             *slot = number as u16;
             (corner.u, corner.v) = (corner.u * uv_scale[0], corner.v * uv_scale[1]);
+            (corner.x, corner.y) = nativeres_core::ge_math::corner_position(corner.x, corner.y, centre, positions);
         }
     }
     let parts = |part: &mut dyn FnMut(Part)| near_cut::split(draw, stored, first, &marks, part);

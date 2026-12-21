@@ -62,6 +62,7 @@ pub mod game_fps;
 pub mod game_quirks;
 pub mod ge_math;
 pub mod ge_context;
+pub mod ge_grid;
 pub mod ge_state;
 pub mod ge_writes;
 pub mod heap;
