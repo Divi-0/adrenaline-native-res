@@ -198,6 +198,15 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-raw-colored") {
         nativeres_core::recorder::RAW_UNTEXTURED.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-lit-replace`, `--no-skinned-texgen`: as before 2026-12-21 (core
+    // `recorder::LIT_REPLACE_RAW`, `transform::TEXGEN_SKINNED`; debug
+    // `litreplace 0`, `skinnedtexgen 0`).
+    if args.iter().any(|arg| arg == "--no-lit-replace") {
+        nativeres_core::recorder::LIT_REPLACE_RAW.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    if args.iter().any(|arg| arg == "--no-skinned-texgen") {
+        nativeres_core::transform::TEXGEN_SKINNED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-drawn-shown`: a frame's picture is always its closing flip's
     // buffer, as before 2026-12-20 (core `drawn_while_shown`, debug
     // `drawnshown 0`).

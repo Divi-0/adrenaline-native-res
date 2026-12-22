@@ -358,7 +358,7 @@ fn fallback_reason(
     // raw_off).
     if format.morph_count() != 1 {
         fallback::MORPH
-    } else if prepared.texgen.is_some_and(|texgen| !texgen.goes_raw(format, inputs.lighting().is_some())) {
+    } else if prepared.texgen.is_some_and(|texgen| !texgen.goes_raw(format, inputs.lighting().is_some() && !prepared.lighting_unused)) {
         fallback::TEXGEN
     } else if !prepared.gpu_transform && !prepared.raw_colored {
         fallback::UNTEXTURED
@@ -1899,6 +1899,9 @@ pub(crate) struct Prepared {
     /// draw takes neither the GPU transform nor the run path, and the
     /// per-corner path sets each vertex's u, v from it.
     texgen: Option<Texgen>,
+    /// Lit with lights, but the texture replaces the lit colour, alpha too
+    /// (`LIT_REPLACE_RAW`): raw as an unlit draw.
+    lighting_unused: bool,
 }
 
 /// The colour of a lit 3D vertex when no light is on (MTX's whole world,
@@ -1978,6 +1981,7 @@ impl Prepared {
         raw_colored: false,
         ambient_lighting: None,
         texgen: None,
+        lighting_unused: false,
     };
 
     /// Whether the GPU may light this draw's lit vertices (nativeres_3d_v.cg):
@@ -2101,6 +2105,7 @@ fn prepare_now(
     let texel_scale = if format.is_through() { state.texel_scale } else { (1.0, 1.0) };
     let mut ambient_lighting = None;
     let mut lit_with_lights = false;
+    let mut lighting_unused = false;
     let texgen = if textured && !format.is_through() { Texgen::of(ge, format) } else { None };
     if !format.is_through() && !crate::bench::experiment(crate::bench::SKIP_TRANSFORM_LOOKUP) {
         let transform = draw_states.transforms.get(ge, format);
@@ -2125,6 +2130,12 @@ fn prepare_now(
         // it (`Texgen::goes_raw`), else the CPU route (texgen_run.rs); its
         // draws never take the GPU transform runs (`record_3d_run`).
         lit_with_lights = transform.lighting().is_some();
+        // The separate specular colour is added after the texture.
+        lighting_unused = textured
+            && function == TEXTURE_FUNCTION_REPLACE
+            && uses_texture_alpha
+            && transform.lighting().is_some_and(|lights| !lights.approximated())
+            && LIT_REPLACE_RAW.load(core::sync::atomic::Ordering::Relaxed);
         let raw_texgen = texgen.is_none_or(|texgen| texgen.goes_raw(format, lit_with_lights));
         let gpu_lit = draw_states.gpu_transform && textured && !format.is_through() && raw_texgen;
         match transform.lighting() {
@@ -2166,6 +2177,7 @@ fn prepare_now(
             && RAW_UNTEXTURED.load(core::sync::atomic::Ordering::Relaxed),
         ambient_lighting,
         texgen,
+        lighting_unused,
     })
 }
 
@@ -2447,7 +2459,7 @@ fn record_on_cpu(
                                 Some(mut vertex) => {
                                     if let Some(texgen) = &prepared.texgen {
                                         let normal = if texgen.needs_normal() { corners.get_3d_lit(index).and_then(|(_, normal)| normal) } else { None };
-                                        texgen.apply(&raw, normal, &mut vertex);
+                                        transform.apply_texgen(texgen, &raw, normal, &mut vertex);
                                     }
                                     match geometry.add_vertex(first_vertex, vertex) {
                                         Some(number) => Corner::OnScreen(number),
@@ -3559,6 +3571,7 @@ fn raw_color_fields(
     if !may_go_raw(prepared, lights.map(|lights| lights.raw_ready(format)), format) {
         return None;
     }
+    let lights = lights.filter(|_| !prepared.lighting_unused);
     // Texgen from the texture coordinates: its scale and offset in place of
     // the camera's (`Texgen::raw_form`); from the normal: its rows
     // (`Texgen::raw_rows`).
@@ -3620,6 +3633,7 @@ fn may_go_raw(prepared: &Prepared, lights_gpu_ready: Option<bool>, format: Verte
     // Texgen draws only where the raw program's texture coordinates do it
     // (`Texgen::goes_raw`); the others stay on the CPU route (texgen_run.rs).
     // Logic ops' white sources too (their colours are made on the CPU).
+    let lights_gpu_ready = lights_gpu_ready.filter(|_| !prepared.lighting_unused);
     if format.morph_count() != 1 || prepared.texgen.is_some_and(|texgen| !texgen.goes_raw(format, lights_gpu_ready.is_some())) || prepared.source_white || prepared.source_doubled {
         return false;
     }
@@ -3641,6 +3655,17 @@ fn may_go_raw(prepared: &Prepared, lights_gpu_ready: Option<bool>, format: Verte
 /// rectangles (`record_raw_sprites`). false = the CPU route, as before
 /// 2026-12-21. Debug `rawcolored`.
 pub static RAW_UNTEXTURED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Draws lit with lights whose texture replaces the vertex colour, alpha too
+/// (TEXTURE_FUNCTION replace with the texture's alpha, no separate
+/// specular): the lighting shows nowhere, so they go raw as unlit draws
+/// (`Prepared::lighting_unused`). The GPU's lighting only knows the modulate
+/// function, and lit on the CPU they came at another depth than the raw
+/// draws they lie on: Phantasy Star Portable draws the glowing parts of a
+/// character's clothes again over the clothes, the same triangles with
+/// ">=", and parts of them failed the test. false = the CPU route, as before
+/// 2026-12-21. Debug `litreplace`.
+pub static LIT_REPLACE_RAW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Whether a batch queued now will be recorded raw (see `may_go_raw`): raw
 /// vertices on (`raw_arena::ENABLED`) and a draw that allows them. Runs may
@@ -7786,5 +7811,58 @@ mod tests {
             let (u, v) = texgen.uv(&raw, Some(fields.normal));
             assert!((b.u - u).abs() < 1.0e-6 && (b.v - v).abs() < 1.0e-6, "vertex {k}: {} {} for {u} {v}", b.u, b.v);
         }
+    }
+
+    /// Phantasy Star Portable's mission (2026-12-21): the glowing belt of a
+    /// character is the clothes' triangles once more, ">=" at the same depth,
+    /// lit like them but with the texture function "replace" and the texture's
+    /// alpha. The clothes go raw; lit on the CPU the belt came at depths a
+    /// step off and had holes. It must go raw, as an unlit white draw.
+    #[test]
+    fn lit_draws_whose_texture_replaces_the_colour_go_raw_unlit() {
+        let format = VertexFormat(0x322); // Phantasy Star Portable's, with one weight
+        let mut ge = ge_for_3d();
+        ge.set_register(cmd(op::VERTEX_TYPE, format.0));
+        ge.set_register(cmd(op::LIGHTING_ENABLE, 1));
+        ge.set_register(cmd(op::LIGHT_ENABLE_0, 1));
+        let inputs = crate::transform::TransformInputs::of(&ge, format);
+        assert!(inputs.lighting().is_some());
+        let clothes = Prepared { gpu_transform: true, blending: true, ..Prepared::EMPTY };
+        let mut belt = Prepared { function: TEXTURE_FUNCTION_REPLACE, uses_texture_alpha: true, lighting_unused: true, ..clothes };
+        belt.draw.flags |= draw_flags::TEXTURED;
+        assert_eq!(raw_color_fields(&clothes, 0xFFFF_FFFF, inputs.lighting(), format).expect("raw").rules[0], crate::raw_vertex::lighting::LIGHTS);
+        let colors = raw_color_fields(&belt, 0xFF40_8020, inputs.lighting(), format).expect("the belt stays on the CPU route");
+        assert_eq!((colors.rules[0], colors.rules[2]), (crate::raw_vertex::lighting::NONE, crate::raw_vertex::replace::ALL));
+        assert_eq!(colors.color(None), 0xFFFF_FFFF);
+        // As before (`LIT_REPLACE_RAW` off): the CPU route, for its lights.
+        let off = Prepared { lighting_unused: false, ..belt };
+        assert!(raw_color_fields(&off, 0xFF40_8020, inputs.lighting(), format).is_none());
+        assert_eq!(fallback_reason(&off, Some(&inputs), format, primitive::TRIANGLES, None, None), fallback::LIGHTS);
+    }
+
+    /// `Prepared::lighting_unused` as `prepare` finds it.
+    #[test]
+    fn lighting_is_unused_only_where_the_texture_replaces_the_alpha_too() {
+        let unused = |texture_function: u32, light_mode: u32| {
+            let mut ge = ge_for_3d();
+            ge.set_register(cmd(op::VERTEX_TYPE, 0x122));
+            ge.set_register(cmd(op::TEXTURE_MAP_ENABLE, 1));
+            ge.set_register(cmd(op::LIGHTING_ENABLE, 1));
+            ge.set_register(cmd(op::LIGHT_ENABLE_0, 1));
+            ge.set_register(cmd(op::LIGHT_TYPE_0, 1)); // directional, diffuse and specular
+            ge.set_register(cmd(op::LIGHT_MODE, light_mode));
+            ge.set_register(cmd(op::TEXTURE_FUNCTION, texture_function));
+            let mut frame = new_boxed_frame();
+            let (_, mut catalog) = frame.split();
+            let mut states = DrawStateCache::new();
+            states.gpu_transform = true;
+            let prepared = prepare(&mut catalog, &mut FrameStats::new(), &mut LoadedPalette::new(), &mut states, &ge).expect("a state");
+            assert_ne!(prepared.draw.flags & draw_flags::TEXTURED, 0, "the test's draw is textured");
+            prepared.lighting_unused
+        };
+        assert!(unused(TEXTURE_FUNCTION_REPLACE | 1 << 8, 0));
+        assert!(!unused(TEXTURE_FUNCTION_REPLACE, 0), "the lit alpha counts");
+        assert!(!unused(TEXTURE_FUNCTION_MODULATE | 1 << 8, 0));
+        assert!(!unused(TEXTURE_FUNCTION_REPLACE | 1 << 8, 1), "the specular colour is added after the texture");
     }
 }
