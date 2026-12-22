@@ -1066,7 +1066,7 @@ fn draw_one_black(
     let transformed = nativeres_core::ge_grid::transformed(frame, draw);
     rules.tie &= rules.cut && transformed;
     // The texel shift, as the Vita adds it to the vertices' coordinates.
-    let shift = match texture.filter(|_| applies && !nativeres_core::frame::adds_without_loss(draw)) {
+    let shift = match texture.filter(|_| applies) {
         Some(texture) => nativeres_core::ge_grid::shift(
             texture.width as u32,
             texture.height as u32,
