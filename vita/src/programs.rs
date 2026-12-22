@@ -85,7 +85,9 @@ const RAW_PROGRAMS: usize = 32;
 const MAX_BLEND_PROGRAMS: usize = 96;
 
 /// GE-filtered fragment programs of the PSP-depth set that may get a wide
-/// sibling (`Programs::wide_program`): blend and frame-read programs.
+/// sibling (`Programs::wide_program`), or the normal set's that may get one
+/// with the centre texels (`Programs::magnified_program`): blend and
+/// frame-read programs.
 const MAX_WIDE_SIBLINGS: usize = 96;
 
 /// A GE_FILTER fragment program of the PSP-depth set and, made on first
@@ -94,6 +96,9 @@ const MAX_WIDE_SIBLINGS: usize = 96;
 /// with the same blending and vertex
 /// program. Its uniforms are the point program's own (made only if their
 /// layout is the same: `same_uniforms`), so draws set them as before.
+///
+/// In the normal set: a textured program and, as `wide`, the same from its
+/// GE_MAGNIFIED twin (nativeres_x_magnified_f: core ge_grid's centre texels).
 #[derive(Clone, Copy)]
 struct WideSibling {
     point: *mut gxm::FragmentProgram,
@@ -197,11 +202,21 @@ fn slope_gxp(kind: Kind) -> Option<*const gxm::Program> {
 /// True if program `b` has every parameter of program `a` as `a` has it
 /// (`same_uniforms`' test, by name) and one more, named `extra` (with its
 /// 0): uniforms set through the parameters of `a` land where `b` reads them.
+/// (`extra` in a buffer of its own adds an unnamed parameter for the buffer.)
 fn extends_uniforms(a: *const gxm::Program, b: *const gxm::Program, extra: &[u8]) -> bool {
     // Safe: checked programs; parameters and names come from them.
     unsafe {
         let count = gxm::sceGxmProgramGetParameterCount(a);
-        if gxm::sceGxmProgramGetParameterCount(b) != count + 1 || gxm::sceGxmProgramFindParameterByName(b, extra.as_ptr()).is_null() {
+        let added = gxm::sceGxmProgramFindParameterByName(b, extra.as_ptr());
+        if added.is_null() {
+            return false;
+        }
+        let of_b = gxm::sceGxmProgramGetParameterCount(b);
+        let buffers = (0..of_b).filter(|&index| {
+            let p = gxm::sceGxmProgramGetParameter(b, index);
+            !p.is_null() && gxm::sceGxmProgramParameterGetCategory(p) == gxm::PARAMETER_CATEGORY_UNIFORM_BUFFER
+        });
+        if of_b != count + 1 + buffers.count() as u32 {
             return false;
         }
         (0..count).all(|index| {
@@ -1859,8 +1874,9 @@ impl Programs {
     }
 
     /// Notes `point`, made from `fragment_gxp` with `info` for `vertex_gxp`,
-    /// as a program that may get a wide sibling: only GE_FILTER twins of the
-    /// PSP-depth set have one (`shaders::wide_twin`).
+    /// as a program that may get a sibling: a wide one, only GE_FILTER twins of
+    /// the PSP-depth set have one (`shaders::wide_twin`), or one with the
+    /// centre texels, in the normal set (`shaders::magnified_twins`).
     fn note_wide_candidate(
         &mut self,
         point: *mut gxm::FragmentProgram,
@@ -1868,7 +1884,8 @@ impl Programs {
         info: Option<gxm::BlendInfo>,
         vertex_gxp: *const gxm::Program,
     ) {
-        if point.is_null() || !shaders::psp_depth() || self.wide_count == MAX_WIDE_SIBLINGS || shaders::wide_twin(fragment_gxp).is_none() {
+        let has_twin = if shaders::psp_depth() { shaders::wide_twin(fragment_gxp).is_some() } else { shaders::has_magnified_twin(fragment_gxp) };
+        if point.is_null() || self.wide_count == MAX_WIDE_SIBLINGS || !has_twin {
             return;
         }
         self.wide[self.wide_count] = WideSibling { point, fragment_gxp, vertex_gxp, info, ..NO_WIDE_SIBLING };
@@ -1901,6 +1918,39 @@ impl Programs {
                 "wide program {}: {}\n",
                 index,
                 if !fits { "other uniforms (not used)" } else if sibling.wide.is_null() { "failed" } else { "ready" }
+            ));
+        }
+        self.wide_last = (point, sibling.wide);
+        (!sibling.wide.is_null()).then_some(sibling.wide)
+    }
+
+    /// The sibling of the normal set's fragment program `point` with the centre
+    /// texels (core ge_grid; draw.rs `use_ge_grid`), made on first use: the
+    /// same uniforms and `uGeGrid` in its own buffer. None if `point` has
+    /// none, or it couldn't be made.
+    pub fn magnified_program(&mut self, point: *mut gxm::FragmentProgram) -> Option<*mut gxm::FragmentProgram> {
+        if self.wide_last.0 == point && !point.is_null() {
+            return (!self.wide_last.1.is_null()).then_some(self.wide_last.1);
+        }
+        if shaders::psp_depth() {
+            return None;
+        }
+        let index = (0..self.wide_count).find(|&i| self.wide[i].point == point)?;
+        let sibling = &mut self.wide[index];
+        if !sibling.tried {
+            sibling.tried = true;
+            let twin_gxp = shaders::magnified_twin(sibling.fragment_gxp).unwrap_or(null());
+            let fits = !twin_gxp.is_null() && extends_uniforms(sibling.fragment_gxp, twin_gxp, b"uGeGrid\0");
+            if fits {
+                if let Some(id) = register(twin_gxp) {
+                    let info = sibling.info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
+                    sibling.wide = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
+                }
+            }
+            render_log::line(format_args!(
+                "magnified program {}: {}\n",
+                index,
+                if twin_gxp.is_null() { "not unpacked" } else if !fits { "other uniforms (not used)" } else if sibling.wide.is_null() { "failed" } else { "ready" }
             ));
         }
         self.wide_last = (point, sibling.wide);

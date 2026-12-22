@@ -105,6 +105,13 @@ pub struct RenderStats {
     /// Textured draws that took the program without the specular part
     /// (draw.rs `specular_part`, `Kind::TexturedNoSpec`).
     pub nospec_draws: u32,
+    /// Draws the centre texels apply to (core ge_grid), a frame: drawn by the
+    /// plain program (no magnified pixel), by its twin with them, by the plain
+    /// one for want of a twin; and the time that took to tell.
+    pub plain_program_draws: u32,
+    pub magnified_draws: u32,
+    pub magnified_missed: u32,
+    pub magnified_us: u64,
     /// Draws into 16-bit PSP targets with the frame-read programs
     /// (draw.rs `TARGET_CUT`).
     pub cut_draws: u32,
@@ -469,6 +476,10 @@ impl RenderStats {
         masked_alpha_tests: 0,
         mask_test_draws: 0,
         nospec_draws: 0,
+        plain_program_draws: 0,
+        magnified_draws: 0,
+        magnified_missed: 0,
+        magnified_us: 0,
         cut_draws: 0,
         cut_fast_draws: 0,
         wide_draws: 0,
@@ -862,7 +873,7 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} stencil_tile_draws={} stencil_tiles={}/{} masked_alpha_tests={} mask_test_draws={} nospec_draws={}",
+        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} stencil_tile_draws={} stencil_tiles={}/{} masked_alpha_tests={} mask_test_draws={} nospec_draws={} plain_program_draws={} magnified_draws={} magnified_missed={} magnified={}us",
         s.stencil_fix_draws / frames,
         s.stencil_zero_draws / frames,
         s.stencil_read_draws / frames,
@@ -873,7 +884,11 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.stencil_free_tiles / frames,
         s.masked_alpha_tests / frames,
         s.mask_test_draws / frames,
-        s.nospec_draws / frames
+        s.nospec_draws / frames,
+        s.plain_program_draws / frames,
+        s.magnified_draws / frames,
+        s.magnified_missed / frames,
+        s.magnified_us / frames as u64
     );
     let _ = write!(
         text,

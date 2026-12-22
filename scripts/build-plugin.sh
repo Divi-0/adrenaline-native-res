@@ -11,6 +11,8 @@ sh scripts/build-psp-plugin.sh
 # The PSP-depth programs, packed and compressed: the plugin unpacks them only
 # for the games that use them (vita/src/shaders.rs).
 python3 scripts/pack-depth-twins.py
+# The programs with the centre texels, as what differs from the plain ones.
+python3 scripts/pack-magnified-twins.py
 
 # The version the user log names (vita/src/user_log.rs): the git tag
 # (e.g. v0.3.0, or v0.3.0-2-gabc1234 two commits after it). safe.directory:

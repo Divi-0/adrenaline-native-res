@@ -1,54 +1,50 @@
-//! The GE's texel rules in the Vita's textured fragment programs (`GeGridUv`
-//! in nativeres_textured_f.cg and its sibling sources): what the replay
-//! models with `--ge-positions` (replay raster.rs `TEXEL_CUT`, `NEAREST_TIE`,
-//! `CENTRE_TEXELS`; the rules in core ge_math), per draw as the programs'
-//! fragment uniform buffer 0, `uGeGrid` (vita draw.rs `bind_ge_grid`):
+//! The GE's texel rules for textured draws off the texel grid: what the
+//! replay models with `--ge-positions` (replay raster.rs `DRAW_RULES`; the
+//! rules in core ge_math).
 //!
-//! - texel cut (`TEXEL_CUT`): the texture coordinates in 1/16 texels,
-//!   truncated toward zero, before the filter (ge_math `texel_fixed`,
-//!   `texel_cut`; ppsspp-ref GPU/Software/Sampler.cpp TexelFixed);
-//! - nearest tie (`NEAREST_TIE`): a nearest sample of a transformed draw
-//!   exactly on a texel edge takes the texel before it (ge_math
-//!   `nearest_texel`; through-mode draws take the one after);
 //! - centre texels (`CENTRE_TEXELS`): along a screen axis where the texture
 //!   is magnified past the GE's sample steps, the sample at the PSP pixel's
-//!   centre (ge_math `psp_centre_axes`).
+//!   centre (ge_math `psp_centre_axes`). The Vita's textured fragment
+//!   programs have it as `MagnifiedUv` (nativeres_textured_f.cg and its
+//!   sibling sources, GE_MAGNIFIED), per draw from fragment uniform buffer
+//!   0, `uGeGrid` (`uniform`; vita draw.rs `use_ge_grid`);
+//! - texel cut (`TEXEL_CUT`) and nearest tie (`NEAREST_TIE_RULE`): the
+//!   replay's model only. The texture coordinates in 1/16 texels, truncated
+//!   toward zero, before the filter (ge_math `texel_fixed`, `texel_cut`;
+//!   ppsspp-ref GPU/Software/Sampler.cpp TexelFixed); a nearest sample of a
+//!   transformed draw exactly on a texel edge takes the texel before it
+//!   (ge_math `nearest_texel`). The Vita's programs had both behind a
+//!   switch (renderer c3bb2b3): the ~20 instructions ran for every textured
+//!   pixel of every game, switched off too.
 //!
-//! Each rule off is the program's old sample: the same coordinates, the
-//! same pixels. Not for draws on the texel grid (texel_grid
-//! `grid_sampling`: their programs sample as the GE already), textures from
-//! our targets (their texels are 2x ones) or with mip levels (the texture
-//! unit takes the level from the coordinates' change across the 2x2 quad,
-//! which the cut quantizes): `applies`.
+//! Not for draws on the texel grid (texel_grid `grid_sampling`: their
+//! programs sample as the GE already), textures from our targets (their
+//! texels are 2x ones) or with mip levels: `applies`.
 //!
-//! The uniform, two float4 (`uniform`):
-//! - [0..4] = (width x 16, height x 16, tie, nearest): 16ths of a texel per
-//!   unit of the coordinate; the tie in 16ths (-1/256: ge_math
-//!   `NEAREST_TIE` x 16) or 0; 1 for the nearest filter (the texel's centre
-//!   is sampled), 0 for the bilinear one;
-//! - [4..8] = (1 / width, 1 / height, centre limit, cut): the coordinates'
-//!   largest change across our pixel in 16ths of a texel at which the
-//!   centre is taken (ge_math `NEAREST_CENTRE_LIMIT` or
-//!   `LINEAR_CENTRE_LIMIT` per PSP pixel: x 16 / 2), -1: never; 1 to cut,
-//!   0 not.
+//! The centre costs a fragment program ~14 instructions though hardly any
+//! pixel is magnified that far (Phantasy Star Portable's title drew at half
+//! speed with the rules in every program). So the normal set has two
+//! programs of each kind: the plain one, for draws the CPU can tell to have
+//! no such pixel (`magnified` false: the same pixels), and its GE_MAGNIFIED
+//! twin for the others.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::frame::{Draw, Frame};
-use crate::ge_math::{LINEAR_CENTRE_LIMIT, NEAREST_CENTRE_LIMIT, NEAREST_TIE};
+use crate::frame::{draw_flags, Draw, Frame, FrameVertex, RawCamera, RawColors, RawTransform};
+use crate::ge_math::{LINEAR_CENTRE_LIMIT, NEAREST_CENTRE_LIMIT};
 
-/// The texel cut (`TEXEL_CUT` above). Debug `texelcut`. Off: measured on
-/// the Vita against Sony's pictures with the GE's positions (2026-12-21) it
-/// moves Final Fantasy's field (0.602 -> 0.627), Monster Hunter's fly-over
-/// (3.355 -> 3.376), Mototrax's title (1.972 -> 1.979) and God of War's
-/// title (1.990 -> 1.992) farther, Phantasy Star's creator (1.794 -> 1.770)
-/// and Need for Speed's race (5.318 -> 5.317) closer, and costs 25-40 % of
-/// a frozen frame's GPU time; Kenka Bancho's pins need it (replay).
+/// The texel cut, in the replay (`TEXEL_CUT` above; `REPLAY_TEXEL_CUT=1`).
+/// Off: measured on the Vita against Sony's pictures with the GE's
+/// positions (2026-12-21) it moves Final Fantasy's field (0.602 -> 0.627),
+/// Monster Hunter's fly-over (3.355 -> 3.376), Mototrax's title (1.972 ->
+/// 1.979) and God of War's title (1.990 -> 1.992) farther, Phantasy Star's
+/// creator (1.794 -> 1.770) and Need for Speed's race (5.318 -> 5.317)
+/// closer; Kenka Bancho's pins need it.
 pub static TEXEL_CUT: AtomicBool = AtomicBool::new(false);
-/// The nearest tie, with the cut (`NEAREST_TIE` above). Debug `nearesttie`.
+/// The nearest tie, with the cut, in the replay.
 pub static NEAREST_TIE_RULE: AtomicBool = AtomicBool::new(false);
 /// The texel cut also for the bilinear filter (true) or for the nearest
-/// one only (false; `cut_for`). Debug `texelcutlinear`.
+/// one only (false; `cut_for`), in the replay.
 pub static CUT_LINEAR: AtomicBool = AtomicBool::new(true);
 
 /// Whether the texel cut applies to a draw with the bilinear filter
@@ -58,10 +54,24 @@ pub fn cut_for(rules: Rules, linear: bool) -> bool {
 }
 
 /// Centre texels (`CENTRE_TEXELS` above). Debug `centretexels`. On since
-/// 2026-12-21 (no GPU time measured; Persona 2's Velvet Room 1.781 -> 1.263
-/// against Sony's picture); per game with the positions (game_quirks
-/// `ge_positions`).
+/// 2026-12-21 (Persona 2's Velvet Room 1.781 -> 1.263 against Sony's
+/// picture); per game with the positions (game_quirks `ge_positions`).
 pub static CENTRE_TEXELS: AtomicBool = AtomicBool::new(true);
+
+/// The centre texels for draws with the bilinear filter too (true, the
+/// default), or for nearest ones only (false). Debug `centrelinear`.
+pub static CENTRE_LINEAR: AtomicBool = AtomicBool::new(true);
+
+/// Whether a draw with the bilinear filter (`linear`) or the nearest one
+/// takes the centre texels, as switched.
+pub fn centre_for(linear: bool) -> bool {
+    CENTRE_TEXELS.load(Ordering::Relaxed) && (!linear || CENTRE_LINEAR.load(Ordering::Relaxed))
+}
+
+/// Draws without a magnified pixel (`magnified`) take the programs without
+/// the centre texels (true), or every draw the rule applies to its twin with
+/// them (false; the same pixels). Debug `plainprograms`.
+pub static PLAIN_PROGRAMS: AtomicBool = AtomicBool::new(true);
 
 /// The fragment uniform buffer the programs read `uGeGrid` from
 /// (`BUFFER[0]`).
@@ -77,7 +87,6 @@ pub struct Rules {
 
 impl Rules {
     pub const NONE: Rules = Rules { cut: false, tie: false, centre: false };
-    pub const ALL: Rules = Rules { cut: true, tie: true, centre: true };
 }
 
 /// The rules as switched (`TEXEL_CUT`, `NEAREST_TIE_RULE`, `CENTRE_TEXELS`).
@@ -89,8 +98,8 @@ pub fn rules() -> Rules {
     }
 }
 
-/// `uGeGrid` with every rule off: the coordinates as they come.
-pub const OFF: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0];
+/// `uGeGrid` without the centre: the coordinates as they come.
+pub const OFF: [f32; 4] = [0.0, 0.0, -1.0, 0.0];
 
 /// Whether the rules apply to a draw (the module's text): not on the texel
 /// grid (`on_grid`: texel_grid `grid_sampling` found one, also where its
@@ -110,44 +119,489 @@ pub fn transformed(frame: &Frame, draw: &Draw) -> bool {
 
 /// `uGeGrid` for a draw that `applies`, its texture `width` x `height`
 /// texels (the GPU texture's), its filter bilinear (`linear`: the draw's,
-/// or every draw's by the smooth setting) or nearest, `transformed`.
-pub fn uniform(width: u32, height: u32, linear: bool, transformed: bool, rules: Rules) -> [f32; 8] {
-    let rules = Rules { cut: cut_for(rules, linear), ..rules };
-    if !rules.cut && !rules.centre {
-        return OFF;
+/// or every draw's by the smooth setting) or nearest: (width x 16, height x
+/// 16, limit, 0): 16ths of a texel per unit of the coordinate, and the
+/// coordinates' largest change across our pixel in 16ths at which the
+/// centre is taken (per PSP pixel, two of ours, in texels: x 16 / 2).
+pub fn uniform(width: u32, height: u32, linear: bool) -> [f32; 4] {
+    [width.max(1) as f32 * 16.0, height.max(1) as f32 * 16.0, limit(linear) * 8.0, 0.0]
+}
+
+/// The change in texels per PSP pixel up to which the centre is taken.
+pub fn limit(linear: bool) -> f32 {
+    if linear {
+        LINEAR_CENTRE_LIMIT
+    } else {
+        NEAREST_CENTRE_LIMIT
     }
-    let (width, height) = (width.max(1) as f32, height.max(1) as f32);
-    let tie = if rules.cut && rules.tie && !linear && transformed { -NEAREST_TIE * 16.0 } else { 0.0 };
-    // Per PSP pixel (two of ours) in texels -> per our pixel in 16ths.
-    let limit = match (rules.centre, linear) {
-        (false, _) => -1.0,
-        (true, true) => LINEAR_CENTRE_LIMIT * 8.0,
-        (true, false) => NEAREST_CENTRE_LIMIT * 8.0,
+}
+
+/// Triangle corners `magnified` looks at, at most: a raw draw's or a GPU
+/// transform's (each corner costs its vertex arithmetic) ...
+pub const MOST_CORNERS: usize = 36;
+/// ... of a raw draw facing the screen (`facing::faces_screen`: a layer,
+/// often the whole screen; Phantasy Star Portable's title backdrop has
+/// 1218) ...
+pub const MOST_FACING_CORNERS: usize = 1536;
+/// ... and corners the CPU placed.
+/// (Phantasy Star Portable's hub writes 1590 corners of text in one draw).
+pub const MOST_PLACED_CORNERS: usize = 2048;
+
+/// How far (PSP pixels) a corner may lie from where `magnified` has it: the
+/// GE's 1/16 grid and the sample lines (ge_math `corner_position`), the
+/// GPU's 1/16 Vita pixel grid.
+const CORNER_ERROR: f32 = 1.0 / 16.0 + 1.0 / 32.0 + 1.0 / 32.0;
+
+/// Whether textured `draw` may have a pixel the centre texels move: one
+/// where its texture (`size` texels, bilinear or not: `linear`) changes
+/// along a screen axis, but by no more than the limit (`psp_centre_axes`).
+/// False only where no pixel can: the plain program then draws the same
+/// picture. True where it isn't known: too many corners (`MOST_CORNERS`),
+/// triangles left out at the near plane, vertices that can't be read.
+/// `read` copies a raw draw's vertices (`ReadVertices`), as many as are asked
+/// for: the first triangle's, then `CHUNK_CORNERS` corners' at a time.
+pub fn magnified(frame: &Frame, draw: &Draw, size: (u32, u32), linear: bool, read: ReadVertices) -> bool {
+    // Nearest draws nearly always have one: 0 to 0.8 % of the pixels of the
+    // dumps' games lie in one without (Persona 2 looks at ~70 a frame for it).
+    if !linear {
+        return true;
+    }
+    let Some(stored) = frame.stored_indices(draw) else {
+        return true;
     };
-    let nearest = if linear { 0.0 } else { 1.0 };
-    let cut = if rules.cut { 1.0 } else { 0.0 };
-    [width * 16.0, height * 16.0, tie, nearest, 1.0 / width, 1.0 / height, limit, cut]
+    let size = [size.0.max(1) as f32, size.1.max(1) as f32];
+    if draw.flags & draw_flags::RAW_VERTICES == 0 {
+        let most = if draw.transform == 0 { MOST_PLACED_CORNERS } else { MOST_CORNERS };
+        // (The vertex cache's place is known at the frame's end only.)
+        return stored.len() > most || draw.flags & draw_flags::CACHED_VERTICES != 0 || any_magnified(&mut frame.screen_corners(draw), size, linear, most, draw.transform == 0);
+    }
+    let Some((transform, camera)) = frame.raw_transform_of(draw) else {
+        return true;
+    };
+    let facing = draw.bones == 0 && crate::facing::faces_screen(transform, camera);
+    let most = if facing { MOST_FACING_CORNERS } else { MOST_CORNERS };
+    if stored.len() > most {
+        return true;
+    }
+    // The coordinates' rules only, no lighting worked out.
+    let mut colors = frame.raw_colors_of(draw).copied().unwrap_or_default();
+    colors.rules = RawColors::default().rules;
+    let upright = facing && upright(transform, camera);
+    let sprites = draw.flags & draw_flags::RAW_SPRITES != 0;
+    let stride = crate::vertex::VertexFormat(draw.vertex_format).layout().size as usize * if sprites { 2 } else { 1 };
+    let places = if draw.bones == 0 && !sprites { RawPlaces::new(draw, transform, camera, &colors) } else { None };
+    let mut list = Frame::corners_of_stored(draw, stored);
+    let mut room = [0u32; READ_WORDS];
+    let mut chunk = [0u16; CHUNK_CORNERS];
+    let (mut wanted, mut looked_at) = (3, 0);
+    loop {
+        let mut count = 0;
+        for (slot, index) in chunk[..wanted].iter_mut().zip(&mut list) {
+            *slot = index;
+            count += 1;
+        }
+        if count == 0 {
+            return false;
+        }
+        looked_at += count;
+        let indices = &chunk[..count];
+        // (By fours: a sprite's corner is its index modulo 4.)
+        let first = indices.iter().copied().min().unwrap_or(0) & !3;
+        let last = indices.iter().copied().max().unwrap_or(0);
+        let bytes = (last - first) as usize * stride + stride;
+        if looked_at > most || count % 3 != 0 || bytes + 3 > 4 * READ_WORDS {
+            return true;
+        }
+        let Some(skip) = read(first as usize * stride, bytes, &mut room) else {
+            return true;
+        };
+        // Safe: words as bytes.
+        let copy = unsafe { core::slice::from_raw_parts(room.as_ptr() as *const u8, 4 * READ_WORDS) };
+        let Some(copy) = copy.get(skip..skip + bytes) else {
+            return true;
+        };
+        if let Some(places) = &places {
+            if places.any_magnified(indices, first, copy, size, linear, upright) {
+                return true;
+            }
+            wanted = CHUNK_CORNERS;
+            continue;
+        }
+        let mut corners = crate::raw_vertex::RawCorners::new(
+            frame,
+            draw.first_vertex,
+            draw.vertex_format,
+            (*transform, *camera),
+            colors,
+            frame.bones_of(draw),
+            indices.iter().map(|&index| index - first),
+            sprites,
+        )
+        .over(copy);
+        // (Cut at the near plane, a triangle can give two.)
+        if any_magnified(&mut corners, size, linear, 2 * CHUNK_CORNERS, upright) || corners.left_out {
+            return true;
+        }
+        wanted = CHUNK_CORNERS;
+    }
+}
+
+/// Where a raw draw's vertices lie on the screen and their texture
+/// coordinates, nothing else: `RawCorners` (colours, fog, cutting) took 5 ms
+/// a frame for Phantasy Star Portable's title.
+struct RawPlaces {
+    uv: crate::zero_alpha::RawUv,
+    stride: usize,
+    /// The position's place in a vertex, its type (1: s8, 2: s16, 3: float).
+    at: usize,
+    kind: u32,
+    /// Clip x, y, z and w from the raw position: projection x view x world.
+    clip: [[f32; 4]; 4],
+    viewport: [f32; 4],
+}
+
+impl RawPlaces {
+    fn new(draw: &Draw, transform: &RawTransform, camera: &RawCamera, colors: &RawColors) -> Option<Self> {
+        let format = crate::vertex::VertexFormat(draw.vertex_format);
+        let uv = crate::zero_alpha::RawUv::new(format, camera, colors)?;
+        let layout = format.layout();
+        let kind = draw.vertex_format >> 7 & 3;
+        let (stride, at) = (layout.size as usize, layout.position_offset as usize);
+        if kind == 0 || at + [0, 3, 6, 12][kind as usize] > stride {
+            return None;
+        }
+        // a x b, b's last row (0, 0, 0, 1) for a 3x4 one.
+        let times = |a: &[f32; 4], b: &[[f32; 4]; 3]| -> [f32; 4] {
+            core::array::from_fn(|column| a[0] * b[0][column] + a[1] * b[1][column] + a[2] * b[2][column] + if column == 3 { a[3] } else { 0.0 })
+        };
+        let scale = format.position_scale();
+        let clip = camera.projection.map(|row| {
+            let [x, y, z, one] = times(&times(&row, &camera.view), &transform.world);
+            [x * scale, y * scale, z * scale, one]
+        });
+        Some(Self { uv, stride, at, kind, clip, viewport: camera.viewport })
+    }
+
+    /// Vertex `vertex` of `bytes`; None behind the near plane or outside.
+    #[inline]
+    fn corner(&self, bytes: &[u8], vertex: usize) -> Option<FrameVertex> {
+        let from = vertex * self.stride + self.at;
+        let [x, y, z] = match self.kind {
+            1 => bytes.get(from..from + 3).map(|b| [b[0] as i8 as f32, b[1] as i8 as f32, b[2] as i8 as f32])?,
+            2 => bytes.get(from..from + 6).map(|b| [0, 2, 4].map(|k| i16::from_le_bytes([b[k], b[k + 1]]) as f32))?,
+            _ => bytes.get(from..from + 12).map(|b| [0, 4, 8].map(|k| f32::from_le_bytes([b[k], b[k + 1], b[k + 2], b[k + 3]])))?,
+        };
+        let [u, v] = self.uv.uv(bytes, vertex as u16)?;
+        let [cx, cy, cz, w] = [0, 1, 2, 3].map(|k: usize| {
+            let row = &self.clip[k];
+            row[0] * x + row[1] * y + row[2] * z + row[3]
+        });
+        let over_w = 1.0 / w;
+        (w > 0.0 && cz >= -w).then(|| FrameVertex {
+            x: self.viewport[0] + self.viewport[2] * cx * over_w,
+            y: self.viewport[1] + self.viewport[3] * cy * over_w,
+            w,
+            u,
+            v,
+            ..Default::default()
+        })
+    }
+
+    /// `any_magnified` for the triangles of `indices`, their vertices in
+    /// `bytes` from number `first` on. True for one that reaches behind the
+    /// near plane.
+    fn any_magnified(&self, indices: &[u16], first: u16, bytes: &[u8], size: [f32; 2], linear: bool, upright: bool) -> bool {
+        let limit = limit(linear);
+        // Strips and quads share their vertices: each worked out once.
+        let mut known = [(u32::MAX, FrameVertex::default()); 4];
+        let mut next = 0;
+        let mut corner = |index: u16| -> Option<FrameVertex> {
+            if let Some((_, corner)) = known.iter().find(|(number, _)| *number == index as u32) {
+                return Some(*corner);
+            }
+            let corner = self.corner(bytes, (index - first) as usize)?;
+            known[next] = (index as u32, corner);
+            next = (next + 1) & 3;
+            Some(corner)
+        };
+        indices.chunks_exact(3).any(|triangle| {
+            // (A joined strip's empty triangles.)
+            if triangle[0] == triangle[1] || triangle[1] == triangle[2] || triangle[0] == triangle[2] {
+                return false;
+            }
+            match (corner(triangle[0]), corner(triangle[1]), corner(triangle[2])) {
+                (Some(a), Some(b), Some(c)) => triangle_magnified(&[a, b, c], size, limit, upright),
+                _ => true,
+            }
+        })
+    }
+}
+
+/// Copies a draw's vertices from byte `.0` after its vertex 0, `.1` bytes of
+/// them, into `.2`: where in it (bytes, at most 3) they begin, None if they
+/// can't be read. The vertices lie in PSP RAM, which is not cached: read
+/// where they are, a load at a time, the test cost NFS's race 32 ms a frame.
+pub type ReadVertices<'a> = &'a mut dyn FnMut(usize, usize, &mut [u32; READ_WORDS]) -> Option<usize>;
+
+/// The corners `magnified` reads at once after the first triangle's, and the
+/// room for their vertices.
+const CHUNK_CORNERS: usize = 48;
+pub const READ_WORDS: usize = 512;
+
+/// The draws found magnified not long ago: they are taken for magnified
+/// without a look at their vertices. Always the right picture, as the
+/// programs with the centre texels draw every pixel right; a draw that is no
+/// longer magnified gets its plain program `WAIT` frames late at most. So the
+/// entries needn't be exact either (two draws in one place).
+pub struct MagnifiedMemo {
+    /// The key's upper bits << 5 | frames left.
+    slots: [u16; 1 << Self::SLOT_BITS],
+}
+
+impl MagnifiedMemo {
+    const SLOT_BITS: u32 = 10;
+    const WAIT: u32 = 16;
+
+    pub const fn new() -> Self {
+        Self { slots: [0; 1 << Self::SLOT_BITS] }
+    }
+
+    /// Where `key` lies, and its tag.
+    fn place(key: u32) -> (usize, u16) {
+        let hash = key.wrapping_mul(0x9E37_79B1);
+        ((hash >> (32 - Self::SLOT_BITS)) as usize, (hash >> 6) as u16 & 0xFFE0)
+    }
+
+    /// True (and one frame less left) while the draw with `key` counts as magnified.
+    pub fn known(&mut self, key: u32) -> bool {
+        let (place, tag) = Self::place(key);
+        let slot = &mut self.slots[place];
+        let known = *slot & 0xFFE0 == tag && *slot & 31 != 0;
+        *slot -= known as u16;
+        known
+    }
+
+    /// The draw with `key` was read and found magnified (not one that is so
+    /// without a look: MHF's fly-over has ~500 of those, and they threw the
+    /// others out). (Up to 15 frames more by the
+    /// key: a scene's draws aren't all looked at in the same frame.)
+    pub fn note(&mut self, key: u32) {
+        let (place, tag) = Self::place(key);
+        self.slots[place] = tag | (Self::WAIT + (key.wrapping_mul(0x9E37_79B1) >> 2 & 15)) as u16;
+    }
+}
+
+/// Whether a raw draw's screen x depends on its model x alone (y on y, w on
+/// z): corners of one model x are then on one screen x whatever is rounded,
+/// also once moved to a grid. Products of exact zeros only.
+fn upright(transform: &RawTransform, camera: &RawCamera) -> bool {
+    // The sizes of every product from model column to clip row.
+    let reaches = |row: usize, column: usize| {
+        let through = |k: usize| (0..3).map(|r| (camera.view[k][r] * transform.world[r][column]).abs()).sum::<f32>();
+        (0..3).any(|k| camera.projection[row][k] != 0.0 && through(k) != 0.0)
+    };
+    !reaches(0, 1) && !reaches(0, 2) && !reaches(1, 0) && !reaches(1, 2) && !reaches(3, 0) && !reaches(3, 1)
+}
+
+/// `magnified` for triangle `corners`, `most` of them; `upright`: as for
+/// `triangle_magnified`.
+fn any_magnified(corners: &mut impl Iterator<Item = FrameVertex>, size: [f32; 2], linear: bool, most: usize, upright: bool) -> bool {
+    let limit = limit(linear);
+    let mut count = 0;
+    while let Some(a) = corners.next() {
+        let (Some(b), Some(c)) = (corners.next(), corners.next()) else {
+            return true;
+        };
+        count += 3;
+        if count > most || triangle_magnified(&[a, b, c], size, limit, upright) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a triangle may have a pixel with a change of the texture
+/// coordinates along x or y that is not zero, but at most `limit` texels per
+/// PSP pixel: from its plane equations, the corners up to `CORNER_ERROR`
+/// off. In perspective u = P / Q with P = u / w and Q = 1 / w linear on the
+/// screen: du/dx = (Px Q - P Qx) / Q^2, whose numerator is linear on the
+/// triangle (it depends on y alone), so its least size is at a corner unless
+/// its sign changes; Q is greatest at a corner. A fifth more than the limit
+/// covers the program's differences between two pixels, one of them maybe
+/// outside the triangle, for the derivative.
+/// `upright`: corners of equal x (or y) are drawn at equal x (y): the change
+/// along x then comes from an edge along x alone, however thin the triangle.
+/// (A change of 0 counts as magnified: rounding leaves one of a few
+/// millionths, and the centre moves a nearest sample on a texel's edge.)
+#[inline]
+pub fn triangle_magnified(corners: &[FrameVertex; 3], size: [f32; 2], limit: f32, upright: bool) -> bool {
+    if upright {
+        if let Some(magnified) = edges_magnified(corners, size, limit) {
+            return magnified;
+        }
+    }
+    any_triangle_magnified(corners, size, limit, upright)
+}
+
+/// `triangle_magnified` for an upright triangle with an edge along x and one
+/// along y, at one w (half of a sprite, a letter, a layer's strip): those two
+/// tell the changes, the same answer as the plane equations' path gives them
+/// (~40 of the hub's draws, ~1000 letters: a third of the look's time).
+/// None: another triangle. (Compared as bits: a float compare moves its flags
+/// to the core, ~20 cycles on the Cortex-A9.)
+#[inline]
+fn edges_magnified(corners: &[FrameVertex; 3], size: [f32; 2], limit: f32) -> Option<bool> {
+    let bits = |of: fn(&FrameVertex) -> f32| [0, 1, 2].map(|k: usize| of(&corners[k]).to_bits());
+    let (w, x, y) = (bits(|c| c.w), bits(|c| c.x), bits(|c| c.y));
+    // (w > 0 and a number: 1 to infinity's bits - 1.)
+    if w[0] != w[1] || w[0] != w[2] || w[0].wrapping_sub(1) >= 0x7F7F_FFFF {
+        return None;
+    }
+    // The first pair with one `same` and two `other`s.
+    let edge = |same: &[u32; 3], other: &[u32; 3]| [(0, 1), (0, 2), (1, 2)].into_iter().find(|&(i, k)| same[i] == same[k] && other[i] != other[k]);
+    let (along_x, along_y) = (edge(&y, &x)?, edge(&x, &y)?);
+    let limit = limit * 1.2;
+    let changes_enough = |(i, k): (usize, usize), length: f32| {
+        let (p, q) = (&corners[i], &corners[k]);
+        let change = (q.u * size[0] - p.u * size[0]).abs().max((q.v * size[1] - p.v * size[1]).abs());
+        change > limit * (length.abs() + 2.0 * CORNER_ERROR)
+    };
+    Some(!(changes_enough(along_x, corners[along_x.1].x - corners[along_x.0].x) && changes_enough(along_y, corners[along_y.1].y - corners[along_y.0].y)))
+}
+
+/// `triangle_magnified` from the plane equations.
+fn any_triangle_magnified(corners: &[FrameVertex; 3], size: [f32; 2], limit: f32, upright: bool) -> bool {
+    const D: f32 = 2.0 * CORNER_ERROR;
+    let [a, b, c] = corners;
+    let (x1, y1, x2, y2) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y);
+    let area = x1 * y2 - x2 * y1;
+    if (x1 == 0.0 && y1 == 0.0) || (x2 == 0.0 && y2 == 0.0) || (b.x == c.x && b.y == c.y) {
+        return false; // nothing to draw, on any grid
+    }
+    let area_error = D * (x1.abs() + y1.abs() + x2.abs() + y2.abs()) + 2.0 * D * D;
+    let one_w = a.w == b.w && a.w == c.w;
+    // (NaN: true.)
+    if !(a.w > 0.0 && b.w > 0.0 && c.w > 0.0 && area.abs() < f32::INFINITY && area_error < f32::INFINITY) || (!one_w && area.abs() <= area_error) {
+        return true;
+    }
+    let limit = limit * 1.2;
+    let texels = [[a.u * size[0], a.v * size[1]], [b.u * size[0], b.v * size[1]], [c.u * size[0], c.v * size[1]]];
+    // The change of a value linear on the screen along x (0) or y (1), x
+    // `area`, from its corner differences, and its error with the corners off.
+    let along = |axis: usize, d1: f32, d2: f32| {
+        let change = if axis == 0 { d1 * y2 - d2 * y1 } else { d2 * x1 - d1 * x2 };
+        (change, D * (d1.abs() + d2.abs()))
+    };
+    if one_w {
+        let most_area = area.abs() + area_error;
+        return (0..2).any(|axis| {
+            if upright {
+                for (i, k) in [(0, 1), (0, 2), (1, 2)] {
+                    let (p, q) = (&corners[i], &corners[k]);
+                    let (across, along) = if axis == 0 { (q.y - p.y, q.x - p.x) } else { (q.x - p.x, q.y - p.y) };
+                    if across == 0.0 && along != 0.0 {
+                        let change = (texels[k][0] - texels[i][0]).abs().max((texels[k][1] - texels[i][1]).abs());
+                        return !(change > limit * (along.abs() + D));
+                    }
+                }
+            }
+            let mut least = 0.0f32;
+            for t in 0..2 {
+                let (change, error) = along(axis, texels[1][t] - texels[0][t], texels[2][t] - texels[0][t]);
+                least = least.max(change.abs() - error);
+            }
+            !(least > limit * most_area)
+        });
+    }
+    let q = [1.0 / a.w, 1.0 / b.w, 1.0 / c.w];
+    let greatest = q[0].max(q[1]).max(q[2]);
+    let least_area = area.abs() - area_error;
+    (0..2).any(|axis| {
+        let (q_change, q_error) = along(axis, q[1] - q[0], q[2] - q[0]);
+        let q_error = (q_error + q_change.abs() / area.abs() * area_error) / least_area;
+        let q_change = q_change / area;
+        let mut least = 0.0f32;
+        for t in 0..2 {
+            let p = [texels[0][t] * q[0], texels[1][t] * q[1], texels[2][t] * q[2]];
+            let (p_change, p_error) = along(axis, p[1] - p[0], p[2] - p[0]);
+            let p_error = (p_error + p_change.abs() / area.abs() * area_error) / least_area;
+            let p_change = p_change / area;
+            let at = [0, 1, 2].map(|i| p_change * q[i] - p[i] * q_change);
+            let (low, high) = (at[0].min(at[1]).min(at[2]), at[0].max(at[1]).max(at[2]));
+            let nearest = if low > 0.0 { low } else if high < 0.0 { -high } else { 0.0 };
+            let most_p = p[0].abs().max(p[1].abs()).max(p[2].abs());
+            least = least.max(nearest - p_error * greatest - most_p * q_error);
+        }
+        !(least > limit * greatest * greatest)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ge_math::{nearest_texel, psp_centre_axes, texel_cut, texel_fixed};
+
+    /// The shortcut for upright halves gives the plane equations' answer
+    /// (random halves of rectangles around the limit, sheared and turned
+    /// textures, triangles of other shapes left to them).
+    #[test]
+    fn two_edges_tell_an_upright_triangle() {
+        let mut seed = 99u32;
+        let mut next = |most: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 12) % most
+        };
+        let mut seen = [0; 3];
+        for _ in 0..200_000 {
+            let (x, y) = (next(400) as f32 * 1.25, next(200) as f32 + 0.5);
+            let (width, height) = (next(900) as f32 / 16.0 - 20.0, next(900) as f32 / 16.0 - 20.0);
+            let w = [1.0, 80.0][next(2) as usize];
+            let (u, v) = (next(64) as f32 / 64.0, next(64) as f32 / 64.0);
+            let gradient: [f32; 4] = core::array::from_fn(|k| if k % 3 != 0 && next(3) != 0 { 0.0 } else { (next(400) as f32 - 200.0) / 100.0 / 64.0 });
+            let corner = |right: bool, down: bool| {
+                let (dx, dy) = (if right { width } else { 0.0 }, if down { height } else { 0.0 });
+                FrameVertex { x: x + dx, y: y + dy, w, u: u + gradient[0] * dx + gradient[1] * dy, v: v + gradient[2] * dx + gradient[3] * dy, ..Default::default() }
+            };
+            let mut corners = match next(4) {
+                0 => [corner(false, false), corner(true, false), corner(false, true)],
+                1 => [corner(true, false), corner(false, true), corner(true, true)],
+                2 => [corner(true, true), corner(false, false), corner(true, false)],
+                _ => [corner(false, false), corner(true, true), corner(false, false)],
+            };
+            if next(10) == 0 {
+                corners[2].x += 0.75;
+            }
+            for limit in [limit(true), limit(false)] {
+                let expected = any_triangle_magnified(&corners, [64.0, 64.0], limit, true);
+                match edges_magnified(&corners, [64.0, 64.0], limit) {
+                    Some(magnified) => {
+                        assert_eq!(magnified, expected, "{corners:?}");
+                        seen[magnified as usize] += 1;
+                    }
+                    None => seen[2] += 1,
+                }
+            }
+        }
+        assert!(seen.iter().all(|&count| count > 20_000), "{seen:?}");
+    }
+
+    /// A draw noted waits 16 to 31 frames, others are looked at.
+    #[test]
+    fn magnified_draws_wait() {
+        let mut memo = MagnifiedMemo::new();
+        assert!(!memo.known(0) && !memo.known(0x0890_1234));
+        for key in [0u32, 0x0890_1234, 0x0890_1240, u32::MAX] {
+            memo.note(key);
+            assert!(!memo.known(key ^ 0x10_0000));
+            let frames = (0..100).take_while(|_| memo.known(key)).count();
+            assert!((16..32).contains(&frames), "{frames}");
+            assert!(!memo.known(key));
+        }
+    }
+    use crate::ge_math::psp_centre_axes;
 
     /// Cg's frac: x - floor(x) (exact in fp32).
     fn frac(x: f32) -> f32 {
         x - x.floor()
-    }
-
-    /// Cg's sign: -1, 0, 1.
-    fn sign(x: f32) -> f32 {
-        if x > 0.0 {
-            1.0
-        } else if x < 0.0 {
-            -1.0
-        } else {
-            0.0
-        }
     }
 
     /// a x b + c as the program's MAD: rounded once (`fused`) or twice.
@@ -159,53 +613,14 @@ mod tests {
         }
     }
 
-    /// `GeGridUv` (nativeres_textured_f.cg) step by step in fp32, one
-    /// component pair: the coordinate `uv`, its ddx and ddy (`dx`, `dy`),
-    /// WPOS, the uniform `g`. `ge_filter`: the GE_FILTER programs' half
-    /// sixteenth. `fused`: the multiply-adds rounded once.
-    fn program_uv(uv: [f32; 2], dx: [f32; 2], dy: [f32; 2], position: [f32; 2], g: &[f32; 8], ge_filter: bool, fused: bool) -> [f32; 2] {
-        program_uv_in(uv, dx, dy, position, g, ge_filter, fused, false)
-    }
-
-    /// `program_uv`, the centre's two offsets summed first (`grouped`: as
-    /// fast maths may reassociate it).
-    #[allow(clippy::too_many_arguments)]
-    fn program_uv_in(uv: [f32; 2], dx: [f32; 2], dy: [f32; 2], position: [f32; 2], g: &[f32; 8], ge_filter: bool, fused: bool, grouped: bool) -> [f32; 2] {
-        let to_centre = position.map(|p| 1.0 - 2.0 * frac(p * 0.5));
+    /// `MagnifiedUv` (nativeres_textured_f.cg) step by step in fp32: the
+    /// coordinate `uv`, its ddx and ddy (`dx`, `dy`), WPOS, the uniform `g`.
+    /// `fused`: the multiply-adds rounded once.
+    fn program_uv(uv: [f32; 2], dx: [f32; 2], dy: [f32; 2], position: [f32; 2], g: &[f32; 4], fused: bool) -> [f32; 2] {
         let across = [(dx[0].abs() * g[0]).max(dx[1].abs() * g[1]), (dy[0].abs() * g[0]).max(dy[1].abs() * g[1])];
-        let gate = [0, 1].map(|axis| if across[axis] <= g[6] { to_centre[axis] } else { 0.0 });
-        let centre = [0, 1].map(|c| {
-            if grouped {
-                uv[c] + mad(dy[c], gate[1], dx[c] * gate[0], fused)
-            } else {
-                mad(dy[c], gate[1], mad(dx[c], gate[0], uv[c], fused), fused)
-            }
-        });
-        let cut = [0, 1].map(|c| {
-            let y = mad(centre[c], g[c], g[2], fused);
-            let t = y - frac(y.abs()) * sign(y);
-            let mut q = if ge_filter { (t + 0.5) * (1.0 / 16.0) } else { t * (1.0 / 16.0) };
-            q = mad(0.5 - frac(q), g[3], q, fused);
-            q * g[4 + c]
-        });
-        if g[7] > 0.0 {
-            cut
-        } else {
-            centre
-        }
-    }
-
-    /// The texel a point sample at `uv` takes in a texture of `size` (the
-    /// texture unit: floor(uv x size)).
-    fn point(uv: f32, size: f32) -> i64 {
-        (uv * size).floor() as i64
-    }
-
-    /// GeTexel's position (nativeres_textured_f.cg, the GE_FILTER
-    /// programs) in 16ths, half a texel back for the bilinear filter
-    /// (`back` 8) or not (0): FLOOR(uv x size x 16) - back.
-    fn ge_texel(uv: f32, size: f32, back: f32) -> i64 {
-        ((uv * size * 16.0).floor() - back) as i64
+        let to_centre = position.map(|p| 1.0 - 2.0 * frac(p * 0.5));
+        let gate = [0, 1].map(|axis| if across[axis] <= g[2] { to_centre[axis] } else { 0.0 });
+        [0, 1].map(|c| mad(dy[c], gate[1], mad(dx[c], gate[0], uv[c], fused), fused))
     }
 
     /// A small generator (the tests' own, no crate).
@@ -219,88 +634,7 @@ mod tests {
         }
     }
 
-    /// Coordinates that matter: random ones, and ones on and an ulp around
-    /// texel edges and sixteenths, negative ones, -0.
-    fn coordinates(size: f32, next: &mut impl FnMut() -> u32) -> Vec<f32> {
-        let mut values = vec![0.0, -0.0];
-        for _ in 0..4000 {
-            let r = (next() >> 8) as f32 / 16_777_216.0;
-            values.push((r - 0.5) * 8.0);
-            // On a sixteenth of a texel, and a float step either side.
-            let sixteenths = (next() % 8192) as i32 - 4096;
-            let on = sixteenths as f32 / (16.0 * size);
-            values.extend([on, f32::from_bits(on.to_bits() + 1), f32::from_bits(on.to_bits().saturating_sub(1))]);
-            // On a texel edge, and around it.
-            let edge = ((next() % 512) as i32 - 256) as f32 / size;
-            values.extend([edge, f32::from_bits(edge.to_bits() + 1), f32::from_bits(edge.to_bits().saturating_sub(1))]);
-        }
-        values.retain(|v| v.is_finite());
-        values
-    }
-
     const SIZES: [u32; 11] = [1, 2, 8, 16, 32, 64, 128, 256, 512, 1024, 2048];
-
-    /// The cut for the bilinear filter: the texture unit is handed the
-    /// model's position (texel_cut) exactly; the GE_FILTER programs' GeTexel
-    /// takes the model's TexelFixed - 8. Every power-of-two size, both
-    /// roundings of the multiply-adds.
-    #[test]
-    fn the_programs_cut_is_the_models() {
-        let mut next = generator(0x5EED_0001);
-        let mut checked = 0u64;
-        for &size in &SIZES {
-            let g = uniform(size, size, true, true, Rules::ALL);
-            let s = size as f32;
-            for uv in coordinates(s, &mut next) {
-                let x = uv * s;
-                if texel_fixed(x) == i32::MIN {
-                    continue;
-                }
-                for fused in [false, true] {
-                    let gpu = program_uv([uv, uv], [0.0; 2], [0.0; 2], [0.5, 0.5], &g, false, fused)[0];
-                    assert_eq!(gpu * s, texel_cut(x), "size {size} uv {uv:e} fused {fused}");
-                    let ge = program_uv([uv, uv], [0.0; 2], [0.0; 2], [0.5, 0.5], &g, true, fused)[0];
-                    assert_eq!(ge_texel(ge, s, 8.0), texel_fixed(x) as i64 - 8, "size {size} uv {uv:e} fused {fused}");
-                    checked += 1;
-                }
-            }
-        }
-        assert!(checked > 500_000, "{checked}");
-    }
-
-    /// The nearest filter: the texel the model's nearest sample takes
-    /// (`nearest_texel` for transformed draws, TexelFixed >> 4 for through
-    /// mode), point-sampled at its centre (any size, also not a power of
-    /// two) and by GeTexel without the half texel.
-    #[test]
-    fn the_programs_nearest_texel_is_the_models() {
-        let mut next = generator(0x5EED_0002);
-        let mut fused_differs = 0u64;
-        let mut checked = 0u64;
-        for size in SIZES.iter().copied().chain([3, 48, 480, 272, 1000]) {
-            let s = size as f32;
-            for transformed in [true, false] {
-                let g = uniform(size, size, false, transformed, Rules::ALL);
-                for uv in coordinates(s, &mut next) {
-                    let x = uv * s;
-                    if texel_fixed(x) == i32::MIN {
-                        continue;
-                    }
-                    let model = if transformed { nearest_texel(x) } else { texel_fixed(x) >> 4 } as i64;
-                    let unfused = program_uv([uv, uv], [0.0; 2], [0.0; 2], [0.5, 0.5], &g, false, false)[0];
-                    assert_eq!(point(unfused, s), model, "size {size} uv {uv:e} transformed {transformed}");
-                    let ge = program_uv([uv, uv], [0.0; 2], [0.0; 2], [0.5, 0.5], &g, true, false)[0];
-                    assert_eq!(ge_texel(ge, s, 0.0) >> 4, model, "GeTexel size {size} uv {uv:e}");
-                    let fused = program_uv([uv, uv], [0.0; 2], [0.0; 2], [0.5, 0.5], &g, false, true)[0];
-                    fused_differs += (point(fused, s) != model) as u64;
-                    checked += 1;
-                }
-            }
-        }
-        // One rounding for uv x 16 size - 1/256 instead of two: the same
-        // texel for these coordinates too.
-        assert_eq!(fused_differs, 0, "of {checked}");
-    }
 
     /// The centre: the same axes as the model's `psp_centre_axes` (its
     /// changes per PSP pixel are ours x 2: the limit x 8 in 16ths), and the
@@ -309,12 +643,11 @@ mod tests {
     fn the_programs_centre_is_the_models() {
         let mut next = generator(0x5EED_0003);
         let mut random = move || (next() >> 8) as f32 / 16_777_216.0 - 0.5;
-        let cut_off = Rules { cut: false, tie: false, centre: true };
         let mut checked = 0;
         for &size in &SIZES {
             let (w, h) = (size as f32, (size / 2).max(1) as f32);
             for linear in [false, true] {
-                let g = uniform(size, (size / 2).max(1), linear, true, cut_off);
+                let g = uniform(size, (size / 2).max(1), linear);
                 let limit = if linear { LINEAR_CENTRE_LIMIT } else { NEAREST_CENTRE_LIMIT };
                 for i in 0..20_000 {
                     // Changes around the limit, some exactly on it.
@@ -330,7 +663,7 @@ mod tests {
                     let to_centre = position.map(|p| ((p - 0.5) as i32 & !1) as f32 + 1.0 - p);
                     let (ox, oy) = (if axes[0] { to_centre[0] } else { 0.0 }, if axes[1] { to_centre[1] } else { 0.0 });
                     let model = [uv[0] + dx[0] * ox + dy[0] * oy, uv[1] + dx[1] * ox + dy[1] * oy];
-                    assert_eq!(program_uv(uv, dx, dy, position, &g, false, false), model, "size {size} linear {linear} dx {dx:?} dy {dy:?}");
+                    assert_eq!(program_uv(uv, dx, dy, position, &g, false), model, "size {size} linear {linear} dx {dx:?} dy {dy:?}");
                     checked += 1;
                 }
             }
@@ -338,49 +671,19 @@ mod tests {
         assert!(checked > 400_000);
     }
 
-    /// Centre and cut together, the multiply-adds rounded once (a GPU's
-    /// fused MAD) or the centre's offsets summed first (fast maths), against
-    /// the replay's order: how often the 16th taken differs (a coordinate
-    /// within a float step of a 16th's edge).
-    #[test]
-    fn fused_centre_and_cut_rarely_differ() {
-        let mut next = generator(0x5EED_0005);
-        let mut random = move || (next() >> 8) as f32 / 16_777_216.0 - 0.5;
-        let (mut differ, mut checked) = (0u32, 0u32);
-        for &size in &SIZES[3..] {
-            let w = size as f32;
-            let g = uniform(size, size, true, true, Rules::ALL);
-            for i in 0..20_000 {
-                let d = LINEAR_CENTRE_LIMIT / (2.0 * w) * random();
-                let (dx, dy) = ([d, d * 0.3], [d * 0.2, d]);
-                let uv = [random() * 3.0, random() * 3.0];
-                let position = [(next_pixel(i) as f32) + 0.5, (next_pixel(i / 3) as f32) + 0.5];
-                let a = program_uv(uv, dx, dy, position, &g, false, false);
-                for (fused, grouped) in [(true, false), (false, true), (true, true)] {
-                    differ += (program_uv_in(uv, dx, dy, position, &g, false, fused, grouped) != a) as u32;
-                    checked += 1;
-                }
-            }
-        }
-        std::println!("centre + cut in other orders: {differ} of {checked} differ");
-        assert!(differ * 1000 < checked, "{differ} of {checked}");
-    }
-
     fn next_pixel(i: usize) -> usize {
         (i * 7919) % 960
     }
 
-    /// Every rule off: the coordinates as they came, whatever the
-    /// derivatives (the old programs' sample; -0 may come back as 0, the
-    /// same texel).
+    /// Off: the coordinates as they came, whatever the derivatives.
     #[test]
     fn off_is_the_coordinate_itself() {
         let mut next = generator(0x5EED_0004);
-        for uv in coordinates(256.0, &mut next) {
-            for g in [OFF, uniform(256, 64, true, true, Rules::NONE)] {
+        for _ in 0..4000 {
+            let uv = ((next() >> 8) as f32 / 16_777_216.0 - 0.5) * 8.0;
+            for (dx, dy) in [([uv * 0.01, 0.003], [0.0, uv]), ([0.0; 2], [0.0; 2])] {
                 for fused in [false, true] {
-                    let out = program_uv([uv, -uv], [uv * 0.01, 0.003], [0.0, uv], [3.5, 8.5], &g, false, fused);
-                    assert_eq!(out, [uv, -uv]);
+                    assert_eq!(program_uv([uv, -uv], dx, dy, [3.5, 8.5], &OFF, fused), [uv, -uv]);
                 }
             }
         }
@@ -388,16 +691,120 @@ mod tests {
 
     #[test]
     fn the_uniform_follows_the_draw() {
-        assert_eq!(uniform(256, 64, false, true, Rules::ALL), [4096.0, 1024.0, -1.0 / 256.0, 1.0, 1.0 / 256.0, 1.0 / 64.0, 8.0, 1.0]);
-        // Through mode: no tie; bilinear: no tie, the centre at 1/16 texel per PSP pixel.
-        assert_eq!(uniform(256, 64, false, false, Rules::ALL)[2], 0.0);
-        assert_eq!(uniform(256, 64, true, true, Rules::ALL)[2..4], [0.0, 0.0]);
-        assert_eq!(uniform(256, 64, true, true, Rules::ALL)[6], 0.5);
-        // The tie only with the cut; the centre alone keeps the sizes.
-        assert_eq!(uniform(256, 64, false, true, Rules { cut: false, tie: true, centre: true })[2..8], [0.0, 1.0, 1.0 / 256.0, 1.0 / 64.0, 8.0, 0.0]);
-        assert_eq!(uniform(256, 64, false, true, Rules { cut: true, tie: false, centre: false })[2..8], [0.0, 1.0, 1.0 / 256.0, 1.0 / 64.0, -1.0, 1.0]);
-        assert_eq!(uniform(256, 64, false, true, Rules::NONE), OFF);
+        assert_eq!(uniform(256, 64, false), [4096.0, 1024.0, 8.0, 0.0]);
+        // Bilinear: the centre at 1/16 texel per PSP pixel.
+        assert_eq!(uniform(256, 64, true), [4096.0, 1024.0, 0.5, 0.0]);
         assert!(applies(false, false, 1) && applies(false, false, 0));
         assert!(!applies(true, false, 0) && !applies(false, true, 0) && !applies(false, false, 4));
+    }
+
+    fn corner(x: f32, y: f32, w: f32, u: f32, v: f32) -> FrameVertex {
+        FrameVertex { x, y, w, u, v, ..FrameVertex::default() }
+    }
+
+    /// A quad's two triangles over (x0, y0)..(x1, y1), its texture (64
+    /// texels) `du` x `dv` texels per PSP pixel.
+    fn quad(du: f32, dv: f32) -> [[FrameVertex; 3]; 2] {
+        let at = |x: f32, y: f32| corner(x, y, 1.0, (x - 10.0) * du / 64.0, (y - 20.0) * dv / 64.0);
+        let (a, b, c, d) = (at(10.0, 20.0), at(210.0, 20.0), at(10.0, 120.0), at(210.0, 120.0));
+        [[a, b, c], [b, d, c]]
+    }
+
+    fn quad_magnified(du: f32, dv: f32, linear: bool) -> bool {
+        any_magnified(&mut quad(du, dv).into_iter().flatten(), [64.0, 64.0], linear, MOST_CORNERS, true)
+    }
+
+    #[test]
+    fn a_layer_is_magnified_where_its_texels_are_larger_than_the_steps() {
+        // Nearest: up to a texel per pixel.
+        assert!(quad_magnified(0.5, 0.5, false) && quad_magnified(1.0, 1.0, false));
+        assert!(!quad_magnified(1.5, 1.5, false));
+        // Along one axis is enough.
+        assert!(quad_magnified(1.5, 0.5, false) && quad_magnified(0.5, 1.5, false));
+        // Bilinear: up to 1/16 texel per pixel.
+        assert!(!quad_magnified(0.5, 0.5, true) && !quad_magnified(0.1, 0.1, true));
+        assert!(quad_magnified(0.05, 0.05, true) && quad_magnified(0.0625, 0.5, true));
+        // No change: what rounding makes of it.
+        assert!(quad_magnified(0.0, 0.0, true) && quad_magnified(0.0, 0.5, true) && quad_magnified(2.0, 0.0, false));
+    }
+
+    #[test]
+    fn unknown_draws_are_magnified() {
+        let many = quad(4.0, 4.0).into_iter().flatten().cycle().take(MOST_CORNERS + 3);
+        assert!(any_magnified(&mut many.into_iter(), [64.0, 64.0], false, MOST_CORNERS, true));
+        for bad in [0.0, -1.0, f32::NAN] {
+            let [mut triangle, _] = quad(4.0, 4.0);
+            triangle[1].w = bad;
+            assert!(triangle_magnified(&triangle, [64.0; 2], 1.0, false), "w {bad}");
+        }
+        let [mut triangle, _] = quad(4.0, 4.0);
+        triangle[2].x = f32::NAN;
+        assert!(triangle_magnified(&triangle, [64.0; 2], 1.0, false));
+        // Two corners on one point: nothing drawn.
+        let [mut triangle, _] = quad(0.5, 0.5);
+        triangle[1] = triangle[0];
+        assert!(!triangle_magnified(&triangle, [64.0; 2], 1.0, false));
+    }
+
+    /// Random triangles, flat and in perspective, their corners moved by up
+    /// to the grids' error: wherever a pixel of ours inside has a change
+    /// within the limit (as the program takes it: the difference to the next
+    /// pixel), the triangle was called magnified; and most of the others
+    /// were not.
+    #[test]
+    fn a_magnified_pixel_is_never_missed() {
+        let mut next = generator(0x5EED_0006);
+        let mut random = move || (next() >> 8) as f32 / 16_777_216.0;
+        let (mut with, mut without, mut called) = (0u32, 0u32, 0u32);
+        for round in 0..60_000 {
+            let linear = round % 2 == 0;
+            let limit = limit(linear);
+            let size = [64.0, 128.0];
+            let extent = [6.0, 40.0, 200.0][round % 3];
+            let depth = [0.0, 0.5, 6.0][round / 3 % 3];
+            // Texels per pixel around the limit, up to 30 times past it.
+            let scale = limit * (0.3 + 30.0 * random() * random());
+            let (ux, uy, vx, vy) = (random() - 0.5, random() - 0.5, random() - 0.5, random() - 0.5);
+            let triangle = [0; 3].map(|_| {
+                let (x, y) = (extent * random(), extent * random());
+                let w = 1.0 + depth * random();
+                corner(x, y, w, 2.0 * scale * (ux * x + uy * y) * w / size[0], 2.0 * scale * (vx * x + vy * y) * w / size[1])
+            });
+            let says = triangle_magnified(&triangle, size, limit, false);
+            called += says as u32;
+            let mut moved = triangle;
+            for corner in &mut moved {
+                corner.x += CORNER_ERROR * (2.0 * random() - 1.0);
+                corner.y += CORNER_ERROR * (2.0 * random() - 1.0);
+            }
+            let edge = |p: &FrameVertex, q: &FrameVertex, at: (f32, f32)| (q.x - p.x) * (at.1 - p.y) - (q.y - p.y) * (at.0 - p.x);
+            let area = edge(&moved[0], &moved[1], (moved[2].x, moved[2].y));
+            if area.abs() < 0.5 {
+                continue;
+            }
+            let at = |at: (f32, f32)| {
+                let weights = [edge(&moved[1], &moved[2], at) / area, edge(&moved[2], &moved[0], at) / area, edge(&moved[0], &moved[1], at) / area];
+                let q: f32 = (0..3).map(|i| weights[i] / moved[i].w).sum();
+                let sum = |f: &dyn Fn(&FrameVertex) -> f32| (0..3).map(|i| weights[i] * f(&moved[i]) / moved[i].w).sum::<f32>() / q;
+                (weights, [sum(&|c| c.u) * size[0], sum(&|c| c.v) * size[1]])
+            };
+            let mut has = false;
+            for step in 0..400 {
+                let place = (0.5 * ((extent * 2.0 * random()) as u32 as f32) + 0.25, 0.5 * ((step % 20) as f32 * extent / 10.0).floor() + 0.25);
+                let (weights, here) = at(place);
+                if weights.iter().any(|&weight| weight < 0.0) {
+                    continue;
+                }
+                let (right, below) = (at((place.0 + 0.5, place.1)).1, at((place.0, place.1 + 0.5)).1);
+                let change = |to: [f32; 2]| [0, 1].map(|c| 2.0 * (to[c] - here[c]));
+                let [x, y] = psp_centre_axes(change(right), change(below), linear);
+                has |= x || y;
+            }
+            with += has as u32;
+            without += !has as u32;
+            assert!(says || !has, "round {round}: {triangle:?} linear {linear}");
+        }
+        std::println!("{with} triangles with a magnified pixel, {without} without; {called} called magnified");
+        assert!(with > 5000 && without > 5000 && called < with + without / 2);
     }
 }

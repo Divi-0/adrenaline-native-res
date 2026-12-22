@@ -538,7 +538,7 @@ pub fn ge_recip_table() -> *const c_void {
 /// (`ge_grid_off`), between its vertices and the reciprocal table.
 const GE_GRID_OFF_OFFSET: usize = 512;
 
-/// The textured fragment programs' `uGeGrid` with every rule off (core
+/// The textured fragment programs' `uGeGrid` without the centre texels (core
 /// ge_grid `OFF`, draw.rs `bind_ge_grid`): bound when the rules are off for
 /// a draw, and before any program reads it; null without memory.
 pub fn ge_grid_off() -> *const c_void {
@@ -571,7 +571,7 @@ pub fn scissor_slots() -> *mut nativeres_core::scissor::ClipPlanes {
 /// `ge_grid_off`).
 fn make_clear_triangle() -> *mut ColorVertex {
     const _: () = assert!(GE_RECIP_OFFSET + 1024 <= SCISSOR_SLOTS_OFFSET && 3 * core::mem::size_of::<ColorVertex>() <= GE_RECIP_OFFSET);
-    const _: () = assert!(3 * core::mem::size_of::<ColorVertex>() <= GE_GRID_OFF_OFFSET && GE_GRID_OFF_OFFSET + 32 <= GE_RECIP_OFFSET);
+    const _: () = assert!(3 * core::mem::size_of::<ColorVertex>() <= GE_GRID_OFF_OFFSET && GE_GRID_OFF_OFFSET + 16 <= GE_RECIP_OFFSET);
     const _: () = assert!(SCISSOR_SLOTS >= 8 && SCISSOR_SLOTS_OFFSET + SCISSOR_SLOTS * core::mem::size_of::<nativeres_core::scissor::ClipPlanes>() <= 4096);
     let Some(block) = crate::gpu_memory::gpu_input(b"NativeResClearTriangle\0", sys::pages(3 * core::mem::size_of::<ColorVertex>())) else {
         return null_mut();
@@ -595,8 +595,8 @@ fn make_clear_triangle() -> *mut ColorVertex {
         // Safe: SCISSOR_SLOTS slots from SCISSOR_SLOTS_OFFSET fit the page (checked above).
         unsafe { slots.add(i).write(nativeres_core::scissor::NO_CLIP) };
     }
-    let off = block.base.wrapping_add(GE_GRID_OFF_OFFSET) as *mut [f32; 8];
-    // Safe: 32 bytes from GE_GRID_OFF_OFFSET fit before the table (checked above).
+    let off = block.base.wrapping_add(GE_GRID_OFF_OFFSET) as *mut [f32; 4];
+    // Safe: 16 bytes from GE_GRID_OFF_OFFSET fit before the table (checked above).
     unsafe { off.write(nativeres_core::ge_grid::OFF) };
     vertices
 }

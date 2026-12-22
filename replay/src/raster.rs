@@ -741,6 +741,7 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     if black_texels {
         println!("black texels: {black_kept} triangles kept, {black_culled} culled");
     }
+    print_centre_counts();
     if ZERO_ALPHA.with(|on| *on) {
         let (kept, culled) = ZERO_ALPHA_COUNTS.with(|counts| counts.replace((0, 0)));
         println!("zero alpha: {kept} triangles kept, {culled} culled ({} by their texels)", ZERO_TEXEL_COUNT.with(|count| count.replace(0)));
@@ -1039,8 +1040,31 @@ fn draw_one_black(
     let applies = RULES_APPLY.load(std::sync::atomic::Ordering::Relaxed) && grid.is_none() && nativeres_core::ge_grid::applies(false, false, levels);
     let mut rules = if applies { nativeres_core::ge_grid::rules() } else { nativeres_core::ge_grid::Rules::NONE };
     rules.cut = nativeres_core::ge_grid::cut_for(rules, draw.flags & draw_flags::LINEAR_FILTER != 0);
+    rules.centre = applies && nativeres_core::ge_grid::centre_for(draw.flags & draw_flags::LINEAR_FILTER != 0);
     rules.tie &= rules.cut && nativeres_core::ge_grid::transformed(frame, draw);
     DRAW_RULES.with(|cell| cell.set(rules));
+    // The program the Vita takes for it (`PLAIN_PROGRAMS`).
+    let plain = rules.centre
+        && plain_programs()
+        && texture.is_some_and(|texture| {
+            let mut read = |offset: usize, bytes: usize, room: &mut [u32; nativeres_core::ge_grid::READ_WORDS]| {
+                let from = draw.first_vertex as usize + offset;
+                for (word, bytes) in room.iter_mut().zip(frame.raw_bytes().get(from..from + bytes)?.chunks(4)) {
+                    let mut whole = [0; 4];
+                    whole[..bytes.len()].copy_from_slice(bytes);
+                    *word = u32::from_le_bytes(whole);
+                }
+                Some(0)
+            };
+            let linear = draw.flags & draw_flags::LINEAR_FILTER != 0;
+            !nativeres_core::ge_grid::magnified(frame, draw, (texture.width as u32, texture.height as u32), linear, &mut read)
+        });
+    PLAIN_PROGRAM.with(|cell| cell.set(plain));
+    if rules.centre {
+        CENTRE_COUNTS.with(|cell| cell.borrow_mut().draws[plain as usize] += 1);
+    }
+    CENTRE_COUNTS.with(|cell| cell.borrow_mut().furthest = 0.0);
+    let centre_counts = CENTRE_COUNTS.with(|cell| *cell.borrow());
     let on_ge_grid = |corner: &mut FrameVertex| {
         (corner.x, corner.y) = nativeres_core::ge_math::corner_position(corner.x, corner.y, centre, positions);
     };
@@ -1107,6 +1131,9 @@ fn draw_one_black(
             });
             !range.is_some_and(|range| range.contains(&index))
         }));
+    }
+    if rules.centre && std::env::var("REPLAY_PLAIN_PROGRAMS").is_ok_and(|value| value == "2") {
+        print_centre_draw(frame, draw, index, &centre_counts);
     }
     (kept, culled)
 }
@@ -1563,8 +1590,20 @@ fn draw_triangle(
                             [dy.0 * w, dy.1 * h],
                             draw.flags & draw_flags::LINEAR_FILTER != 0,
                         );
-                        let ox = if cx { psp_center.0 - center.0 } else { 0.0 };
-                        let oy = if cy { psp_center.1 - center.1 } else { 0.0 };
+                        let plain = PLAIN_PROGRAM.with(|cell| cell.get());
+                        let moved = cx && (dx.0 != 0.0 || dx.1 != 0.0) || cy && (dy.0 != 0.0 || dy.1 != 0.0);
+                        CENTRE_COUNTS.with(|cell| {
+                            let counts = &mut cell.borrow_mut();
+                            counts.pixels[plain as usize] += 1;
+                            counts.moved[plain as usize] += moved as u64;
+                            if moved {
+                                // How far the sample moves (texels), at most.
+                                let far = |on: bool, d: (f32, f32)| if on { (d.0 * w).abs().max((d.1 * h).abs()) / 4.0 } else { 0.0 };
+                                counts.furthest = counts.furthest.max(far(cx, dx) + far(cy, dy));
+                            }
+                        });
+                        let ox = if cx && !plain { psp_center.0 - center.0 } else { 0.0 };
+                        let oy = if cy && !plain { psp_center.1 - center.1 } else { 0.0 };
                         (here.0 + dx.0 * ox + dy.0 * oy, here.1 + dx.1 * ox + dy.1 * oy, here.2)
                     } else {
                         uv_at(center)
@@ -2020,6 +2059,70 @@ thread_local! {
     /// being drawn (in 1/16 texels; [0, 0]: the nearest texel).
     static GRID_SAMPLING: std::cell::Cell<Option<nativeres_core::texel_grid::GridSampling>> = const { std::cell::Cell::new(None) };
     static SNAP_OFFSET: std::cell::Cell<[i8; 2]> = const { std::cell::Cell::new([0, 0]) };
+}
+
+/// REPLAY_PLAIN_PROGRAMS=2: the draw's line (`CentreCounts` since `before`).
+fn print_centre_draw(frame: &Frame, draw: &Draw, index: usize, before: &CentreCounts) {
+    let now = CENTRE_COUNTS.with(|cell| *cell.borrow());
+    let plain = PLAIN_PROGRAM.with(|cell| cell.get());
+    let (pixels, moved) = (now.pixels[plain as usize] - before.pixels[plain as usize], now.moved[plain as usize] - before.moved[plain as usize]);
+    if pixels != 0 {
+        // The first triangle that may be magnified.
+        if let (false, Some(texture)) = (plain, frame.textures().get(draw.texture as usize)) {
+            let size = [texture.width as f32, texture.height as f32];
+            let corners: Vec<_> = frame.screen_corners(draw).collect();
+            let limit = nativeres_core::ge_grid::limit(draw.flags & draw_flags::LINEAR_FILTER != 0);
+            let found = corners.chunks_exact(3).position(|c| nativeres_core::ge_grid::triangle_magnified(&[c[0], c[1], c[2]], size, limit, draw.transform == 0));
+            if let Some(k) = found {
+                println!("  first at triangle {k} of {}, texture {size:?}: {:?}", corners.len() / 3, corners[3 * k..3 * k + 3].iter().map(|c| (c.x, c.y, c.w, c.u, c.v)).collect::<Vec<_>>());
+            }
+        }
+        let facing = frame.raw_transform_of(draw).is_some_and(|(transform, camera)| nativeres_core::facing::faces_screen(transform, camera));
+        println!(
+            "centre draw {index}: {} linear {} raw {} facing {facing} corners {} pixels {pixels} moved {moved} by at most {:.2e} texels",
+            if plain { "plain" } else { "with" },
+            draw.flags & draw_flags::LINEAR_FILTER != 0,
+            draw.flags & draw_flags::RAW_VERTICES != 0,
+            frame.draw_index_count(draw),
+            now.furthest
+        );
+    }
+}
+
+/// The centre texels' draws and pixels: [with them, by the plain programs]
+/// (`PLAIN_PROGRAMS`), and the pixels they move ([1]: missed by the plain ones).
+#[derive(Default, Clone, Copy)]
+pub struct CentreCounts {
+    pub draws: [u64; 2],
+    pub pixels: [u64; 2],
+    pub moved: [u64; 2],
+    /// The furthest a sample moved, in texels.
+    pub furthest: f32,
+}
+
+thread_local! {
+    static CENTRE_COUNTS: std::cell::RefCell<CentreCounts> = std::cell::RefCell::new(CentreCounts::default());
+    /// The draw being drawn takes the program without the centre texels.
+    static PLAIN_PROGRAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// REPLAY_PLAIN_PROGRAMS=1, read once: draws without a magnified pixel (core
+/// `ge_grid::magnified`) are drawn without the centre texels, as the Vita's
+/// programs for them; the picture must be the same (tests/magnified.rs).
+fn plain_programs() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var_os("REPLAY_PLAIN_PROGRAMS").is_some())
+}
+
+/// Prints and forgets `CentreCounts` (REPLAY_PLAIN_PROGRAMS=1).
+fn print_centre_counts() {
+    if plain_programs() {
+        let counts = CENTRE_COUNTS.with(|cell| cell.take());
+        println!(
+            "centre texels: {} draws with them, {} pixels, {} moved; {} plain, {} pixels, {} missed",
+            counts.draws[0], counts.pixels[0], counts.moved[0], counts.draws[1], counts.pixels[1], counts.moved[1]
+        );
+    }
 }
 
 /// The filter of the draw being drawn (`GE_FILTER_DRAW`).

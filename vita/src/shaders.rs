@@ -16,6 +16,11 @@
 //! The PSP-depth twins are embedded zlib-compressed as one pack
 //! (scripts/pack-depth-twins.py) and unpacked only when a game needs them
 //! (`load_depth_pack`): ~64 KB instead of ~250 KB in every other game.
+//!
+//! The normal set's twins with the centre texels (nativeres_x_magnified_f,
+//! core ge_grid.rs) are embedded as what differs from their plain programs and
+//! from one of them (scripts/pack-magnified-twins.py), each unpacked when a draw first needs
+//! it (`magnified_twin`).
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +28,106 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::{render_log, sys, SingleThreaded};
 
 include!("../shaders/psp_depth_pack.rs");
+include!("../shaders/magnified_pack.rs");
+
+/// A GE_MAGNIFIED twin in the pack (`MAGNIFIED_TWINS`, generated).
+struct MagnifiedTwin {
+    /// Its plain program, the dictionary it is deflated with (behind twin
+    /// `MAGNIFIED_REFERENCE`, but for that one).
+    base: &'static [u8],
+    /// Where its deflated bytes end in the pack (they start where those of
+    /// the twin before end), and its own size.
+    end: u32,
+    bytes: u32,
+}
+
+/// The twins, deflated one by one (raw streams).
+static MAGNIFIED_PACK: &[u8] = include_bytes!("../shaders/magnified.pak");
+
+/// Programs unpacked so far (null: not yet), and the room for more: GXM keeps
+/// pointers into them, they are never freed. Display thread only.
+struct MagnifiedPrograms {
+    made: [*const u8; MAGNIFIED_TWINS.len()],
+    room: *mut u8,
+    left: usize,
+}
+
+static MAGNIFIED_PROGRAMS: SingleThreaded<MagnifiedPrograms> =
+    SingleThreaded::new(MagnifiedPrograms { made: [core::ptr::null(); MAGNIFIED_TWINS.len()], room: core::ptr::null_mut(), left: 0 });
+
+/// Memory taken at a time for unpacked twins (~2 KB each).
+const MAGNIFIED_ROOM_BYTES: usize = 16 * 1024;
+
+fn magnified_index(program: *const crate::gxm::Program) -> Option<usize> {
+    MAGNIFIED_TWINS.iter().position(|twin| twin.base.as_ptr() == program as *const u8)
+}
+
+/// Whether the normal set's program `program` has a twin with the centre
+/// texels.
+pub fn has_magnified_twin(program: *const crate::gxm::Program) -> bool {
+    magnified_index(program).is_some()
+}
+
+/// The twin with the centre texels of the normal set's program `program`,
+/// unpacked on first use (display thread); None if it has none or there is
+/// no memory.
+pub fn magnified_twin(program: *const crate::gxm::Program) -> Option<*const crate::gxm::Program> {
+    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
+    let index = magnified_index(program)?;
+    let reference = if index == MAGNIFIED_REFERENCE {
+        &[][..]
+    } else {
+        let program = magnified_twin(MAGNIFIED_TWINS[MAGNIFIED_REFERENCE].base.as_ptr() as *const crate::gxm::Program)?;
+        // Safe: a whole twin, unpacked and never freed.
+        unsafe { core::slice::from_raw_parts(program as *const u8, MAGNIFIED_TWINS[MAGNIFIED_REFERENCE].bytes as usize) }
+    };
+    // Safe: display thread only (programs are made there); the call above is done with them.
+    let programs = unsafe { MAGNIFIED_PROGRAMS.get() };
+    if !programs.made[index].is_null() {
+        return Some(programs.made[index] as *const crate::gxm::Program);
+    }
+    let twin = &MAGNIFIED_TWINS[index];
+    let start = if index == 0 { 0 } else { MAGNIFIED_TWINS[index - 1].end as usize };
+    let packed = MAGNIFIED_PACK.get(start..twin.end as usize)?;
+    let (words, bytes) = (reference.len() + twin.base.len(), twin.bytes as usize);
+    let block = |name: &'static [u8], bytes: usize| -> Option<(sys::SceUID, *mut u8)> {
+        let mut place: *mut c_void = core::ptr::null_mut();
+        // Safe: plain system calls; the block is ours.
+        unsafe {
+            let uid = sys::alloc_block(name.as_ptr(), sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, sys::pages(bytes), core::ptr::null_mut());
+            (uid >= 0 && sys::sceKernelGetMemBlockBase(uid, &mut place) >= 0).then_some((uid, place as *mut u8))
+        }
+    };
+    let needed = bytes.next_multiple_of(16);
+    if programs.left < needed {
+        let (_, place) = block(b"NativeResTwins\0", MAGNIFIED_ROOM_BYTES.max(needed))?;
+        (programs.room, programs.left) = (place, MAGNIFIED_ROOM_BYTES.max(needed));
+    }
+    // The inflater's state, the dictionary, then the program behind it: in a
+    // block of their own for this once (no room for them on the stack).
+    let state_bytes = core::mem::size_of::<DecompressorOxide>().next_multiple_of(16);
+    let (work, place) = block(b"NativeResInflate\0", state_bytes + words + bytes)?;
+    // Safe: the two blocks just made have room for what is written.
+    unsafe {
+        let state = place as *mut DecompressorOxide;
+        state.write(DecompressorOxide::new());
+        let output = core::slice::from_raw_parts_mut(place.add(state_bytes), words + bytes);
+        output[..reference.len()].copy_from_slice(reference);
+        output[reference.len()..words].copy_from_slice(twin.base);
+        let (_, _, written) = decompress(&mut *state, packed, output, words, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+        let whole = written == bytes;
+        if whole {
+            core::ptr::copy_nonoverlapping(output.as_ptr().add(words), programs.room, bytes);
+            programs.made[index] = programs.room;
+            programs.room = programs.room.add(needed);
+            programs.left -= needed;
+        } else {
+            render_log::line(format_args!("magnified twin {index}: unpacked {written} of {bytes} bytes\n"));
+        }
+        sys::free_block(work);
+        whole.then_some(programs.made[index] as *const crate::gxm::Program)
+    }
+}
 
 /// A compiled program. GXM needs programs 16-byte aligned.
 #[repr(C, align(16))]

@@ -192,6 +192,16 @@ done
 # test. A stem marked SNAP also as
 # nativeres_x_nodepthsnap_f: without PSP_DEPTH, + TEXEL_SNAP (draws on the
 # texel grid without depth test; the GE filter's uTexSize carries the offset).
+magnified_twins() {
+  # The centre texels (GE_MAGNIFIED) of the normal set: each program named in
+  # magnified_twins.txt again, nativeres_x_f -> nativeres_x_magnified_f, for
+  # draws that may have pixels magnified past the GE's sample steps (core
+  # ge_grid.rs). scripts/pack-magnified-twins.py packs them.
+  grep -v '^#' magnified_twins.txt | tr -d '\r' | while read -r stem; do
+    [ -n "$stem" ] || continue
+    variant "$stem" GE_MAGNIFIED "${stem%_f}_magnified_f"
+  done
+}
 twins() {
   grep -v '^#' psp_depth_twins.txt | tr -d '\r' | while read -r stem defines; do
     [ -n "$stem" ] || continue
@@ -205,6 +215,10 @@ twins() {
     case " $defines " in
       *" SNAP "*) snap=1; defines=$(echo " $defines " | sed 's/ SNAP / /; s/^ *//; s/ *$//') ;;
     esac
+    # The textured ones with the centre texels (GE_MAGNIFIED) in every program
+    # (not in the TEXEL_SNAP one, whose draws have their own sample).
+    snapped=$defines
+    case $stem in nativeres_textured_*_f|nativeres_textured_f) defines="$defines GE_MAGNIFIED" ;; esac
     variant "$stem" "PSP_DEPTH $defines" "${stem%_?}_pspdepth_${stem##*_}"
     case " $defines " in
       *" GE_FILTER "*)
@@ -217,7 +231,7 @@ twins() {
       variant "$stem" "$defines GE_GATHER" "${stem%_?}_nodepthgather_${stem##*_}"
     fi
     if [ $snap = 1 ]; then
-      variant "$stem" "$defines TEXEL_SNAP" "${stem%_?}_nodepthsnap_${stem##*_}"
+      variant "$stem" "$snapped TEXEL_SNAP" "${stem%_?}_nodepthsnap_${stem##*_}"
     fi
   done
 }
@@ -290,3 +304,4 @@ for way in normal off; do
   variant nativeres_textured_read_f "$WAY READ_565 NO_FOG READ_TEST TEXEL_SNAP SNAP_CENTRE" nativeres_textured_read_${way}565nofogtestcentre_f
 done
 twins
+magnified_twins

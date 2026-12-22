@@ -310,6 +310,9 @@ pub const CULL_CCW: u32 = 2;
 /// SceGxmRegionClipMode.
 pub const REGION_CLIP_NONE: u32 = 0x0000_0000;
 pub const REGION_CLIP_OUTSIDE: u32 = 0x8000_0000;
+/// `sceGxmProgramParameterGetCategory`: a uniform buffer itself (unnamed,
+/// beside the uniforms in it).
+pub const PARAMETER_CATEGORY_UNIFORM_BUFFER: u32 = 4;
 /// SceGxmPrimitiveType, SceGxmIndexFormat.
 pub const PRIMITIVE_TRIANGLES: u32 = 0x0000_0000;
 pub const PRIMITIVE_TRIANGLE_STRIP: u32 = 0x0C00_0000;

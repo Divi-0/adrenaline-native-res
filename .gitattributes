@@ -3,3 +3,5 @@
 *.bin binary
 *.gxp binary
 *.png binary
+*.pak binary
+*.z binary

@@ -1922,7 +1922,7 @@ struct GxmState {
     raw_choice: Option<RawChoice>,
     /// The textured programs' `uGeGrid` as bound (`bind_ge_grid`, as bits;
     /// None: not known).
-    ge_grid: Option<[u32; 8]>,
+    ge_grid: Option<[u32; 4]>,
 }
 
 /// A raw draw's program with all it was chosen by (the numbers: entries of
@@ -2084,6 +2084,8 @@ pub struct Draws {
     index_primitive: u32,
     /// Which zero-copy draws `cull_zero_alpha` reads (core `zero_alpha::Memo`).
     zero_alpha_memo: zero_alpha::Memo,
+    /// Draws taken for magnified without a look (`use_ge_grid`).
+    magnified_memo: nativeres_core::ge_grid::MagnifiedMemo,
     /// The texel grid results of small draws (HUD quads), by their corners
     /// (core `texel_grid::GridMemo`, debug `gridmemo`).
     grid_memo: nativeres_core::texel_grid::GridMemo,
@@ -2119,6 +2121,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     origin_x: 0,
     index_primitive: gxm::PRIMITIVE_TRIANGLES,
     zero_alpha_memo: zero_alpha::Memo::new(),
+    magnified_memo: nativeres_core::ge_grid::MagnifiedMemo::new(),
     grid_memo: nativeres_core::texel_grid::GridMemo::new(),
     near_view: near_pieces::View::NONE,
     lit_tiles: None,
@@ -2663,45 +2666,101 @@ impl Draws {
         self.state.clip_slot = Some(slot);
     }
 
-    /// The GE's texel rules (core ge_grid) for textured draw `draw` with
-    /// `texture`: `uGeGrid` as the rules are switched, off for draws they
-    /// leave out (`ge_grid::applies`; `on_grid`: on the texel grid).
-    fn use_ge_grid(&mut self, frame: &Frame, draw: &Draw, texture: &TextureObject, on_grid: bool, from_target: bool) {
-        let rules = nativeres_core::ge_grid::rules();
-        let values = if rules == nativeres_core::ge_grid::Rules::NONE {
-            nativeres_core::ge_grid::OFF
-        } else {
-            // Safe: a texture description of ours.
-            let (width, height, levels) = unsafe {
-                (gxm::sceGxmTextureGetWidth(&texture.gxm), gxm::sceGxmTextureGetHeight(&texture.gxm), gxm::sceGxmTextureGetMipmapCount(&texture.gxm))
-            };
-            if nativeres_core::ge_grid::applies(on_grid, from_target, levels) {
-                let linear = draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures();
-                nativeres_core::ge_grid::uniform(width, height, linear, nativeres_core::ge_grid::transformed(frame, draw), rules)
-            } else {
-                nativeres_core::ge_grid::OFF
+    /// The centre texels (core ge_grid) for textured draw `draw` with
+    /// `texture`: `uGeGrid` for the programs that have them, if the rule
+    /// applies (`ge_grid::applies`; `on_grid`: on the texel grid), and
+    /// whether the draw needs such a program: true if a pixel of it may be
+    /// magnified that far (`ge_grid::magnified`). The PSP-depth set's
+    /// textured programs all have them: never asked there.
+    fn use_ge_grid(&mut self, frame: &Frame, draw: &Draw, texture: &TextureObject, on_grid: bool, from_target: bool) -> bool {
+        use nativeres_core::ge_grid;
+        // Safe: a texture description of ours.
+        let (width, height, levels) =
+            unsafe { (gxm::sceGxmTextureGetWidth(&texture.gxm), gxm::sceGxmTextureGetHeight(&texture.gxm), gxm::sceGxmTextureGetMipmapCount(&texture.gxm)) };
+        let all_have_it = crate::shaders::psp_depth();
+        let linear = draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures();
+        if !ge_grid::centre_for(linear) || !ge_grid::applies(on_grid, from_target, levels) {
+            if all_have_it {
+                self.bind_ge_grid(&ge_grid::OFF);
             }
-        };
-        self.bind_ge_grid(&values);
+            return false;
+        }
+        if !all_have_it && ge_grid::PLAIN_PROGRAMS.load(Ordering::Relaxed) {
+            let start = draw_clock();
+            let raw = draw.flags & draw_flags::RAW_VERTICES != 0;
+            // (In the arena a draw's place is another every frame: its texture's.)
+            let place = if draw.flags & draw_flags::RAW_PSP_RAM != 0 {
+                draw.first_vertex
+            } else {
+                !frame.textures().get(draw.texture as usize).map_or(0, |texture| texture.address)
+            };
+            let key = place ^ draw.index_count << 20;
+            let magnified = raw && self.magnified_memo.known(key) || {
+                let window = if raw { raw_window(frame, draw) } else { None };
+                let mut looked = false;
+                let mut read = |offset: usize, bytes: usize, room: &mut [u32; ge_grid::READ_WORDS]| {
+                    looked = true;
+                    let (place, end) = window?;
+                    let from = place + offset;
+                    let skip = from & 3;
+                    if from + bytes > end || skip + bytes > core::mem::size_of_val(room) {
+                        return None;
+                    }
+                    // Safe: inside the block the GPU reads the draw's vertices from,
+                    // mapped and only read (the up to 3 bytes before them too: its
+                    // mapping starts at a page), and inside the room.
+                    unsafe { crate::platform::psp_copy(room.as_mut_ptr() as *mut u8, (from - skip) as *const u8, (skip + bytes) as u32) };
+                    Some(skip)
+                };
+                let magnified = ge_grid::magnified(frame, draw, (width, height), linear, &mut read);
+                if magnified && looked {
+                    self.magnified_memo.note(key);
+                }
+                magnified
+            };
+            stats().magnified_us += draw_clock().wrapping_sub(start);
+            if !magnified {
+                stats().plain_program_draws += 1;
+                return false;
+            }
+        }
+        self.bind_ge_grid(&ge_grid::uniform(width, height, linear));
+        !all_have_it
+    }
+
+    /// Fragment program `program` for a draw that may be magnified
+    /// (`use_ge_grid`): its twin with the centre texels; `program` itself
+    /// where it has none (counted: `magnified_missed`).
+    fn magnified_fragment(&mut self, program: *mut gxm::FragmentProgram) -> *mut gxm::FragmentProgram {
+        match self.programs.magnified_program(program) {
+            Some(twin) => {
+                stats().magnified_draws += 1;
+                twin
+            }
+            None => {
+                stats().magnified_missed += 1;
+                program
+            }
+        }
     }
 
     /// Binds `values` (core ge_grid `uniform`) as the textured fragment
-    /// programs' uniform buffer `ge_grid::BUFFER` (`uGeGrid`, GeGridUv in
+    /// programs' uniform buffer `ge_grid::BUFFER` (`uGeGrid`, MagnifiedUv in
     /// nativeres_textured_f.cg) unless bound already: the rules off from the
     /// clear triangle's page, other values in the frame pool (the GPU reads
     /// them while it draws the frame; the state is forgotten when a scene
     /// begins, so a later frame binds its own). Without room in the pool: off.
-    fn bind_ge_grid(&mut self, values: &[f32; 8]) {
+    fn bind_ge_grid(&mut self, values: &[f32; 4]) {
         let bits = values.map(f32::to_bits);
         if self.state.ge_grid == Some(bits) {
             return;
         }
         let off = nativeres_core::ge_grid::OFF.map(f32::to_bits);
-        let pooled = if bits == off { null_mut() } else { frame_pool_alloc(32, UNIFORM_ALIGN) as *mut [f32; 8] };
+        let pooled = if bits == off { null_mut() } else { frame_pool_alloc(16, UNIFORM_ALIGN) as *mut [f32; 4] };
         let (buffer, bound) = if pooled.is_null() {
             (basic_programs::ge_grid_off(), off)
         } else {
-            // Safe: 32 bytes of the frame pool, ours this frame, GPU-readable.
+            // Safe: 16 bytes of the frame pool, ours this frame, GPU-readable.
             unsafe { pooled.write(*values) };
             (pooled as *const c_void, bits)
         };
@@ -4031,7 +4090,7 @@ impl Draws {
             }
             draw
         };
-        self.use_ge_grid(frame, draw, texture, grid.is_some(), from_target);
+        let magnified = self.use_ge_grid(frame, draw, texture, grid.is_some(), from_target);
         // Triangles the GE samples off the texel's centre (core
         // `GridSampling`): the TEXEL_SNAP program, drawn per run of triangles
         // with the same offset (below), from a triangle list in the core's
@@ -4077,7 +4136,7 @@ impl Draws {
         if let Some((hash, words)) = &kind {
             // Safe: display thread only.
             if let Some(known) = unsafe { KINDS.get() }.find(*hash, words).copied() {
-                self.draw_known_kind(frame, draw, &known, texture, palette, indices, index_count);
+                self.draw_known_kind(frame, draw, &known, texture, palette, indices, index_count, magnified);
                 return;
             }
         }
@@ -4637,6 +4696,12 @@ impl Draws {
             }
             None => None,
         };
+        // Its twin with the centre texels, the same uniforms (`magnified`:
+        // never with a twin of the kinds above, whose draws the rule leaves out).
+        let plain_fragment = fragment;
+        if magnified && !fragment.is_null() {
+            fragment = self.magnified_fragment(fragment);
+        }
         // (Setting the uniforms takes it: kept for the near plane's pieces.)
         let slope_uniform = self.slope_uniform;
         let read_stencil = if read { stencil_state } else { None };
@@ -4777,7 +4842,7 @@ impl Draws {
                     };
                     if let Some(uniforms) = uniforms {
                         // Safe: display thread only.
-                        unsafe { KINDS.get() }.keep(hash, words, DrawKind { set, program, fragment, uniforms });
+                        unsafe { KINDS.get() }.keep(hash, words, DrawKind { set, program, fragment: plain_fragment, uniforms });
                     }
                 }
             }
@@ -5153,7 +5218,7 @@ impl Draws {
     /// The rest of `draw_textured` for a draw of a `kind` seen before.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn draw_known_kind(&mut self, frame: &Frame, draw: &Draw, kind: &DrawKind, texture: &TextureObject, palette: *const c_void, indices: *const u16, index_count: u32) {
+    fn draw_known_kind(&mut self, frame: &Frame, draw: &Draw, kind: &DrawKind, texture: &TextureObject, palette: *const c_void, indices: *const u16, index_count: u32, magnified: bool) {
         let (Some(blocks), Some(colors)) = (frame.raw_transform_of(draw), frame.raw_colors_of(draw)) else {
             return; // can't happen (as in `draw_textured`)
         };
@@ -5168,7 +5233,8 @@ impl Draws {
             // Safe: inside the raw arena.
             unsafe { raw_vertices.add(draw.first_vertex as usize) as *const c_void }
         };
-        self.use_raw_transform(frame, draw, kind.set, kind.program, blocks, colors, [1.0, 1.0], kind.fragment);
+        let fragment = if magnified { self.magnified_fragment(kind.fragment as *mut gxm::FragmentProgram) } else { kind.fragment as *mut gxm::FragmentProgram };
+        self.use_raw_transform(frame, draw, kind.set, kind.program, blocks, colors, [1.0, 1.0], fragment);
         match kind.uniforms {
             KindUniforms::Kept { reserve, buffer } => {
                 if FRAGMENT_IN_USE.load(Ordering::Relaxed) != reserve {
