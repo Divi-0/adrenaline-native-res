@@ -941,6 +941,10 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         }
     }
     let image = raster::render_frame(&frame, &mut dump.memory, dump.original.as_ref());
+    print_texture_gaps(&frame, &dump.memory, &raster::textures_from_memory());
+    if std::env::var_os("REPLAY_ZERO_BLOCKS").is_some() {
+        print_zero_blocks(&frame, &dump.memory, &raster::textures_from_memory());
+    }
     raster::print_blend_stats();
     raster::print_zero_test();
     {
@@ -1108,6 +1112,57 @@ fn print_palette_gaps(frame: &nativeres_core::frame::Frame, memory: &dump_file::
         .collect();
     if !missing.is_empty() {
         println!("dump gap: {} of {} palettes not in the dump (read as zeros): {}", missing.len(), palettes.count(), missing.join(" "));
+    }
+}
+
+/// The textures of `drawn` (indices, those the picture took from the dump's
+/// memory) whose texels the dump lacks: a dump gap too, the picture was drawn
+/// without them. The Vita leaves out the VRAM blocks its copy didn't hold in
+/// the dumped frame.
+fn print_texture_gaps(frame: &nativeres_core::frame::Frame, memory: &dump_file::DumpMemory, drawn: &[usize]) {
+    let missing: Vec<String> = drawn
+        .iter()
+        .map(|&index| &frame.textures()[index])
+        .filter(|texture| nativeres_core::texture::data_size(texture).is_some_and(|size| memory.bytes(texture.address, size).is_none()))
+        .map(|texture| format!("{:08x}", texture.address))
+        .collect();
+    if !missing.is_empty() {
+        println!("dump gap: {} of {} textures not in the dump (drawn without them): {}", missing.len(), drawn.len(), missing.join(" "));
+    }
+}
+
+/// Debugging (REPLAY_ZERO_BLOCKS=1): the VRAM textures the picture took from
+/// the dump's memory (`drawn`) with 1 KiB blocks of nothing but zeros, and
+/// the VRAM palettes that are all zeros. Black texels or blocks recorded
+/// before the plugin's copy held them: dumps taken before the Vita left
+/// such blocks out can't tell.
+fn print_zero_blocks(frame: &nativeres_core::frame::Frame, memory: &dump_file::DumpMemory, drawn: &[usize]) {
+    use nativeres_core::memory::{fold_vram_mirror, physical, VRAM_END, VRAM_START};
+    let in_vram = |address: u32| (VRAM_START..VRAM_END).contains(&fold_vram_mirror(physical(address)));
+    for &index in drawn {
+        let texture = &frame.textures()[index];
+        let Some(data) = nativeres_core::texture::data_size(texture).and_then(|size| memory.bytes(texture.address, size)) else { continue };
+        if !in_vram(texture.address) || data.is_empty() {
+            continue;
+        }
+        // Split where the dump's blocks begin.
+        let first = (nativeres_core::dump::BLOCK_SIZE - physical(texture.address) % nativeres_core::dump::BLOCK_SIZE) as usize;
+        let (head, rest) = data.split_at(first.min(data.len()));
+        let blocks = std::iter::once(head).chain(rest.chunks(nativeres_core::dump::BLOCK_SIZE as usize));
+        let zero: Vec<bool> = blocks.map(|block| block.iter().all(|&byte| byte == 0)).collect();
+        let count = zero.iter().filter(|&&zero| zero).count();
+        if count > 0 {
+            let longest = zero.split(|&zero| !zero).map(<[bool]>::len).max().unwrap_or(0);
+            println!(
+                "zero blocks: texture {index} {:08x} {}x{} format {}: {count} of {} blocks, {longest} in a row",
+                texture.address, texture.width, texture.height, texture.format, zero.len()
+            );
+        }
+    }
+    for palette in frame.palettes().iter().filter(|palette| palette.address != 0 && in_vram(palette.address)) {
+        if memory.bytes(palette.address, 4 * palette.word_count).is_some_and(|bytes| bytes.iter().all(|&byte| byte == 0)) {
+            println!("zero blocks: palette {:08x}, all {} words", palette.address, palette.word_count);
+        }
     }
 }
 
