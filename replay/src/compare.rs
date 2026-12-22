@@ -77,25 +77,31 @@ pub fn print_box_difference(ours: &[u32], width: usize, original: &OriginalPictu
     );
 }
 
-/// Average difference (0..255) per region of a 6 x 4 grid.
+/// Average difference (0..255) per region of a 6 x 4 grid, and over the whole
+/// picture as the line `difference over all pixels: D`. Every one of our
+/// pixels counts against its PSP pixel (all four of a 2x2 block: one of them
+/// alone can get farther where the block gets closer).
 pub fn print_region_differences(ours: &[u32], original: &[u32], width: usize, height: usize) {
     let (columns, rows) = (6, 4);
+    let (mut all, mut all_count) = (0i64, 0i64);
     println!("average difference per region (0..255):");
     for row in 0..rows {
         let mut line = String::new();
         for column in 0..columns {
             let (mut total, mut count) = (0i64, 0i64);
-            for y in (row * height / rows..(row + 1) * height / rows).step_by(2) {
-                for x in (column * width / columns..(column + 1) * width / columns).step_by(2) {
+            for y in row * height / rows..(row + 1) * height / rows {
+                for x in column * width / columns..(column + 1) * width / columns {
                     let (a, b) = (channels(ours[y * width + x]), channels(original[y * width + x]));
                     total += (0..3).map(|i| (a[i] - b[i]).abs() as i64).sum::<i64>();
                     count += 3;
                 }
             }
             line.push_str(&format!("{:6.1}", total as f64 / count as f64));
+            (all, all_count) = (all + total, all_count + count);
         }
         println!("{line}");
     }
+    println!("difference over all pixels: {:.4}", all as f64 / all_count as f64);
 }
 
 /// `--grain`: how much neighbouring PSP pixels of our picture differ (our

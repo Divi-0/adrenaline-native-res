@@ -9,8 +9,9 @@
 //!
 //! - `hash`: the hash of the frame description (draws, vertices, textures)
 //!   the capture produced. Any change to what would be drawn changes it.
-//! - `diff`: the mean difference (0..255) between our picture and the
-//!   game's own picture stored in the dump, at 480x272.
+//! - `diff`: the mean difference (0..255) between our picture (960x544) and
+//!   the game's own picture stored in the dump (480x272, each pixel 2x2 big):
+//!   all four of our pixels count against their PSP pixel.
 //!
 //! The test replays every dump with the `replay` binary and fails if a hash
 //! changed, saying whether the picture got closer to the game's (an
@@ -102,26 +103,11 @@ fn replay(name: &str, dump: &Path, out_dir: &Path, mode: &Mode) -> std::result::
     }
     let summary = text.lines().find_map(|line| line.strip_prefix("frame: ")).unwrap_or("").to_string();
 
-    // "average difference per region (0..255):" followed by rows of numbers.
-    let mut values = Vec::new();
-    let mut in_table = false;
-    for line in text.lines() {
-        if line.starts_with("average difference") {
-            in_table = true;
-            continue;
-        }
-        if in_table {
-            let row: Vec<f64> = line.split_whitespace().filter_map(|value| value.parse().ok()).collect();
-            if row.is_empty() {
-                break;
-            }
-            values.extend(row);
-        }
-    }
-    if values.is_empty() {
-        return Err(format!("no difference table (dump without original picture?):\n{text}"));
-    }
-    let diff = values.iter().sum::<f64>() / values.len() as f64;
+    let diff = text
+        .lines()
+        .find_map(|line| line.strip_prefix("difference over all pixels: "))
+        .and_then(|value| value.trim().parse().ok())
+        .ok_or_else(|| format!("no difference (dump without original picture?):\n{text}"))?;
     Ok(Result { hash, diff, summary })
 }
 
@@ -172,7 +158,7 @@ fn write_expected(path: &Path, results: &BTreeMap<String, Result>, mode: &Mode) 
     let mut text = format!(
         "# Regression baseline for replay/tests/regression.rs: per dump in\n\
          # dumps/, the frame description hash and the mean difference (0..255)\n\
-         # to the game's own picture, replayed with [{}]. Rewritten by\n\
+         # of all our pixels to the game's own picture, replayed with [{}]. Rewritten by\n\
          #   NATIVERES_UPDATE_EXPECTED=1 cargo test --release -p nativeres-replay --test regression\n",
         mode.flags.join(" ")
     );
