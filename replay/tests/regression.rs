@@ -55,10 +55,11 @@ use common::{in_parallel, scene_flags, tests_dir, Mode, MODES};
 /// but small rounding changes shouldn't be called improvements).
 const DIFF_TOLERANCE: f64 = 0.05;
 
-/// Scenes whose dumps lack a few palettes (`dump gap:` lines), accepted as
-/// they are. nfs_ULES00025/menu: two VRAM palettes (041fd400, 041fe800) of
-/// one draw each, whose blocks the Vita didn't have yet in the dumped frame.
-const KNOWN_GAPS: &[&str] = &["nfs_ULES00025/menu"];
+/// Scenes whose dumps lack a few palettes or textures, accepted as they are,
+/// each with the end of its one `dump gap:` line: any other gap still fails.
+/// nfs menu: two VRAM palettes of one draw each, whose blocks the Vita didn't
+/// have yet in the dumped frame.
+const KNOWN_GAPS: &[(&str, &str)] = &[("nfs_ULES00025/menu", "(read as zeros): 041fe800 041fd400")];
 
 #[derive(Clone, Debug, PartialEq)]
 struct Result {
@@ -92,12 +93,12 @@ fn replay(name: &str, dump: &Path, out_dir: &Path, mode: &Mode) -> std::result::
     if let Some(broken) = text.lines().find(|line| line.starts_with("BROKEN: ")) {
         return Err(broken.to_string());
     }
-    // A dump that lacks some of its palettes replays them as zeros: its
-    // baseline would pin a picture the game never showed.
-    if let Some(gap) = text.lines().find(|line| line.starts_with("dump gap: ")) {
-        if !KNOWN_GAPS.contains(&name) {
-            return Err(format!("{gap}: take the dump again with a plugin that records them"));
-        }
+    // A dump that lacks some of its palettes replays them as zeros, one that
+    // lacks textures leaves them out: its baseline would pin a picture the
+    // game never showed.
+    let known = |gap: &str| KNOWN_GAPS.iter().any(|(scene, end)| *scene == name && gap.ends_with(end));
+    if let Some(gap) = text.lines().find(|line| line.starts_with("dump gap: ") && !known(line)) {
+        return Err(format!("{gap}: take the dump again with a plugin that records them"));
     }
     let summary = text.lines().find_map(|line| line.strip_prefix("frame: ")).unwrap_or("").to_string();
 

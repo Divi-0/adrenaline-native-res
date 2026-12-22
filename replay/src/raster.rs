@@ -141,6 +141,17 @@ thread_local! {
     static FEEDBACK_CARRY: std::cell::RefCell<Vec<(u32, Vec<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The frame textures the last `render_frame` drew with from the dump's
+    /// memory (not from a picture of ours).
+    static FROM_MEMORY: std::cell::RefCell<std::collections::BTreeSet<usize>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// `FROM_MEMORY`, as indices into `Frame::textures`.
+pub fn textures_from_memory() -> Vec<usize> {
+    FROM_MEMORY.with(|textures| textures.borrow().iter().copied().collect())
+}
+
 /// Renders `frame` and returns 960x544 RGBA pixels. `previous`: the
 /// picture of the other framebuffer, if the dump has one (its original
 /// picture, see `other_framebuffer`).
@@ -270,6 +281,7 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
         }
     }
 
+    FROM_MEMORY.with(|textures| textures.borrow_mut().clear());
     // The Vita screen is cleared to opaque black before drawing.
     let mut screen = vec![0xFF00_0000u32; WIDTH * HEIGHT];
     // Depth per pixel (0..1), far (1) at first as every GXM scene on the
@@ -494,6 +506,12 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 let (_, picture, _) = offscreen.iter().find(|(framebuffer, _, _)| offscreen::reads_framebuffer(texture, *framebuffer))?;
                 Some(target_texture(texture, picture))
             });
+        if from_target.is_none() && draw.flags & draw_flags::TEXTURED != 0 {
+            let read = |texture: &&TextureDescriptor| previous.is_none() || !other_framebuffer(texture, frame);
+            if frame.textures().get(draw.texture as usize).filter(read).is_some() {
+                FROM_MEMORY.with(|textures| textures.borrow_mut().insert(draw.texture as usize));
+            }
+        }
         // Measuring: REPLAY_NATIVE=1 shades every draw at the PSP's own
         // resolution (each pixel at the centre of its PSP pixel: a 1x
         // picture shown doubled), 2 only the draws into off-screen targets
