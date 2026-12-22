@@ -1140,6 +1140,24 @@ impl Transform {
         Self::skin_raw(&self.fast, self.bone_count, raw)
     }
 
+    /// `Texgen::apply` for a vertex of this transform. The GE generates
+    /// texture coordinates from the skinned vertex: the bones are applied
+    /// first, to the position and the normal (PPSSPP: the vertex decoder
+    /// skins both, GPU/Software/TransformUnit.cpp `ReadVertex` then takes
+    /// them as the texgen's source). Phantasy Star Portable's enemies: bones
+    /// into view space and one fixed matrix that spreads the normal's x and
+    /// y over the glow texture; with the normals as they lie in memory only
+    /// a sliver of the glow showed.
+    pub fn apply_texgen(&self, texgen: &Texgen, raw: &Raw3d, normal: Option<[f32; 3]>, vertex: &mut FrameVertex) {
+        if self.bone_count == 0 || !TEXGEN_SKINNED.load(core::sync::atomic::Ordering::Relaxed) {
+            return texgen.apply(raw, normal, vertex);
+        }
+        // The skinned position has its scale already.
+        let skinned = Raw3d { position: self.model_position(raw), ..*raw };
+        let normal = normal.map(|normal| self.skin_normal(&raw.weights, normal));
+        Texgen { position_scale: 1.0, ..*texgen }.apply(&skinned, normal, vertex)
+    }
+
     /// A lit vertex's normal in model space (for `Lights::color`): skinned
     /// like its position, with the bones' 3x3 parts (weights x bone x
     /// normal, summed; not normalized, `Lights` does that), as PPSSPP's
@@ -1962,6 +1980,11 @@ pub static RAW_TEXGEN: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// and the triangle failed the test for a frame.
 pub static RAW_TEXGEN_NORMAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
+/// Texgen of skinned vertices from the skinned position or normal
+/// (`Transform::apply_texgen`; true, default) or from the vertex as it lies
+/// in memory (false, before 2026-12-21). Debug `skinnedtexgen`.
+pub static TEXGEN_SKINNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Texgen {
     source: u32,
@@ -2230,6 +2253,49 @@ mod texgen_tests {
         let (u, _) = plain.uv(&raw([0.0; 3], [0.0; 2]), Some([3.0, 0.0, 4.0]));
         assert!((u - 3.0 / 5.0).abs() < 1e-6, "{u}");
         assert!(plain.needs_normal() && !Texgen::of(&ge_with(1, matrix), POSITION_16).unwrap().needs_normal());
+    }
+
+    /// Phantasy Star Portable's enemies (2026-12-21): the bones turn the
+    /// model into view space, the texgen matrix is a fixed map of the view
+    /// space normal's x and y onto the glow texture. Source: the skinned
+    /// normal (normalized), and for texgen from the position the skinned one.
+    #[test]
+    fn texgen_of_skinned_vertices_takes_the_skinned_vertex() {
+        let upload = |ge: &mut GeState, number: u8, data: u8, values: &[f32]| {
+            ge.set_register(Command((number as u32) << 24));
+            for value in values {
+                ge.set_register(Command(((data as u32) << 24) | (value.to_bits() >> 8)));
+            }
+        };
+        let matrix = [0.5, 0.0, 0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.0];
+        // s16 normals and positions, two u8 weights.
+        let format = VertexFormat(2 << 5 | 2 << 7 | 1 << 9 | 1 << 14);
+        // Both bones: model z -> view x, model x -> view y, model y -> view z, 8 times as large; the second moves too.
+        let turn = [0.0, 8.0, 0.0, 0.0, 0.0, 8.0, 8.0, 0.0, 0.0];
+        let vertex = Raw3d { weights: [0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], ..raw([16384.0, 0.0, 0.0], [0.0; 2]) };
+        let texgen_of = |source: u32| {
+            let mut ge = ge_with(1 | source << 8, matrix);
+            for (register, value) in [(op::VIEWPORT_X_SCALE, 240.0f32), (op::VIEWPORT_Y_SCALE, -136.0), (op::VIEWPORT_Z_SCALE, -100.0)] {
+                ge.set_register(Command(((register as u32) << 24) | (value.to_bits() >> 8)));
+            }
+            let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+            upload(&mut ge, op::WORLD_MATRIX_NUMBER, op::WORLD_MATRIX_DATA, &identity);
+            upload(&mut ge, op::VIEW_MATRIX_NUMBER, op::VIEW_MATRIX_DATA, &identity);
+            let projection = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            upload(&mut ge, op::PROJECTION_MATRIX_NUMBER, op::PROJECTION_MATRIX_DATA, &projection);
+            let bones: Vec<f32> = turn.iter().copied().chain([0.0; 3]).chain(turn).chain([0.0, 0.5, 0.0]).collect();
+            upload(&mut ge, op::BONE_MATRIX_NUMBER, op::BONE_MATRIX_DATA, &bones);
+            let (transform, texgen) = (Transform::new(&ge, format), Texgen::of(&ge, format).unwrap());
+            let mut made = FrameVertex::default();
+            transform.apply_texgen(&texgen, &vertex, Some([0.0, 0.0, 0.7]), &mut made);
+            (made.u, made.v)
+        };
+        // The normal along model z looks along view x: u = 0.5 + 0.5, v = 0.5.
+        let (u, v) = texgen_of(2);
+        assert!((u - 1.0).abs() < 1e-5 && (v - 0.5).abs() < 1e-5, "{u} {v}");
+        // Position (0.5, 0, 0) -> view y 4 + 0.25: v = 0.5 - 0.5 * 4.25.
+        let (u, v) = texgen_of(0);
+        assert!((u - 0.5).abs() < 1e-5 && (v + 1.625).abs() < 1e-5, "{u} {v}");
     }
 
     /// A projective texgen (TEXTURE_MAP_MODE 1, the matrix's third row not
