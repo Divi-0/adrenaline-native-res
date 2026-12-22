@@ -163,6 +163,24 @@ pub fn ge_positions(title_id: &[u8]) -> bool {
     !FLOAT_POSITION_GAMES.contains(&&title_id[..length])
 }
 
+/// Games drawn with the mean of the GE's cut to 1/16 texel taken off their
+/// texture coordinates (ge_grid `TEXEL_SHIFT`). None: the offset is the GE's
+/// in every game (the coordinates of its own planes, cut, lie 0.02 .. 0.04
+/// texel below ours on average), but against Sony's pictures (replay as the
+/// Vita draws, 2026-12-22) some games get closer with it (Phantasy Star
+/// Portable's hub 3.623 -> 3.574, Need for Speed's guard rail 2.957 ->
+/// 2.663), others farther: Final Fantasy's field 2.119 -> 2.142 and Monster
+/// Hunter's camp 5.363 -> 5.388, nearly all of it by one full-screen light
+/// layer each, which the offset makes 0.05 .. 0.08 level brighter where our
+/// picture is 0.5 .. 0.8 level too bright already.
+const SHIFTED_GAMES: &[&[u8]] = &[];
+
+/// Whether the game `title_id` (NUL-terminated or not) is one of them.
+pub fn texel_shift(title_id: &[u8]) -> bool {
+    let length = title_id.iter().position(|&byte| byte == 0).unwrap_or(title_id.len());
+    SHIFTED_GAMES.contains(&&title_id[..length])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +191,13 @@ mod tests {
         assert!(!ge_positions(b"ULUS10442"));
         for game in [&b"ULES00318\0"[..], b"ULES00581", b"ULES00986", b"UCES00842", b"ULES00025", b"ULJM06081", b"ULES01218", b"\0", b""] {
             assert!(ge_positions(game));
+        }
+    }
+
+    #[test]
+    fn no_game_shifts_its_texture_coordinates() {
+        for game in [&b"ULES01218\0"[..], b"ULES00986", b"ULES00318", b"ULES00025", b"ULUS10442", b"ULES00581", b"ULJM06081", b"UCES00842", b"\0", b""] {
+            assert!(!texel_shift(game), "{:?}", game);
         }
     }
 

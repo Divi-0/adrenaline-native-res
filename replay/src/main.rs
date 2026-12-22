@@ -478,6 +478,13 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
     if std::env::var_os("REPLAY_CUT_NEAREST").is_some() {
         nativeres_core::ge_grid::CUT_LINEAR.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--texel-shift`, `--no-texel-shift`: the cut as a constant offset of
+    // the texture coordinates (core ge_grid `TEXEL_SHIFT`, debug `texelshift`).
+    for (flag, on) in [("--texel-shift", true), ("--no-texel-shift", false)] {
+        if std::env::args().any(|arg| arg == flag) {
+            nativeres_core::ge_grid::TEXEL_SHIFT.store(on, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     // The texel rules one by one (debug `texelcut`, `nearesttie`, `centretexels`).
     for (flag, rule) in [
         ("--no-texel-cut", &nativeres_core::ge_grid::TEXEL_CUT),

@@ -1907,6 +1907,8 @@ struct GxmState {
     /// The corner positions (`Draws::positions`) the raw or 3D program's
     /// uniforms were set for.
     positions: (bool, bool),
+    /// The texture coordinate offset (`Draws::uv_shift`) in the raw program's.
+    uv_shift: [f32; 2],
     /// The dither matrix whose texture is on texture unit 1
     /// (`use_dither_texture`).
     dither_matrix: Option<u64>,
@@ -1988,6 +1990,7 @@ const FORGOTTEN: GxmState = GxmState {
     raw_viewport: None,
     raw_spread: 0.0,
     positions: (false, false),
+    uv_shift: [0.0; 2],
     dither_matrix: None,
     textured_far: 0.0,
     read_uniforms: None,
@@ -2048,6 +2051,8 @@ pub struct Draws {
     /// `draw_positions`: on the GE's 1/16 grid, off the sample lines), set
     /// as it begins (`draw_textured`, `draw_colored`, `draw_depth_only`).
     positions: (bool, bool),
+    /// The offset of the draw's texture coordinates (core ge_grid `shift`).
+    uv_shift: [f32; 2],
     /// The alpha-test program's range uniform as last set (bits).
     alpha_test_cache: [u32; 4],
     /// The draw's SLOPE_LOD sibling (setting `slopemip`): its uTexSize and
@@ -2105,6 +2110,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     ties: nativeres_core::tie_levels::TieLevels::new(),
     plane: None,
     positions: (false, false),
+    uv_shift: [0.0; 2],
     alpha_test_cache: [0; 4],
     slope_uniform: None,
     alpha_log: [(0, 0, 0); ALPHA_LOG_KINDS],
@@ -2665,10 +2671,12 @@ impl Draws {
 
     /// The GE's texel rules (core ge_grid) for textured draw `draw` with
     /// `texture`: `uGeGrid` as the rules are switched, off for draws they
-    /// leave out (`ge_grid::applies`; `on_grid`: on the texel grid).
+    /// leave out (`ge_grid::applies`; `on_grid`: on the texel grid). Also
+    /// the draw's `uv_shift`, for a program filtering by the texture unit.
     fn use_ge_grid(&mut self, frame: &Frame, draw: &Draw, texture: &TextureObject, on_grid: bool, from_target: bool) {
         let rules = nativeres_core::ge_grid::rules();
-        let values = if rules == nativeres_core::ge_grid::Rules::NONE {
+        self.uv_shift = [0.0; 2];
+        let values = if rules == nativeres_core::ge_grid::Rules::NONE && !nativeres_core::ge_grid::TEXEL_SHIFT.load(Ordering::Relaxed) {
             nativeres_core::ge_grid::OFF
         } else {
             // Safe: a texture description of ours.
@@ -2677,7 +2685,9 @@ impl Draws {
             };
             if nativeres_core::ge_grid::applies(on_grid, from_target, levels) {
                 let linear = draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures();
-                nativeres_core::ge_grid::uniform(width, height, linear, nativeres_core::ge_grid::transformed(frame, draw), rules)
+                let transformed = nativeres_core::ge_grid::transformed(frame, draw);
+                self.uv_shift = nativeres_core::ge_grid::shift(width, height, linear, false, transformed);
+                nativeres_core::ge_grid::uniform(width, height, linear, transformed, rules)
             } else {
                 nativeres_core::ge_grid::OFF
             }
@@ -3329,6 +3339,7 @@ impl Draws {
             || bones_changed
             || uv_scale != self.state.uv_scale
             || self.positions != self.state.positions
+            || self.uv_shift != self.state.uv_shift
         {
             let buffer = reserve_vertex_uniforms();
             let format = VertexFormat(draw.vertex_format);
@@ -3336,10 +3347,11 @@ impl Draws {
             let format_uniform = [format.position_scale(), ((draw.vertex_format >> 2) & 7) as f32, self.positions.0 as u32 as f32, self.positions.1 as u32 as f32];
             // Texgen draws gone raw: their own (`RawColors::texgen`).
             let raw_uv = nativeres_core::raw_blocks::raw_uv_of(camera, format, colors);
+            let (raw_uv, texgen_v) = nativeres_core::ge_grid::shifted_raw_uv(raw_uv, colors.texgen_v, colors.texgen_from_normal(), self.uv_shift);
             set_raw_uniforms(buffer, &uniforms, matrix, (transform, camera), uv_scale, &format_uniform, &raw_uv, colors);
             if let Some(skinning) = skinning {
                 set_uniform(buffer, skinning.scale, 4, floats(&colors.scale));
-                set_uniform(buffer, skinning.texgen_v, 4, floats(&colors.texgen_v));
+                set_uniform(buffer, skinning.texgen_v, 4, texgen_v.as_ptr());
                 if skinning.variant.lights() {
                     if let Some(lights) = raw_light_set(frame, transform) {
                         // The point-light programs read the whole set, the others
@@ -3357,6 +3369,7 @@ impl Draws {
             self.state.uv_scale = uv_scale;
             self.state.raw_spread = spread;
             self.state.positions = self.positions;
+            self.state.uv_shift = self.uv_shift;
         }
         self.use_raw_viewport(camera, spread);
     }
@@ -3781,10 +3794,11 @@ impl Draws {
     /// can read them (our programs' matrix does the scaling and the depth);
     /// only textures from our render targets need their texture coordinates
     /// scaled. Draws without fog have fog 1 in every vertex (the core makes
-    /// sure). Screen-space corners where the GE puts them with `positions`
+    /// sure). The texture coordinates moved by `uv_shift` (core ge_grid
+    /// `shift`). Screen-space corners where the GE puts them with `positions`
     /// (the viewport centre and `Draws::positions`, core ge_math
     /// `corner_position`). None if the pool is full.
-    fn textured_vertices(frame: &Frame, draw: &Draw, uv_scale: [f32; 2], positions: Option<(Option<(f32, f32)>, (bool, bool))>) -> Option<&'static mut [FrameVertex]> {
+    fn textured_vertices(frame: &Frame, draw: &Draw, uv_scale: [f32; 2], uv_shift: [f32; 2], positions: Option<(Option<(f32, f32)>, (bool, bool))>) -> Option<&'static mut [FrameVertex]> {
         let first = draw.first_vertex as usize;
         let vertices = frame.vertices.get(first..first.checked_add(draw.vertex_count as usize)?)?;
         let out = frame_pool_alloc(draw.vertex_count * core::mem::size_of::<FrameVertex>() as u32, 16) as *mut FrameVertex;
@@ -3800,6 +3814,7 @@ impl Draws {
                 vertex.v *= uv_scale[1];
             }
         }
+        shift_texcoords(out, uv_shift);
         if let Some((centre, ways)) = positions.filter(|(_, (grid, lines))| *grid || *lines) {
             for vertex in out.iter_mut() {
                 (vertex.x, vertex.y) = nativeres_core::ge_math::corner_position(vertex.x, vertex.y, centre, ways);
@@ -4497,6 +4512,11 @@ impl Draws {
                 stats().ge_filter_draws += 1;
             }
         }
+        // Such a program cuts the coordinates itself: no offset for the
+        // bilinear filter (core ge_grid `shift`; the nearest one's stays).
+        if ge_size.is_some() && (draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) {
+            self.uv_shift = [0.0; 2];
+        }
         // Wide textures (core `GpuFormat::Wide16`: God of War's palette and
         // 8888 textures as U16x4): the GE filter by the program's GE_WIDE
         // sibling, two LINEAR reads instead of four point samples, the same
@@ -4791,6 +4811,8 @@ impl Draws {
                 check_tail = check_stride;
             } else if draw.flags & draw_flags::CACHED_VERTICES != 0 {
                 // In the vertex cache (GPU memory): drawn from there, no copy.
+                // (Its program has no offset for texture coordinates.)
+                stats().uv_shift_missed += (self.uv_shift != [0.0; 2]) as u32;
                 let vertex_cache = vertex_cache_of(frame);
                 if transform.is_none() || vertex_cache.is_null() {
                     return; // can't happen: cached draws always have both
@@ -4807,7 +4829,7 @@ impl Draws {
                 // The 3D program scales texture coordinates itself (uUvScale).
                 // (Screen-space corners only: the 3D program places its own.)
                 let positions = transform.is_none().then_some((ge_centre, self.positions));
-                let Some(vertices) = Self::textured_vertices(frame, draw, if transform.is_some() { [1.0, 1.0] } else { uv_scale }, positions)
+                let Some(vertices) = Self::textured_vertices(frame, draw, if transform.is_some() { [1.0, 1.0] } else { uv_scale }, self.uv_shift, positions)
                 else {
                     return; // the frame pool is full
                 };
@@ -5034,6 +5056,8 @@ impl Draws {
             nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
             if let Some(near) = near.filter(|near| near.corner_count != 0) {
                 // The pieces: screen-space corners of ours, the same fragment program.
+                // (Kept for other draws, which have their own `uv_shift`.)
+                let corners = shifted_corners(near.corners, near.corner_count, self.uv_shift);
                 self.use_draw_viewport();
                 let (vertex, wvp) = (self.programs.textured.vertex, self.programs.textured.wvp);
                 let matrix = self.native_matrix();
@@ -5045,7 +5069,7 @@ impl Draws {
                 } else {
                     self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
                 }
-                gxm::sceGxmSetVertexStream(context(), 0, near.corners as *const c_void);
+                gxm::sceGxmSetVertexStream(context(), 0, corners as *const c_void);
                 note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLES, gxm::INDEX_FORMAT_U16, near.numbers as *const c_void, near.corner_count));
                 return;
             }
@@ -6093,6 +6117,37 @@ struct RawSkinning {
 
 fn raw_skinning(set: &crate::programs::RawSet) -> RawSkinning {
     RawSkinning { variant: set.variant, scale: set.scale, lights: set.lights, skin: set.skin, bones: set.bones, texgen_v: set.texgen_v }
+}
+
+/// `vertices` with their texture coordinates moved by `shift` (core ge_grid `shift`).
+fn shift_texcoords(vertices: &mut [FrameVertex], shift: [f32; 2]) {
+    if shift != [0.0; 2] {
+        for vertex in vertices {
+            vertex.u += shift[0];
+            vertex.v += shift[1];
+        }
+    }
+}
+
+/// The `count` corners at `corners` with their texture coordinates moved by
+/// `shift`, in the frame pool; as they are without a shift or without room.
+///
+/// # Safety
+/// `corners` holds `count` corners.
+unsafe fn shifted_corners(corners: *const FrameVertex, count: u32, shift: [f32; 2]) -> *const FrameVertex {
+    if shift == [0.0; 2] {
+        return corners;
+    }
+    let out = frame_pool_alloc(count * core::mem::size_of::<FrameVertex>() as u32, 16) as *mut FrameVertex;
+    if out.is_null() {
+        return corners;
+    }
+    // Safe: room for `count` corners, just allocated.
+    unsafe {
+        core::ptr::copy_nonoverlapping(corners, out, count as usize);
+        shift_texcoords(core::slice::from_raw_parts_mut(out, count as usize), shift);
+    }
+    out
 }
 
 /// The uniforms all raw programs (and the sprite program) share.
