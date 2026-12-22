@@ -831,6 +831,37 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
             );
         }
     }
+    // Debugging: REPLAY_SCREEN_RANGE=1, the small float layers facing the
+    // screen (core `near_cut::asks_facing`): how many, and each one with a
+    // vertex past the GE's screen range, its corners in PSP pixels. (Test
+    // facing_range.)
+    if std::env::var_os("REPLAY_SCREEN_RANGE").is_some() {
+        use nativeres_core::{near_cut, opaque_source, vertex::VertexFormat};
+        let mut asked = 0;
+        for (index, draw) in frame.draws().iter().enumerate() {
+            let Some((transform, camera)) = frame.raw_transform_of(draw).filter(|(transform, camera)| near_cut::asks_facing(draw, transform, camera)) else { continue };
+            let runs = draw.flags & nativeres_core::frame::draw_flags::INDEX_RUNS != 0;
+            let Some((first, end)) = frame.stored_indices(draw).and_then(|stored| opaque_source::stored_span(stored, runs)) else { continue };
+            let layout = VertexFormat(draw.vertex_format).layout();
+            let stride = layout.size as usize;
+            let from = draw.first_vertex as usize + first as usize * stride + layout.position_offset as usize;
+            let Some(bytes) = frame.raw_bytes().get(from..from + (end - first - 1) as usize * stride + 12) else { continue };
+            asked += 1;
+            if near_cut::FacingPlanes::new(&near_cut::planes_of(&near_cut::view_planes(camera), transform)).any_past(bytes, stride) {
+                let corners: Vec<String> = bytes
+                    .chunks(stride)
+                    .map(|vertex| {
+                        let position = [0, 4, 8].map(|at| f32::from_le_bytes(vertex[at..at + 4].try_into().unwrap()));
+                        let ([x, y, _, w], _) = nativeres_core::raw_blocks::clip_position(transform, camera, position);
+                        let [centre_x, centre_y, scale_x, scale_y] = camera.viewport;
+                        format!("{position:?} at {:.1},{:.1}", centre_x + scale_x * x / w, centre_y + scale_y * y / w)
+                    })
+                    .collect();
+                println!("screen range: draw {index} past it: {}", corners.join("; "));
+            }
+        }
+        println!("screen range: {asked} layers asked");
+    }
     // Debugging: REPLAY_DEPTH_CARRY=1, the screen's scenes as the Vita draws
     // a frame in GE order (frame_loop `draw_runs`: off-screen runs that can't
     // go first) and which of them load / store its depth (core

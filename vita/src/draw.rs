@@ -2362,6 +2362,7 @@ pub static nativeres_plan_optin_psp_depth_programs: u32 = sys::pages(core::mem::
 impl Draws {
     fn forget_state(&mut self) {
         self.state = FORGOTTEN;
+        self.near_view.forget();
         // Safe: display thread only.
         unsafe {
             KINDS.get().forget();
@@ -3811,7 +3812,8 @@ impl Draws {
     /// A raw draw's triangles next to the camera as the GE draws them (core
     /// `near_cut`): those with a corner off its screen range left out, those
     /// the near plane cuts taken out of the draw's index list and their pieces
-    /// made here. Only in games whose picture needs it (`game_quirks::near_cut`).
+    /// made here. Only in games whose picture needs it (`game_quirks::near_cut`),
+    /// and small float draws facing the screen in all (`near_cut::asks_facing`).
     /// None where the draw has no such triangle (known from its
     /// position format for nearly all: no vertex is read), or it is left to
     /// the GPU as before: positions whose format doesn't say (float, skinned),
