@@ -1157,6 +1157,7 @@ fn draw_one_black(
                 }
             }
         }
+        let before = CENTRE_COUNTS.with(|cell| *cell.borrow());
         draw_triangle(screen, depth, draw, texture, [a, b, c], frame.dither_matrix, frame.stencil_state_of(draw).filter(|_| {
             // Debugging: REPLAY_NO_STENCIL=<first>-<last> draws those draws
             // without their stencil state (which marks or tests matter).
@@ -1166,6 +1167,12 @@ fn draw_one_black(
             });
             !range.is_some_and(|range| range.contains(&index))
         }));
+        if let (true, false, true, Some(texture)) = (rules.centre, plain, plain_programs(), texture) {
+            let linear = draw.flags & draw_flags::LINEAR_FILTER != 0;
+            let size = [texture.width as f32, texture.height as f32];
+            let magnified = nativeres_core::ge_grid::triangle_magnified(&[a, b, c], size, nativeres_core::ge_grid::limit(linear), draw.transform == 0);
+            CENTRE_COUNTS.with(|cell| cell.borrow_mut().note_triangle(&before, magnified, linear));
+        }
     }
     if rules.centre && std::env::var("REPLAY_PLAIN_PROGRAMS").is_ok_and(|value| value == "2") {
         print_centre_draw(frame, draw, index, &centre_counts);
@@ -1639,6 +1646,7 @@ fn draw_triangle(
                             let counts = &mut cell.borrow_mut();
                             counts.pixels[plain as usize] += 1;
                             counts.moved[plain as usize] += moved as u64;
+                            counts.whole += (cx && cy) as u64;
                             if moved {
                                 // How far the sample moves (texels), at most.
                                 let far = |on: bool, d: (f32, f32)| if on { (d.0 * w).abs().max((d.1 * h).abs()) / 4.0 } else { 0.0 };
@@ -2145,6 +2153,31 @@ pub struct CentreCounts {
     pub moved: [u64; 2],
     /// The furthest a sample moved, in texels.
     pub furthest: f32,
+    /// Pixels at the PSP pixel's centre along both axes.
+    pub whole: u64,
+    /// The pixels of the draws with them by their triangle, bilinear draws
+    /// and nearest ones: [no pixel moved, every pixel moved along both axes,
+    /// the rest, called not magnified by `ge_grid::triangle_magnified`].
+    pub by_triangle: [[u64; 4]; 2],
+}
+
+impl CentreCounts {
+    /// A triangle's pixels (`self` since `before`).
+    fn note_triangle(&mut self, before: &CentreCounts, magnified: bool, linear: bool) {
+        let pixels = self.pixels[0] - before.pixels[0];
+        let kind = if self.moved[0] == before.moved[0] {
+            0
+        } else if self.whole - before.whole == pixels {
+            1
+        } else {
+            2
+        };
+        let row = &mut self.by_triangle[!linear as usize];
+        row[kind] += pixels;
+        if !magnified {
+            row[3] += pixels;
+        }
+    }
 }
 
 thread_local! {
@@ -2169,6 +2202,9 @@ fn print_centre_counts() {
             "centre texels: {} draws with them, {} pixels, {} moved; {} plain, {} pixels, {} missed",
             counts.draws[0], counts.pixels[0], counts.moved[0], counts.draws[1], counts.pixels[1], counts.moved[1]
         );
+        for (filter, [none, whole, mixed, called]) in ["bilinear", "nearest"].iter().zip(counts.by_triangle) {
+            println!("centre triangles, {filter}: pixels in ones with none moved {none}, all moved {whole}, some {mixed}; called not magnified {called}");
+        }
     }
 }
 
