@@ -6,6 +6,8 @@
 //! overall and in the HUD, no region farther. Skipped without the private
 //! test directory's files (see regression.rs).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -100,10 +102,43 @@ fn the_name_entry_stamps_lower_triangle_mixes_a_sixteenth_of_the_texel_below() {
     assert!(new[3][4] < old[3][4] - 0.15 && new[3][5] < old[3][5] - 0.15, "stamp regions {:.2} {:.2} -> {:.2} {:.2}", old[3][4], old[3][5], new[3][4], new[3][5]);
 }
 
+/// Phantasy Star Portable's 2D is raw layers facing the screen in
+/// perspective (core `texel_grid::RAW_LAYERS`). Drawn from the raw vertices
+/// they are the CPU route's pixels, all four of each PSP pixel: the whole
+/// map screen, the hub's line of text; `--no-raw-layers` (before) is not.
+#[test]
+fn raw_layers_show_the_cpu_routes_pixels() {
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
+    std::fs::create_dir_all(&out).unwrap();
+    // The scene, the box on our 960x544 picture.
+    for (scene, [left, top, right, bottom]) in [("map", [0, 0, 960, 544]), ("hub", [10, 10, 366, 50])] {
+        let name = format!("psp1_ULES01218/{scene}");
+        let dump = tests_dir().join(format!("dumps/{name}.bin"));
+        if !dump.exists() {
+            eprintln!("skipped: no {}", dump.display());
+            continue;
+        }
+        let picture = |kind: &str, flags: &[&str]| {
+            let place = out.join(format!("raw-layers-{scene}-{kind}.png"));
+            let status = Command::new(env!("CARGO_BIN_EXE_replay")).arg(&dump).arg(&place).args(flags).args(common::scene_flags(&name)).output().expect("can't run replay").status;
+            assert!(status.success(), "{scene} {kind}");
+            common::read_picture(&place)
+        };
+        let raw = picture("on", &["--raw", "--twice"]);
+        let before = picture("off", &["--raw", "--twice", "--no-raw-layers"]);
+        let cpu = picture("cpu", &["--cpu-transform"]);
+        let differ = |a: &[[u8; 4]]| (top..bottom).flat_map(|y| (left..right).map(move |x| y * 960 + x)).filter(|&at| a[at] != cpu[at]).count();
+        println!("{scene}: {} pixels off the CPU route's, {} before", differ(&raw), differ(&before));
+        assert_eq!(differ(&raw), 0, "{scene}");
+        assert!(differ(&before) > 4000, "{scene}: {}", differ(&before));
+    }
+}
+
 /// The display thread remembers grid results of small draws (core
 /// `texel_grid::grid_sampling_memo`, debug `gridmemo`): for every draw of
 /// every stored dump, new and remembered, the same result as testing it
-/// anew (`REPLAY_GRID_MEMO_CHECK`), on the CPU and the raw path.
+/// anew (`REPLAY_GRID_MEMO_CHECK`), on the CPU and the raw path; raw draws
+/// also as if the GPU read their vertices in place from PSP RAM.
 #[test]
 fn remembered_grid_results_equal_testing_anew() {
     let dumps = tests_dir().join("dumps");

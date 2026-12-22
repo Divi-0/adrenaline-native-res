@@ -236,6 +236,9 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             println!("draw {index}: {draw:x?}");
             println!("  texture: {:x?}", frame.textures().get(draw.texture as usize));
             // REPLAY_SHOW_CORNERS=n: the first n corners (12 by default).
+            if let Some((transform, camera)) = frame.raw_transform_of(draw) {
+                println!("  world {:?} view {:?} projection {:?}", transform.world, camera.view, camera.projection);
+            }
             let corners = std::env::var("REPLAY_SHOW_CORNERS").ok().and_then(|value| value.parse().ok()).unwrap_or(12);
             for vertex in frame.screen_corners(draw).take(corners) {
                 println!("  {vertex:?}");
@@ -1005,7 +1008,7 @@ fn draw_one_black(
     let mut placed = Vec::new();
     if let Some(grid) = grid.filter(|grid| grid.is_placed()) {
         placed = vec![FrameVertex::default(); 3 * grid.triangles];
-        if !nativeres_core::texel_grid::placed_corners(frame, draw, &grid, None, &mut placed) {
+        if !nativeres_core::texel_grid::placed_corners(frame, draw, &grid, None, None, &mut placed) {
             placed.clear();
         }
     }

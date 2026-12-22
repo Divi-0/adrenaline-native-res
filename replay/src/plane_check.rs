@@ -73,8 +73,10 @@ pub fn report(frame: &Frame) {
             }
             if was_count != 0 {
                 differ += split_halves(frame, &draw, &list, at, index);
-                if nativeres_core::texel_grid::grid_sampling(frame, &draw).is_some() {
-                    println!("plane check: draw {index}: layers on the texel grid");
+                if let (None, Some(grid)) = (psp_ram, nativeres_core::texel_grid::grid_sampling(frame, &draw)) {
+                    let lost = untied(frame, &draw, &grid, &list, &was_runs[..was_count]);
+                    differ += lost;
+                    println!("plane check: draw {index}: layers on the texel grid, {} triangles, {lost} not at their layer's depth", list.len() / 3);
                 }
             }
             asked += 1;
@@ -85,6 +87,21 @@ pub fn report(frame: &Frame) {
     plane_depth::POSITIONS_ONLY.store(true, Relaxed);
     nativeres_core::ge_math::GE_EXACT_DEPTH.store(exact, Relaxed);
     println!("plane check: {asked} asked, {planes} at one depth, {layered} in layers, {facing} raw facing ({by_corners} by their corners), {differ} differ");
+}
+
+/// The triangles of layered `draw`, on the texel grid, that would not take
+/// the depth of their layer (`runs` over its triangle list): the Vita gives
+/// it to the triangles by their number, also where their corners are placed
+/// (`placed_corners`), so these must be the list's, one by one, each corner
+/// at the layer's floored depth.
+fn untied(frame: &Frame, draw: &Draw, grid: &nativeres_core::texel_grid::GridSampling, list: &[u16], runs: &[(u32, u16)]) -> u32 {
+    let mut corners: Vec<_> = frame.screen_corners(draw).collect();
+    if grid.is_placed() && grid.upright && !nativeres_core::texel_grid::placed_corners(frame, draw, grid, None, None, &mut corners) {
+        return list.len() as u32 / 3;
+    }
+    let layer = |triangle: usize| runs.iter().rfind(|run| run.0 as usize <= triangle).map(|run| run.1);
+    let tied = corners.chunks(3).enumerate().filter(|(triangle, part)| part.iter().all(|corner| plane_depth::floored(corner.z) == layer(*triangle))).count();
+    (list.len() / 3).abs_diff(tied) as u32 + (corners.len() / 3).abs_diff(grid.triangles) as u32
 }
 
 /// A layered draw as two, split at every triangle, as the ring of raw

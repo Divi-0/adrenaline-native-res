@@ -2,7 +2,8 @@
 //! from the vertices' positions alone, over every draw of every stored
 //! frame: the same as from the corners made as the vertex programs make them
 //! (replay `REPLAY_PLANE_CHECK`, src/plane_check.rs), also for raw vertices
-//! read in place from PSP RAM. Skipped without the private test directory's
+//! read in place from PSP RAM. A layered draw on the texel grid keeps its
+//! layers' depths, its corners placed or not (`untied` there). Skipped without the private test directory's
 //! dumps (see regression.rs).
 
 mod common;

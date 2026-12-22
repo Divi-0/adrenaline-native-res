@@ -120,8 +120,9 @@ fn texture_coordinates_are_cut_to_the_ges_sixteenths() {
 }
 
 /// The Vita's way: `area` of `scene` at 2x with the texel shift (core
-/// ge_grid `TEXEL_SHIFT`) below `with`, and without it above `without`.
-fn shift_at_2x(scene: &str, area: &str, with: f64, without: f64) {
+/// ge_grid `TEXEL_SHIFT`) below `with`, and without it above `without`;
+/// `flags`: the replay's besides.
+fn shift_at_2x(scene: &str, area: &str, flags: &[&str], with: f64, without: f64) {
     let dump = tests_dir().join(format!("dumps/{scene}.bin"));
     if !dump.exists() {
         eprintln!("skipped: no {}", dump.display());
@@ -130,8 +131,8 @@ fn shift_at_2x(scene: &str, area: &str, with: f64, without: f64) {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
     std::fs::create_dir_all(&out).unwrap();
     let name = scene.replace('/', "-");
-    let on = replayed_box(&dump, &out.join(format!("{name}-shift.png")), area, &["--raw", "--twice", "--texel-shift"], false);
-    let off = replayed_box(&dump, &out.join(format!("{name}-no-shift.png")), area, &["--raw", "--twice", "--no-texel-shift"], false);
+    let on = replayed_box(&dump, &out.join(format!("{name}-shift.png")), area, &[&["--raw", "--twice", "--texel-shift"], flags].concat(), false);
+    let off = replayed_box(&dump, &out.join(format!("{name}-no-shift.png")), area, &[&["--raw", "--twice", "--no-texel-shift"], flags].concat(), false);
     assert!(on < with, "{scene} {area} with the shift: {on}, below {with} expected");
     assert!(off > without, "{scene} {area} without it: {off}, above {without} expected (the rule pins nothing)");
 }
@@ -140,13 +141,14 @@ fn shift_at_2x(scene: &str, area: &str, with: f64, without: f64) {
 /// average; the same offset on our coordinates (core ge_grid `shift`):
 /// Need for Speed's guard rail along the road 2.96 -> 2.66, its road sign
 /// 4.30 -> 3.85, Phantasy Star's hub name bar 3.96 -> 3.88, the hint box of
-/// its character select 3.33 -> 3.24.
+/// its character select 3.33 -> 3.24. (The name bar as before it was put on
+/// the texel grid, which has the GE's own offsets: 2.22 with or without.)
 #[test]
 fn bilinear_coordinates_are_offset_by_the_cuts_mean() {
-    shift_at_2x("nfs_ULES00025/race-guard-rail", "288,160,128,32", 2.75, 2.9);
-    shift_at_2x("nfs_ULES00025/race-sign", "300,200,90,72", 3.95, 4.2);
-    shift_at_2x("psp1_ULES01218/hub", "0,4,180,20", 3.9, 3.94);
-    shift_at_2x("psp1_ULES01218/charsel", "237,216,233,40", 3.28, 3.31);
+    shift_at_2x("nfs_ULES00025/race-guard-rail", "288,160,128,32", &[], 2.75, 2.9);
+    shift_at_2x("nfs_ULES00025/race-sign", "300,200,90,72", &[], 3.95, 4.2);
+    shift_at_2x("psp1_ULES01218/hub", "0,4,180,20", &["--no-raw-layers"], 3.9, 3.94);
+    shift_at_2x("psp1_ULES01218/charsel", "237,216,233,40", &[], 3.28, 3.31);
 }
 
 /// Need for Speed's race start: the HUD below the speedometer has bars

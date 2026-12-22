@@ -63,9 +63,12 @@
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::frame::{draw_flags, Draw, Frame, FrameVertex};
+use crate::facing;
+use crate::frame::{draw_flags, Draw, Frame, FrameVertex, RawCamera, RawTransform};
+use crate::ge_grid::ReadVertices;
 use crate::ge_math;
 use crate::texel_turns::{any_turns, Sprites};
+use crate::vertex_room::{Copied, VertexRoom};
 
 pub mod line_tiles;
 
@@ -136,6 +139,14 @@ pub const CENTRE_OFFSET: i8 = 64;
 /// the grid nor `near_unit`.
 pub const MAX_CENTRE_CORNERS: usize = 3072;
 
+/// Raw draws in perspective are tested too if they are upright layers facing
+/// the screen (`facing`), of at most `MAX_CORNERS` corners, and raw draws
+/// whose vertices the GPU reads in place from PSP RAM, from a copy of them
+/// (`vertex_room`; debug `rawlayers`, default on); off: only draws whose w is
+/// the projection's, from vertices of ours, as before 2026-12-22. Phantasy
+/// Star Portable draws all its 2D as such layers: text, buttons, windows.
+pub static RAW_LAYERS: AtomicBool = AtomicBool::new(true);
+
 /// Draws whose result `grid_sampling_memo` remembers (debug `gridmemo`,
 /// default on); off: every draw tested anew, as before 2026-11-30.
 pub static GRID_MEMO: AtomicBool = AtomicBool::new(true);
@@ -159,7 +170,7 @@ const SCALE_TOLERANCE: f32 = 1.0 / 1024.0;
 /// and has at most `MAX_CORNERS` corners (`screen_corners`). False with the
 /// switch off.
 pub fn samples_texel_centres(frame: &Frame, draw: &Draw) -> bool {
-    walk(frame, draw, None)
+    walk(frame, draw, None, None)
 }
 
 /// Where the GE samples a draw on the texel grid, per triangle in the order
@@ -229,11 +240,17 @@ impl GridSampling {
 /// `samples_texel_centres` with the GE's offset of each triangle
 /// (`GridSampling`), or None if the draw isn't on the grid.
 pub fn grid_sampling(frame: &Frame, draw: &Draw) -> Option<GridSampling> {
+    grid_sampling_over(frame, draw, None)
+}
+
+/// `grid_sampling`. `copied`: the vertices of a raw draw the GPU reads in
+/// place (`copy_in_place`); without them it isn't on the grid.
+pub fn grid_sampling_over(frame: &Frame, draw: &Draw, copied: Option<Copied>) -> Option<GridSampling> {
     if let Some(quick) = quick_turns(frame, draw) {
         return quick;
     }
     let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false, turns: false };
-    if !walk(frame, draw, Some(&mut sampling)) {
+    if !walk(frame, draw, copied, Some(&mut sampling)) {
         return None;
     }
     Some(sampling)
@@ -263,6 +280,11 @@ impl KeptCorners {
             slot.write(*corner);
         }
         self.count += 1;
+    }
+
+    /// How many corners the test looked at.
+    pub fn looked_at(&self) -> usize {
+        self.count
     }
 
     /// The draw's corners, if they are `count` and all held.
@@ -298,8 +320,19 @@ fn quick_turns(frame: &Frame, draw: &Draw) -> Option<Option<GridSampling>> {
     }))
 }
 
+/// `VertexRoom::fill` with `draw`'s vertices if the GPU reads them in place
+/// from PSP RAM and the draw may be on the grid: what `grid_sampling_over` and
+/// its siblings and `placed_corners` need to know its corners.
+pub fn copy_in_place(frame: &Frame, draw: &Draw, room: &mut VertexRoom, read: ReadVertices) {
+    room.clear();
+    if draw.flags & draw_flags::RAW_PSP_RAM != 0 && RAW_LAYERS.load(Ordering::Relaxed) && may_be_on_grid(frame, draw) {
+        room.fill(frame, draw, MAX_CORNERS, read);
+    }
+}
+
 /// `grid_sampling`, the corners it came across into `kept` (a new one).
-pub fn grid_sampling_keeping(frame: &Frame, draw: &Draw, kept: &mut KeptCorners) -> Option<GridSampling> {
+/// `copied`: as for `grid_sampling_over`.
+pub fn grid_sampling_keeping(frame: &Frame, draw: &Draw, copied: Option<Copied>, kept: &mut KeptCorners) -> Option<GridSampling> {
     if let Some(quick) = quick_turns(frame, draw) {
         return quick; // (`placed_corners` reads them as quickly.)
     }
@@ -308,7 +341,7 @@ pub fn grid_sampling_keeping(frame: &Frame, draw: &Draw, kept: &mut KeptCorners)
     let centre = offsets && UV_CENTRE.load(Ordering::Relaxed);
     let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false, turns: false };
     // (By reference: the iterator is 2.5 KiB, and the corners are 12.)
-    let mut corners = frame.screen_corners(draw);
+    let mut corners = frame.screen_corners_over(draw, copied);
     let corners = corners.by_ref().inspect(|corner| kept.keep(corner));
     classify(corners, &setup, offsets, centre, Some(&mut sampling)).then_some(sampling)
 }
@@ -321,10 +354,10 @@ pub fn grid_sampling_keeping(frame: &Frame, draw: &Draw, kept: &mut KeptCorners)
 /// draw whose inputs equal a remembered one's bit for bit gets that one's
 /// result: the same as testing it anew. Larger draws are tested as before
 /// (the same corners, in the same order). With `GRID_MEMO` off: as
-/// `grid_sampling`.
-pub fn grid_sampling_memo(frame: &Frame, draw: &Draw, memo: &mut GridMemo) -> Option<GridSampling> {
+/// `grid_sampling`. `copied`: as for `grid_sampling_over`.
+pub fn grid_sampling_memo(frame: &Frame, draw: &Draw, copied: Option<Copied>, memo: &mut GridMemo) -> Option<GridSampling> {
     if !GRID_MEMO.load(Ordering::Relaxed) {
-        return grid_sampling(frame, draw);
+        return grid_sampling_over(frame, draw, copied);
     }
     if let Some(quick) = quick_turns(frame, draw) {
         return quick;
@@ -336,7 +369,7 @@ pub fn grid_sampling_memo(frame: &Frame, draw: &Draw, memo: &mut GridMemo) -> Op
     // The corners first, on the stack.
     let mut corners = [FrameVertex::default(); MEMO_CORNERS];
     let mut count = 0;
-    let mut rest = frame.screen_corners(draw);
+    let mut rest = frame.screen_corners_over(draw, copied);
     let mut extra = None;
     for corner in rest.by_ref() {
         if count == MEMO_CORNERS {
@@ -461,13 +494,13 @@ impl Default for GridMemo {
 }
 
 /// The grid test, filling `sampling` (offsets) if given.
-fn walk(frame: &Frame, draw: &Draw, sampling: Option<&mut GridSampling>) -> bool {
+fn walk(frame: &Frame, draw: &Draw, copied: Option<Copied>, sampling: Option<&mut GridSampling>) -> bool {
     let Some(setup) = setup(frame, draw) else {
         return false;
     };
     let offsets = sampling.is_some() && TEXEL_SNAP.load(Ordering::Relaxed);
     let centre = offsets && UV_CENTRE.load(Ordering::Relaxed);
-    classify(frame.screen_corners(draw), &setup, offsets, centre, sampling)
+    classify(frame.screen_corners_over(draw, copied), &setup, offsets, centre, sampling)
 }
 
 /// What the test takes from a draw besides its corners.
@@ -870,9 +903,9 @@ fn unit_one_way(corners: &[FrameVertex; 3], (width, height): (f32, f32)) -> bool
 /// the PSP pixel's centre, cut to 1/16 texel, is the GE's.
 ///
 /// `kept`: the draw's corners from its grid test (`grid_sampling_keeping`),
-/// the same without them.
+/// the same without them. `copied`: as for `grid_sampling_over`.
 #[inline(never)]
-pub fn placed_corners(frame: &Frame, draw: &Draw, grid: &GridSampling, kept: Option<&KeptCorners>, out: &mut [FrameVertex]) -> bool {
+pub fn placed_corners(frame: &Frame, draw: &Draw, grid: &GridSampling, copied: Option<Copied>, kept: Option<&KeptCorners>, out: &mut [FrameVertex]) -> bool {
     if !grid.upright || !grid.turns && !(grid.centre && PIXEL_EDGES.load(Ordering::Relaxed)) {
         return false;
     }
@@ -889,15 +922,16 @@ pub fn placed_corners(frame: &Frame, draw: &Draw, grid: &GridSampling, kept: Opt
     let centre = viewport_centre(frame, draw);
     match kept.and_then(|kept| kept.all(out.len())) {
         Some(kept) => place_all(&mut kept.iter().copied(), sprites, centre, size, turns, out),
-        None => place_draw(frame, draw, sprites, centre, size, turns, out),
+        None => place_draw(frame, draw, copied, sprites, centre, size, turns, out),
     }
 }
 
 /// `place_all` for the corners of `draw`. (Not inlined: they are read by an
 /// iterator of 2.5 KiB, no part of the caller's stack.)
 #[inline(never)]
-fn place_draw(frame: &Frame, draw: &Draw, sprites: bool, centre: Option<(f32, f32)>, size: (f32, f32), turns: bool, out: &mut [FrameVertex]) -> bool {
-    place_all(&mut frame.screen_corners(draw), sprites, centre, size, turns, out)
+#[allow(clippy::too_many_arguments)]
+fn place_draw(frame: &Frame, draw: &Draw, copied: Option<Copied>, sprites: bool, centre: Option<(f32, f32)>, size: (f32, f32), turns: bool, out: &mut [FrameVertex]) -> bool {
+    place_all(&mut frame.screen_corners_over(draw, copied), sprites, centre, size, turns, out)
 }
 
 /// `placed_corners` for the draw's `corners`; false if they aren't as many
@@ -1021,10 +1055,19 @@ fn subpixel(value: f32, centre: Option<f32>) -> i32 {
 /// Whether the draw's w is the same for every vertex: through mode, or a
 /// projection (raw draws) or whole transform (GPU-transformed ones) whose w
 /// doesn't depend on x, y, z, in either matrix layout (orthographic: HUDs).
+/// Or the same in each of a raw draw's layers (`RAW_LAYERS`).
 fn affine(frame: &Frame, draw: &Draw) -> bool {
+    // Upright layers facing the screen: a w each, in perspective too.
+    let layers = |draw: &Draw, transform: &RawTransform, camera: &RawCamera| {
+        RAW_LAYERS.load(Ordering::Relaxed)
+            && draw.bones == 0
+            && facing::faces_screen(transform, camera)
+            && !facing::turned(transform, camera)
+            && frame.stored_indices(draw).is_some_and(|stored| stored.len() <= MAX_CORNERS)
+    };
     let constant_w = |m: &[[f32; 4]; 4]| (m[0][3] == 0.0 && m[1][3] == 0.0 && m[2][3] == 0.0) || (m[3][0] == 0.0 && m[3][1] == 0.0 && m[3][2] == 0.0);
     if draw.flags & draw_flags::RAW_VERTICES != 0 {
-        return frame.raw_transform_of(draw).is_some_and(|(_, camera)| constant_w(&camera.projection));
+        return frame.raw_transform_of(draw).is_some_and(|(transform, camera)| constant_w(&camera.projection) || layers(draw, transform, camera));
     }
     frame.transform_of(draw).is_none_or(|transform| constant_w(&transform.rows))
 }
@@ -1311,6 +1354,132 @@ mod tests {
 
     fn corner(x: f32, y: f32, u: f32, v: f32) -> FrameVertex {
         FrameVertex { x, y, z: 0.5, w: 1.0, u, v, color: 0xFFFF_FFFF, fog: 1.0 }
+    }
+
+    /// Phantasy Star Portable's character creator: its 2D is raw layers at
+    /// z -5000 before a perspective projection that shifts them sideways by
+    /// their depth. The same answer as for the corners the CPU makes of them,
+    /// also from a copy of vertices the GPU reads in place from PSP RAM.
+    #[test]
+    fn raw_layers_in_perspective_are_asked_as_their_corners_are() {
+        use crate::frame::{RawColors, TextureDescriptor};
+        const Z: f32 = -5000.0;
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let camera = RawCamera {
+            view: identity,
+            projection: [[1.3684082, 0.0, -0.3999939, 0.0], [0.0, 2.414856, 0.0, 0.0], [0.0, 0.0, -0.0006671101, -20.013184], [0.0, 0.0, -1.0, 0.0]],
+            viewport: [240.0, 136.0, 240.0, -136.0],
+            depth: [0.5, -0.5, 0.0, 0.0],
+            texture: [1.0, 1.0, 0.0, 0.0],
+            ..RawCamera::default()
+        };
+        // Quads as (left, top, right, bottom) in pixels and in texels of 256.
+        type Quad = ([f32; 4], [f32; 4]);
+        let ask = |quads: &[Quad], world: [[f32; 4]; 3], step: f32| {
+            let mut bytes = Vec::new();
+            let mut indices = Vec::new();
+            for (k, (at, texels)) in quads.iter().enumerate() {
+                let z = Z + step * k as f32;
+                for (x, y) in [(0, 1), (0, 3), (2, 1), (2, 3)] {
+                    let model = [
+                        ((at[x] - 240.0) / 240.0 * -z + 0.3999939 * z) / 1.3684082,
+                        (at[y] - 136.0) / -136.0 * -z / 2.414856,
+                        z,
+                    ];
+                    let values = [(texels[x] / 256.0).to_bits(), (texels[y] / 256.0).to_bits(), 0xFFFF_FFFF].into_iter().chain(model.map(f32::to_bits));
+                    bytes.extend(values.flat_map(u32::to_le_bytes));
+                }
+                indices.extend([0, 1, 2, 2, 1, 3].map(|corner| 4 * k as u16 + corner));
+            }
+            let mut frame = crate::frame::new_boxed_frame();
+            frame.textures[0] = TextureDescriptor { width: 256, height: 256, ..Default::default() };
+            frame.raw_cameras[0] = camera;
+            frame.raw_transforms[0] = RawTransform { world, ..Default::default() };
+            frame.raw_colors[0] = RawColors::default();
+            (frame.texture_count, frame.raw_camera_count, frame.raw_transform_count, frame.raw_colors_count) = (1, 1, 1, 1);
+            (frame.raw_vertices, frame.raw_vertices_len) = (bytes.as_ptr(), bytes.len() as u32);
+            frame.indices[..indices.len()].copy_from_slice(&indices);
+            let raw = Draw {
+                flags: draw_flags::TEXTURED | draw_flags::LINEAR_FILTER | draw_flags::RAW_VERTICES,
+                vertex_format: 0x19F, // float texture coordinates and positions, 8888 colours
+                index_count: indices.len() as u32,
+                transform: 1,
+                raw_colors: 1,
+                ..Default::default()
+            };
+            let corners: Vec<FrameVertex> = frame.screen_corners(&raw).collect();
+            // The CPU's: every corner a vertex, the viewport's centre noted.
+            let first_index = indices.len() as u32;
+            frame.vertices[..corners.len()].copy_from_slice(&corners);
+            for k in 0..corners.len() {
+                frame.indices[indices.len() + k] = k as u16;
+            }
+            let mut decoded = Draw {
+                flags: draw_flags::TEXTURED | draw_flags::LINEAR_FILTER,
+                vertex_count: corners.len() as u32,
+                first_index,
+                index_count: corners.len() as u32,
+                ..Default::default()
+            };
+            decoded.set_screen_centre((240.0, 136.0));
+            assert_eq!(viewport_centre(&frame, &decoded), viewport_centre(&frame, &raw));
+            let (found, expected) = (grid_sampling(&frame, &raw), grid_sampling(&frame, &decoded));
+            let place = |draw: &Draw, copied: Option<Copied>| {
+                let grid = found.filter(|grid| grid.is_placed())?;
+                let mut out = vec![FrameVertex::default(); 3 * grid.triangles];
+                placed_corners(&frame, draw, &grid, copied, None, &mut out).then(|| out.iter().map(|c| [c.x, c.y, c.z, c.u, c.v].map(f32::to_bits)).collect::<Vec<_>>())
+            };
+            if expected == found {
+                assert_eq!(place(&raw, None), place(&decoded, None));
+            }
+            // In place: nothing is known without the copy, the same with it.
+            let in_place = Draw { flags: raw.flags | draw_flags::RAW_PSP_RAM, ..raw };
+            assert_eq!(grid_sampling(&frame, &in_place), None);
+            let mut room = VertexRoom::new();
+            copy_in_place(&frame, &in_place, &mut room, &mut |offset, count, words| {
+                for (word, bytes) in words.iter_mut().zip(bytes.get(offset..offset + count)?.chunks_exact(4)) {
+                    *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                }
+                Some(0)
+            });
+            assert_eq!(grid_sampling_over(&frame, &in_place, room.copied()), found);
+            assert_eq!(place(&in_place, room.copied()), place(&raw, None));
+            // Layers at several depths: each triangle, its corners placed or
+            // not, lies at the depth of its number's run.
+            let mut runs = [(0, 0); crate::plane_depth::MOST_RUNS];
+            let count = crate::plane_depth::layers(&frame, &raw, &bytes, &indices, &mut runs);
+            assert_eq!(count, if step == 0.0 || quads.len() < 2 { 0 } else { quads.len() });
+            if let Some(grid) = found.filter(|_| count != 0) {
+                let mut corners = corners.clone();
+                assert_eq!(placed_corners(&frame, &raw, &grid, None, None, &mut corners), grid.is_placed());
+                for (triangle, part) in corners.chunks(3).enumerate() {
+                    assert!(part.iter().all(|corner| crate::plane_depth::floored(corner.z) == Some(runs[triangle / 2].1)), "{triangle}");
+                }
+            }
+            (found, expected)
+        };
+        let button = ([385.0, 22.0, 475.0, 50.0], [0.0, 141.0, 90.0, 169.0]);
+        let text = ([100.0, 242.0, 119.0, 254.0], [0.0, 0.0, 19.0, 12.0]);
+        // A hair off one texel per pixel: at the PSP pixel's centre.
+        let near = ([40.0, 100.0, 296.5, 148.0], [0.0, 80.0, 256.0, 128.0]);
+        let scaled = ([240.0, 0.0, 480.0, 240.0], [0.0, 0.0, 256.0, 256.0]);
+        for quads in [&[button][..], &[text], &[near], &[button, text], &[button, near, text], &[scaled], &[button, scaled]] {
+            // At one depth, and each quad behind the one before.
+            for step in [0.0, -250.0] {
+                let (found, expected) = ask(quads, identity, step);
+                assert_eq!(found, expected, "{quads:?}");
+                assert_eq!(found.is_some(), !quads.contains(&scaled), "{quads:?}");
+                assert_eq!(found.is_some_and(|grid| grid.is_centre()), quads.contains(&near) && !quads.contains(&scaled), "{quads:?}");
+            }
+        }
+        // Not asked: turned about the screen's axis or away from the screen,
+        // more than `MAX_CORNERS` corners.
+        let turned = [[0.0, -1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let away = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.01, 0.0, 1.0, 0.0]];
+        assert_eq!(ask(&[button], turned, 0.0).0, None);
+        assert_eq!(ask(&[button], away, 0.0).0, None);
+        assert_eq!(ask(&[button; 16], identity, 0.0).0, ask(&[button; 16], identity, 0.0).1);
+        assert_eq!(ask(&[button; 17], identity, 0.0).0, None);
     }
 
     #[test]

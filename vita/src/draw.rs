@@ -619,12 +619,14 @@ impl<'a> VertexWindow<'a> {
 pub(crate) type Placed = (*const FrameVertex, *const u16, u32);
 
 /// `Draws::placed_vertices`, in memory from `alloc` (size, alignment).
-/// `kept`: the draw's corners, if its grid test kept them.
+/// `kept`: the draw's corners, if its grid test kept them; `copied`: the
+/// vertices of a raw one read in place (core `texel_grid::copy_in_place`).
 #[inline(never)]
 pub(crate) fn placed_vertices(
     frame: &Frame,
     draw: &Draw,
     grid: &GridSampling,
+    copied: Option<nativeres_core::vertex_room::Copied>,
     kept: Option<&KeptCorners>,
     alloc: &mut dyn FnMut(u32, u32) -> *mut c_void,
 ) -> Option<Placed> {
@@ -639,7 +641,7 @@ pub(crate) fn placed_vertices(
     }
     // Safe: room for `count` of each.
     let (corners, numbers) = unsafe { (core::slice::from_raw_parts_mut(vertices, count), core::slice::from_raw_parts_mut(list, count)) };
-    if !nativeres_core::texel_grid::placed_corners(frame, draw, grid, kept, corners) {
+    if !nativeres_core::texel_grid::placed_corners(frame, draw, grid, copied, kept, corners) {
         return None;
     }
     numbers.iter_mut().enumerate().for_each(|(i, number)| *number = i as u16);
@@ -865,6 +867,22 @@ pub(crate) fn raw_window(frame: &Frame, draw: &Draw) -> Option<(usize, usize)> {
         }
         Some((raw_vertices as usize + draw.first_vertex as usize, arena + arena_bytes))
     }
+}
+
+/// Copies `bytes` bytes from `offset` after vertex 0 of `window`
+/// (`raw_window`) into `room`; core `ge_grid::ReadVertices`.
+pub(crate) fn read_raw(window: Option<(usize, usize)>, offset: usize, bytes: usize, room: &mut [u32; nativeres_core::ge_grid::READ_WORDS]) -> Option<usize> {
+    let (place, end) = window?;
+    let from = place + offset;
+    let skip = from & 3;
+    if from + bytes > end || skip + bytes > core::mem::size_of_val(room) {
+        return None;
+    }
+    // Safe: inside the block the GPU reads the draw's vertices from,
+    // mapped and only read (the up to 3 bytes before them too: its
+    // mapping starts at a page), and inside the room.
+    unsafe { crate::platform::psp_copy(room.as_mut_ptr() as *mut u8, (from - skip) as *const u8, (skip + bytes) as u32) };
+    Some(skip)
 }
 
 /// The vertices raw `draw` reads in place from PSP RAM, if it does.
@@ -2116,6 +2134,9 @@ pub struct Draws {
     /// The texel grid results of small draws (HUD quads), by their corners
     /// (core `texel_grid::GridMemo`, debug `gridmemo`).
     grid_memo: nativeres_core::texel_grid::GridMemo,
+    /// The vertices of the draw being drawn, if the GPU reads them in place
+    /// and it may be on the texel grid (core `texel_grid::copy_in_place`).
+    vertex_room: nativeres_core::vertex_room::VertexRoom,
     /// The last camera's planes (near_pieces.rs).
     near_view: near_pieces::View,
     /// The tiles where the next textured draw, the add of a glow buffer, may
@@ -2152,6 +2173,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     zero_alpha_memo: zero_alpha::Memo::new(),
     magnified_memo: nativeres_core::ge_grid::MagnifiedMemo::new(),
     grid_memo: nativeres_core::texel_grid::GridMemo::new(),
+    vertex_room: nativeres_core::vertex_room::VertexRoom::new(),
     near_view: near_pieces::View::NONE,
     lit_tiles: None,
 });
@@ -2735,18 +2757,10 @@ impl Draws {
             let key = place ^ draw.index_count << 20;
             let magnified = raw && self.magnified_memo.known(key, frame.frame_number) || {
                 let window = if raw { raw_window(frame, draw) } else { None };
+                // (Copied already for the grid test: once is enough.)
+                let copied = &self.vertex_room;
                 let mut read = |offset: usize, bytes: usize, room: &mut [u32; ge_grid::READ_WORDS]| {
-                    let (place, end) = window?;
-                    let from = place + offset;
-                    let skip = from & 3;
-                    if from + bytes > end || skip + bytes > core::mem::size_of_val(room) {
-                        return None;
-                    }
-                    // Safe: inside the block the GPU reads the draw's vertices from,
-                    // mapped and only read (the up to 3 bytes before them too: its
-                    // mapping starts at a page), and inside the room.
-                    unsafe { crate::platform::psp_copy(room.as_mut_ptr() as *mut u8, (from - skip) as *const u8, (skip + bytes) as u32) };
-                    Some(skip)
+                    if copied.read(offset, bytes, room) { Some(0) } else { read_raw(window, offset, bytes, room) }
                 };
                 let magnified = ge_grid::magnified(frame, draw, (width, height), linear, &mut read);
                 if raw {
@@ -3988,7 +4002,7 @@ impl Draws {
         }
         match ahead {
             Some(entry) => entry.placed,
-            None => placed_vertices(frame, draw, grid, None, &mut frame_pool_alloc),
+            None => placed_vertices(frame, draw, grid, self.vertex_room.copied(), None, &mut frame_pool_alloc),
         }
     }
 
@@ -4109,10 +4123,15 @@ impl Draws {
         // the same result, the GE's plane maths not done again.)
         let memo_hits = self.grid_memo.hits;
         let ahead = draw_ahead::of_draw(draw);
+        self.vertex_room.clear();
         let grid = match ahead {
             Ahead::Entry(entry) => entry.grid,
             Ahead::Nothing => None,
-            Ahead::Unknown => nativeres_core::texel_grid::grid_sampling_memo(frame, draw, &mut self.grid_memo),
+            Ahead::Unknown => {
+                use nativeres_core::texel_grid::{copy_in_place, grid_sampling_memo};
+                copy_in_place(frame, draw, &mut self.vertex_room, &mut |offset, bytes, room| read_raw(raw_window(frame, draw), offset, bytes, room));
+                grid_sampling_memo(frame, draw, self.vertex_room.copied(), &mut self.grid_memo)
+            }
         };
         if self.grid_memo.hits != memo_hits {
             stats().texel_grid_memo_hits += 1;
@@ -4178,6 +4197,16 @@ impl Draws {
                     return; // nothing of the draw is left
                 }
                 (indices, index_count) = (list, count);
+            }
+        }
+        // A raw layer on the texel grid keeps every triangle (they are
+        // counted) or goes as a whole, faded out: the title of Phantasy Star
+        // Portable has such a one. (Its texels are looked at as for the
+        // bilinear filter: the TEXEL_SNAP program mixes neighbours in.)
+        if (snap.is_some() || turns.is_some()) && near.is_none() && draw.flags & draw_flags::RAW_VERTICES != 0 {
+            let filtered = Draw { flags: draw.flags | draw_flags::LINEAR_FILTER, ..*draw };
+            if self.cull_zero_alpha(frame, &filtered, source, indices, index_count).is_some_and(|(_, count)| count == 0) {
+                return;
             }
         }
         // A draw in the state of an earlier one: drawn as that was.
@@ -4763,7 +4792,21 @@ impl Draws {
         // Sampled at the PSP pixel's centre: the corners on the PSP's whole
         // pixels and the GE's planes (core `texel_grid::placed_corners`),
         // drawn as screen-space vertices of ours whatever the draw's own are.
+        // Layers at several depths take theirs from the viewport here too
+        // (`draw_layers`): placed or not, the draw ties with others at them.
+        // Where they can't be told apart it keeps its own vertices, and with
+        // them the depths the raw program gives its neighbours.
+        let mut depth_runs = [(0u32, 0u16); nativeres_core::plane_depth::MOST_RUNS];
+        let depth_runs = match &snap {
+            Some(_) if self.layered => {
+                // Safe: `indices` holds `index_count` indices (draw_indices).
+                let runs = unsafe { self.layer_runs(frame, draw, self.index_primitive, indices, index_count, &mut depth_runs) };
+                runs.map_or(&[][..], |(.., count)| &depth_runs[..count])
+            }
+            _ => &[],
+        };
         let placed = match &snap {
+            _ if self.layered && depth_runs.is_empty() => None,
             Some((grid, ..)) if grid.is_centre() => match &tiles {
                 Some(tiles) => Some(tiles.centre),
                 None => self.placed_vertices(frame, draw, grid, ahead.entry()),
@@ -5053,8 +5096,11 @@ impl Draws {
                 while first < triangles {
                     let offset = grid.offset(first);
                     let mut end = first + 1;
-                    while end < triangles && grid.offset(end) == offset {
+                    while end < triangles && grid.offset(end) == offset && depth_runs.iter().all(|run| run.0 as usize != end) {
                         end += 1;
+                    }
+                    if let Some(&(_, depth)) = depth_runs.iter().rfind(|run| run.0 as usize <= first) {
+                        self.take_layer_depth(frame, draw, depth, placed.is_some());
                     }
                     if first != 0 {
                         self.slope_uniform = Some((parameter, snap_size(size, offset)));
@@ -5068,6 +5114,10 @@ impl Draws {
                     let part = indices.add(3 * first);
                     note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, part as *const c_void, 3 * (end - first) as u32));
                     first = end;
+                }
+                if !depth_runs.is_empty() {
+                    self.plane = None;
+                    stats().plane_layer_draws += 1;
                 }
                 nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
                 if let Some(tiles) = tiles.filter(|_| grid.is_centre()) {
@@ -5307,6 +5357,47 @@ impl Draws {
     /// As `draw_layers`.
     #[inline(never)]
     unsafe fn draw_layer_runs(&mut self, frame: &Frame, draw: &Draw, primitive: u32, indices: *const u16, index_count: u32, out: *const c_void) -> bool {
+        let mut runs = [(0u32, 0u16); nativeres_core::plane_depth::MOST_RUNS];
+        let Some((list, list_count, count)) = self.layer_runs(frame, draw, primitive, indices, index_count, &mut runs) else {
+            return false;
+        };
+        for (k, &(first, depth)) in runs[..count].iter().enumerate() {
+            let end = if k + 1 < count { runs[k + 1].0 } else { list_count / 3 };
+            self.take_layer_depth(frame, draw, depth, false);
+            issue_draw(gxm::PRIMITIVE_TRIANGLES, list.add(3 * first as usize), 3 * (end - first), draw, out);
+        }
+        self.plane = None;
+        stats().plane_layer_draws += 1;
+        nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
+        true
+    }
+
+    /// The viewport for a run of layered `draw`'s triangles at floored `depth`:
+    /// from its own raw vertices, or from corners of ours (`placed`).
+    fn take_layer_depth(&mut self, frame: &Frame, draw: &Draw, depth: u16, placed: bool) {
+        self.plane = Some(depth);
+        match frame.raw_transform_of(draw) {
+            Some((_, camera)) if !placed => self.use_raw_viewport(camera, self.state.raw_spread),
+            _ => self.use_draw_viewport(),
+        }
+    }
+
+    /// The runs of `layered` draw's triangles at one floored depth (core
+    /// `plane_depth::layers`) into `runs`: the triangle list they count in, how
+    /// many indices it has, how many runs. None: no such layers.
+    ///
+    /// # Safety
+    /// `index_count` indices at `indices`.
+    #[inline(never)]
+    unsafe fn layer_runs(
+        &self,
+        frame: &Frame,
+        draw: &Draw,
+        primitive: u32,
+        indices: *const u16,
+        index_count: u32,
+        runs: &mut [(u32, u16); nativeres_core::plane_depth::MOST_RUNS],
+    ) -> Option<(*const u16, u32, usize)> {
         let given = core::slice::from_raw_parts(indices, index_count as usize);
         // (A strip, the raw draws' stitched strips: as its triangle list.)
         let (list, list_count) = match primitive {
@@ -5315,33 +5406,17 @@ impl Draws {
                 let corners = 3 * nativeres_core::frame::strip_list_triangles(given);
                 let place = frame_pool_alloc(2 * corners.max(1), 16) as *mut u16;
                 if place.is_null() {
-                    return false;
+                    return None;
                 }
                 let written = nativeres_core::frame::write_strip_list(given, core::slice::from_raw_parts_mut(place, corners as usize));
                 (place as *const u16, written as u32)
             }
-            _ => return false,
+            _ => return None,
         };
-        let (Some((base, end)), Some((_, camera))) = (raw_window(frame, draw), frame.raw_transform_of(draw)) else {
-            return false;
-        };
+        let (base, end) = raw_window(frame, draw)?;
         let bytes = core::slice::from_raw_parts(base as *const u8, end - base);
-        let mut runs = [(0u32, 0u16); nativeres_core::plane_depth::MOST_RUNS];
-        let count = nativeres_core::plane_depth::layers(frame, draw, bytes, core::slice::from_raw_parts(list, list_count as usize), &mut runs);
-        if count == 0 {
-            return false;
-        }
-        let spread = self.state.raw_spread;
-        for (k, &(first, depth)) in runs[..count].iter().enumerate() {
-            let end = if k + 1 < count { runs[k + 1].0 } else { list_count / 3 };
-            self.plane = Some(depth);
-            self.use_raw_viewport(camera, spread);
-            issue_draw(gxm::PRIMITIVE_TRIANGLES, list.add(3 * first as usize), 3 * (end - first), draw, out);
-        }
-        self.plane = None;
-        stats().plane_layer_draws += 1;
-        nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
-        true
+        let count = nativeres_core::plane_depth::layers(frame, draw, bytes, core::slice::from_raw_parts(list, list_count as usize), runs);
+        (count != 0).then_some((list, list_count, count))
     }
 
     /// The add of a glow buffer (its state set) over the screen: where the

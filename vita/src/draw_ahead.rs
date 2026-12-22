@@ -23,8 +23,9 @@ use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use nativeres_core::ahead_job::{AheadJob, Taken};
 use nativeres_core::frame::{draw_flags, Draw, Frame, MAX_DRAWS};
 use nativeres_core::texel_grid::{self, GridSampling, KeptCorners};
+use nativeres_core::vertex_room::VertexRoom;
 
-use crate::draw::{draw_memo, memos, placed_vertices, Placed};
+use crate::draw::{draw_memo, memos, placed_vertices, raw_window, read_raw, Placed};
 use crate::near_pieces::{self, NearPieces, View};
 use crate::render_stats::stats;
 use crate::{frame_pool, frames, sys, SingleThreaded};
@@ -409,12 +410,15 @@ unsafe fn go_through(frame: &Frame, range: core::ops::Range<usize>, stretch: &St
 /// `draw` on the texel grid, and its corners if they are placed (sampled at
 /// the pixel's centre, or a nearest draw put on the grid): read and
 /// transformed once for both.
-/// (Not inlined: the corners kept, 12 KiB, are on the stack only here.)
+/// (Not inlined: the corners kept, 12 KiB, and vertices read in place, 2 KiB,
+/// are on the stack only here.)
 #[inline(never)]
 fn on_grid(frame: &Frame, draw: &Draw, alloc: &mut dyn FnMut(u32, u32) -> *mut c_void) -> (Option<GridSampling>, Option<Placed>) {
     let mut kept = KeptCorners::new();
-    let grid = texel_grid::grid_sampling_keeping(frame, draw, &mut kept);
-    let placed = grid.as_ref().filter(|grid| grid.is_placed()).and_then(|grid| placed_vertices(frame, draw, grid, Some(&kept), alloc));
+    let mut room = VertexRoom::new();
+    texel_grid::copy_in_place(frame, draw, &mut room, &mut |offset, bytes, room| read_raw(raw_window(frame, draw), offset, bytes, room));
+    let grid = texel_grid::grid_sampling_keeping(frame, draw, room.copied(), &mut kept);
+    let placed = grid.as_ref().filter(|grid| grid.is_placed()).and_then(|grid| placed_vertices(frame, draw, grid, room.copied(), Some(&kept), alloc));
     (grid, placed)
 }
 
