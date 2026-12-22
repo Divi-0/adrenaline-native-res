@@ -71,6 +71,12 @@ pub fn report(frame: &Frame) {
                     by_corners += plane_depth::raw_walk(&draw, stored, blocks, bytes, burst).is_none() as u32;
                 }
             }
+            if was_count != 0 {
+                differ += split_halves(frame, &draw, &list, at, index);
+                if nativeres_core::texel_grid::grid_sampling(frame, &draw).is_some() {
+                    println!("plane check: draw {index}: layers on the texel grid");
+                }
+            }
             asked += 1;
             planes += was.is_some() as u32;
             layered += (was_count != 0) as u32;
@@ -79,6 +85,26 @@ pub fn report(frame: &Frame) {
     plane_depth::POSITIONS_ONLY.store(true, Relaxed);
     nativeres_core::ge_math::GE_EXACT_DEPTH.store(exact, Relaxed);
     println!("plane check: {asked} asked, {planes} at one depth, {layered} in layers, {facing} raw facing ({by_corners} by their corners), {differ} differ");
+}
+
+/// A layered draw as two, split at every triangle, as the ring of raw
+/// vertices splits it where a window ends: each half must take the GE's
+/// depths too, as one or in layers. Returns how many don't.
+fn split_halves(frame: &Frame, draw: &Draw, list: &[u16], at: Option<Vertices>, index: usize) -> u32 {
+    let mut lost = 0;
+    for corner in (3..list.len()).step_by(3) {
+        for half in [&list[..corner], &list[corner..]] {
+            let mut part = *draw;
+            part.flags &= !draw_flags::INDEX_RUNS;
+            part.index_count = half.len() as u32;
+            let (found, count) = depths(frame, &part, half, at, half, &mut Runs::default());
+            if found.one().is_none() && count == 0 {
+                lost += 1;
+                println!("plane check: draw {index} split at triangle {}: {} triangles keep their float depths", corner / 3, half.len() / 3);
+            }
+        }
+    }
+    lost
 }
 
 /// The check as it was first (2026-12-21), the measure of the one in core.
@@ -119,7 +145,7 @@ mod first {
             if one_model_z(frame, draw, bytes, window) {
                 return plane_depth::of_corners(corners.take(3).map(|corner| corner.z), 3);
             }
-            return plane_depth::of_corners(corners.map(|corner| corner.z), plane_depth::MOST_CORNERS);
+            return plane_depth::of_corners(corners.map(|corner| corner.z), plane_depth::MOST_VERTICES);
         } else if draw.transform == 0 {
             return plane_depth::of_corners(frame.draw_corners(draw).map(|corner| corner.z), usize::MAX);
         }

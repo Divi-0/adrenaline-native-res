@@ -5095,56 +5095,8 @@ impl Draws {
                 nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
                 return;
             }
-            // Raw layers facing the screen at several depths, each triangle at
-            // one: a draw per run of one depth, each with its depth from the
-            // viewport (core `plane_depth::layers`).
-            // (A strip, the raw draws' stitched strips: as its triangle list.)
-            if self.layered
-                && near.is_none()
-                && lit_tiles.is_none()
-                && !sprites
-                && index_count != 0
-                && draw.flags & draw_flags::RAW_VERTICES != 0
-                && draw.flags & draw_flags::RAW_PSP_RAM == 0
-            {
-                let given = core::slice::from_raw_parts(indices, index_count as usize);
-                let (list, list_count) = match primitive {
-                    gxm::PRIMITIVE_TRIANGLES => (indices, index_count),
-                    gxm::PRIMITIVE_TRIANGLE_STRIP
-                        if nativeres_core::frame::strip_list_triangles(given) as usize <= nativeres_core::plane_depth::MOST_TRIANGLES =>
-                    {
-                        let corners = 3 * nativeres_core::frame::strip_list_triangles(given);
-                        let place = frame_pool_alloc(2 * corners.max(1), 16) as *mut u16;
-                        if place.is_null() {
-                            (null(), 0)
-                        } else {
-                            let written = nativeres_core::frame::write_strip_list(given, core::slice::from_raw_parts_mut(place, corners as usize));
-                            (place as *const u16, written as u32)
-                        }
-                    }
-                    _ => (null(), 0),
-                };
-                let mut runs = [(0u32, 0u16); nativeres_core::plane_depth::MOST_RUNS];
-                let count = match raw_window(frame, draw) {
-                    Some((base, end)) if !list.is_null() => {
-                        let bytes = core::slice::from_raw_parts(base as *const u8, end - base);
-                        nativeres_core::plane_depth::layers(frame, draw, bytes, core::slice::from_raw_parts(list, list_count as usize), &mut runs)
-                    }
-                    _ => 0,
-                };
-                if let (true, Some((_, camera))) = (count != 0, frame.raw_transform_of(draw)) {
-                    let spread = self.state.raw_spread;
-                    for (k, &(first, depth)) in runs[..count].iter().enumerate() {
-                        let end = if k + 1 < count { runs[k + 1].0 } else { list_count / 3 };
-                        self.plane = Some(depth);
-                        self.use_raw_viewport(camera, spread);
-                        issue_draw(gxm::PRIMITIVE_TRIANGLES, list.add(3 * first as usize), 3 * (end - first), draw, out as *const c_void);
-                    }
-                    self.plane = None;
-                    stats().plane_layer_draws += 1;
-                    nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
-                    return;
-                }
+            if near.is_none() && lit_tiles.is_none() && !sprites && self.draw_layers(frame, draw, primitive, indices, index_count, out as *const c_void) {
+                return;
             }
             let in_tiles = match lit_tiles {
                 Some(lit) if read && !tested && near.is_none() => self.draw_by_tile(&lit, draw, read_variant, primitive, indices, index_count),
@@ -5319,11 +5271,77 @@ impl Draws {
         // programs set above.
         unsafe {
             gxm::sceGxmSetVertexStream(context(), 0, vertices);
+            if self.draw_layers(frame, draw, primitive, indices, index_count, vertices) {
+                return;
+            }
             if index_count != 0 {
                 issue_draw(primitive, indices, index_count, draw, vertices);
             }
         }
         nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
+    }
+
+    /// Raw layers facing the screen at several depths, each triangle at one
+    /// (`layered`): a draw per run of one depth, each with its depth from the
+    /// viewport (core `plane_depth::layers`). Every way of drawing a raw
+    /// draw's own vertices asks here first, also that of a draw in the state
+    /// of an earlier one: Phantasy Star Portable's dialog box, split in two
+    /// where the raw vertices' ring starts a window, kept its float depths in
+    /// its second half, and the text over it was gone for that frame. False,
+    /// nothing drawn: not such a draw.
+    ///
+    /// # Safety
+    /// As the sceGxmDraw it stands for: inside the scene, the draw's programs
+    /// and vertex stream (`out`) set, `index_count` indices at `indices`.
+    #[inline(always)]
+    unsafe fn draw_layers(&mut self, frame: &Frame, draw: &Draw, primitive: u32, indices: *const u16, index_count: u32, out: *const c_void) -> bool {
+        self.layered
+            && index_count != 0
+            && draw.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM) == draw_flags::RAW_VERTICES
+            && self.draw_layer_runs(frame, draw, primitive, indices, index_count, out)
+    }
+
+    /// `draw_layers` for a `layered` draw.
+    ///
+    /// # Safety
+    /// As `draw_layers`.
+    #[inline(never)]
+    unsafe fn draw_layer_runs(&mut self, frame: &Frame, draw: &Draw, primitive: u32, indices: *const u16, index_count: u32, out: *const c_void) -> bool {
+        let given = core::slice::from_raw_parts(indices, index_count as usize);
+        // (A strip, the raw draws' stitched strips: as its triangle list.)
+        let (list, list_count) = match primitive {
+            gxm::PRIMITIVE_TRIANGLES => (indices, index_count),
+            gxm::PRIMITIVE_TRIANGLE_STRIP if nativeres_core::frame::strip_list_triangles(given) as usize <= nativeres_core::plane_depth::MOST_TRIANGLES => {
+                let corners = 3 * nativeres_core::frame::strip_list_triangles(given);
+                let place = frame_pool_alloc(2 * corners.max(1), 16) as *mut u16;
+                if place.is_null() {
+                    return false;
+                }
+                let written = nativeres_core::frame::write_strip_list(given, core::slice::from_raw_parts_mut(place, corners as usize));
+                (place as *const u16, written as u32)
+            }
+            _ => return false,
+        };
+        let (Some((base, end)), Some((_, camera))) = (raw_window(frame, draw), frame.raw_transform_of(draw)) else {
+            return false;
+        };
+        let bytes = core::slice::from_raw_parts(base as *const u8, end - base);
+        let mut runs = [(0u32, 0u16); nativeres_core::plane_depth::MOST_RUNS];
+        let count = nativeres_core::plane_depth::layers(frame, draw, bytes, core::slice::from_raw_parts(list, list_count as usize), &mut runs);
+        if count == 0 {
+            return false;
+        }
+        let spread = self.state.raw_spread;
+        for (k, &(first, depth)) in runs[..count].iter().enumerate() {
+            let end = if k + 1 < count { runs[k + 1].0 } else { list_count / 3 };
+            self.plane = Some(depth);
+            self.use_raw_viewport(camera, spread);
+            issue_draw(gxm::PRIMITIVE_TRIANGLES, list.add(3 * first as usize), 3 * (end - first), draw, out);
+        }
+        self.plane = None;
+        stats().plane_layer_draws += 1;
+        nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
+        true
     }
 
     /// The add of a glow buffer (its state set) over the screen: where the

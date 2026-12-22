@@ -42,9 +42,12 @@ use crate::vertex::VertexFormat;
 /// Debug `zfloor`.
 pub static PLANE_DEPTH: AtomicBool = AtomicBool::new(true);
 
-/// Corners a draw whose corners are decoded or transformed for the check
-/// (raw draws, a transform's) is checked by, at most: one with more keeps
-/// its planes (each corner costs its whole vertex arithmetic). CPU-made
+/// Corners a draw whose corners are transformed for the check (a
+/// transform's) is checked by, at most: one with more keeps its planes (each
+/// corner costs its whole vertex arithmetic). Raw draws facing the screen
+/// go to `MOST_VERTICES`, whatever their model zs: `layers` leaves what
+/// lies at one depth to `depths`, so no such draw may be missed here (both
+/// stop at the first corner at another depth). CPU-made
 /// corners are compared as they are, all of them: Phantasy Star Portable's
 /// dialog text is 60 sprites, 180 corners, at one depth.
 pub const MOST_CORNERS: usize = 96;
@@ -412,8 +415,7 @@ pub fn raw_walk(draw: &Draw, stored: &[u16], (transform, camera): (&RawTransform
             }
         }
         count += 3;
-        // Past `MOST_CORNERS` only one model z counts, to `MOST_VERTICES`.
-        if (count > MOST_CORNERS && !one_z) || count > MOST_VERTICES {
+        if count > MOST_VERTICES {
             return Some(None);
         }
     }
@@ -439,7 +441,7 @@ fn raw_plane(frame: &Frame, draw: &Draw, stored: &[u16], (transform, camera): (&
     .over(bytes);
     // Facing the screen, every vertex at one model z: one depth, worked
     // out from one triangle, however many there are.
-    let most = if one_model_z(draw, stored, bytes) { 3 } else { MOST_CORNERS };
+    let most = if one_model_z(draw, stored, bytes) { 3 } else { MOST_VERTICES };
     let taken = if most == 3 { 3 } else { usize::MAX };
     of_corners(corners.take(taken).map(|corner| corner.z), most)
 }
@@ -450,7 +452,7 @@ pub const MOST_VERTICES: usize = 4096;
 /// Whether every vertex of raw `draw` (index words `stored`; read from
 /// `bytes`, vertex 0 at the start) has one model z, bit for bit (at most
 /// `MOST_VERTICES` read). For a draw facing the
-/// screen that is one depth for all of them, also past `MOST_CORNERS`:
+/// screen that is one depth for all of them, found without their corners:
 /// Phantasy Star Portable's title backdrop, 1218 corners at model z -79, is
 /// one draw with the beam and the layers over it at its depth; left with its
 /// float depth it lay over their floored one and they failed ">=".
@@ -638,6 +640,51 @@ mod tests {
         assert_eq!(of_corners(box_corners.iter().map(|corner| corner.z), MOST_CORNERS), Some(38023));
         assert_eq!(of_corners([text_z; 4].into_iter(), MOST_CORNERS), Some(38023));
         assert_eq!(window(38023).to_bits(), (0.5f32 + 0.5 * text_z).to_bits());
+    }
+
+    /// Phantasy Star Portable's dialog box again: its layers are one draw,
+    /// but where the ring of raw vertices starts a new window (every 57
+    /// frames) they are two, and one of them holds only layers that floor to
+    /// 38023, at several model zs and with more than `MOST_CORNERS` corners.
+    /// `depths` called it `Facing`, `layers` found one run and left it to
+    /// `depths`: it kept its float depths, and the name and the text were
+    /// gone for that frame (2026-12-22).
+    #[test]
+    fn many_layers_that_floor_to_one_depth_have_it() {
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let camera = RawCamera {
+            view: identity,
+            projection: [[1.3684082, 0.0, 0.0, 0.0], [0.0, 2.414856, 0.0, 0.0], [0.0, 0.0, -3.3333898e-5, -1.0000305], [0.0, 0.0, -1.0, 0.0]],
+            viewport: [240.0, 136.0, 240.0, -136.0],
+            depth: [37635.0 / 65535.0, -27635.0 / 65535.0, 0.0, 0.0],
+            ..RawCamera::default()
+        };
+        let transform = RawTransform { world: identity, ..RawTransform::default() };
+        let frame = crate::frame::new_boxed_frame();
+        for triangles in [1usize, 32, 33, 60, MOST_TRIANGLES, 1000] {
+            let corner = |index: usize| [[-41.9f32, -12.5], [41.9, -12.5], [-44.5, -25.9]][index % 3];
+            let mut words: Vec<f32> = (0..3 * triangles).flat_map(|index| [corner(index)[0], corner(index)[1], if index / 3 % 2 == 0 { -71.03 } else { -71.01 }]).collect();
+            let stored: Vec<u16> = (0..3 * triangles as u16).collect();
+            let draw = Draw {
+                vertex_format: 3 << 7,
+                flags: draw_flags::RAW_VERTICES,
+                index_count: stored.len() as u32,
+                tests: test_flags::DEPTH_TEST,
+                ..Draw::default()
+            };
+            let mut ask = |words: &[f32]| {
+                // Safe: the words' bytes.
+                let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, 4 * words.len()) };
+                let was = raw_plane(&frame, &draw, &stored, (&transform, &camera), bytes);
+                assert_eq!(raw_walk(&draw, &stored, (&transform, &camera), bytes, None), Some(was), "{triangles} triangles");
+                was
+            };
+            assert_eq!(ask(&words), Some(38023), "{triangles} triangles");
+            // The last corner at another depth: not one.
+            let last = words.len() - 1;
+            words[last] = -75.0;
+            assert_eq!(ask(&words), None, "{triangles} triangles");
+        }
     }
 
     #[test]
