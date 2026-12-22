@@ -57,11 +57,11 @@ pub fn scene_flags(name: &str) -> &'static [&'static str] {
     }
 }
 
-/// `work` for every job, on `NATIVERES_JOBS` threads (default: one per CPU);
+/// `work` for every job, on `NATIVERES_TEST_THREADS` threads (default: one per CPU);
 /// the results in the jobs' order. Each replay is a process of its own that
 /// reads one dump and writes its own pictures, so they don't meet.
 pub fn in_parallel<J: Sync, R: Send>(jobs: &[J], work: impl Fn(&J) -> R + Sync) -> Vec<R> {
-    let threads = std::env::var("NATIVERES_JOBS")
+    let threads = std::env::var("NATIVERES_TEST_THREADS")
         .ok()
         .and_then(|count| count.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))

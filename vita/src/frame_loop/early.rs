@@ -785,7 +785,7 @@ impl FrameLoop {
             draw::keep_target_alpha_from_here();
         }
         draw::draw_state(frame.vertices(), draw, indices);
-        draw::draw_plane(frame, draw);
+        draw::draw_plane(frame, draw, indices);
         if HIDE_DRAWS.load(Ordering::Relaxed) == 1 && hidden_draws::colourless_depth_only(draw) {
             stats().depth_only_draws += 1;
             draw::draw_depth_only(frame, draw, indices);

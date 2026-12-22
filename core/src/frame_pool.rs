@@ -232,6 +232,92 @@ impl Default for FrameFence {
     }
 }
 
+/// Closed segments (about one per drawn frame) between two tries to make
+/// the pool's memory block.
+pub const BLOCK_RETRY_SEGMENTS: u32 = 60;
+
+/// Whether the pool's memory block exists, and when to try making it: at the
+/// first allocation, then now and then (main memory may be short only for a
+/// moment, right after a game's start).
+pub struct PoolBlock {
+    made: bool,
+    /// The open segment at the last try that failed.
+    failed_in: Option<u32>,
+}
+
+impl PoolBlock {
+    pub const fn new() -> Self {
+        PoolBlock { made: false, failed_in: None }
+    }
+
+    pub fn is_made(&self) -> bool {
+        self.made
+    }
+
+    /// Whether to try making the block now, `open` being the open segment.
+    pub fn should_try(&self, open: u32) -> bool {
+        !self.made && self.failed_in.is_none_or(|failed| open.wrapping_sub(failed) >= BLOCK_RETRY_SEGMENTS)
+    }
+
+    /// A try ended. Whether that is news to log (the first failure, the block
+    /// made).
+    pub fn tried(&mut self, open: u32, made: bool) -> bool {
+        let news = made || self.failed_in.is_none();
+        self.made = made;
+        self.failed_in = Some(open);
+        news
+    }
+}
+
+impl Default for PoolBlock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The pool and the frames the GPU still works on.
+///
+/// The fence goes on without the pool's memory: a scene's end carries its
+/// segment's number either way. Until 2026-12-22 it was tied to it: with the
+/// block missing nothing waited for the GPU, while the texture cache went on
+/// reusing and freeing memory `RETIRE_FRAMES` after its last use, read by the
+/// GPU or not (the likely cause of a GPU crash in Phantasy Star Portable,
+/// with main memory short right after the game's start).
+pub struct GpuFrames {
+    pub pool: FramePool,
+    pub block: PoolBlock,
+    fence: FrameFence,
+}
+
+impl GpuFrames {
+    pub const fn new(bytes: u32) -> Self {
+        GpuFrames { pool: FramePool::new(bytes), block: PoolBlock::new(), fence: FrameFence::new() }
+    }
+
+    /// Frame `frame`'s last scene ends: closes the open segment, whose number
+    /// the GPU is to write when it has finished the scene.
+    pub fn close(&mut self, frame: u32) -> u32 {
+        let id = self.pool.close_segment();
+        self.fence.closed(frame, id);
+        id
+    }
+
+    /// `FrameFence::must_finish_back`.
+    pub fn must_finish_back(&self, now: u32, back: u32) -> Option<u32> {
+        self.fence.must_finish_back(now, back)
+    }
+
+    /// `FrameFence::newest_finished`.
+    pub fn newest_finished(&self, done: u32) -> Option<u32> {
+        self.fence.newest_finished(done)
+    }
+
+    /// `FrameFence::all_finished`.
+    pub fn all_finished(&self, done: u32) -> bool {
+        self.fence.all_finished(done)
+    }
+}
+
 /// GPU objects waiting to be destroyed: `RetiredObjects` holds this many.
 pub const RETIRED_OBJECTS: usize = 8;
 
@@ -482,6 +568,60 @@ mod tests {
         assert!(!fence.all_finished(u32::MAX - 1));
         assert!(fence.all_finished(u32::MAX));
         assert!(fence.all_finished(0));
+    }
+
+    /// Phantasy Star Portable, 2026-12-22: the pool's block couldn't be made
+    /// (main memory was short), the GPU works on frame 1 for long. A
+    /// texture last used in frame N is given to another in frame N + 3: not
+    /// before the GPU has finished frame N.
+    #[test]
+    fn without_the_pools_block_textures_still_wait_for_the_gpu() {
+        use crate::texture_cache::RETIRE_FRAMES;
+        for made in [false, true] {
+            let mut gpu = GpuFrames::new(BYTES);
+            assert!(gpu.block.should_try(gpu.pool.open_segment()));
+            gpu.block.tried(gpu.pool.open_segment(), made);
+            let mut segment_of = [0; 8];
+            // The GPU has finished nothing yet.
+            let mut done = 0;
+            for frame in 1..8u32 {
+                if let Some(wait_for) = gpu.must_finish_back(frame, RETIRE_FRAMES) {
+                    done = wait_for;
+                }
+                if frame > RETIRE_FRAMES {
+                    // What frame `frame - 3` used last is reused now.
+                    let last_use = segment_of[(frame - RETIRE_FRAMES) as usize];
+                    assert!(last_use != 0 && segment_done(done, last_use), "block {made}: frame {frame} reuses memory the GPU reads");
+                }
+                segment_of[frame as usize] = gpu.close(frame);
+                assert!(!gpu.all_finished(done), "block {made}: frame {frame} was just queued");
+            }
+            assert_eq!(gpu.newest_finished(done), Some(7 - RETIRE_FRAMES), "block {made}");
+        }
+    }
+
+    #[test]
+    fn a_missing_block_is_tried_again_now_and_then_and_logged_once() {
+        let mut gpu = GpuFrames::new(BYTES);
+        let (mut tries, mut logged) = (Vec::new(), Vec::new());
+        for frame in 0..200u32 {
+            let open = gpu.pool.open_segment();
+            if gpu.block.should_try(open) {
+                tries.push(frame);
+                // There is memory again from frame 100 on.
+                if gpu.block.tried(open, frame >= 100) {
+                    logged.push(frame);
+                }
+            }
+            // Made: hands out memory at once, whatever was closed before.
+            if gpu.block.is_made() {
+                assert!(matches!(gpu.pool.allocate(10, 1, open.wrapping_sub(2)), Allocation::At(_)));
+            }
+            let id = gpu.close(frame);
+            gpu.pool.release(id.wrapping_sub(1));
+        }
+        assert_eq!(tries, [0, 60, 120]);
+        assert_eq!(logged, [0, 120]);
     }
 
     #[test]

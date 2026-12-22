@@ -81,6 +81,14 @@ pub static STABLE_ONLY: AtomicBool = AtomicBool::new(true);
 /// blocks it changes at the enqueue before that).
 pub static UNSTABLE: [AtomicU32; crate::psp_copy::STABILITY_WORDS] = [const { AtomicU32::new(0) }; crate::psp_copy::STABILITY_WORDS];
 
+/// The blocks the game's own display lists are written into
+/// (`psp_copy::ListBlocks`), kept by the capture: spans there are copied, not
+/// drawn from the plugin's copy (`LIST_BLOCKS_COPIED`).
+pub static LIST_BLOCKS: [AtomicU32; crate::psp_copy::STABILITY_WORDS] = [const { AtomicU32::new(0) }; crate::psp_copy::STABILITY_WORDS];
+/// Debug `listblocks` (1, the default); 0: such spans are drawn from the
+/// copy as any other, and the plugin holds the game when they change.
+pub static LIST_BLOCKS_COPIED: AtomicBool = AtomicBool::new(true);
+
 /// Bumped by the capture at every frame end with the copy hold off: the
 /// plugin may then write the copy without stamping the blocks it changes
 /// (`psp_copy::BlockStability`). What the display remembers about the copy's
@@ -104,8 +112,9 @@ pub static PLACED_FRAME: [AtomicU32; crate::psp_copy::STABILITY_WORDS] = [const 
 
 /// Where the GPU reads `bytes` of VRAM at `address` (any VRAM segment or
 /// mirror) under `VRAM_DIRECT`: the same offset in the plugin's copy, as a
-/// physical PSP address; None if off, not all inside VRAM, or (with
-/// `STABLE_ONLY`) a block of it changed lately.
+/// physical PSP address; None if off, not all inside VRAM, (with
+/// `STABLE_ONLY`) a block of it changed lately, or (with
+/// `LIST_BLOCKS_COPIED`) it lies in memory the game writes its lists into.
 pub fn vram_copy_place(address: u32, bytes: u32) -> Option<u32> {
     if !vram_direct_active() || bytes == 0 {
         return None;
@@ -117,6 +126,9 @@ pub fn vram_copy_place(address: u32, bytes: u32) -> Option<u32> {
     }
     let offset = vram - crate::memory::VRAM_START;
     if STABLE_ONLY.load(Relaxed) && !crate::psp_copy::all_stable(|word| UNSTABLE[word].load(Relaxed), offset, bytes) {
+        return None;
+    }
+    if LIST_BLOCKS_COPIED.load(Relaxed) && !crate::psp_copy::all_stable(|word| LIST_BLOCKS[word].load(Relaxed), offset, bytes) {
         return None;
     }
     Some(crate::psp_link::VRAM_COPY_PHYSICAL + offset)
@@ -935,6 +947,13 @@ mod tests {
         assert_eq!(vram_copy_place(0x0410_03FC, 8), Some(copy + 0x10_03FC), "stableonly 0");
         STABLE_ONLY.store(true, Relaxed);
         UNSTABLE[block / 32].store(0, Relaxed);
+        // Vertices inside the game's own lists: copied.
+        LIST_BLOCKS[block / 32].store(1 << (block % 32), Relaxed);
+        assert_eq!(vram_copy_place(0x0410_03FC, 8), None, "in a block of the game's list");
+        LIST_BLOCKS_COPIED.store(false, Relaxed);
+        assert_eq!(vram_copy_place(0x0410_03FC, 8), Some(copy + 0x10_03FC), "listblocks 0");
+        LIST_BLOCKS_COPIED.store(true, Relaxed);
+        LIST_BLOCKS[block / 32].store(0, Relaxed);
         // Placed blocks of the frame.
         note_placed(copy + 0x10_03FC, 8);
         assert_eq!(PLACED_FRAME[block / 32].load(Relaxed), 3 << (block % 32 - 1));

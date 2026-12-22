@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use nativeres_core::frame::{draw_flags, stitched_strip_count, Draw, Frame, FrameVertex, RawCamera};
 use nativeres_core::near_boxes::{Box32, Boxes, Found, KeptBoxes, Span, KEEP_BOXES};
-use nativeres_core::near_cut::{self, FarObjects, KeptStrip, Marks, Part, Reach};
+use nativeres_core::near_cut::{self, FacingPlanes, FarObjects, KeptStrip, Marks, Part, Reach};
 use nativeres_core::vertex::VertexFormat;
 
 use crate::draw::{draw_memo, memos, raw_window, run_triangles, write_runs, VertexWindow};
@@ -115,6 +115,8 @@ const BATCH_BYTES: usize = 3 * BATCH * 32;
 /// Indices of the kept triangles put together before they go to the pool.
 const STAGE: usize = 1536;
 const STRETCH_BYTES: usize = 2048;
+/// The most bytes `float_past` copies.
+const FACING_BYTES: usize = 32 * near_cut::MOST_FACING_VERTICES as usize;
 
 /// A raw draw's vertices for `near_cut::find`: copied out of PSP RAM a
 /// stretch at a time, in whole bursts (a short copy's own cost is as much as
@@ -159,10 +161,19 @@ pub struct View {
     camera: usize,
     planes: near_cut::Planes,
     far: FarObjects,
+    /// The last object `facing_of` was asked for (`Draw::transform`, 0:
+    /// none) and its answer, until `forget`.
+    facing_object: u32,
+    facing: Option<FacingPlanes>,
 }
 
 impl View {
-    pub const NONE: View = View { frame: 0, camera: 0, planes: [[0.0; 4]; 5], far: FarObjects::NONE };
+    pub const NONE: View = View { frame: 0, camera: 0, planes: [[0.0; 4]; 5], far: FarObjects::NONE, facing_object: 0, facing: None };
+
+    /// Another frame's objects have the same numbers.
+    pub fn forget(&mut self) {
+        self.facing_object = 0;
+    }
 
     fn of(&mut self, frame: &Frame, camera: &RawCamera) -> &near_cut::Planes {
         let known = (frame.frame_number, camera as *const RawCamera as usize);
@@ -173,6 +184,22 @@ impl View {
         }
         &self.planes
     }
+}
+
+/// The planes of `draw`'s object if it is a small layer facing the screen
+/// (`near_cut::asks_facing`), in every game.
+fn facing_of<'a>(frame: &Frame, draw: &Draw, view: &'a mut View) -> Option<&'a FacingPlanes> {
+    if !near_cut::facing_on() || !near_cut::is_small_float(draw) {
+        return None;
+    }
+    // (A menu's or title's layers are many draws of one object.)
+    if view.facing_object != draw.transform {
+        let (transform, camera) = frame.raw_transform_of(draw)?;
+        let asks = near_cut::asks_facing(draw, transform, camera);
+        view.facing = asks.then(|| FacingPlanes::new(&near_cut::planes_of(view.of(frame, camera), transform)));
+        view.facing_object = draw.transform;
+    }
+    view.facing.as_ref()
 }
 
 /// Where raw `draw`'s vertices can lie about the camera's planes
@@ -204,7 +231,7 @@ fn reach_of(frame: &Frame, draw: &Draw, view: &mut View) -> Option<Reach> {
 
 /// False if `find` has nothing to say about `draw`, known without a vertex read.
 pub fn may_have(frame: &Frame, draw: &Draw, view: &mut View) -> bool {
-    matches!(reach_of(frame, draw, view), Some(Reach::Some(_) | Reach::Whole))
+    facing_of(frame, draw, view).is_some() || matches!(reach_of(frame, draw, view), Some(Reach::Some(_) | Reach::Whole))
 }
 
 /// `draw` (a raw one, its indices `stored`) without its triangles next to the
@@ -220,6 +247,12 @@ pub fn find(
     alloc: &mut dyn FnMut(u32, u32) -> *mut c_void,
     counts: &mut Counts,
 ) -> Option<NearPieces> {
+    if let Some(facing) = facing_of(frame, draw, view) {
+        counts.asked += 1;
+        let stored = stored?;
+        // (Nearly all lie on the range: no need of the marks.)
+        return if float_past(frame, draw, stored, facing)? { cut_out(frame, draw, stored, uv_scale, &facing.reached, alloc, counts) } else { None };
+    }
     match reach_of(frame, draw, view)? {
         Reach::Some(reached) => {
             counts.asked += 1;
@@ -291,6 +324,31 @@ fn mark(
         return again;
     }
     any
+}
+
+/// Whether a vertex in the span of `draw`'s indices, one of `facing_of`, is
+/// past one of the planes. None: too many of them, or out of the draw's
+/// memory.
+#[inline(never)]
+fn float_past(frame: &Frame, draw: &Draw, stored: &[u16], facing: &FacingPlanes) -> Option<bool> {
+    let (first, end) = nativeres_core::opaque_source::stored_span(stored, draw.flags & draw_flags::INDEX_RUNS != 0)?;
+    let (base, region_end) = raw_window(frame, draw)?;
+    let layout = VertexFormat(draw.vertex_format).layout();
+    let stride = layout.size as usize;
+    let position = base + layout.position_offset as usize;
+    // From the first position to the last one's end, copied out of PSP RAM in
+    // one go (each load from it costs ~0.5 us, whatever its size).
+    let bytes = (end - first - 1) as usize * stride + 12;
+    let mut room = [MaybeUninit::<u32>::uninit(); FACING_BYTES / 4];
+    if bytes > FACING_BYTES || base + end as usize * stride > region_end || (position | stride) & 3 != 0 {
+        return None;
+    }
+    // Safe: whole vertices of the block the GPU reads, and room for them.
+    let copied = unsafe {
+        crate::platform::psp_copy(room.as_mut_ptr() as *mut u8, (position + first as usize * stride) as *const u8, bytes as u32);
+        core::slice::from_raw_parts(room.as_ptr() as *const u8, bytes)
+    };
+    Some(facing.any_past(copied, stride))
 }
 
 /// `find` for a draw that may have such triangles.

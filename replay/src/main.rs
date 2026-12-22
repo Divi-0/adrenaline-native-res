@@ -41,6 +41,7 @@ mod compare;
 mod dump_file;
 mod early_check;
 mod frag_stats;
+mod plane_check;
 mod png;
 mod raster;
 mod sublists;
@@ -197,6 +198,15 @@ fn main() -> ExitCode {
     // 2026-12-21 (core `recorder::RAW_UNTEXTURED`, debug `rawcolored 0`).
     if args.iter().any(|arg| arg == "--no-raw-colored") {
         nativeres_core::recorder::RAW_UNTEXTURED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    // `--no-lit-replace`, `--no-skinned-texgen`: as before 2026-12-21 (core
+    // `recorder::LIT_REPLACE_RAW`, `transform::TEXGEN_SKINNED`; debug
+    // `litreplace 0`, `skinnedtexgen 0`).
+    if args.iter().any(|arg| arg == "--no-lit-replace") {
+        nativeres_core::recorder::LIT_REPLACE_RAW.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    if args.iter().any(|arg| arg == "--no-skinned-texgen") {
+        nativeres_core::transform::TEXGEN_SKINNED.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     // `--no-drawn-shown`: a frame's picture is always its closing flip's
     // buffer, as before 2026-12-20 (core `drawn_while_shown`, debug
@@ -483,7 +493,14 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
     if std::env::var_os("REPLAY_CENTRE_NEAREST").is_some() {
         nativeres_core::ge_grid::CENTRE_LINEAR.store(false, std::sync::atomic::Ordering::Relaxed);
     }
-    // The texel rules one by one (debug `centretexels`).
+    // `--texel-shift`, `--no-texel-shift`: the cut as a constant offset of
+    // the texture coordinates (core ge_grid `TEXEL_SHIFT`, debug `texelshift`).
+    for (flag, on) in [("--texel-shift", true), ("--no-texel-shift", false)] {
+        if std::env::args().any(|arg| arg == flag) {
+            nativeres_core::ge_grid::TEXEL_SHIFT.store(on, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    // The texel rules one by one (debug `texelcut`, `nearesttie`, `centretexels`).
     for (flag, rule) in [
         ("--no-texel-cut", &nativeres_core::ge_grid::TEXEL_CUT),
         ("--no-nearest-tie", &nativeres_core::ge_grid::NEAREST_TIE_RULE),
@@ -816,7 +833,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         }
     }
     // Debugging: REPLAY_PLANES=1, per draw that tests depth its one floored
-    // depth (core `plane_depth::plane`, which the Vita takes from the
+    // depth (core `plane_depth::depths`, which the Vita takes from the
     // viewport) and its corners' depths in 16-bit units, lowest and highest.
     if std::env::var_os("REPLAY_PLANES").is_some() {
         for (index, draw) in frame.draws().iter().enumerate().filter(|(_, draw)| draw.tests & nativeres_core::frame::test_flags::DEPTH_TEST != 0) {
@@ -825,16 +842,53 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
             let high = depths.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let list: Vec<u16> = frame.stored_indices(draw).map(|stored| nativeres_core::frame::Frame::corners_of_stored(draw, stored).collect()).unwrap_or_default();
             let mut runs = [(0u32, 0u16); nativeres_core::plane_depth::MOST_RUNS];
-            let count = nativeres_core::plane_depth::layers(&frame, draw, &list, &mut runs);
+            let (found, count) = plane_check::depths(&frame, draw, frame.stored_indices(draw).unwrap_or_default(), plane_check::vertices(&frame, draw, None), &list, &mut runs);
             println!(
                 "plane: draw {index} flags {:08x} transform {} corners {} plane {:?} layers {:?} depth {low}..{high}",
                 draw.flags,
                 draw.transform,
                 depths.len(),
-                nativeres_core::plane_depth::plane(&frame, draw, None),
+                found.one(),
                 &runs[..count]
             );
         }
+    }
+    // REPLAY_PLANE_CHECK=1: the draws' depths found from their positions
+    // alone (core `plane_depth::POSITIONS_ONLY`) against those of their
+    // corners (test plane_depth).
+    if std::env::var_os("REPLAY_PLANE_CHECK").is_some() {
+        plane_check::report(&frame);
+    }
+    // Debugging: REPLAY_SCREEN_RANGE=1, the small float layers facing the
+    // screen (core `near_cut::asks_facing`): how many, and each one with a
+    // vertex past the GE's screen range, its corners in PSP pixels. (Test
+    // facing_range.)
+    if std::env::var_os("REPLAY_SCREEN_RANGE").is_some() {
+        use nativeres_core::{near_cut, opaque_source, vertex::VertexFormat};
+        let mut asked = 0;
+        for (index, draw) in frame.draws().iter().enumerate() {
+            let Some((transform, camera)) = frame.raw_transform_of(draw).filter(|(transform, camera)| near_cut::asks_facing(draw, transform, camera)) else { continue };
+            let runs = draw.flags & nativeres_core::frame::draw_flags::INDEX_RUNS != 0;
+            let Some((first, end)) = frame.stored_indices(draw).and_then(|stored| opaque_source::stored_span(stored, runs)) else { continue };
+            let layout = VertexFormat(draw.vertex_format).layout();
+            let stride = layout.size as usize;
+            let from = draw.first_vertex as usize + first as usize * stride + layout.position_offset as usize;
+            let Some(bytes) = frame.raw_bytes().get(from..from + (end - first - 1) as usize * stride + 12) else { continue };
+            asked += 1;
+            if near_cut::FacingPlanes::new(&near_cut::planes_of(&near_cut::view_planes(camera), transform)).any_past(bytes, stride) {
+                let corners: Vec<String> = bytes
+                    .chunks(stride)
+                    .map(|vertex| {
+                        let position = [0, 4, 8].map(|at| f32::from_le_bytes(vertex[at..at + 4].try_into().unwrap()));
+                        let ([x, y, _, w], _) = nativeres_core::raw_blocks::clip_position(transform, camera, position);
+                        let [centre_x, centre_y, scale_x, scale_y] = camera.viewport;
+                        format!("{position:?} at {:.1},{:.1}", centre_x + scale_x * x / w, centre_y + scale_y * y / w)
+                    })
+                    .collect();
+                println!("screen range: draw {index} past it: {}", corners.join("; "));
+            }
+        }
+        println!("screen range: {asked} layers asked");
     }
     // Debugging: REPLAY_DEPTH_CARRY=1, the screen's scenes as the Vita draws
     // a frame in GE order (frame_loop `draw_runs`: off-screen runs that can't
@@ -946,6 +1000,10 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         }
     }
     let image = raster::render_frame(&frame, &mut dump.memory, dump.original.as_ref());
+    print_texture_gaps(&frame, &dump.memory, &raster::textures_from_memory());
+    if std::env::var_os("REPLAY_ZERO_BLOCKS").is_some() {
+        print_zero_blocks(&frame, &dump.memory, &raster::textures_from_memory());
+    }
     raster::print_blend_stats();
     raster::print_zero_test();
     {
@@ -1113,6 +1171,57 @@ fn print_palette_gaps(frame: &nativeres_core::frame::Frame, memory: &dump_file::
         .collect();
     if !missing.is_empty() {
         println!("dump gap: {} of {} palettes not in the dump (read as zeros): {}", missing.len(), palettes.count(), missing.join(" "));
+    }
+}
+
+/// The textures of `drawn` (indices, those the picture took from the dump's
+/// memory) whose texels the dump lacks: a dump gap too, the picture was drawn
+/// without them. The Vita leaves out the VRAM blocks its copy didn't hold in
+/// the dumped frame.
+fn print_texture_gaps(frame: &nativeres_core::frame::Frame, memory: &dump_file::DumpMemory, drawn: &[usize]) {
+    let missing: Vec<String> = drawn
+        .iter()
+        .map(|&index| &frame.textures()[index])
+        .filter(|texture| nativeres_core::texture::data_size(texture).is_some_and(|size| memory.bytes(texture.address, size).is_none()))
+        .map(|texture| format!("{:08x}", texture.address))
+        .collect();
+    if !missing.is_empty() {
+        println!("dump gap: {} of {} textures not in the dump (drawn without them): {}", missing.len(), drawn.len(), missing.join(" "));
+    }
+}
+
+/// Debugging (REPLAY_ZERO_BLOCKS=1): the VRAM textures the picture took from
+/// the dump's memory (`drawn`) with 1 KiB blocks of nothing but zeros, and
+/// the VRAM palettes that are all zeros. Black texels or blocks recorded
+/// before the plugin's copy held them: dumps taken before the Vita left
+/// such blocks out can't tell.
+fn print_zero_blocks(frame: &nativeres_core::frame::Frame, memory: &dump_file::DumpMemory, drawn: &[usize]) {
+    use nativeres_core::memory::{fold_vram_mirror, physical, VRAM_END, VRAM_START};
+    let in_vram = |address: u32| (VRAM_START..VRAM_END).contains(&fold_vram_mirror(physical(address)));
+    for &index in drawn {
+        let texture = &frame.textures()[index];
+        let Some(data) = nativeres_core::texture::data_size(texture).and_then(|size| memory.bytes(texture.address, size)) else { continue };
+        if !in_vram(texture.address) || data.is_empty() {
+            continue;
+        }
+        // Split where the dump's blocks begin.
+        let first = (nativeres_core::dump::BLOCK_SIZE - physical(texture.address) % nativeres_core::dump::BLOCK_SIZE) as usize;
+        let (head, rest) = data.split_at(first.min(data.len()));
+        let blocks = std::iter::once(head).chain(rest.chunks(nativeres_core::dump::BLOCK_SIZE as usize));
+        let zero: Vec<bool> = blocks.map(|block| block.iter().all(|&byte| byte == 0)).collect();
+        let count = zero.iter().filter(|&&zero| zero).count();
+        if count > 0 {
+            let longest = zero.split(|&zero| !zero).map(<[bool]>::len).max().unwrap_or(0);
+            println!(
+                "zero blocks: texture {index} {:08x} {}x{} format {}: {count} of {} blocks, {longest} in a row",
+                texture.address, texture.width, texture.height, texture.format, zero.len()
+            );
+        }
+    }
+    for palette in frame.palettes().iter().filter(|palette| palette.address != 0 && in_vram(palette.address)) {
+        if memory.bytes(palette.address, 4 * palette.word_count).is_some_and(|bytes| bytes.iter().all(|&byte| byte == 0)) {
+            println!("zero blocks: palette {:08x}, all {} words", palette.address, palette.word_count);
+        }
     }
 }
 

@@ -898,13 +898,13 @@ fn raw_vertices_of(frame: &Frame) -> (*const u8, u32) {
     }
 }
 
-/// The frame's vertex cache arena (as `raw_vertices_of`).
+/// The frame's vertex cache arena (base, length; as `raw_vertices_of`).
 #[inline]
-fn vertex_cache_of(frame: &Frame) -> *const FrameVertex {
+fn vertex_cache_of(frame: &Frame) -> (*const FrameVertex, u32) {
     // Safe: as above.
     match unsafe { *EARLY_FRAME_END.get() } {
-        Some(end) => end.bases.vertex_cache,
-        None => frame.vertex_cache,
+        Some(end) => (end.bases.vertex_cache, end.bases.vertex_cache_len),
+        None => (frame.vertex_cache, frame.vertex_cache_len),
     }
 }
 
@@ -1907,6 +1907,8 @@ struct GxmState {
     /// The corner positions (`Draws::positions`) the raw or 3D program's
     /// uniforms were set for.
     positions: (bool, bool),
+    /// The texture coordinate offset (`Draws::uv_shift`) in the raw program's.
+    uv_shift: [f32; 2],
     /// The dither matrix whose texture is on texture unit 1
     /// (`use_dither_texture`).
     dither_matrix: Option<u64>,
@@ -1988,6 +1990,7 @@ const FORGOTTEN: GxmState = GxmState {
     raw_viewport: None,
     raw_spread: 0.0,
     positions: (false, false),
+    uv_shift: [0.0; 2],
     dither_matrix: None,
     textured_far: 0.0,
     read_uniforms: None,
@@ -2041,13 +2044,19 @@ pub struct Draws {
     /// `tie_levels`; `begin_frame_ties` starts them anew).
     ties: nativeres_core::tie_levels::TieLevels,
     /// The one floored PSP depth of the draw being drawn's corners, if it
-    /// has one (core `plane_depth::plane`; `draw_plane`): its depth comes
+    /// has one (core `plane_depth::depths`; `draw_plane`): its depth comes
     /// from the viewport then (`use_draw_viewport`, `use_raw_viewport`).
     plane: Option<u16>,
+    /// The draw being drawn is raw, tests depth and faces the screen, not at
+    /// one depth (core `plane_depth::Depths::Facing`; `draw_plane`): looked
+    /// through for layers.
+    layered: bool,
     /// Where the draw being drawn puts its corners (core ge_math
     /// `draw_positions`: on the GE's 1/16 grid, off the sample lines), set
     /// as it begins (`draw_textured`, `draw_colored`, `draw_depth_only`).
     positions: (bool, bool),
+    /// The offset of the draw's texture coordinates (core ge_grid `shift`).
+    uv_shift: [f32; 2],
     /// The alpha-test program's range uniform as last set (bits).
     alpha_test_cache: [u32; 4],
     /// The draw's SLOPE_LOD sibling (setting `slopemip`): its uTexSize and
@@ -2106,7 +2115,9 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     exact_blends: false,
     ties: nativeres_core::tie_levels::TieLevels::new(),
     plane: None,
+    layered: false,
     positions: (false, false),
+    uv_shift: [0.0; 2],
     alpha_test_cache: [0; 4],
     slope_uniform: None,
     alpha_log: [(0, 0, 0); ALPHA_LOG_KINDS],
@@ -2365,6 +2376,7 @@ pub static nativeres_plan_optin_psp_depth_programs: u32 = sys::pages(core::mem::
 impl Draws {
     fn forget_state(&mut self) {
         self.state = FORGOTTEN;
+        self.near_view.forget();
         // Safe: display thread only.
         unsafe {
             KINDS.get().forget();
@@ -2671,7 +2683,9 @@ impl Draws {
     /// applies (`ge_grid::applies`; `on_grid`: on the texel grid), and
     /// whether the draw needs such a program: true if a pixel of it may be
     /// magnified that far (`ge_grid::magnified`). The PSP-depth set's
-    /// textured programs all have them: never asked there.
+    /// textured programs all have them: never asked there. Also the draw's
+    /// `uv_shift`, for a program filtering by the texture unit (it is in the
+    /// vertices' uniforms: the same for both programs).
     fn use_ge_grid(&mut self, frame: &Frame, draw: &Draw, texture: &TextureObject, on_grid: bool, from_target: bool) -> bool {
         use nativeres_core::ge_grid;
         // Safe: a texture description of ours.
@@ -2679,7 +2693,13 @@ impl Draws {
             unsafe { (gxm::sceGxmTextureGetWidth(&texture.gxm), gxm::sceGxmTextureGetHeight(&texture.gxm), gxm::sceGxmTextureGetMipmapCount(&texture.gxm)) };
         let all_have_it = crate::shaders::psp_depth();
         let linear = draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures();
-        if !ge_grid::centre_for(linear) || !ge_grid::applies(on_grid, from_target, levels) {
+        let applies = ge_grid::applies(on_grid, from_target, levels);
+        self.uv_shift = if applies && ge_grid::TEXEL_SHIFT.load(Ordering::Relaxed) {
+            ge_grid::shift(width, height, linear, false, ge_grid::transformed(frame, draw))
+        } else {
+            [0.0; 2]
+        };
+        if !ge_grid::centre_for(linear) || !applies {
             if all_have_it {
                 self.bind_ge_grid(&ge_grid::OFF);
             }
@@ -3386,6 +3406,7 @@ impl Draws {
             || bones_changed
             || uv_scale != self.state.uv_scale
             || self.positions != self.state.positions
+            || self.uv_shift != self.state.uv_shift
         {
             let buffer = reserve_vertex_uniforms();
             let format = VertexFormat(draw.vertex_format);
@@ -3393,10 +3414,11 @@ impl Draws {
             let format_uniform = [format.position_scale(), ((draw.vertex_format >> 2) & 7) as f32, self.positions.0 as u32 as f32, self.positions.1 as u32 as f32];
             // Texgen draws gone raw: their own (`RawColors::texgen`).
             let raw_uv = nativeres_core::raw_blocks::raw_uv_of(camera, format, colors);
+            let (raw_uv, texgen_v) = nativeres_core::ge_grid::shifted_raw_uv(raw_uv, colors.texgen_v, colors.texgen_from_normal(), self.uv_shift);
             set_raw_uniforms(buffer, &uniforms, matrix, (transform, camera), uv_scale, &format_uniform, &raw_uv, colors);
             if let Some(skinning) = skinning {
                 set_uniform(buffer, skinning.scale, 4, floats(&colors.scale));
-                set_uniform(buffer, skinning.texgen_v, 4, floats(&colors.texgen_v));
+                set_uniform(buffer, skinning.texgen_v, 4, texgen_v.as_ptr());
                 if skinning.variant.lights() {
                     if let Some(lights) = raw_light_set(frame, transform) {
                         // The point-light programs read the whole set, the others
@@ -3414,6 +3436,7 @@ impl Draws {
             self.state.uv_scale = uv_scale;
             self.state.raw_spread = spread;
             self.state.positions = self.positions;
+            self.state.uv_shift = self.uv_shift;
         }
         self.use_raw_viewport(camera, spread);
     }
@@ -3838,10 +3861,11 @@ impl Draws {
     /// can read them (our programs' matrix does the scaling and the depth);
     /// only textures from our render targets need their texture coordinates
     /// scaled. Draws without fog have fog 1 in every vertex (the core makes
-    /// sure). Screen-space corners where the GE puts them with `positions`
+    /// sure). The texture coordinates moved by `uv_shift` (core ge_grid
+    /// `shift`). Screen-space corners where the GE puts them with `positions`
     /// (the viewport centre and `Draws::positions`, core ge_math
     /// `corner_position`). None if the pool is full.
-    fn textured_vertices(frame: &Frame, draw: &Draw, uv_scale: [f32; 2], positions: Option<(Option<(f32, f32)>, (bool, bool))>) -> Option<&'static mut [FrameVertex]> {
+    fn textured_vertices(frame: &Frame, draw: &Draw, uv_scale: [f32; 2], uv_shift: [f32; 2], positions: Option<(Option<(f32, f32)>, (bool, bool))>) -> Option<&'static mut [FrameVertex]> {
         let first = draw.first_vertex as usize;
         let vertices = frame.vertices.get(first..first.checked_add(draw.vertex_count as usize)?)?;
         let out = frame_pool_alloc(draw.vertex_count * core::mem::size_of::<FrameVertex>() as u32, 16) as *mut FrameVertex;
@@ -3857,6 +3881,7 @@ impl Draws {
                 vertex.v *= uv_scale[1];
             }
         }
+        shift_texcoords(out, uv_shift);
         if let Some((centre, ways)) = positions.filter(|(_, (grid, lines))| *grid || *lines) {
             for vertex in out.iter_mut() {
                 (vertex.x, vertex.y) = nativeres_core::ge_math::corner_position(vertex.x, vertex.y, centre, ways);
@@ -3868,7 +3893,8 @@ impl Draws {
     /// A raw draw's triangles next to the camera as the GE draws them (core
     /// `near_cut`): those with a corner off its screen range left out, those
     /// the near plane cuts taken out of the draw's index list and their pieces
-    /// made here. Only in games whose picture needs it (`game_quirks::near_cut`).
+    /// made here. Only in games whose picture needs it (`game_quirks::near_cut`),
+    /// and small float draws facing the screen in all (`near_cut::asks_facing`).
     /// None where the draw has no such triangle (known from its
     /// position format for nearly all: no vertex is read), or it is left to
     /// the GPU as before: positions whose format doesn't say (float, skinned),
@@ -4554,6 +4580,11 @@ impl Draws {
                 stats().ge_filter_draws += 1;
             }
         }
+        // Such a program cuts the coordinates itself: no offset for the
+        // bilinear filter (core ge_grid `shift`; the nearest one's stays).
+        if ge_size.is_some() && (draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) {
+            self.uv_shift = [0.0; 2];
+        }
         // Wide textures (core `GpuFormat::Wide16`: God of War's palette and
         // 8888 textures as U16x4): the GE filter by the program's GE_WIDE
         // sibling, two LINEAR reads instead of four point samples, the same
@@ -4854,7 +4885,9 @@ impl Draws {
                 check_tail = check_stride;
             } else if draw.flags & draw_flags::CACHED_VERTICES != 0 {
                 // In the vertex cache (GPU memory): drawn from there, no copy.
-                let vertex_cache = vertex_cache_of(frame);
+                // (Its program has no offset for texture coordinates.)
+                stats().uv_shift_missed += (self.uv_shift != [0.0; 2]) as u32;
+                let (vertex_cache, _) = vertex_cache_of(frame);
                 if transform.is_none() || vertex_cache.is_null() {
                     return; // can't happen: cached draws always have both
                 }
@@ -4870,7 +4903,7 @@ impl Draws {
                 // The 3D program scales texture coordinates itself (uUvScale).
                 // (Screen-space corners only: the 3D program places its own.)
                 let positions = transform.is_none().then_some((ge_centre, self.positions));
-                let Some(vertices) = Self::textured_vertices(frame, draw, if transform.is_some() { [1.0, 1.0] } else { uv_scale }, positions)
+                let Some(vertices) = Self::textured_vertices(frame, draw, if transform.is_some() { [1.0, 1.0] } else { uv_scale }, self.uv_shift, positions)
                 else {
                     return; // the frame pool is full
                 };
@@ -5040,15 +5073,13 @@ impl Draws {
             // one: a draw per run of one depth, each with its depth from the
             // viewport (core `plane_depth::layers`).
             // (A strip, the raw draws' stitched strips: as its triangle list.)
-            if self.plane.is_none()
+            if self.layered
                 && near.is_none()
                 && lit_tiles.is_none()
                 && !sprites
                 && index_count != 0
                 && draw.flags & draw_flags::RAW_VERTICES != 0
                 && draw.flags & draw_flags::RAW_PSP_RAM == 0
-                && !crate::shaders::psp_depth()
-                && frame.raw_transform_of(draw).is_some_and(|(transform, camera)| draw.bones == 0 && nativeres_core::facing::faces_screen(transform, camera))
             {
                 let given = core::slice::from_raw_parts(indices, index_count as usize);
                 let (list, list_count) = match primitive {
@@ -5068,10 +5099,12 @@ impl Draws {
                     _ => (null(), 0),
                 };
                 let mut runs = [(0u32, 0u16); nativeres_core::plane_depth::MOST_RUNS];
-                let count = if list.is_null() {
-                    0
-                } else {
-                    nativeres_core::plane_depth::layers(frame, draw, core::slice::from_raw_parts(list, list_count as usize), &mut runs)
+                let count = match raw_window(frame, draw) {
+                    Some((base, end)) if !list.is_null() => {
+                        let bytes = core::slice::from_raw_parts(base as *const u8, end - base);
+                        nativeres_core::plane_depth::layers(frame, draw, bytes, core::slice::from_raw_parts(list, list_count as usize), &mut runs)
+                    }
+                    _ => 0,
                 };
                 if let (true, Some((_, camera))) = (count != 0, frame.raw_transform_of(draw)) {
                     let spread = self.state.raw_spread;
@@ -5097,6 +5130,8 @@ impl Draws {
             nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
             if let Some(near) = near.filter(|near| near.corner_count != 0) {
                 // The pieces: screen-space corners of ours, the same fragment program.
+                // (Kept for other draws, which have their own `uv_shift`.)
+                let corners = shifted_corners(near.corners, near.corner_count, self.uv_shift);
                 self.use_draw_viewport();
                 let (vertex, wvp) = (self.programs.textured.vertex, self.programs.textured.wvp);
                 let matrix = self.native_matrix();
@@ -5108,7 +5143,7 @@ impl Draws {
                 } else {
                     self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
                 }
-                gxm::sceGxmSetVertexStream(context(), 0, near.corners as *const c_void);
+                gxm::sceGxmSetVertexStream(context(), 0, corners as *const c_void);
                 note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLES, gxm::INDEX_FORMAT_U16, near.numbers as *const c_void, near.corner_count));
                 return;
             }
@@ -6159,6 +6194,37 @@ fn raw_skinning(set: &crate::programs::RawSet) -> RawSkinning {
     RawSkinning { variant: set.variant, scale: set.scale, lights: set.lights, skin: set.skin, bones: set.bones, texgen_v: set.texgen_v }
 }
 
+/// `vertices` with their texture coordinates moved by `shift` (core ge_grid `shift`).
+fn shift_texcoords(vertices: &mut [FrameVertex], shift: [f32; 2]) {
+    if shift != [0.0; 2] {
+        for vertex in vertices {
+            vertex.u += shift[0];
+            vertex.v += shift[1];
+        }
+    }
+}
+
+/// The `count` corners at `corners` with their texture coordinates moved by
+/// `shift`, in the frame pool; as they are without a shift or without room.
+///
+/// # Safety
+/// `corners` holds `count` corners.
+unsafe fn shifted_corners(corners: *const FrameVertex, count: u32, shift: [f32; 2]) -> *const FrameVertex {
+    if shift == [0.0; 2] {
+        return corners;
+    }
+    let out = frame_pool_alloc(count * core::mem::size_of::<FrameVertex>() as u32, 16) as *mut FrameVertex;
+    if out.is_null() {
+        return corners;
+    }
+    // Safe: room for `count` corners, just allocated.
+    unsafe {
+        core::ptr::copy_nonoverlapping(corners, out, count as usize);
+        shift_texcoords(core::slice::from_raw_parts_mut(out, count as usize), shift);
+    }
+    out
+}
+
 /// The uniforms all raw programs (and the sprite program) share.
 #[allow(clippy::too_many_arguments)]
 fn set_raw_uniforms(
@@ -6468,23 +6534,43 @@ pub fn draw_state(vertices: &[FrameVertex], draw: &Draw, indices: DrawIndices) {
     draws.use_depth(vertices, draw, indices.stored);
     draws.use_cull(draw);
     draws.plane = None;
+    draws.layered = false;
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
 }
 
-/// After `draw_state`: whether `draw` lies at one floored depth (core
-/// `plane_depth::plane`), which it then takes from the viewport. Not with
-/// the PSP-depth programs (God of War): they floor every vertex and pixel
-/// themselves.
-pub fn draw_plane(frame: &Frame, draw: &Draw) {
+/// After `draw_state`: whether `draw` (its indices: `indices`) lies at one
+/// floored depth (core `plane_depth::depths`), which it then takes from the
+/// viewport. Not with the PSP-depth programs (God of War): they floor every
+/// vertex and pixel themselves. A draw of a frame still being recorded gets
+/// the answer it has in the finished one (`raw_window`, `indices`): one drawn
+/// with its float depth would not tie with the later ones at its depth.
+pub fn draw_plane(frame: &Frame, draw: &Draw, indices: DrawIndices) {
+    use nativeres_core::plane_depth::{depths, Burst, Depths, Vertices};
+    if draw.tests & test_flags::DEPTH_TEST == 0 || crate::shaders::psp_depth() {
+        return; // (`draw_state` said none)
+    }
+    let vertices = if draw.flags & draw_flags::RAW_VERTICES != 0 {
+        let burst: Option<Burst> = if draw.flags & draw_flags::RAW_PSP_RAM != 0 { Some(crate::platform::psp_copy) } else { None };
+        // Safe: from the draw's first vertex to the end of the block the GPU
+        // reads it from, which stays mapped.
+        raw_window(frame, draw).map(|(base, end)| Vertices::Raw { bytes: unsafe { core::slice::from_raw_parts(base as *const u8, end - base) }, burst })
+    } else if draw.flags & draw_flags::CACHED_VERTICES != 0 {
+        let (corners, count) = vertex_cache_of(frame);
+        // Safe: the cache's arena, which outlives the frames that use it.
+        let corners = if corners.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(corners, count as usize) } };
+        corners.get(draw.first_vertex as usize..).map(Vertices::Corners)
+    } else {
+        Vertices::of(frame, draw, None)
+    };
+    let (Some(stored), Some(vertices)) = (indices.stored, vertices) else {
+        return;
+    };
     let draws = draws();
-    // Raw vertices read in place: the bytes the GPU reads, from the draw's
-    // first vertex to the end of its mapped block.
-    let psp_ram = (draw.flags & draw_flags::RAW_PSP_RAM != 0 && draw.flags & draw_flags::RAW_VERTICES != 0)
-        .then(|| arenas::psp_ram_for_gpu(draw.first_vertex))
-        .flatten()
-        // Safe: `place` lies in the mapped block of `bytes` at `region`, which stays mapped.
-        .map(|(place, region, bytes)| unsafe { core::slice::from_raw_parts(place as *const u8, region + bytes as usize - place) });
-    draws.plane = if crate::shaders::psp_depth() { None } else { nativeres_core::plane_depth::plane(frame, draw, psp_ram) };
+    match depths(frame, draw, stored, vertices) {
+        Depths::One(depth) => draws.plane = Some(depth),
+        Depths::Facing => draws.layered = true,
+        Depths::Several => {}
+    }
     stats().plane_draws += draws.plane.is_some() as u32;
 }
 

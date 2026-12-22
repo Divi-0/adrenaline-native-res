@@ -4,8 +4,11 @@
 //! The GE's screen positions are 12.4 fixed-point numbers. A triangle with a
 //! corner outside their range, 0 .. 4096 pixels with the visible screen in
 //! the middle, is thrown away whole; only corners past the near plane are
-//! not asked, those it cuts (ppsspp-ref GPU/Software/Clipper.cpp
-//! `ProcessTriangle`, from hardware tests).
+//! not asked, those it cuts (ppsspp-ref GPU/Software/Clipper.cpp:277-283
+//! `ProcessTriangle`, "throw the entire prim away", with TransformUnit.cpp
+//! :294-316 `ClipToScreenInternal`, from hardware tests). Nothing is clamped
+//! to the range. The same holds for rectangles (:166-170) and lines
+//! (:239-249), with depth clip on or off; off, z has a range too.
 //!
 //! A triangle with a corner past the near plane (clip z < -w) it cuts
 //! itself: the new corners, on the edges from the inside corner to the
@@ -49,6 +52,15 @@ pub static NEAR_CUT: AtomicBool = AtomicBool::new(true);
 /// picture needs it (`game_quirks::near_cut`; the replay always). Debug
 /// `nearcut 2`: until the next game.
 pub static RAW_DRAWS: AtomicBool = AtomicBool::new(false);
+
+/// The same, in every game, for small raw draws with float positions that
+/// face the screen (`asks_facing`); off: left to the GPU, as before
+/// 2026-12-21. Debug `facingrange`.
+pub static FACING_RANGE: AtomicBool = AtomicBool::new(true);
+
+/// The most vertices such a draw's indices may span: each one is read every
+/// frame, some from uncached PSP RAM.
+pub const MOST_FACING_VERTICES: u32 = 32;
 
 pub fn on() -> bool {
     NEAR_CUT.load(Ordering::Relaxed)
@@ -345,6 +357,76 @@ pub fn reach(format: VertexFormat, planes: &Planes) -> Reach {
     }
 }
 
+/// Whether `format`'s positions are floats of a draw the GPU can transform
+/// as it is (no bones, no morphing, not through mode).
+pub fn float_positions(format: VertexFormat) -> bool {
+    (format.0 >> 7) & 3 == 3 && !format.is_through() && format.morph_count() == 1 && !format.has_weights()
+}
+
+/// Whether raw `draw` is one `FACING_RANGE` looks through: float positions,
+/// few corners, facing the screen (`facing::faces_screen`).
+///
+/// Phantasy Star Portable's first title after a boot: the beam that sweeps
+/// over the layers is one quad of floats that grows past the GE's screen
+/// range before it has faded. The GE then throws it away (Clipper.cpp
+/// :277-283, both triangles share the corner; the glow is gone
+/// from one picture to the next); the GPU drew it for ~1.3 s more, 7 levels
+/// over most of the screen.
+pub fn asks_facing(draw: &Draw, transform: &RawTransform, camera: &RawCamera) -> bool {
+    is_small_float(draw) && crate::facing::faces_screen(transform, camera)
+}
+
+/// Its part that the draw alone answers.
+pub fn is_small_float(draw: &Draw) -> bool {
+    draw.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES) == draw_flags::RAW_VERTICES
+        && draw.bones == 0
+        && draw.index_count <= 3 * MOST_FACING_VERTICES
+        && float_positions(VertexFormat(draw.vertex_format))
+}
+
+/// Whether `asks_facing` is asked at all.
+pub fn facing_on() -> bool {
+    on() && FACING_RANGE.load(Ordering::Relaxed)
+}
+
+/// The planes of an object whose layers face the screen, for its small draws
+/// with float positions, which can lie past any of them (`asks_facing`).
+#[derive(Clone, Copy)]
+pub struct FacingPlanes {
+    pub reached: Reached,
+    /// The four edges' x, y, z parts and constants, an edge a lane.
+    edges: [F4; 4],
+    /// The near plane's z part and constant (it has no x and y: the layers
+    /// face the screen).
+    near: [F4; 2],
+}
+
+impl FacingPlanes {
+    pub fn new(planes: &Planes) -> Self {
+        let &[near, left, top, right, bottom] = planes;
+        let edges = [left, top, right, bottom];
+        FacingPlanes {
+            reached: Reached { near: Some(near), edges, edge_count: 4 },
+            edges: [0, 1, 2, 3].map(|part| F4::from_lanes(edges.map(|row| row[part]))),
+            near: [F4::splat(near[2]), F4::splat(near[3])],
+        }
+    }
+
+    /// Whether one of the float positions at the start of every `stride`
+    /// bytes of `bytes` is past a plane.
+    #[inline(always)]
+    pub fn any_past(&self, bytes: &[u8], stride: usize) -> bool {
+        let part = |position: &[u8; 12], k: usize| f32::from_le_bytes([position[4 * k], position[4 * k + 1], position[4 * k + 2], position[4 * k + 3]]);
+        let mut least = F4::splat(1.0);
+        for position in bytes.chunks(stride.max(1)).filter_map(|vertex| vertex.first_chunk::<12>()) {
+            let (x, y, z) = (part(position, 0), part(position, 1), part(position, 2));
+            let edges = self.edges[3].mla_n(self.edges[0], x).mla_n(self.edges[1], y).mla_n(self.edges[2], z);
+            least = least.min(edges).min(self.near[1].mla_n(self.near[0], z));
+        }
+        least.below_zero() != 0
+    }
+}
+
 /// What `find` marks, one bit per vertex of a draw's span: used by the
 /// draw, past the near plane, in front of it but off the screen range.
 pub struct Marks<'a> {
@@ -527,6 +609,8 @@ struct Fields {
     at: usize,
     /// 16-bit values, else 8-bit ones.
     wide: bool,
+    /// Floats (`FacingPlanes`).
+    float: bool,
 }
 
 impl Fields {
@@ -536,6 +620,7 @@ impl Fields {
             stride: layout.size as usize,
             at: layout.position_offset as usize,
             wide: (format.0 >> 7) & 3 == 2, // 16-bit positions, else 8-bit (`reach`)
+            float: (format.0 >> 7) & 3 == 3,
         }
     }
 
@@ -552,8 +637,8 @@ impl Fields {
 /// it and past an edge. `straddle`: their box is known not to say.
 #[inline(never)]
 fn past_planes(bytes: &[u8], fields: &Fields, reached: &Reached, sides: &Sides, straddle: bool) -> (u32, u32) {
-    let &Fields { stride, at, wide } = fields;
-    if bytes.len() < 32 * stride || stride < at + if wide { 6 } else { 3 } {
+    let &Fields { stride, at, wide, float } = fields;
+    if bytes.len() < 32 * stride || stride < at + if float { 12 } else if wide { 6 } else { 3 } {
         return (u32::MAX, 0); // can't happen: whole vertices
     }
     if let Some(shape) = fields.shape() {
@@ -580,7 +665,10 @@ fn past_planes(bytes: &[u8], fields: &Fields, reached: &Reached, sides: &Sides, 
         let places = [0, 1, 2, 3].map(|lane| (done + lane) * stride + at);
         let part = |k: usize| {
             F4::from_lanes(places.map(|place| {
-                if wide {
+                if float {
+                    let at = place + 4 * k;
+                    f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+                } else if wide {
                     i16::from_le_bytes([bytes[place + 2 * k], bytes[place + 2 * k + 1]]) as f32
                 } else {
                     bytes[place + k] as i8 as f32
@@ -1063,6 +1151,71 @@ mod tests {
             }
             assert!(past > 5 && aside > 5, "both kinds: {past}, {aside}");
         }
+    }
+
+    /// Phantasy Star Portable's beam: a quad of float positions facing the
+    /// screen, in every game. As soon as a corner is past the GE's screen
+    /// range its triangles are thrown away; before, the draw is left as it is.
+    #[test]
+    fn a_float_layer_grown_past_the_range_is_thrown_away() {
+        const FORMAT: VertexFormat = VertexFormat(0x19F); // 32-bit texture coordinates, 8888 colours
+        struct Quad(Vec<u8>, usize);
+        impl VertexSource for Quad {
+            fn most_words(&self) -> usize {
+                1
+            }
+            fn stretch(&mut self, vertex: u32, _: u32) -> Option<&[u8]> {
+                self.0.get(vertex as usize * self.1..)
+            }
+        }
+        let mut camera = camera();
+        // The title's camera: 4.157 PSP pixels a unit at z -79.
+        camera.projection = [[1.3684082, 0.0, 0.0, 0.0], [0.0, 2.414856, 0.0, 0.0], [0.0, 0.0, -3.3333898e-5, -1.0000305], [0.0, 0.0, -1.0, 0.0]];
+        let transform = object(0.0);
+        let runs = [TRIANGLE_STRIP as u16, 4, 0];
+        let draw = Draw { flags: draw_flags::INDEX_RUNS | draw_flags::RAW_VERTICES, vertex_format: FORMAT.0, index_count: 3, ..Default::default() };
+        assert!(float_positions(FORMAT) && asks_facing(&draw, &transform, &camera));
+        let (stride, at) = (FORMAT.layout().size as usize, FORMAT.layout().position_offset as usize);
+        let facing = FacingPlanes::new(&planes(&transform, &camera));
+        let reached = facing.reached;
+        let gone = |corners: [[f32; 3]; 4]| {
+            let mut bytes = vec![0xFFu8; 32 * stride];
+            for (k, position) in corners.iter().enumerate() {
+                let place = k * stride + at;
+                position.iter().zip(bytes[place..].chunks_exact_mut(4)).for_each(|(value, out)| out.copy_from_slice(&value.to_le_bytes()));
+            }
+            let past = facing.any_past(&bytes[at..4 * stride], stride);
+            let (mut seen, mut behind, mut off) = ([0u32; 1], [0u32; 1], [0u32; 1]);
+            let mut marks = Marks { seen: &mut seen, behind: &mut behind, off: &mut off };
+            let any = find(&runs, true, (0, 4), &mut marks, &reached, FORMAT, &mut Quad(bytes, stride), None).expect("readable");
+            let mut gone = 0;
+            split(&draw, &runs, 0, &marks, &mut |part| if let Part::Gone(triangles) = part { gone += triangles });
+            assert_eq!(any, gone != 0);
+            assert_eq!(past, any);
+            gone
+        };
+        // The beam 17.6 s after a boot (the regression scene sweep-end), its
+        // first corner at PSP pixel -2778.6 of the picture, and the same quad
+        // smaller about the picture's middle: the range starts at -1808,
+        // 2048 left of it, so at 2048 / 3018.6 = 0.6785 of the size.
+        let beam = |size: f32| [[-726.109, -549.3427], [-644.8473, -641.8876], [641.4797, 651.5093], [722.7414, 558.9644]].map(|[x, y]: [f32; 2]| [x * size, y * size, -79.0]);
+        assert_eq!((gone(beam(0.3)), gone(beam(0.678))), (0, 0), "on the range");
+        // (The second triangle's nearest corner to an edge is the last one,
+        // 2047.97 right of the middle: at 0.6816.)
+        assert_eq!((gone(beam(0.679)), gone(beam(0.682)), gone(beam(1.0))), (1, 2, 2), "each triangle by its own corners");
+        // A corner at the right at PSP pixel `x`: the range ends at 4096 - 1808 = 2288.
+        let to = |x: f32| [[-100.0, 50.0, -79.0], [-100.0, -50.0, -79.0], [(x - 240.0) / 240.0 * 79.0 / 1.3684082, 50.0, -79.0], [100.0, -50.0, -79.0]];
+        assert_eq!((gone(to(2287.9)), gone(to(2288.1))), (0, 2), "both triangles share the corner");
+        // Each edge and the near plane alone.
+        let one = |position: [f32; 3]| facing.any_past(&position.map(f32::to_le_bytes).concat(), 12);
+        assert!(!one([0.0, 0.0, -79.0]) && !one([400.0, -400.0, -79.0]));
+        assert!([[-600.0, 0.0, -79.0], [600.0, 0.0, -79.0], [0.0, 600.0, -79.0], [0.0, -600.0, -79.0], [0.0, 0.0, 1.0]].iter().all(|&position| one(position)));
+        // Not asked: a wall in perspective, a skinned draw, other positions.
+        let mut wall = transform;
+        wall.world[2][0] = 0.1;
+        assert!(!asks_facing(&draw, &wall, &camera));
+        assert!(!asks_facing(&Draw { bones: 1, ..draw }, &transform, &camera));
+        assert!(!asks_facing(&Draw { vertex_format: 0x112, ..draw }, &transform, &camera));
     }
 
     /// Vertices judged 32 at a time by their box first (`Shape`: 12 bytes, Need

@@ -47,7 +47,7 @@ fn replayed_box(dump: &Path, picture: &Path, area: &str, extra: &[&str], native:
 }
 
 /// Every rule off (`--no-...`): our float positions and coordinates.
-const FLOAT: [&str; 5] = ["--no-ge-grid", "--no-sample-lines", "--no-texel-cut", "--no-nearest-tie", "--no-centre-texels"];
+const FLOAT: [&str; 6] = ["--no-ge-grid", "--no-sample-lines", "--no-texel-cut", "--no-nearest-tie", "--no-centre-texels", "--no-texel-shift"];
 
 #[test]
 fn the_creator_bars_sample_from_the_ges_sixteenth_pixel_positions() {
@@ -79,7 +79,8 @@ fn rule_at_2x(scene: &str, area: &str, raw: bool, rule: &str, with: f64, without
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
     std::fs::create_dir_all(&out).unwrap();
     let name = scene.replace('/', "-");
-    let mut flags = vec!["--ge-positions"];
+    // (The shift stands in for the cut where that is off: left out here.)
+    let mut flags = vec!["--ge-positions", "--no-texel-shift"];
     if raw {
         flags.extend(["--raw", "--twice"]);
     }
@@ -116,6 +117,36 @@ fn nearest_samples_on_a_texel_edge_take_the_texel_before() {
 #[test]
 fn texture_coordinates_are_cut_to_the_ges_sixteenths() {
     rule_at_2x("kb_ULUS10442/words", "0,136,480,136", false, "--no-texel-cut", 1.17, 1.25);
+}
+
+/// The Vita's way: `area` of `scene` at 2x with the texel shift (core
+/// ge_grid `TEXEL_SHIFT`) below `with`, and without it above `without`.
+fn shift_at_2x(scene: &str, area: &str, with: f64, without: f64) {
+    let dump = tests_dir().join(format!("dumps/{scene}.bin"));
+    if !dump.exists() {
+        eprintln!("skipped: no {}", dump.display());
+        return;
+    }
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
+    std::fs::create_dir_all(&out).unwrap();
+    let name = scene.replace('/', "-");
+    let on = replayed_box(&dump, &out.join(format!("{name}-shift.png")), area, &["--raw", "--twice", "--texel-shift"], false);
+    let off = replayed_box(&dump, &out.join(format!("{name}-no-shift.png")), area, &["--raw", "--twice", "--no-texel-shift"], false);
+    assert!(on < with, "{scene} {area} with the shift: {on}, below {with} expected");
+    assert!(off > without, "{scene} {area} without it: {off}, above {without} expected (the rule pins nothing)");
+}
+
+/// The GE cuts texture coordinates to 1/16 texel, 1/32 below ours on
+/// average; the same offset on our coordinates (core ge_grid `shift`):
+/// Need for Speed's guard rail along the road 2.96 -> 2.66, its road sign
+/// 4.30 -> 3.85, Phantasy Star's hub name bar 3.96 -> 3.88, the hint box of
+/// its character select 3.33 -> 3.24.
+#[test]
+fn bilinear_coordinates_are_offset_by_the_cuts_mean() {
+    shift_at_2x("nfs_ULES00025/race-guard-rail", "288,160,128,32", 2.75, 2.9);
+    shift_at_2x("nfs_ULES00025/race-sign", "300,200,90,72", 3.95, 4.2);
+    shift_at_2x("psp1_ULES01218/hub", "0,4,180,20", 3.9, 3.94);
+    shift_at_2x("psp1_ULES01218/charsel", "237,216,233,40", 3.28, 3.31);
 }
 
 /// Need for Speed's race start: the HUD below the speedometer has bars

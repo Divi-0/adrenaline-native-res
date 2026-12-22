@@ -90,8 +90,9 @@ pub fn vram_probe(out: *mut u32) {
 /// call (`list_memo::WANTED`), the game's palette pool (`GAME_POOL`), 8-bit
 /// blends as the GE's in every frame (`draw::BLEND_8888`), the GE's corner
 /// positions and centre texels (`ge_math::GE_POSITIONS`,
-/// `ge_grid::CENTRE_TEXELS`). A debug `vramdirect`, `nearcut 2`, `target565`,
-/// `blend8888`, `gepositions` or `centretexels` holds until the next game.
+/// `ge_grid::CENTRE_TEXELS`), the texel cut's mean (`ge_grid::TEXEL_SHIFT`).
+/// A debug `vramdirect`, `nearcut 2`, `target565`, `blend8888`,
+/// `gepositions`, `centretexels` or `texelshift` holds until the next game.
 fn apply_game_quirks(title_words: [u32; 2]) {
     let Some(title) = event_ring::unpack_title_id(title_words) else {
         return;
@@ -105,6 +106,7 @@ fn apply_game_quirks(title_words: [u32; 2]) {
     let positions = nativeres_core::ge_math::positions::GRID | nativeres_core::ge_math::positions::SAMPLE_LINES;
     nativeres_core::ge_math::GE_POSITIONS.store(if ge_positions { positions } else { 0 }, Ordering::Relaxed);
     nativeres_core::ge_grid::CENTRE_TEXELS.store(ge_positions, Ordering::Relaxed);
+    nativeres_core::ge_grid::TEXEL_SHIFT.store(nativeres_core::game_quirks::texel_shift(&title), Ordering::Relaxed);
     let pool = nativeres_core::game_quirks::palette_pool(&title).unwrap_or_default();
     GAME_POOL[0].store(pool.offset, Ordering::Relaxed);
     GAME_POOL[1].store(pool.size, Ordering::Relaxed);
@@ -1011,6 +1013,31 @@ fn publish_placed(frame_end: bool) -> bool {
         set_table_word(addr_of_mut!((*table).stable_only), nativeres_core::raw_arena::STABLE_ONLY.load(Ordering::Relaxed) as u32);
     }
     (0..STABILITY_WORDS).any(|index| placed.word(index) != 0)
+}
+
+/// The blocks the game's display lists are written into (core
+/// `psp_copy::ListBlocks`; capture thread only).
+static LISTS: SingleThreaded<nativeres_core::psp_copy::ListBlocks> = SingleThreaded::new(nativeres_core::psp_copy::ListBlocks::new());
+
+/// Before a list's event is handled: the VRAM it releases to the GE counts
+/// as the game's list memory from here on, a flip counts the frames
+/// (`raw_arena::LIST_BLOCKS`).
+fn note_list_blocks(event: &event_ring::RawEvent) {
+    if !nativeres_core::raw_arena::vram_direct_active() {
+        return;
+    }
+    // Safe: capture thread only.
+    let lists = unsafe { LISTS.get() };
+    let args = event.args;
+    match event.event_type {
+        event_ring::EVENT_LIST_ENQUEUE | event_ring::EVENT_LIST_ENQUEUE_HEAD => lists.enqueued(args[2] as i32, args[0], args[1]),
+        event_ring::EVENT_STALL_UPDATE => lists.stall_moved(args[0] as i32, args[1]),
+        event_ring::EVENT_FRAMEBUFFER_FLIP => lists.frame_end(),
+        _ => return,
+    }
+    for (index, word) in nativeres_core::raw_arena::LIST_BLOCKS.iter().enumerate() {
+        word.store(lists.word(index), Ordering::Relaxed);
+    }
 }
 
 /// At a list's enqueue, before its walk: the plugin's unstable blocks
@@ -2744,6 +2771,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     begin_walk_waits();
                 }
             }
+            note_list_blocks(&event);
             let completed = state.handle(&event, frame, Some(&ring));
             if state.capture.waiting_for_vram().is_some() {
                 state.settle_vram_waits(&ring, recording, missing_before);

@@ -452,12 +452,11 @@ static RETIRED_RENDER_TARGETS: SingleThreaded<RetiredObjects> = SingleThreaded::
 /// Destroys `render_target`, which display frame `render_count` (the
 /// current one) no longer draws with, once the GPU has finished that frame
 /// (`destroy_finished_render_targets`). At once, after draining the GPU,
-/// without the frame pool (no frame known finished), with the list full or
-/// `RETIRE_RENDER_TARGETS` 0.
+/// with the list full or `RETIRE_RENDER_TARGETS` 0.
 fn retire_render_target(render_target: *mut gxm::RenderTarget, render_count: u32) {
     // Safe: display thread only.
     let retired = unsafe { RETIRED_RENDER_TARGETS.get() };
-    let later = RETIRE_RENDER_TARGETS.load(Ordering::Relaxed) != 0 && frame_pool::tracks_frames();
+    let later = RETIRE_RENDER_TARGETS.load(Ordering::Relaxed) != 0;
     if later && retired.retire(render_target as usize, render_count) {
         return;
     }
