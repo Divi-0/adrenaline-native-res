@@ -41,6 +41,8 @@
 use crate::blend::{Equation, Factor, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use crate::frame::{draw_flags, test_flags, Draw, Frame, FrameVertex};
 use crate::ge_math::floor;
+use crate::plane_depth::{Burst, Reader};
+use crate::vertex::VertexFormat;
 
 /// The smallest whole number >= x (finite x within +-2^23).
 fn ceil(x: f32) -> f32 {
@@ -154,15 +156,16 @@ impl TargetContents {
 
     /// `draw` was drawn into this target, placed at x `origin_x` (a tile
     /// of a wider framebuffer, core `offscreen::placement`). `source`: what
-    /// its texture reads, if that is another off-screen target.
-    pub fn note_draw(&mut self, frame: &Frame, draw: &Draw, origin_x: i32, source: Option<Source>) {
+    /// its texture reads, if that is another off-screen target. `in_place`: as
+    /// `paint_area`'s.
+    pub fn note_draw(&mut self, frame: &Frame, draw: &Draw, origin_x: i32, source: Option<Source>, in_place: Option<InPlace>) {
         if let Some(fill) = black_fill(frame, draw) {
             self.note_fill(fill.offset(origin_x, 0));
         } else if !self.black.is_empty() {
             // (Without a black part, what a draw paints doesn't matter: a
             // later fill covers it or leaves it outside. That spares the
             // pass over the vertices of God of War's big bloom draws.)
-            let area = paint_area(frame, draw);
+            let area = paint_area(frame, draw, in_place);
             let mut lit = [Rect::EMPTY; LIT_AREAS];
             match source.and_then(|source| source.lit_areas(frame, draw, area, &mut lit)) {
                 // Black texels of the source leave black pixels black:
@@ -383,15 +386,114 @@ fn own_screen_vertices<'a>(frame: &'a Frame, draw: &Draw) -> Option<&'a [FrameVe
     frame.vertices.get(first..first.checked_add(draw.vertex_count as usize)?)
 }
 
+/// The most vertices a raw draw is looked through for (`raw_box`).
+const MOST_RAW_VERTICES: u32 = 256;
+
+/// A raw draw's vertices the GPU reads in place from PSP RAM
+/// (`draw_flags::RAW_PSP_RAM`), vertex 0 at the start, and how to read them.
+#[derive(Clone, Copy)]
+pub struct InPlace<'a> {
+    pub bytes: &'a [u8],
+    pub burst: Burst,
+}
+
+/// The box on the screen (left, top, right, bottom) of the vertices of raw
+/// `draw`, skinned ones too: God of War's shadow blobs (float positions and
+/// weights, ~18 vertices, one to four bones), raw since untextured draws may
+/// be (`recorder::RAW_UNTEXTURED`). Taken for their whole tile, the ~200 of
+/// them left hardly a texel known black. Positions alone, through one matrix
+/// a bone. None (anywhere): vertices in PSP RAM without `in_place`, other
+/// formats, a vertex behind the camera (w <= 0).
+fn raw_box(frame: &Frame, draw: &Draw, in_place: Option<InPlace>) -> Option<[f32; 4]> {
+    const FLOAT: usize = 3;
+    if draw.flags & draw_flags::RAW_SPRITES != 0 {
+        return None;
+    }
+    let (bytes, burst) = if draw.flags & draw_flags::RAW_PSP_RAM != 0 {
+        in_place.map(|in_place| (in_place.bytes, Some(in_place.burst)))?
+    } else {
+        (frame.raw_bytes().get(draw.first_vertex as usize..)?, None)
+    };
+    let (transform, camera) = frame.raw_transform_of(draw)?;
+    let format = VertexFormat(draw.vertex_format);
+    let bones = frame.bones_of(draw);
+    let skinned = format.has_weights();
+    if format.position_format() != FLOAT || format.morph_count() != 1 || (skinned && (format.weight_format() != FLOAT || bones.is_empty())) {
+        return None;
+    }
+    let (first, end) = crate::opaque_source::raw_vertex_span(frame, draw)?;
+    if end - first > MOST_RAW_VERTICES {
+        return None;
+    }
+    // Model space to clip x, y and w: projection x view x world, then the bones.
+    let rows = |rows: [&[f32; 4]; 3], by: &[[f32; 4]; 3], w: [f32; 3]| {
+        let mut out = [[0.0f32; 4]; 3];
+        for (k, (out, row)) in out.iter_mut().zip(rows).enumerate() {
+            for (column, value) in out.iter_mut().enumerate() {
+                *value = row[0] * by[0][column] + row[1] * by[1][column] + row[2] * by[2][column];
+            }
+            out[3] += w[k];
+        }
+        out
+    };
+    let [x, y, _, w] = &camera.projection;
+    let view = rows([x, y, w], &camera.view, [x[3], y[3], w[3]]);
+    let world = rows([&view[0], &view[1], &view[2]], &transform.world, view.map(|row| row[3]));
+    let mut matrices = [world; crate::vertex::MAX_WEIGHTS];
+    let count = if skinned { format.weight_count() as usize } else { 1 };
+    if skinned {
+        for (matrix, bone) in matrices[..count].iter_mut().zip(bones.chunks_exact(12)) {
+            let row = |r: usize| [bone[4 * r], bone[4 * r + 1], bone[4 * r + 2], bone[4 * r + 3]];
+            *matrix = rows([&world[0], &world[1], &world[2]], &[row(0), row(1), row(2)], world.map(|row| row[3]));
+        }
+    }
+    let layout = format.layout();
+    let stride = layout.size as usize;
+    // (A vertex's last field is its position.)
+    let at = layout.position_offset as usize;
+    let mut vertices = Reader::new(bytes, burst, (end as usize - 1) * stride + at + 12);
+    let [centre_x, centre_y, scale_x, scale_y] = camera.viewport;
+    let mut edges = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for vertex in first as usize..end as usize {
+        let vertex = vertices.get(vertex * stride, at + 12)?;
+        let float = |at: usize| vertex.get(at..at + 4).map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+        let position = [float(at)?, float(at + 4)?, float(at + 8)?];
+        let mut clip = [0.0f32; 3];
+        for (k, matrix) in matrices[..count].iter().enumerate() {
+            // The weights come first in a vertex.
+            let weight = if skinned { float(4 * k)? } else { 1.0 };
+            for (sum, row) in clip.iter_mut().zip(matrix) {
+                *sum += weight * (row[0] * position[0] + row[1] * position[1] + row[2] * position[2] + row[3]);
+            }
+        }
+        let over_w = 1.0 / clip[2];
+        let (x, y) = (centre_x + scale_x * clip[0] * over_w, centre_y + scale_y * clip[1] * over_w);
+        if !(clip[2] > 0.0 && x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        edges = [edges[0].min(x), edges[1].min(y), edges[2].max(x), edges[3].max(y)];
+    }
+    Some(edges)
+}
+
 /// The part of its framebuffer `draw` may change: its vertices' box (one
 /// pixel more on each side) inside the scissor, or the whole scissor where
-/// its vertices aren't screen-space ones of its own. `EMPTY` for draws
-/// that change no colour (core `hidden_draws::colourless`).
-pub fn paint_area(frame: &Frame, draw: &Draw) -> Rect {
+/// its vertices aren't screen-space ones of its own nor raw ones `raw_box`
+/// knows (`in_place`: those of a draw read from PSP RAM). `EMPTY` for draws that change no colour (core
+/// `hidden_draws::colourless`).
+pub fn paint_area(frame: &Frame, draw: &Draw, in_place: Option<InPlace>) -> Rect {
     if crate::hidden_draws::colourless(draw) {
         return Rect::EMPTY;
     }
     let scissor = scissor(draw);
+    // (Far outside the screen: the scissor bounds it anyway.)
+    let boxed = |edges: [f32; 4]| {
+        let [left, top, right, bottom] = edges.map(|edge| edge.clamp(-65536.0, 65536.0));
+        Rect::new(floor(left) as i32 - 1, floor(top) as i32 - 1, ceil(right) as i32 + 1, ceil(bottom) as i32 + 1).intersect(scissor)
+    };
+    if draw.flags & draw_flags::RAW_VERTICES != 0 {
+        return raw_box(frame, draw, in_place).map_or(scissor, boxed);
+    }
     let Some(vertices) = own_screen_vertices(frame, draw) else {
         return scissor;
     };
@@ -412,15 +514,7 @@ pub fn paint_area(frame: &Frame, draw: &Draw) -> Rect {
         right = right.max(x);
         bottom = bottom.max(y);
     }
-    // (Far outside the screen: the scissor bounds it anyway.)
-    let whole = |key: i32| from_order_key(key).clamp(-65536.0, 65536.0);
-    let boxed = Rect::new(
-        floor(whole(left)) as i32 - 1,
-        floor(whole(top)) as i32 - 1,
-        ceil(whole(right)) as i32 + 1,
-        ceil(whole(bottom)) as i32 + 1,
-    );
-    boxed.intersect(scissor)
+    boxed([left, top, right, bottom].map(from_order_key))
 }
 
 /// The rectangle `draw` makes black (RGB 0) in its framebuffer, if it is a
@@ -937,10 +1031,86 @@ mod tests {
         let vertices = [vertex(22.4, 26.0, 0.0, 0.0, 0xFF8C_9195), vertex(40.0, 49.5, 0.0, 0.0, 0), vertex(30.0, 30.0, 0.0, 0.0, 0)];
         let draw = Draw { flags: draw_flags::BLEND, blend: Blend::ALPHA.pack(), scissor_left: 2, scissor_top: 2, scissor_right: 59, scissor_bottom: 59, ..Default::default() };
         let frame = frame_with(&vertices, &[0, 1, 2], draw);
-        assert_eq!(paint_area(&frame, &frame.draws[0]), Rect::new(21, 25, 41, 51));
+        assert_eq!(paint_area(&frame, &frame.draws[0], None), Rect::new(21, 25, 41, 51));
         // Model-space vertices: the whole scissor.
         let frame = frame_with(&vertices, &[0, 1, 2], Draw { transform: 1, ..draw });
-        assert_eq!(paint_area(&frame, &frame.draws[0]), Rect::new(2, 2, 60, 60));
+        assert_eq!(paint_area(&frame, &frame.draws[0], None), Rect::new(2, 2, 60, 60));
+    }
+
+    /// A raw draw's box is its corners' (God of War's shadow blobs: float
+    /// positions, two float weights), with and without bones; the whole
+    /// scissor where a vertex is behind the camera, the GPU reads the
+    /// vertices in place, or the frame's copy ends too early.
+    #[test]
+    fn paint_areas_of_raw_draws_hold_their_corners() {
+        use crate::frame::{RawCamera, RawColors, RawTransform};
+        let camera = RawCamera {
+            view: [[1.0, 0.0, 0.0, 0.5], [0.0, 1.0, 0.0, -0.25], [0.0, 0.0, 1.0, -10.0]],
+            projection: [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, -1.0, -1.0], [0.0, 0.0, -1.0, 0.0]],
+            viewport: [32.0, 32.0, 32.0, -32.0],
+            depth: [0.5, 0.5, 0.0, 0.0],
+            texture: [1.0, 1.0, 0.0, 0.0],
+            fog: [0.0, 1.0, 1.0, 0.0],
+        };
+        let world = [[0.0, -1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 2.0]];
+        // Two weights and a position a vertex (0x4780), or a position (0x180).
+        let vertices = |weighted: bool, z: f32| -> Vec<u8> {
+            [([1.0, 0.0], [0.5, 0.75, 0.0]), ([0.25, 0.75], [-1.0, 0.5, 1.0]), ([0.0, 1.0], [0.25, -1.5, z])]
+                .iter()
+                .flat_map(|(weights, position)| weights.iter().filter(move |_| weighted).chain(position))
+                .flat_map(|value: &f32| value.to_le_bytes())
+                .collect()
+        };
+        let bones = [[1.0f32, 0.0, 0.0, 0.5], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.5, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 1.0], [0.0, 0.0, 0.5, -1.0]];
+        let area = |weighted: bool, bytes: &[u8], flags: u32| {
+            let mut frame = frame_with(&[], &[4, 3, 0], Draw::default());
+            frame.raw_cameras[0] = camera;
+            frame.raw_transforms[0] = RawTransform { world, ..Default::default() };
+            frame.raw_colors[0] = RawColors::default();
+            (frame.raw_camera_count, frame.raw_transform_count, frame.raw_colors_count) = (1, 1, 1);
+            frame.bone_floats[..24].copy_from_slice(bones.as_flattened());
+            frame.bone_float_count = 24;
+            (frame.raw_vertices, frame.raw_vertices_len) = (bytes.as_ptr(), bytes.len() as u32);
+            frame.draws[0] = Draw {
+                flags: draw_flags::RAW_VERTICES | draw_flags::INDEX_RUNS | flags,
+                vertex_format: if weighted { 0x4780 } else { 0x180 },
+                bones: weighted as u32,
+                transform: 1,
+                raw_colors: 1,
+                index_count: 3,
+                ..full_scissor()
+            };
+            let area = paint_area(&frame, &frame.draws[0], None);
+            if flags & draw_flags::RAW_PSP_RAM == 0 {
+                // Read in place from PSP RAM, a word at a time: the same.
+                let words: Vec<u32> = bytes.chunks(4).map(|word| word.iter().rev().fold(0, |word, &byte| word << 8 | byte as u32)).collect();
+                // Safe: the words' bytes.
+                let ram = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, bytes.len()) };
+                let read = Draw { flags: frame.draws[0].flags | draw_flags::RAW_PSP_RAM, ..frame.draws[0] };
+                assert_eq!(area, paint_area(&frame, &read, Some(InPlace { bytes: ram, burst: copy })));
+            }
+            let corners: Vec<FrameVertex> = frame.screen_corners(&frame.draws[0]).collect();
+            (area, corners)
+        };
+        /// As the Vita's `platform::psp_copy`: from a word, to a word.
+        unsafe fn copy(target: *mut u8, source: *const u8, size: u32) {
+            assert!(target as usize & 3 == 0 && source as usize & 3 == 0);
+            core::ptr::copy_nonoverlapping(source, target, size as usize);
+        }
+        let all = scissor(&full_scissor());
+        for weighted in [false, true] {
+            let bytes = vertices(weighted, 0.5);
+            let (area, corners) = area(weighted, &bytes, 0);
+            assert_eq!(corners.len(), 3);
+            let edge = |value: fn(&FrameVertex) -> f32, start: f32, pick: fn(f32, f32) -> f32| corners.iter().map(value).fold(start, pick);
+            let (left, right) = (edge(|c| c.x, f32::MAX, f32::min), edge(|c| c.x, f32::MIN, f32::max));
+            let (top, bottom) = (edge(|c| c.y, f32::MAX, f32::min), edge(|c| c.y, f32::MIN, f32::max));
+            assert_eq!(area, Rect::new(floor(left) as i32 - 1, floor(top) as i32 - 1, ceil(right) as i32 + 1, ceil(bottom) as i32 + 1), "{corners:?}");
+            assert!(area.area() < 60 * 60 && area != all);
+        }
+        assert_eq!(area(true, &vertices(true, 40.0), 0).0, all, "behind the camera");
+        assert_eq!(area(true, &vertices(true, 0.5), draw_flags::RAW_PSP_RAM).0, all, "in place, not known where");
+        assert_eq!(area(true, &vertices(true, 0.5)[..50], 0).0, all, "cut short");
     }
 
     /// The shadow pass: texture x (1 - source colour) onto the screen.
@@ -1074,7 +1244,7 @@ mod tests {
         // Down: 448x64 texels of a 512x64 texture onto 224x32 pixels.
         let down = copy_frame(Rect::new(0, 0, 224, 32), Rect::new(0, 0, 448, 64), (512, 64), Rect::new(1, 1, 223, 31));
         let source = Source { contents: &strip, x: 0, width: 448, height: 64 };
-        half.note_draw(&down, &down.draws[0], 0, Some(source));
+        half.note_draw(&down, &down.draws[0], 0, Some(source), None);
         // Each blob at half its place, 1.5 texels wider: texels 21.5 ..
         // 42.5 are pixels 10.75 .. 21.25, the centres of pixels 10 .. 21.
         assert_eq!(half.painted_count, 3);
@@ -1084,7 +1254,7 @@ mod tests {
         // Up again: 224x32 texels of a 256x32 texture onto the strip.
         let up = copy_frame(Rect::new(0, 0, 448, 64), Rect::new(0, 0, 224, 32), (256, 32), Rect::new(1, 1, 447, 63));
         let source = Source { contents: &half, x: 0, width: 224, height: 32 };
-        strip.note_draw(&up, &up.draws[0], 0, Some(source));
+        strip.note_draw(&up, &up.draws[0], 0, Some(source), None);
         // The blurred blobs took the blobs' places in the list.
         assert_eq!(strip.painted_count, 3);
         let tile = |k: i32| Rect::new(64 * k, 0, 64 * k + 64, 64);
@@ -1096,18 +1266,18 @@ mod tests {
         // Without the source (or with one that says nothing): all of it.
         let mut plain = TargetContents::UNKNOWN;
         plain.note_fill(Rect::new(0, 0, 448, 64));
-        plain.note_draw(&up, &up.draws[0], 0, None);
+        plain.note_draw(&up, &up.draws[0], 0, None, None);
         assert_eq!(plain.lit_box(tile(2)), Some(Rect::new(0, 1, 64, 63)));
         let mut plain = TargetContents::UNKNOWN;
         plain.note_fill(Rect::new(0, 0, 448, 64));
-        plain.note_draw(&up, &up.draws[0], 0, Some(Source { contents: &TargetContents::UNKNOWN, x: 0, width: 224, height: 32 }));
+        plain.note_draw(&up, &up.draws[0], 0, Some(Source { contents: &TargetContents::UNKNOWN, x: 0, width: 224, height: 32 }), None);
         assert_eq!(plain.lit_box(tile(2)), Some(Rect::new(0, 1, 64, 63)));
         // Fog adds its colour to a black texel: all of it.
         let mut foggy = copy_frame(Rect::new(0, 0, 448, 64), Rect::new(0, 0, 224, 32), (256, 32), Rect::new(1, 1, 447, 63));
         foggy.draws[0].flags |= draw_flags::FOG;
         let mut plain = TargetContents::UNKNOWN;
         plain.note_fill(Rect::new(0, 0, 448, 64));
-        plain.note_draw(&foggy, &foggy.draws[0], 0, Some(Source { contents: &half, x: 0, width: 224, height: 32 }));
+        plain.note_draw(&foggy, &foggy.draws[0], 0, Some(Source { contents: &half, x: 0, width: 224, height: 32 }), None);
         assert_eq!(plain.lit_box(tile(2)), Some(Rect::new(0, 1, 64, 63)));
     }
 
@@ -1120,14 +1290,14 @@ mod tests {
         let mut target = TargetContents::UNKNOWN;
         target.note_fill(Rect::new(0, 0, 448, 64));
         let up = copy_frame(Rect::new(0, 0, 448, 64), Rect::new(0, 0, 224, 32), (256, 32), Rect::new(0, 0, 448, 64));
-        target.note_draw(&up, &up.draws[0], 0, Some(Source { contents: &source, x: 0, width: 224, height: 32 }));
+        target.note_draw(&up, &up.draws[0], 0, Some(Source { contents: &source, x: 0, width: 224, height: 32 }), None);
         // Texels from 200 - 1.5 on: pixels from 397.
         assert_eq!(target.lit_box(Rect::new(0, 0, 448, 64)), Some(Rect::new(397, 0, 448, 64)));
         // A tile of the source read from x 64 on: the same texels, 64 lower.
         let mut target = TargetContents::UNKNOWN;
         target.note_fill(Rect::new(0, 0, 448, 64));
         let up = copy_frame(Rect::new(0, 0, 320, 64), Rect::new(0, 0, 160, 32), (256, 32), Rect::new(0, 0, 448, 64));
-        target.note_draw(&up, &up.draws[0], 0, Some(Source { contents: &source, x: 64, width: 224, height: 32 }));
+        target.note_draw(&up, &up.draws[0], 0, Some(Source { contents: &source, x: 64, width: 224, height: 32 }), None);
         assert_eq!(target.lit_box(Rect::new(0, 0, 448, 64)), Some(Rect::new(269, 0, 320, 64)));
     }
 

@@ -867,6 +867,18 @@ pub(crate) fn raw_window(frame: &Frame, draw: &Draw) -> Option<(usize, usize)> {
     }
 }
 
+/// The vertices raw `draw` reads in place from PSP RAM, if it does.
+pub(crate) fn in_place<'a>(frame: &'a Frame, draw: &Draw) -> Option<nativeres_core::black_texels::InPlace<'a>> {
+    if draw.flags & draw_flags::RAW_PSP_RAM == 0 {
+        return None;
+    }
+    let (base, end) = raw_window(frame, draw)?;
+    // Safe: from the draw's first vertex to the end of the block the GPU
+    // reads it from, which stays mapped.
+    let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, end.checked_sub(base)?) };
+    Some(nativeres_core::black_texels::InPlace { bytes, burst: crate::platform::psp_copy })
+}
+
 /// Stage C (frame_loop.rs early scene): what the frame's end writes into
 /// the frame, for draws drawn while the capture still records it: where its
 /// raw and cached draws read their vertices (`Frame::raw_vertices`,

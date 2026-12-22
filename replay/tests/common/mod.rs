@@ -82,3 +82,27 @@ pub fn in_parallel<J: Sync, R: Send>(jobs: &[J], work: impl Fn(&J) -> R + Sync) 
     });
     results.into_iter().map(|result| result.into_inner().unwrap().expect("every job ran")).collect()
 }
+
+/// The pixels (R, G, B, A) of a picture the replay wrote, row by row
+/// (replay png.rs: 8-bit RGBA, no row filter, stored deflate blocks).
+pub fn read_picture(path: &Path) -> Vec<[u8; 4]> {
+    let file = std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let number = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+    let (width, mut at, mut rows) = (number(16), 8, Vec::new());
+    while at < file.len() {
+        let (length, kind) = (number(at), &file[at + 4..at + 8]);
+        if kind == b"IDAT" {
+            // Past the zlib header: blocks of a flag, the length, its
+            // complement and the bytes.
+            let (mut block, mut last) = (at + 8 + 2, false);
+            while !last {
+                last = file[block] == 1;
+                let size = u16::from_le_bytes([file[block + 1], file[block + 2]]) as usize;
+                rows.extend_from_slice(&file[block + 5..block + 5 + size]);
+                block += 5 + size;
+            }
+        }
+        at += 12 + length;
+    }
+    rows.chunks_exact(1 + 4 * width).flat_map(|row| row[1..].chunks_exact(4)).map(|pixel| pixel.try_into().unwrap()).collect()
+}

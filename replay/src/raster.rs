@@ -743,7 +743,7 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 .map(|(_, known)| *known);
             let source = read.as_ref().map(|contents| black_texels::Source { contents, x: 0, width: (WIDTH / 2) as i32, height: (HEIGHT / 2) as i32 });
             if let Some((_, known)) = contents.iter_mut().find(|(framebuffer, _)| *framebuffer == draw.framebuffer) {
-                known.note_draw(frame, draw, 0, source);
+                known.note_draw(frame, draw, 0, source, None);
             }
         }
         if let (Some(at), Some(before)) = (watched, before) {
