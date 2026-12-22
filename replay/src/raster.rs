@@ -1057,7 +1057,20 @@ fn draw_one_black(
     let applies = RULES_APPLY.load(std::sync::atomic::Ordering::Relaxed) && grid.is_none() && nativeres_core::ge_grid::applies(false, false, levels);
     let mut rules = if applies { nativeres_core::ge_grid::rules() } else { nativeres_core::ge_grid::Rules::NONE };
     rules.cut = nativeres_core::ge_grid::cut_for(rules, draw.flags & draw_flags::LINEAR_FILTER != 0);
-    rules.tie &= rules.cut && nativeres_core::ge_grid::transformed(frame, draw);
+    let transformed = nativeres_core::ge_grid::transformed(frame, draw);
+    rules.tie &= rules.cut && transformed;
+    // The texel shift, as the Vita adds it to the vertices' coordinates.
+    let shift = match texture.filter(|_| applies) {
+        Some(texture) => nativeres_core::ge_grid::shift(
+            texture.width as u32,
+            texture.height as u32,
+            draw.flags & draw_flags::LINEAR_FILTER != 0,
+            GE_FILTER_DRAW.load(std::sync::atomic::Ordering::Relaxed),
+            transformed,
+        ),
+        None => [0.0; 2],
+    };
+    DRAW_SHIFT.with(|cell| cell.set(shift));
     DRAW_RULES.with(|cell| cell.set(rules));
     let on_ge_grid = |corner: &mut FrameVertex| {
         (corner.x, corner.y) = nativeres_core::ge_math::corner_position(corner.x, corner.y, centre, positions);
@@ -1587,6 +1600,8 @@ fn draw_triangle(
                     } else {
                         uv_at(center)
                     };
+                    let shift = DRAW_SHIFT.with(|cell| cell.get());
+                    let (u, v) = (u + shift[0], v + shift[1]);
                     // `total` is the pixel's 1/w, linear on the screen (the GE's q).
                     let texel = slope_sample(texture, draw, u, v, total, draw_filter())
                         .unwrap_or_else(|| sample(texture, draw, u, v, draw_filter()));
@@ -2026,6 +2041,8 @@ fn exact_sample_lines() -> bool {
 static RULES_APPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
+    /// The texture coordinate offset of the draw being drawn (core ge_grid `shift`).
+    static DRAW_SHIFT: std::cell::Cell<[f32; 2]> = const { std::cell::Cell::new([0.0; 2]) };
     /// The texel rules of the draw being drawn (`RULES_APPLY`).
     static DRAW_RULES: std::cell::Cell<nativeres_core::ge_grid::Rules> = const { std::cell::Cell::new(nativeres_core::ge_grid::Rules::NONE) };
     /// The separate specular colours of the triangle being drawn's corners

@@ -63,6 +63,61 @@ pub fn cut_for(rules: Rules, linear: bool) -> bool {
 /// `ge_positions`).
 pub static CENTRE_TEXELS: AtomicBool = AtomicBool::new(true);
 
+/// The texel shift: what the texel cut does to the picture, as one constant
+/// offset of a draw's texture coordinates (`shift`). Added where the vertices
+/// or their uniforms are made, it costs the fragment programs nothing. Debug
+/// `texelshift`, replay `--texel-shift`; off, per game (game_quirks
+/// `texel_shift`).
+///
+/// - Bilinear: the GE cuts a coordinate to 1/16 texel downward (`texel_fixed`,
+///   positive ones), which leaves it 0 to 1/16 texel too low, 1/32 on average
+///   over any run of samples that doesn't step in whole sixteenths:
+///   `LINEAR_SHIFT`. What stays is at most 1/32 texel either way.
+/// - Nearest, transformed: the texel before an edge for a sample on it
+///   (`NEAREST_TIE`). floor(x) is the same with and without the cut, so the
+///   shift is the whole rule there.
+pub static TEXEL_SHIFT: AtomicBool = AtomicBool::new(false);
+/// The mean of the GE's cut to 1/16 texel, in texels.
+pub const LINEAR_SHIFT: f32 = 1.0 / 32.0;
+
+/// The offset (u, v; 0..1 across the texture) of a draw that `applies`, its
+/// texture `width` x `height` texels: `TEXEL_SHIFT`. `linear`: its filter;
+/// `ge_filter`: its program filters as the GE, the cut included, so only the
+/// nearest tie is left to do. None with the per-pixel cut on.
+pub fn shift(width: u32, height: u32, linear: bool, ge_filter: bool, transformed: bool) -> [f32; 2] {
+    if !TEXEL_SHIFT.load(Ordering::Relaxed) || cut_for(rules(), linear) {
+        return [0.0; 2];
+    }
+    shift_of(width, height, linear, ge_filter, transformed)
+}
+
+/// `shift` with the rule on.
+pub fn shift_of(width: u32, height: u32, linear: bool, ge_filter: bool, transformed: bool) -> [f32; 2] {
+    let texels = match (linear, ge_filter, transformed) {
+        (true, false, _) => LINEAR_SHIFT,
+        (false, _, true) => NEAREST_TIE,
+        _ => return [0.0; 2],
+    };
+    [-texels / width.max(1) as f32, -texels / height.max(1) as f32]
+}
+
+/// A raw draw's texture coordinate uniforms (`raw_blocks::raw_uv_of`, and
+/// `RawColors::texgen_v`, which only the programs with texture coordinates
+/// from the normal read) moved by `shift`.
+pub fn shifted_raw_uv(raw_uv: [f32; 4], texgen_v: [f32; 4], from_normal: bool, shift: [f32; 2]) -> ([f32; 4], [f32; 4]) {
+    let (mut u, mut v) = (raw_uv, texgen_v);
+    if from_normal {
+        // u and v each a row . (normal, 1).
+        u[3] += shift[0];
+        v[3] += shift[1];
+    } else {
+        // Scale u, v, offset u, v.
+        u[2] += shift[0];
+        u[3] += shift[1];
+    }
+    (u, v)
+}
+
 /// The fragment uniform buffer the programs read `uGeGrid` from
 /// (`BUFFER[0]`).
 pub const BUFFER: u32 = 0;
@@ -364,6 +419,58 @@ mod tests {
         }
         std::println!("centre + cut in other orders: {differ} of {checked} differ");
         assert!(differ * 1000 < checked, "{differ} of {checked}");
+    }
+
+    /// The shift is the cut's mean: over samples at any step but whole
+    /// sixteenths the cut leaves the coordinate 1/32 texel low, and the
+    /// shifted one never more than 1/32 from the cut one.
+    #[test]
+    fn the_shift_is_the_mean_of_the_cut() {
+        let shift = shift_of(1, 1, true, false, true)[0];
+        for step in [0.013f32, 0.11, 0.371, 0.93, 1.7, 3.33] {
+            let (mut plain, mut shifted, mut count) = (0.0f64, 0.0f64, 0);
+            for i in 0..4096 {
+                let x = 0.007 + i as f32 * step;
+                plain += (x - texel_cut(x)) as f64;
+                let off = x + shift - texel_cut(x);
+                assert!(off.abs() <= 1.0 / 32.0 + 0.001, "{x} {off}");
+                shifted += off as f64;
+                count += 1;
+            }
+            let (plain, shifted) = (plain / count as f64, shifted / count as f64);
+            assert!((plain - 1.0 / 32.0).abs() < 0.002, "step {step}: {plain}");
+            assert!(shifted.abs() < 0.002, "step {step}: {shifted}");
+        }
+    }
+
+    /// The nearest filter: the point sample at the shifted coordinate is the
+    /// GE's texel, edges included.
+    #[test]
+    fn the_nearest_shift_is_the_whole_rule() {
+        for size in [16u32, 64, 512] {
+            let shift = shift_of(size, size, false, false, true)[0];
+            for i in 16..size * 16 {
+                let uv = i as f32 / (16 * size) as f32;
+                assert_eq!(point(uv + shift, size as f32), nearest_texel(uv * size as f32) as i64, "{i} of {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn who_takes_which_shift() {
+        assert_eq!(shift_of(32, 64, true, false, false), [-1.0 / 1024.0, -1.0 / 2048.0]);
+        // The GE's filter cuts itself; the tie stays.
+        assert_eq!(shift_of(32, 64, true, true, true), [0.0; 2]);
+        assert_eq!(shift_of(32, 64, false, true, true), [-NEAREST_TIE / 32.0, -NEAREST_TIE / 64.0]);
+        // Through mode takes the texel after an edge.
+        assert_eq!(shift_of(32, 64, false, false, false), [0.0; 2]);
+    }
+
+    #[test]
+    fn the_shift_goes_into_the_offsets() {
+        let (row_u, row_v) = ([1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(shifted_raw_uv(row_u, row_v, false, [0.5, 0.25]), ([1.0, 2.0, 3.5, 4.25], row_v));
+        assert_eq!(shifted_raw_uv(row_u, row_v, true, [0.5, 0.25]), ([1.0, 2.0, 3.0, 4.5], [5.0, 6.0, 7.0, 8.25]));
     }
 
     fn next_pixel(i: usize) -> usize {
