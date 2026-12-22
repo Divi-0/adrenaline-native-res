@@ -2712,7 +2712,7 @@ impl Draws {
         let all_have_it = crate::shaders::psp_depth();
         let linear = draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures();
         let applies = ge_grid::applies(on_grid, from_target, levels);
-        self.uv_shift = if applies && ge_grid::TEXEL_SHIFT.load(Ordering::Relaxed) {
+        self.uv_shift = if applies && ge_grid::TEXEL_SHIFT.load(Ordering::Relaxed) && !nativeres_core::frame::adds_without_loss(draw) {
             ge_grid::shift(width, height, linear, false, ge_grid::transformed(frame, draw))
         } else {
             [0.0; 2]

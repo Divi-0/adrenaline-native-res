@@ -552,6 +552,20 @@ pub fn sprite_program(flags: u32, variant: ReadVariant) -> Option<ReadVariant> {
     variant.for_sprites()
 }
 
+/// Whether `draw` adds filtered, alpha-tested texels to its target as the
+/// sprites of `sprite_program` do, but with corners the CPU made or decoded:
+/// no program for those takes the GE filter's loss (`SPRITE_FILTER_LOSS`) off.
+/// Such layers are too bright already, and the texel shift (ge_grid
+/// `TEXEL_SHIFT`, the other half of what the GE's filter does) moves them
+/// either way: Need for Speed's smoke against the PSP's picture 7.17 -> 7.35
+/// under the speedometer, 4.97 -> 4.62 at a wall (with the loss closer in
+/// both, 4.30 -> 3.85 and 3.54 -> 3.18). They keep their coordinates.
+pub fn adds_without_loss(draw: &Draw) -> bool {
+    draw.flags & (draw_flags::RAW_VERTICES | draw_flags::LINEAR_FILTER | draw_flags::DOUBLE_COLOR) == draw_flags::LINEAR_FILTER
+        && draw.tests & test_flags::ALPHA_TEST != 0
+        && read_variant(draw.flags, draw.blend, false, true).for_sprites().is_some()
+}
+
 /// The frame-read program for a draw into a 16-bit target with `flags`
 /// and packed `blend` (`Draw::blend`), `keep_target_alpha` while a game
 /// reads its targets' alpha (the PSP's stencil). As the Vita's 8-bit
@@ -4526,6 +4540,19 @@ mod tests {
         for flags in [f565, f565 | draw_flags::RAW_VERTICES, raw | draw_flags::DOUBLE_COLOR, raw & !draw_flags::LINEAR_FILTER] {
             assert_eq!(sprite_program(flags, variant), None);
         }
+    }
+
+    #[test]
+    fn added_layers_without_the_filters_loss_are_the_ones_not_raw() {
+        let flags = draw_flags::TEXTURED | draw_flags::BLEND | draw_flags::LINEAR_FILTER | draw_flags::TARGET_565 << draw_flags::TARGET_FORMAT_SHIFT;
+        let blend = crate::blend::BLEND_ENABLED | crate::blend::BLEND_WRITES_ALPHA | 0x14;
+        let smoke = Draw { flags, blend, tests: test_flags::ALPHA_TEST, ..Draw::default() };
+        assert!(adds_without_loss(&smoke));
+        // Raw ones: the sprite program, or triangles added like any other.
+        for flags in [flags | draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES, flags | draw_flags::RAW_VERTICES, flags & !draw_flags::LINEAR_FILTER, flags | draw_flags::DOUBLE_COLOR, flags | draw_flags::FOG] {
+            assert!(!adds_without_loss(&Draw { flags, ..smoke }), "{flags:#x}");
+        }
+        assert!(!adds_without_loss(&Draw { tests: 0, ..smoke }) && !adds_without_loss(&Draw { blend: blend ^ 0x40, ..smoke }));
     }
 
     #[test]

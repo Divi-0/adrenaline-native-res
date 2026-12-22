@@ -77,7 +77,8 @@ pub static PLAIN_PROGRAMS: AtomicBool = AtomicBool::new(true);
 /// offset of a draw's texture coordinates (`shift`). Added where the vertices
 /// or their uniforms are made, it costs the fragment programs nothing. Debug
 /// `texelshift`, replay `--texel-shift`; per game (game_quirks
-/// `texel_shift`).
+/// `texel_shift`). Not for added layers without the GE filter's loss (frame
+/// `adds_without_loss`).
 ///
 /// - Bilinear: the GE cuts a coordinate to 1/16 texel downward (`texel_fixed`,
 ///   positive ones), which leaves it 0 to 1/16 texel too low, 1/32 on average

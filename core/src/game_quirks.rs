@@ -170,6 +170,8 @@ pub fn ge_positions(title_id: &[u8]) -> bool {
 ///
 /// - Phantasy Star Portable (ULES01218): hub 3.623 -> 3.574, title 4.413 ->
 ///   4.366, every scene closer.
+/// - Need for Speed Underground Rivals (ULES00025): guard rail 2.957 ->
+///   2.663, tyre smoke 4.300 -> 3.849.
 ///
 /// The offset is the GE's in every game (the coordinates of its own planes,
 /// cut, lie 0.02 .. 0.04 texel below ours on average), but others get farther
@@ -179,7 +181,7 @@ pub fn ge_positions(title_id: &[u8]) -> bool {
 /// level too bright already. (Monster Hunter's intro, 12.577 -> 12.629, by
 /// its terrain.) No property of the draws was found that tells the two kinds
 /// apart.
-const SHIFTED_GAMES: &[&[u8]] = &[b"ULES01218"];
+const SHIFTED_GAMES: &[&[u8]] = &[b"ULES01218", b"ULES00025"];
 
 /// Whether the game `title_id` (NUL-terminated or not) is one of them.
 pub fn texel_shift(title_id: &[u8]) -> bool {
@@ -202,10 +204,10 @@ mod tests {
 
     #[test]
     fn only_listed_games_shift_their_texture_coordinates() {
-        for game in [&b"ULES01218\0"[..], b"ULES01218"] {
+        for game in [&b"ULES01218\0"[..], b"ULES01218", b"ULES00025\0", b"ULES00025"] {
             assert!(texel_shift(game), "{:?}", game);
         }
-        for other in [&b"ULES00986\0"[..], b"ULES00318", b"ULES00025", b"ULUS10442", b"ULES00581", b"ULJM06081", b"UCES00842", b"\0", b""] {
+        for other in [&b"ULES00986\0"[..], b"ULES00318", b"ULUS10442", b"ULES00581", b"ULJM06081", b"UCES00842", b"\0", b""] {
             assert!(!texel_shift(other), "{:?}", other);
         }
     }
