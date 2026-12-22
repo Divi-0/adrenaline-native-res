@@ -45,7 +45,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// Triangles next to the camera as the GE draws them (default); off: cut
 /// ones split from their first corner, nothing thrown away, and on the Vita
 /// left to the GPU, as before 2026-12-12. Debug `nearcut`, replay
-/// `--no-near-cut`.
+/// `--no-near-cut`. It covers the triangles and rectangles whose corners the
+/// CPU makes and the runs it decodes for the GPU (`ScreenRange`; those the
+/// near plane doesn't cut since 2026-12-22).
 pub static NEAR_CUT: AtomicBool = AtomicBool::new(true);
 
 /// The same for the draws the Vita's GPU transforms: only in games whose
@@ -80,6 +82,90 @@ pub fn in_ge_range(x: f32, y: f32) -> bool {
 }
 
 const RANGE_END: f32 = 4095.0 + 15.5 / 16.0;
+
+/// `in_ge_range` for positions with the screen offset taken off: those from
+/// `low` to below `high` (x, y). A NaN is outside.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenRange {
+    pub low: [f32; 2],
+    pub high: [f32; 2],
+}
+
+impl ScreenRange {
+    /// `offset`: the GE's screen offset. The whole plane with `NEAR_CUT` off.
+    pub fn new(offset: (f32, f32)) -> Self {
+        if !on() {
+            return ScreenRange { low: [f32::NEG_INFINITY; 2], high: [f32::INFINITY; 2] };
+        }
+        ScreenRange { low: [-offset.0, -offset.1], high: [RANGE_END - offset.0, RANGE_END - offset.1] }
+    }
+
+    #[inline(always)]
+    pub fn holds(&self, x: f32, y: f32) -> bool {
+        x >= self.low[0] && x < self.high[0] && y >= self.low[1] && y < self.high[1]
+    }
+}
+
+/// Whether all positions of a vertex loop lie in a `ScreenRange`: asked once,
+/// at its end. On the Vita each position stays in the NEON registers (a
+/// compare's flags come back from there at the cost of a stall).
+#[derive(Clone, Copy)]
+pub struct RangeMarks {
+    #[cfg(target_arch = "arm")]
+    low: core::arch::arm::float32x2_t,
+    #[cfg(target_arch = "arm")]
+    high: core::arch::arm::float32x2_t,
+    #[cfg(target_arch = "arm")]
+    inside: core::arch::arm::uint32x2_t,
+    #[cfg(not(target_arch = "arm"))]
+    range: ScreenRange,
+    #[cfg(not(target_arch = "arm"))]
+    inside: bool,
+}
+
+// Safe throughout: the Vita's Cortex-A9 has NEON (the target enables it), and
+// the loads read a range's two floats.
+#[cfg(target_arch = "arm")]
+impl RangeMarks {
+    #[inline(always)]
+    pub fn new(range: &ScreenRange) -> Self {
+        use core::arch::arm::{vdup_n_u32, vld1_f32};
+        unsafe { RangeMarks { low: vld1_f32(range.low.as_ptr()), high: vld1_f32(range.high.as_ptr()), inside: vdup_n_u32(u32::MAX) } }
+    }
+
+    #[inline(always)]
+    pub fn note(&mut self, x: f32, y: f32) {
+        use core::arch::arm::{vand_u32, vcge_f32, vclt_f32, vdup_n_f32, vset_lane_f32};
+        unsafe {
+            let at = vset_lane_f32::<1>(y, vdup_n_f32(x));
+            self.inside = vand_u32(self.inside, vand_u32(vcge_f32(at, self.low), vclt_f32(at, self.high)));
+        }
+    }
+
+    #[inline(always)]
+    pub fn all_inside(&self) -> bool {
+        use core::arch::arm::{vget_lane_u32, vpmin_u32};
+        unsafe { vget_lane_u32::<0>(vpmin_u32(self.inside, self.inside)) != 0 }
+    }
+}
+
+#[cfg(not(target_arch = "arm"))]
+impl RangeMarks {
+    #[inline(always)]
+    pub fn new(range: &ScreenRange) -> Self {
+        RangeMarks { range: *range, inside: true }
+    }
+
+    #[inline(always)]
+    pub fn note(&mut self, x: f32, y: f32) {
+        self.inside &= self.range.holds(x, y);
+    }
+
+    #[inline(always)]
+    pub fn all_inside(&self) -> bool {
+        self.inside
+    }
+}
 
 /// How clip-space corners come to the GE's screen (the screen offset not
 /// taken off): the viewport's centre and scale.
@@ -1406,6 +1492,22 @@ mod tests {
             if rare == 1000 && list.len() > 400 {
                 assert!(length < list.len() / 2, "{length} of {}", list.len());
             }
+        }
+    }
+
+    #[test]
+    fn a_range_with_the_offset_taken_off_holds_what_the_ge_takes() {
+        // PSP pixels 0 .. 479 at GE positions 1808 .. 2287.
+        let range = ScreenRange::new((1808.0, 1912.0));
+        for (x, y) in [(0.0, 0.0), (479.9, 271.9), (-1808.0, 0.0), (-1808.1, 0.0), (2287.9, 5.0), (2288.0, 5.0), (3.0, -1912.5), (3.0, 2183.9), (3.0, 2184.0), (f32::NAN, 1.0), (1.0, f32::NAN), (f32::INFINITY, 1.0)] {
+            let inside = in_ge_range(x + 1808.0, y + 1912.0);
+            assert_eq!(range.holds(x, y), inside, "{x}, {y}");
+            let mut marks = RangeMarks::new(&range);
+            marks.note(1.0, 2.0);
+            assert!(marks.all_inside());
+            marks.note(x, y);
+            marks.note(3.0, 4.0);
+            assert_eq!(marks.all_inside(), inside, "{x}, {y}");
         }
     }
 

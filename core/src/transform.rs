@@ -51,6 +51,8 @@ use crate::command::op;
 use crate::ge_state::{float24, GeState, Matrices, BONE_COUNT, TRANSFORM_REGISTERS};
 use crate::frame::{FrameVertex, GpuLights, GpuTransform, RawCamera};
 use crate::lighting::{LightingRegisters, Lights, ModelLights};
+use crate::near_cut::ScreenRange;
+use crate::texgen_run::F4;
 use crate::vertex::{Raw3d, Vertex, VertexFormat, MAX_WEIGHTS};
 
 /// Debug `vertexfog` (default on since 2026-12-05): each vertex's fog factor
@@ -271,6 +273,26 @@ pub struct RowTransform {
     /// folded into `rows` (`Transform::weighted_rows`); vertices with
     /// another weight can't use these rows. 1.0 otherwise.
     pub weight: f32,
+    /// Where the GE takes corners on the screen (`Transform::screen_range`).
+    range: ScreenRange,
+}
+
+/// The four edges of the GE's screen range times w, lane by lane, over the
+/// model-space position (x, y, z, 1): a position lies on the range where none
+/// is below 0.
+struct RangeEdges {
+    columns: [F4; 4],
+}
+
+impl RangeEdges {
+    /// Whether they hold every position. One minimum per edge over all of
+    /// them, looked at once at the end (~5 NEON instructions a position).
+    #[inline(always)]
+    fn hold(&self, positions: impl Iterator<Item = [f32; 3]>) -> bool {
+        let [a, b, c, d] = self.columns;
+        let least = positions.fold(F4::splat(f32::MAX), |least, [x, y, z]| a.mul_n(x).mla_n(b, y).mla_n(c, z).add(d).min(least));
+        least.at_or_above_zero()
+    }
 }
 
 impl RowTransform {
@@ -370,6 +392,44 @@ impl RowTransform {
             let dot = |r: &[f32; 4]| r[0] * x + r[1] * y + r[2] * z + r[3];
             let (clip_z, clip_w) = (dot(&self.rows[2]), dot(&self.rows[3]));
             clip_z >= -clip_w && clip_w > 0.0
+        })
+    }
+
+    /// Whether the GE takes vertices at these model-space positions, all in
+    /// front of the near plane, on its screen range: a triangle with a corner
+    /// off it is thrown away whole, which the GPU can't do. `bounds`: a box
+    /// around them, asked first (the four edges are linear in the position,
+    /// w > 0: no divide); one sticking out: every vertex.
+    pub fn on_range(&self, bounds: &[f32; 6], vertices: &[FrameVertex]) -> bool {
+        let Some(edges) = self.range_edges() else {
+            return true;
+        };
+        let corner = |k: usize| [0, 1, 2].map(|axis| bounds[if k >> axis & 1 != 0 { axis + 3 } else { axis }]);
+        edges.hold((0..8).map(corner)) || edges.hold(vertices.iter().map(|v| [v.x, v.y, v.z]))
+    }
+
+    /// `on_range` without a box.
+    pub fn all_on_range(&self, vertices: &[FrameVertex]) -> bool {
+        self.range_edges().is_none_or(|edges| edges.hold(vertices.iter().map(|v| [v.x, v.y, v.z])))
+    }
+
+    /// The range's edges over the position; `None`: no range (`NEAR_CUT` off).
+    fn range_edges(&self) -> Option<RangeEdges> {
+        let ScreenRange { low, high } = self.range;
+        if low[0] == f32::NEG_INFINITY {
+            return None;
+        }
+        // Screen x = origin + scale x clip x / w, at or above `low`, below `high`.
+        let ([x, y, _, w], (origin_x, origin_y), (scale_x, scale_y)) = (&self.rows, self.viewport_origin, self.viewport_scale);
+        Some(RangeEdges {
+            columns: core::array::from_fn(|c| {
+                F4::from_lanes([
+                    scale_x * x[c] - (low[0] - origin_x) * w[c],
+                    scale_y * y[c] - (low[1] - origin_y) * w[c],
+                    (high[0] - origin_x) * w[c] - scale_x * x[c],
+                    (high[1] - origin_y) * w[c] - scale_y * y[c],
+                ])
+            }),
         })
     }
 
@@ -1074,6 +1134,7 @@ impl Transform {
             source_scale: if texgen.source == 1 { texgen.texcoord_scale } else { texgen.position_scale },
             matrix: texgen.matrix,
             projective: texgen.projective,
+            range: self.screen_range(),
         })
     }
 
@@ -1097,6 +1158,7 @@ impl Transform {
             v_scale: fast.v_scale,
             v_offset: fast.v_offset,
             weight: 1.0,
+            range: self.screen_range(),
         }
     }
 
@@ -1418,13 +1480,40 @@ impl Transform {
         crate::near_cut::in_ge_range(screen.x + self.screen_offset.0, screen.y + self.screen_offset.1)
     }
 
+    /// `in_screen_range` for many vertices (`near_cut::ScreenRange`).
+    pub fn screen_range(&self) -> ScreenRange {
+        ScreenRange::new(self.screen_offset)
+    }
+
+    /// The corners of a 3D rectangle on the screen and their fog, or `None`
+    /// if the GE throws it away: a corner behind the camera (w <= 0), both
+    /// past the near plane, or one in front of it off the screen range
+    /// (ppsspp-ref GPU/Software/Clipper.cpp:164-175 `ProcessRect`). It isn't
+    /// cut: with one corner past the plane it is drawn whole. (`NEAR_CUT`
+    /// off: left out with a corner past the plane, no range, as before
+    /// 2026-12-22.)
+    // One copy: the CPU route is compiled once per kind of memory.
+    #[inline(never)]
+    pub fn rectangle(&self, vertices: [&Vertex; 2], color: u32) -> Option<[(Vertex, f32); 2]> {
+        if !crate::near_cut::on() {
+            let [a, b] = vertices.map(|vertex| self.apply_with_fog(vertex, color));
+            return Some([a?, b?]);
+        }
+        let corners = vertices.map(|vertex| self.to_clip(vertex, color));
+        if !corners.iter().all(|corner| corner.w > 0.0) || !corners.iter().any(ClipVertex::visible) {
+            return None;
+        }
+        let screen = corners.each_ref().map(|corner| (self.to_screen(corner), corner.fog));
+        let taken = |(corner, (screen, _)): (&ClipVertex, &(Vertex, f32))| !corner.visible() || self.in_screen_range(screen);
+        corners.iter().zip(&screen).all(taken).then_some(screen)
+    }
+
     /// True if this draw has fog.
     pub fn has_fog(&self) -> bool {
         self.fog.is_some()
     }
 
-    /// One vertex in screen pixels, or `None` if it is behind the near
-    /// plane. For rectangles, which can't be cut (both corners must be visible).
+    /// One vertex in screen pixels, or `None` if it is behind the near plane.
     pub fn apply(&self, vertex: &Vertex, color: u32) -> Option<Vertex> {
         self.apply_with_fog(vertex, color).map(|(screen, _)| screen)
     }
@@ -2512,7 +2601,7 @@ mod texgen_tests {
                     assert!(front.iter().all(|&flag| flag == 0 || flag == 0xFFFF));
                     let behind = front.iter().enumerate().fold(0u32, |mask, (lane, &flag)| mask | ((flag == 0) as u32) << lane) & ((1 << count) - 1);
                     for lane in 0..count {
-                        match transform.frame_vertex(&raws[lane], colors[lane]) {
+                        match transform.frame_vertex(&raws[lane], colors[lane]).filter(|v| transform.screen_range().holds(v.x, v.y)) {
                             None => {
                                 assert!(behind & (1 << lane) != 0, "lane {lane} should be behind");
                                 behind_seen += 1;

@@ -2,8 +2,9 @@
 //! (core `near_cut::asks_facing`: the Vita leaves their triangles out, in
 //! every game), over every stored frame: only Phantasy Star Portable's beam,
 //! once it has grown past it. The picture of that frame is pinned in
-//! accuracy_pins.rs (`psp1_ULES01218/sweep-end`). Skipped without the private
-//! test directory's dumps (see regression.rs).
+//! accuracy_pins.rs (`psp1_ULES01218/sweep-end`), and left out whichever way
+//! its corners are made. Skipped without the private test directory's dumps
+//! (see regression.rs).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -57,4 +58,33 @@ fn only_the_beam_is_past_the_range() {
     }
     let expected: Vec<_> = PAST.iter().copied().filter(|(name, _)| dumps.iter().any(|(dump, _)| dump == name)).collect();
     assert_eq!(past, expected);
+}
+
+/// The beam grown past the range, thrown away by the GE: as raw vertices, as
+/// decoded ones the GPU transforms, and with every corner made by the CPU.
+/// Drawn, it whitens the frame (7.6 levels off the stored picture).
+#[test]
+fn the_beam_past_the_range_is_left_out_on_every_route() {
+    let dump = tests_dir().join("dumps/psp1_ULES01218/sweep-end.bin");
+    if !dump.exists() {
+        eprintln!("skipped: no {}", dump.display());
+        return;
+    }
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
+    std::fs::create_dir_all(&out).unwrap();
+    let difference = |name: &str, flags: &[&str]| -> f64 {
+        let output = Command::new(env!("CARGO_BIN_EXE_replay"))
+            .arg(&dump)
+            .arg(out.join(format!("sweep-end-{name}.png")))
+            .args(flags)
+            .arg("--box=0,0,480,272")
+            .output()
+            .expect("can't run replay");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.split_once(": abs ").and_then(|(_, rest)| rest.split(' ').next()?.parse().ok()).unwrap_or_else(|| panic!("no box difference:\n{text}"))
+    };
+    let routes: [(&str, &[&str]); 3] = [("raw", &["--raw", "--twice"]), ("gpu", &[]), ("cpu", &["--cpu-transform"])];
+    let found = routes.map(|(name, flags)| (name, difference(name, flags)));
+    println!("{found:?}");
+    assert!(found.iter().all(|&(_, difference)| difference < 2.0), "{found:?}: the beam is drawn");
 }

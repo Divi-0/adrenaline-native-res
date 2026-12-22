@@ -28,6 +28,7 @@
 //! path took ~1,500 Vita cycles per vertex.
 
 use crate::frame::FrameVertex;
+use crate::near_cut::ScreenRange;
 
 /// `Transform::frame_vertex` with `Texgen::uv`'s texture coordinates, for
 /// an unskinned draw (`Transform::texgen_kernel`).
@@ -48,6 +49,8 @@ pub struct TexgenKernel {
     /// The texgen matrix, 4x3, column by column (`Texgen::matrix`).
     pub(crate) matrix: [f32; 12],
     pub(crate) projective: bool,
+    /// Where the GE takes corners on the screen (`Transform::screen_range`).
+    pub(crate) range: ScreenRange,
 }
 
 /// Four vertices' raw position and texture coordinates, lane by lane, as
@@ -139,8 +142,9 @@ impl TexgenKernel {
     /// Four vertices to the frame, with their finished colours and (texgen
     /// from the normal) source vectors: `out[n]` for lanes n < out.len()
     /// (1..=4; the other lanes are worked out but not stored). `front[n]`:
-    /// 0xFFFF if lane n is in front of the near plane, 0 if behind (where
-    /// `frame_vertex` gives `None`; its `out` entry is garbage then).
+    /// 0xFFFF if lane n is in front of the near plane and in the GE's screen
+    /// range, else 0 (`near_cut::cut` decides about its triangles; behind the
+    /// plane, where `frame_vertex` gives `None`, its `out` entry is garbage).
     #[inline(always)]
     pub fn transform4(&self, fields: &Fields4, colors: [u32; 4], normal: &Normals4, out: &mut [FrameVertex], front: &mut [u16; 4]) {
         let Fields4 { x, y, z, u: raw_u, v: raw_v } = *fields;
@@ -148,13 +152,13 @@ impl TexgenKernel {
         let dot = |r: &[f32; 4]| x.mul_n(r[0]).mla_n(y, r[1]).mla_n(z, r[2]).add(F4::splat(r[3]));
         let clip_w = dot(&self.rows[3]);
         let clip_z = dot(&self.rows[2]);
-        F4::store_front(clip_z, clip_w, front);
         // 1 / w per lane on the VFP (exact; NEON's estimate isn't).
         let w = clip_w.lanes();
         let over_w = F4::from_lanes([1.0 / w[0], 1.0 / w[1], 1.0 / w[2], 1.0 / w[3]]);
         // origin + (scale x clip) x (1 / w).
         let screen_x = F4::splat(self.viewport_origin.0).add(dot(&self.rows[0]).mul_n(self.viewport_scale.0).mul(over_w));
         let screen_y = F4::splat(self.viewport_origin.1).add(dot(&self.rows[1]).mul_n(self.viewport_scale.1).mul(over_w));
+        F4::store_front(clip_z, clip_w, screen_x, screen_y, &self.range, front);
         let depth = F4::splat(self.depth_center).add(clip_z.mul_n(self.depth_scale).mul(over_w)).clamp01();
         let fog = match &self.fog_row {
             // Cut to the GE's 8 bits per lane, as `frame_vertex`.
@@ -355,14 +359,27 @@ impl F4 {
         }
     }
 
-    /// `front[n]` = 0xFFFF where z >= -w && w > 0 (in front of the near
-    /// plane), else 0; one NEON store, read by the caller later.
+    /// Whether every lane is 0 or above (a NaN is not).
     #[inline(always)]
-    fn store_front(z: F4, w: F4, front: &mut [u16; 4]) {
-        use core::arch::arm::{vandq_u32, vcgeq_f32, vcgtq_f32, vdupq_n_f32, vmovn_u32, vnegq_f32, vst1_u16};
+    pub(crate) fn at_or_above_zero(self) -> bool {
+        use core::arch::arm::{vand_u32, vcgeq_f32, vdupq_n_f32, vget_high_u32, vget_lane_u32, vget_low_u32, vpmin_u32};
+        unsafe {
+            let bits = vcgeq_f32(self.0, vdupq_n_f32(0.0));
+            let half = vand_u32(vget_low_u32(bits), vget_high_u32(bits));
+            vget_lane_u32::<0>(vpmin_u32(half, half)) != 0
+        }
+    }
+
+    /// `front[n]` = 0xFFFF where z >= -w && w > 0 (in front of the near
+    /// plane) and x, y lie in `range`, else 0; one NEON store, read by the
+    /// caller later.
+    #[inline(always)]
+    fn store_front(z: F4, w: F4, x: F4, y: F4, range: &ScreenRange, front: &mut [u16; 4]) {
+        use core::arch::arm::{vandq_u32, vcgeq_f32, vcgtq_f32, vcltq_f32, vdupq_n_f32, vmovn_u32, vnegq_f32, vst1_u16};
         unsafe {
             let ahead = vandq_u32(vcgeq_f32(z.0, vnegq_f32(w.0)), vcgtq_f32(w.0, vdupq_n_f32(0.0)));
-            vst1_u16(front.as_mut_ptr(), vmovn_u32(ahead));
+            let within = |at: F4, axis: usize| vandq_u32(vcgeq_f32(at.0, vdupq_n_f32(range.low[axis])), vcltq_f32(at.0, vdupq_n_f32(range.high[axis])));
+            vst1_u16(front.as_mut_ptr(), vmovn_u32(vandq_u32(ahead, vandq_u32(within(x, 0), within(y, 1)))));
         }
     }
 
@@ -506,9 +523,14 @@ impl F4 {
     }
 
     #[inline(always)]
-    fn store_front(z: F4, w: F4, front: &mut [u16; 4]) {
+    pub(crate) fn at_or_above_zero(self) -> bool {
+        self.0.iter().all(|&lane| lane >= 0.0)
+    }
+
+    #[inline(always)]
+    fn store_front(z: F4, w: F4, x: F4, y: F4, range: &ScreenRange, front: &mut [u16; 4]) {
         for (lane, flag) in front.iter_mut().enumerate() {
-            *flag = if z.0[lane] >= -w.0[lane] && w.0[lane] > 0.0 { 0xFFFF } else { 0 };
+            *flag = if z.0[lane] >= -w.0[lane] && w.0[lane] > 0.0 && range.holds(x.0[lane], y.0[lane]) { 0xFFFF } else { 0 };
         }
     }
 

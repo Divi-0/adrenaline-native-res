@@ -416,6 +416,11 @@ impl VertexCache {
         self.arena
     }
 
+    /// The vertices of a run it found.
+    pub fn vertices(&self, cached: &Cached) -> &[FrameVertex] {
+        &self.arena[cached.start as usize..][..cached.count as usize]
+    }
+
     /// A recorded frame is finished: its runs are protected for the next
     /// `PROTECTED_FRAMES - 1` frames. Returns the frame's statistics.
     pub fn next_frame(&mut self) -> CacheStats {

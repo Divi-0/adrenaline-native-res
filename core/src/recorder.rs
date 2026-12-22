@@ -12,7 +12,7 @@
 //! - Blending: see `blend.rs` (fixed colours, doubled factors, alpha test).
 //! - 3D: no lighting (vertex or material colours instead), texture
 //!   coordinates only from the vertices, no depth test (draws land in list
-//!   order), rectangles reaching behind the camera left out.
+//!   order), triangles and rectangles off the GE's screen range left out.
 
 use crate::vertex_cache::{self, bounds_of, data_hash, Lookup, RunKey, VertexCache};
 use crate::blend::{self, scale_color};
@@ -26,6 +26,7 @@ use crate::ge_state::GeState;
 use crate::lighting::{pack_normal, pack_s8_normal, pack_scaled_normal};
 use crate::transform::{TransformBuilder, TransformInputs, VertexLighting};
 use crate::memory::{physical, PspMemory};
+use crate::near_cut::RangeMarks;
 use crate::patch::CurveScratch;
 use crate::snapshot::{Reader, Writer};
 use crate::stats::FrameStats;
@@ -2365,6 +2366,8 @@ fn record_on_cpu(
         && crate::patch::SHARED_CORNERS.load(core::sync::atomic::Ordering::Relaxed))
     .then_some([None::<Corner>; crate::patch::TILE_VERTICES]);
 
+    let range = transform.map(Transform::screen_range);
+
     let recorded: Result<(), Failure> = match primitive_type {
         primitive::POINTS | primitive::LINES | primitive::LINE_STRIP => {
             draw.flags &= !(draw_flags::CULL | draw_flags::CULL_CCW); // a quad of ours, either winding
@@ -2390,14 +2393,14 @@ fn record_on_cpu(
                     Some(lighting) => corners.lit_color(pair * 2 + 1, lighting).ok_or(Failure::Unreadable)?,
                     None => color_of(&b),
                 };
-                // 3D: both corners on the screen. A rectangle can't be cut
-                // at the near plane; one reaching behind it is left out.
-                // It is flat on the screen, so drawn without perspective (w = 1).
+                // 3D: both corners on the screen, unless the GE throws the
+                // rectangle away (`Transform::rectangle`). It is flat on the
+                // screen, so drawn without perspective (w = 1).
                 let (a, b) = match transform.as_ref() {
                     None => ((a, 1.0), (b, 1.0)),
-                    Some(transform) => match (transform.apply_with_fog(&a, color), transform.apply_with_fog(&b, color)) {
-                        (Some(a), Some(b)) => (a, b),
-                        _ => return Ok(()),
+                    Some(transform) => match transform.rectangle([&a, &b], color) {
+                        Some([a, b]) => (a, b),
+                        None => return Ok(()),
                     },
                 };
                 let (mut a, b) = (to_frame(&a.0, color, a.1, 1.0), to_frame(&b.0, color, b.1, 1.0));
@@ -2457,6 +2460,7 @@ fn record_on_cpu(
                             };
                             let color = frame_color(base);
                             match transform.frame_vertex(&raw, color) {
+                                Some(vertex) if range.is_some_and(|range| !range.holds(vertex.x, vertex.y)) => Corner::OffRange,
                                 Some(mut vertex) => {
                                     if let Some(texgen) = &prepared.texgen {
                                         let normal = if texgen.needs_normal() { corners.get_3d_lit(index).and_then(|(_, normal)| normal) } else { None };
@@ -2484,6 +2488,8 @@ fn record_on_cpu(
                         return Err(Failure::Unreadable);
                     } else if screen.contains(&Corner::FrameFull) {
                         return Err(Failure::FrameFull);
+                    } else if screen.contains(&Corner::OffRange) {
+                        // Thrown away whole, whatever its other corners (`near_cut`).
                     } else {
                         cut_triangle(geometry, &mut corners, transform, lit.as_ref(), indices, &color_of, &to_frame, first_vertex)?;
                     }
@@ -3375,7 +3381,7 @@ fn record_3d_run_now(
             let hit_rows = weight.map_or(gpu_rows, |weight| transform.weighted_rows(weight));
             // GPU-lit: a negative weight would turn the normals around.
             let weight_ok = gpu_lit.is_none() || weight.is_none_or(|weight| weight > 0.0);
-            if weight_ok && hit_rows.in_front(&cached.bounds) {
+            if weight_ok && hit_rows.in_front(&cached.bounds) && hit_rows.on_range(&cached.bounds, cache.vertices(&cached)) {
                 gpu_rows = hit_rows;
                 quick_hit = Some(cached.start);
             }
@@ -3406,11 +3412,11 @@ fn record_3d_run_now(
                     // GPU-lit: a negative weight would turn the normals around
                     // (never stored that way; as `find_quick`'s hits).
                     let weight_ok = gpu_lit.is_none() || cached.weight.is_none_or(|weight| weight > 0.0);
-                    if weight_ok && hit_rows.in_front(&cached.bounds) {
+                    if weight_ok && hit_rows.in_front(&cached.bounds) && hit_rows.on_range(&cached.bounds, cache.vertices(&cached)) {
                         gpu_rows = hit_rows;
                         return Ok(Placed::Cache { start: cached.start });
                     }
-                    known = true; // cached, but partly behind the near plane now
+                    known = true; // cached, but maybe partly behind the near plane or off the GE's screen now
                 }
                 Lookup::CpuOnly => cpu_only = true,
                 Lookup::Changing => known = true, // for the GPU, but not stored
@@ -3433,7 +3439,11 @@ fn record_3d_run_now(
         let gpu_possible = try_gpu && !cpu_only && (gpu_lit.is_none() || weight.is_none_or(|weight| weight > 0.0));
         let decoded = match gpu_possible {
             true => match decode_as(geometry, words, true, &gpu_rows) {
-                Run::NotHandled => {
+                // (In front of the near plane as decoded; the GPU can't throw
+                // away the triangles off the GE's screen range.)
+                run if matches!(run, Run::NotHandled)
+                    || matches!(run, Run::Recorded { .. }) && !gpu_rows.all_on_range(geometry.vertices_from(start)) =>
+                {
                     geometry.truncate_vertices(start);
                     if let (Some(cache), Some(hash)) = (cache.as_deref_mut(), hash) {
                         cache.mark_cpu_only(&key, hash);
@@ -4531,6 +4541,7 @@ fn store_direct_run<const COLOR: u32, const SKINNED: bool, const GPU: bool>(
     run_color: &RunColor,
 ) -> Run {
     let start = run.words.as_ptr() as *const u8;
+    let mut marks = RangeMarks::new(&transform.screen_range());
     for index in 0..run.used as u32 {
         // Safe: `record_3d_run` made `words` cover every field of the run's
         // `used` vertices (its span), and checked the first starts at an even
@@ -4560,9 +4571,15 @@ fn store_direct_run<const COLOR: u32, const SKINNED: bool, const GPU: bool>(
         let Some(screen) = screen else {
             return Run::NotHandled;
         };
+        if !GPU {
+            marks.note(screen.x, screen.y);
+        }
         if geometry.add_vertex(run.first_vertex, screen).is_none() {
             return Run::FrameFull;
         }
+    }
+    if !marks.all_inside() {
+        return Run::NotHandled; // the general path throws triangles away
     }
     recorded::<GPU>()
 }
@@ -4834,6 +4851,7 @@ fn store_run<const GPU: bool>(
     // Several weights, for the GPU: skinned here, the rest on the GPU
     // (`Transform::skins_several_bones`).
     let skinned = (GPU && transform.skins_several_bones()).then(|| transform.skinned_row_transform());
+    let mut marks = RangeMarks::new(&transform.screen_range());
     for index in 0..run.used as u32 {
         let bytes = VertexBytes::new(run.words, run.skew + run.stride * index);
         let Some(raw) = decode(&bytes) else {
@@ -4854,9 +4872,15 @@ fn store_run<const GPU: bool>(
         let Some(screen) = screen else {
             return Run::NotHandled;
         };
+        if !GPU {
+            marks.note(screen.x, screen.y);
+        }
         if geometry.add_vertex(run.first_vertex, screen).is_none() {
             return Run::FrameFull;
         }
+    }
+    if !marks.all_inside() {
+        return Run::NotHandled; // the general path throws triangles away
     }
     recorded::<GPU>()
 }
@@ -4876,6 +4900,9 @@ enum Corner {
     Unreadable,
     /// Behind the near plane: its triangles must be cut (rare, done anew).
     BehindNearPlane,
+    /// In front of it, off the GE's screen range: its triangles are thrown
+    /// away (`near_cut`).
+    OffRange,
     /// On the screen, but the frame has no room left for it.
     FrameFull,
     /// Stored in the frame: its number within the draw (for the indices).
@@ -6099,6 +6126,110 @@ mod tests {
         record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, (primitive::LINES << 16) | 2);
         let xs: Vec<f32> = frame.vertices().iter().map(|v| v.x).collect();
         assert!(!xs.is_empty() && xs.iter().all(|&x| (80.0..=95.0).contains(&x)), "framebuffer x 80 .. 95: {xs:?}");
+    }
+
+    /// A 3D triangle with a corner in front of the camera but off the GE's
+    /// screen range is thrown away whole (PPSSPP `ProcessTriangle`), also when
+    /// the near plane doesn't cut it, whichever way its corners are made.
+    /// Phantasy Star Portable's beam, grown past the range.
+    #[test]
+    fn a_3d_triangle_with_a_corner_off_the_ge_screen_is_left_out() {
+        use crate::vertex_cache::VertexCache;
+        // Screen x = 100 + 10 x: the last corner at 5100, off the GE's
+        // screen; the first triangle has only the others.
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [500.0, 1.0, 0.0]];
+        let float24 = |value: f32| value.to_bits() >> 8;
+        let textured = (op::TEXTURE_MAP_ENABLE, 1);
+        let lit = [(op::LIGHTING_ENABLE, 1), (op::LIGHT_ENABLE_0, 1), (op::LIGHT_TYPE_0, 1), (op::LIGHT_X_0 + 2, float24(1.0)), (op::LIGHT_AMBIENT_0 + 1, 0xC0_C0C0)];
+        let ways: [(&str, &[(u8, u32)], bool, bool); 7] = [
+            ("a run", &[], false, false),
+            ("a lit run", &lit, false, false),
+            ("indexed", &[], true, false),
+            ("texture coordinates made, four at a time", &[textured, (op::TEXTURE_MAP_MODE, 1)], false, false),
+            ("texture coordinates made, one by one", &[textured, (op::TEXTURE_MAP_MODE, 1)], true, false),
+            ("transformed by the GPU", &[textured], false, true),
+            ("transformed by the GPU, indexed", &[textured], true, true),
+        ];
+        for (way, registers, indexed, gpu_transform) in ways {
+            for (primitive_type, order) in [(primitive::TRIANGLE_STRIP, vec![0u32, 1, 2, 3]), (primitive::TRIANGLES, vec![0, 1, 2, 2, 1, 3]), (primitive::TRIANGLE_FAN, vec![1, 2, 0, 3])] {
+                let mut memory = TestMemory::default();
+                let mut ge = ge_for_3d();
+                registers.iter().for_each(|&(opcode, value)| ge.set_register(cmd(opcode, value)));
+                if indexed {
+                    positions_3d(&mut memory, &mut ge, VERTICES, &positions);
+                    ge.set_register(cmd(op::VERTEX_TYPE, (3 << 7) | (3 << 11)));
+                    memory.write(VERTICES + 0x100, &order);
+                    ge.index_address = VERTICES + 0x100;
+                } else {
+                    let ordered: Vec<[f32; 3]> = order.iter().map(|&i| positions[i as usize]).collect();
+                    positions_3d(&mut memory, &mut ge, VERTICES, &ordered);
+                }
+                let mut frame = new_boxed_frame();
+                let mut states = DrawStateCache::new();
+                states.gpu_transform = gpu_transform;
+                record_now(&mut frame, &mut FrameStats::new(), &mut LoadedPalette::new(), &mut states, &ge, &mut memory, &[cmd(op::PRIM, primitive_type << 16 | order.len() as u32)]);
+                let corners: Vec<(f32, f32)> = frame.draws().iter().flat_map(|draw| frame.screen_corners(draw)).map(|v| (v.x, v.y)).collect();
+                assert_eq!(corners.len(), 3, "{way}, primitive {primitive_type}: {corners:?}");
+                assert!(corners.iter().all(|&(x, _)| x <= 110.0), "{way}, primitive {primitive_type}: {corners:?}");
+            }
+        }
+
+        // From the vertex cache: stored while it was on the screen, then moved
+        // off it (the range counts before the screen offset).
+        let mut memory = TestMemory::default();
+        let mut ge = ge_for_3d();
+        ge.set_register(cmd(op::TEXTURE_MAP_ENABLE, 1));
+        positions_3d(&mut memory, &mut ge, VERTICES, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [3.0, 1.0, 0.0]]);
+        let arena: &'static mut [FrameVertex] = Box::leak(vec![FrameVertex::default(); 256].into_boxed_slice());
+        let mut stream = Box::new(DrawStream::new());
+        stream.set_vertex_cache(Some(Box::leak(Box::new(VertexCache::new(arena)))));
+        let mut states = DrawStateCache::new();
+        states.gpu_transform = true;
+        for (center, corners) in [(100.0, 6), (100.0, 6), (4080.0, 3), (4100.0, 0), (100.0, 6)] {
+            ge.set_register(cmd(op::VIEWPORT_X_CENTER, float24(center)));
+            ge.set_register(cmd(op::SCREEN_OFFSET_X, (center as u32 - 100) << 4));
+            let mut frame = new_boxed_frame();
+            let frame_pointer: *mut Frame = &mut *frame;
+            // Safe: one thread; the catalog is only used here.
+            let mut catalog = unsafe { Frame::catalog_raw(frame_pointer) };
+            let mut stats = FrameStats::new();
+            let queues = &mut Queues { stream: &mut *stream, builder: None };
+            record_prims(frame_pointer, &mut catalog, &mut stats, &mut LoadedPalette::new(), &mut states, &ge, &mut memory, &[cmd(op::PRIM, primitive::TRIANGLE_STRIP << 16 | 4)], queues);
+            stream.finish(&mut stats);
+            let cache = stream.vertex_cache_mut().unwrap();
+            cache.next_frame();
+            (frame.vertex_cache, frame.vertex_cache_len) = (cache.arena().as_ptr(), cache.arena().len() as u32);
+            let found: Vec<f32> = frame.draws().iter().flat_map(|draw| frame.screen_corners(draw)).map(|v| v.x).collect();
+            assert_eq!(found.len(), corners, "viewport centre {center}: {found:?}");
+        }
+    }
+
+    /// 3D rectangles (PPSSPP `ProcessRect`): left out with a corner off the
+    /// GE's screen range, one behind the camera (w <= 0) or both past the near
+    /// plane; with one past the plane drawn whole, not cut, its place
+    /// anywhere.
+    #[test]
+    fn a_3d_rectangle_with_a_corner_off_the_ge_screen_is_left_out() {
+        let record = |positions: [[f32; 3]; 2], w_from_z: bool| {
+            let mut memory = TestMemory::default();
+            let mut ge = ge_for_3d();
+            if w_from_z {
+                // w = 1 - z / 4: z = 4 and on lies behind the camera.
+                ge.set_register(cmd(op::PROJECTION_MATRIX_NUMBER, 11));
+                ge.set_register(cmd(op::PROJECTION_MATRIX_DATA, (-0.25f32).to_bits() >> 8));
+            }
+            positions_3d(&mut memory, &mut ge, VERTICES, &positions);
+            let mut frame = new_boxed_frame();
+            record_prim_data(&mut frame, &mut FrameStats::new(), &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, (primitive::RECTANGLES << 16) | 2);
+            frame.vertices().len()
+        };
+        assert_eq!(record([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]], false), 6);
+        assert_eq!(record([[0.0, 0.0, 0.0], [500.0, 1.0, 0.0]], false), 0, "off the range");
+        assert_eq!(record([[0.0, -11.0, 0.0], [1.0, 1.0, 0.0]], false), 0, "above it");
+        assert_eq!(record([[0.0, 0.0, 0.0], [1.0, 1.0, -3.0]], false), 6, "one corner past the near plane");
+        assert_eq!(record([[0.0, 0.0, 0.0], [500.0, 1.0, -3.0]], false), 6, "one past the near plane: its range isn't asked");
+        assert_eq!(record([[0.0, 0.0, -2.0], [1.0, 1.0, -3.0]], false), 0, "both past it");
+        assert_eq!(record([[0.0, 0.0, 0.0], [1.0, 1.0, 5.0]], true), 0, "behind the camera");
     }
 
     /// The GE rounds a transformed vertex toward the viewport's centre, a
