@@ -1889,9 +1889,9 @@ pub(crate) struct Prepared {
     /// The GPU transforms this draw's vertices where the fast path can
     /// (`DrawStateCache::gpu_transform`; textured 3D draws only, so far).
     gpu_transform: bool,
-    /// An untextured 3D draw that may go raw (`RAW_UNTEXTURED`): only as raw
-    /// vertices, never the GPU-transform runs (the display draws those
-    /// textured only); else the CPU route.
+    /// An untextured 3D draw that may go raw (`RAW_UNTEXTURED`, `needs_raw`):
+    /// only as raw vertices, never the GPU-transform runs (the display draws
+    /// those textured only); else the CPU route.
     raw_colored: bool,
     /// Lit 3D draws without lights: their colours (`AmbientLighting`).
     ambient_lighting: Option<AmbientLighting>,
@@ -2174,6 +2174,7 @@ fn prepare_now(
             && !textured
             && !format.is_through()
             && !lit_with_lights
+            && needs_raw(&draw)
             && RAW_UNTEXTURED.load(core::sync::atomic::Ordering::Relaxed),
         ambient_lighting,
         texgen,
@@ -3652,9 +3653,26 @@ fn may_go_raw(prepared: &Prepared, lights_gpu_ready: Option<bool>, format: Verte
 /// arithmetics for one PSP depth), and from the right half on the bars
 /// failed the test (the background showed through; Sony draws them whole).
 /// Unlit or lit without lights only (lights: the CPU route), never 3D
-/// rectangles (`record_raw_sprites`). false = the CPU route, as before
-/// 2026-12-21. Debug `rawcolored`.
+/// rectangles (`record_raw_sprites`), and only where it makes a difference
+/// (`needs_raw`). false = the CPU route, as before 2026-12-21. Debug
+/// `rawcolored`.
 pub static RAW_UNTEXTURED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Whether untextured `draw` comes out otherwise on the CPU route: its depth
+/// counts (it can fail its depth test or writes depth; without the test none
+/// is written, ppsspp-ref GPU/Software/FuncId.cpp:96), it is fogged or its
+/// alpha test can fail (the display's untextured programs know neither). The
+/// others gain nothing from going raw and lose what their corners give on the
+/// CPU: joined with their neighbours, drawn by the plain colour programs,
+/// found by what they cover. Need for Speed Underground Rivals fades its glow
+/// buffer with such a draw: gone raw, the buffer went unfound (core
+/// `feedback`), its glow drawn whole instead of by tile.
+fn needs_raw(draw: &Draw) -> bool {
+    let depth_test = draw.tests & test_flags::DEPTH_TEST != 0;
+    let can_fail = (draw.tests >> test_flags::DEPTH_FUNCTION_SHIFT) & 7 != DEPTH_ALWAYS;
+    let depth_counts = depth_test && (can_fail || draw.tests & test_flags::DEPTH_WRITE_DISABLED == 0);
+    depth_counts || draw.flags & draw_flags::FOG != 0 || crate::zero_alpha::alpha_test_can_fail(draw.tests)
+}
 
 /// Draws lit with lights whose texture replaces the vertex colour, alpha too
 /// (TEXTURE_FUNCTION replace with the texture's alpha, no separate
@@ -7713,13 +7731,16 @@ mod tests {
     /// display draws those model-space vertices textured only.
     #[test]
     fn untextured_3d_draws_go_raw_but_never_take_the_gpu_transform_runs() {
-        let ge = ge_for_3d();
+        let mut ge = ge_for_3d();
         let format = ge.vertex_format();
         let inputs = crate::transform::TransformInputs::of(&ge, format);
         let mut frame = new_boxed_frame();
         let (_, mut catalog) = frame.split();
         let mut states = DrawStateCache::new();
         states.gpu_transform = true;
+        // The bars' depth test: ">=", depth written.
+        ge.set_register(cmd(op::DEPTH_TEST_ENABLE, 1));
+        ge.set_register(cmd(op::DEPTH_TEST, 7));
         let bar = prepare(&mut catalog, &mut FrameStats::new(), &mut LoadedPalette::new(), &mut states, &ge).expect("a state");
         assert_eq!(bar.draw.flags & draw_flags::TEXTURED, 0, "the test's draw is untextured");
         assert!(!bar.gpu_transform, "untextured draws must not take the GPU-transform runs");
@@ -7731,6 +7752,38 @@ mod tests {
         let off = Prepared { raw_colored: false, ..bar };
         assert!(!may_go_raw(&off, None, format));
         assert_eq!(fallback_reason(&off, Some(&inputs), format, primitive::TRIANGLES, None, None), fallback::UNTEXTURED);
+    }
+
+    /// Untextured 3D draws go raw where the CPU route draws them otherwise
+    /// than the GE: their depth counts, they are fogged (God of War's shadow
+    /// blobs, without a depth test) or their alpha test can fail. The others
+    /// stay on the CPU route: Need for Speed's glow fade (depth "always",
+    /// nothing written, alpha ">= 0"), Kenka Bancho's speech bubbles (no depth
+    /// test). A clear ("always", written) puts its depth under later draws.
+    #[test]
+    fn untextured_draws_go_raw_only_where_the_cpu_route_draws_them_otherwise() {
+        let depth = |test, function, no_write| [(op::DEPTH_TEST_ENABLE, test), (op::DEPTH_TEST, function), (op::DEPTH_WRITE_DISABLE, no_write)];
+        let alpha = |function: u32, reference: u32, mask: u32| [(op::ALPHA_TEST_ENABLE, 1), (op::ALPHA_TEST, function | reference << 8 | mask << 16)];
+        let raw = |registers: &[(u8, u32)]| {
+            let mut ge = ge_for_3d();
+            registers.iter().for_each(|&(opcode, value)| ge.set_register(cmd(opcode, value)));
+            let mut frame = new_boxed_frame();
+            let (_, mut catalog) = frame.split();
+            let mut states = DrawStateCache::new();
+            states.gpu_transform = true;
+            let draw = prepare(&mut catalog, &mut FrameStats::new(), &mut LoadedPalette::new(), &mut states, &ge).expect("a state");
+            assert_eq!(draw.draw.flags & draw_flags::TEXTURED, 0);
+            may_go_raw(&draw, None, ge.vertex_format())
+        };
+        // Its depth decides nothing and goes nowhere (without a test none is written).
+        assert!(!raw(&depth(0, 7, 0)) && !raw(&depth(0, 1, 1)) && !raw(&depth(1, 1, 1)));
+        // Written, or tested.
+        assert!(raw(&depth(1, 1, 0)) && raw(&depth(1, 0, 1)) && raw(&depth(1, 7, 1)) && raw(&depth(1, 5, 1)) && raw(&depth(1, 2, 0)));
+        // An alpha test that can fail, and those that can't.
+        assert!(raw(&alpha(6, 0, 0xFF)) && raw(&alpha(0, 0, 0xFF)) && raw(&alpha(7, 1, 0xFF)));
+        assert!(!raw(&alpha(1, 9, 0xFF)) && !raw(&alpha(7, 0, 0xFF)) && !raw(&alpha(7, 0x0F, 0xF0)));
+        // Fog.
+        assert!(raw(&[(op::FOG_ENABLE, 1)]));
     }
 
     /// MTX's puddle squares (a savestate, 2026-11-10): the water is

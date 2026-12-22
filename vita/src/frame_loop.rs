@@ -1187,8 +1187,9 @@ impl FrameLoop {
         let Some((k, origin_x)) = self.scene_offscreen else {
             return;
         };
+        let in_place = draw::in_place(frame, draw);
         if depth_only {
-            self.contents[k].note_paint(black_texels::paint_area(frame, draw).offset(origin_x, 0));
+            self.contents[k].note_paint(black_texels::paint_area(frame, draw, in_place).offset(origin_x, 0));
             return;
         }
         // Its texture, if that reads another off-screen target: what that
@@ -1203,7 +1204,7 @@ impl FrameLoop {
             width: part.width as i32,
             height: part.height as i32,
         });
-        self.contents[k].note_draw(frame, draw, origin_x, source);
+        self.contents[k].note_draw(frame, draw, origin_x, source, in_place);
     }
 
     /// For a scene of the shown framebuffer about to begin: the texels of

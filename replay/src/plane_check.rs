@@ -20,7 +20,7 @@ pub fn vertices<'a>(frame: &'a Frame, draw: &Draw, psp_ram: Option<&'a [u8]>) ->
 }
 
 /// As the Vita's `platform::psp_copy`: from a word, to a word.
-unsafe fn copy(target: *mut u8, source: *const u8, size: u32) {
+pub unsafe fn copy(target: *mut u8, source: *const u8, size: u32) {
     assert!(target as usize & 3 == 0 && source as usize & 3 == 0, "a copy not on words");
     std::ptr::copy_nonoverlapping(source, target, size as usize);
 }

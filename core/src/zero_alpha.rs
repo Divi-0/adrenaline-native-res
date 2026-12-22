@@ -114,6 +114,14 @@ pub fn rejects_zero(draw: &Draw) -> bool {
     !alpha_test_passes(draw.tests, 0)
 }
 
+/// True if the alpha test of `tests` may fail some alpha: not without a test,
+/// "always", or ">=" a reference of 0 (Need for Speed leaves that on).
+pub fn alpha_test_can_fail(tests: u32) -> bool {
+    let reference = (tests >> test_flags::ALPHA_REFERENCE_SHIFT) & (tests >> test_flags::ALPHA_MASK_SHIFT) & 0xFF;
+    let function = (tests >> test_flags::ALPHA_FUNCTION_SHIFT) & 7;
+    tests & test_flags::ALPHA_TEST != 0 && function != 1 && (function != 7 || reference != 0)
+}
+
 /// True if the alpha test of `tests` fails every alpha from `lowest` to
 /// `highest`: the alphas an untextured draw's fragments can have when its
 /// vertices' alphas lie there (Gouraud between them, or the provoking
@@ -606,6 +614,16 @@ mod tests {
     use crate::command::primitive::TRIANGLE_STRIP;
     use crate::frame::{ge_blend_term, stitched_strip, stitched_strip_count};
     use crate::raw_vertex::replace;
+
+    /// "Can't fail" is never said of a test that fails an alpha.
+    #[test]
+    fn alpha_tests_that_cant_fail_pass_every_alpha() {
+        for (function, reference, mask) in (0..8).flat_map(|f| [0, 1, 0x0F, 0x80, 0xFF].map(|r| (f, r))).flat_map(|(f, r)| [0, 0x0F, 0xF0, 0xFF].map(|m| (f, r, m))) {
+            let tests = test_flags::ALPHA_TEST | function << test_flags::ALPHA_FUNCTION_SHIFT | reference << test_flags::ALPHA_REFERENCE_SHIFT | mask << test_flags::ALPHA_MASK_SHIFT;
+            assert!(alpha_test_can_fail(tests) || (0..=255).all(|alpha| alpha_test_passes(tests, alpha)), "{tests:08x}");
+        }
+        assert!(!alpha_test_can_fail(0xFF00_7123) && alpha_test_can_fail(0xFF00_6123) && !alpha_test_can_fail(0x20));
+    }
 
     #[test]
     fn a_source_of_alpha_0_keeps_the_target_in_the_ges_blend() {

@@ -859,6 +859,43 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     if std::env::var_os("REPLAY_PLANE_CHECK").is_some() {
         plane_check::report(&frame);
     }
+    // REPLAY_PAINT_AREAS=1: raw draws whose painted part is taken from their
+    // vertices (core `black_texels::paint_area`), those taken for their whole
+    // scissor, and those with a corner outside that part (test black_texels).
+    if std::env::var_os("REPLAY_PAINT_AREAS").is_some() {
+        use nativeres_core::{black_texels, frame::draw_flags};
+        let (mut boxed, mut whole, mut outside) = (0, 0, 0);
+        for (index, draw) in frame.draws().iter().enumerate().filter(|(_, draw)| draw.flags & draw_flags::RAW_VERTICES != 0) {
+            let area = black_texels::paint_area(&frame, draw, None);
+            // As if the GPU read the vertices in place from PSP RAM: the same.
+            let mut in_place = *draw;
+            in_place.flags |= draw_flags::RAW_PSP_RAM;
+            let bytes = frame.raw_bytes().get(draw.first_vertex as usize..).unwrap_or_default();
+            if black_texels::paint_area(&frame, &in_place, Some(black_texels::InPlace { bytes, burst: plane_check::copy })) != area {
+                outside += 1;
+                println!("paint areas: draw {index} read in place: not {area:?}");
+            }
+            let scissor = [draw.scissor_left as i32, draw.scissor_top as i32, draw.scissor_right as i32 + 1, draw.scissor_bottom as i32 + 1];
+            if [area.left, area.top, area.right, area.bottom] == scissor || nativeres_core::hidden_draws::colourless(draw) {
+                whole += 1;
+                continue;
+            }
+            boxed += 1;
+            let mut edges = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for corner in frame.screen_corners(draw) {
+                edges = [edges[0].min(corner.x), edges[1].min(corner.y), edges[2].max(corner.x), edges[3].max(corner.y)];
+            }
+            // What of the corners' box lies in the scissor.
+            let inside = |edge: f32, low: i32, high: i32| edge.clamp(low as f32, high as f32);
+            let (left, right) = (inside(edges[0], scissor[0], scissor[2]), inside(edges[2], scissor[0], scissor[2]));
+            let (top, bottom) = (inside(edges[1], scissor[1], scissor[3]), inside(edges[3], scissor[1], scissor[3]));
+            if left < right && top < bottom && !(left >= area.left as f32 && top >= area.top as f32 && right <= area.right as f32 && bottom <= area.bottom as f32) {
+                outside += 1;
+                println!("paint areas: draw {index} {area:?} but its corners {edges:?}");
+            }
+        }
+        println!("paint areas: {boxed} raw draws by their vertices, {whole} whole, {outside} outside");
+    }
     // Debugging: REPLAY_SCREEN_RANGE=1, the small float layers facing the
     // screen (core `near_cut::asks_facing`): how many, and each one with a
     // vertex past the GE's screen range, its corners in PSP pixels. (Test

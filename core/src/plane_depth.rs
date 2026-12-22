@@ -203,7 +203,7 @@ const ROOM_BYTES: usize = 1024;
 
 /// A raw draw's vertex bytes, read in place or, where that is slow, through
 /// a copy of the stretch around them.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     burst: Option<Burst>,
     /// The stretch copied: `len` bytes from `start`; none is copied past
@@ -215,13 +215,13 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8], burst: Option<Burst>, end: usize) -> Self {
+    pub(crate) fn new(bytes: &'a [u8], burst: Option<Burst>, end: usize) -> Self {
         Reader { bytes, burst, room: [const { MaybeUninit::uninit() }; ROOM_BYTES / 4], start: 0, len: 0, end }
     }
 
     /// `size` bytes (a vertex's at most) at `offset`.
     #[inline]
-    fn get(&mut self, offset: usize, size: usize) -> Option<&[u8]> {
+    pub(crate) fn get(&mut self, offset: usize, size: usize) -> Option<&[u8]> {
         let Some(burst) = self.burst else {
             return self.bytes.get(offset..offset + size);
         };
