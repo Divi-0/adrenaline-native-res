@@ -10,9 +10,9 @@ use core::fmt;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use nativeres_core::debug_hooks::drain;
+use nativeres_core::debug_hooks::{self, drain, Point};
 use nativeres_core::frame::{MAX_INDICES, MAX_VERTICES};
-use nativeres_core::frame_pool::{segment_done, Allocation, FramePool, FrameFence};
+use nativeres_core::frame_pool::{segment_done, Allocation, GpuFrames};
 
 use crate::{gxm, render_log, sys, SingleThreaded};
 
@@ -39,17 +39,15 @@ const MAX_LOGGED: u32 = 5;
 struct State {
     /// The ring's memory, mapped for the GPU; null until `ready` made it.
     memory: *mut u8,
-    /// The block couldn't be made: don't try again.
-    failed: bool,
-    /// The notification word: the newest segment the GPU has finished.
+    /// The notification word: the newest segment the GPU has finished. Not
+    /// the ring's: the GPU is fenced with it when the ring's memory couldn't
+    /// be made, too.
     done: *mut u32,
-    pool: FramePool,
+    gpu: GpuFrames,
     /// What `close_segment` hands to sceGxmEndScene.
     notification: gxm::Notification,
     logged_slow_gpu: u32,
     logged_too_big: u32,
-    /// Which segment each recent frame closed (`fence_frame`).
-    fence: FrameFence,
     logged_fence: u32,
 }
 
@@ -59,15 +57,26 @@ static WAITS: AtomicU32 = AtomicU32::new(0);
 
 static STATE: SingleThreaded<State> = SingleThreaded::new(State {
     memory: core::ptr::null_mut(),
-    failed: false,
     done: core::ptr::null_mut(),
-    pool: FramePool::new(FRAME_POOL_BYTES as u32),
+    gpu: GpuFrames::new(FRAME_POOL_BYTES as u32),
     notification: gxm::Notification { address: core::ptr::null_mut(), value: 0 },
     logged_slow_gpu: 0,
     logged_too_big: 0,
-    fence: FrameFence::new(),
     logged_fence: 0,
 });
+
+/// The state, its notification word set up at the first call.
+fn state() -> &'static mut State {
+    // Safe: display thread only (see the module's head).
+    let state = unsafe { STATE.get() };
+    if state.done.is_null() {
+        // Safe: GXM's own memory for the whole run (the display thread draws
+        // with GXM, so it is initialized), our slot inside its 512 words.
+        state.done = unsafe { gxm::sceGxmGetNotificationRegion().add(NOTIFICATION_SLOT) };
+        state.set_done(0);
+    }
+    state
+}
 
 fn log(text: fmt::Arguments) {
     render_log::line(text);
@@ -76,8 +85,8 @@ fn log(text: fmt::Arguments) {
 impl State {
     /// The newest segment number the GPU has written.
     fn done(&self) -> u32 {
-        // Safe: `done` points into GXM's notification region once `memory`
-        // is set; the GPU writes it, so the read is volatile.
+        // Safe: `done` points into GXM's notification region (`state` sets
+        // it first); the GPU writes it, so the read is volatile.
         unsafe { read_volatile(self.done) }
     }
 
@@ -86,13 +95,30 @@ impl State {
         unsafe { write_volatile(self.done, value) }
     }
 
-    /// Makes the memory block on first use. False if there is none.
+    /// Makes the memory block on first use, or later if there was no memory
+    /// (`PoolBlock`). False if there is none.
     fn ready(&mut self) -> bool {
         if !self.memory.is_null() {
             return true;
         }
-        if self.failed {
+        let open = self.gpu.pool.open_segment();
+        if !self.gpu.block.should_try(open) {
             return false;
+        }
+        let result = self.make_block();
+        if self.gpu.block.tried(open, result >= 0) {
+            match result {
+                0.. => log(format_args!("frame pool ready: {} KiB\n", FRAME_POOL_BYTES / 1024)),
+                _ => log(format_args!("frame pool: no memory ({:08x}), tried again later\n", result)),
+            }
+        }
+        result >= 0
+    }
+
+    /// Makes the memory block. Negative: the error.
+    fn make_block(&mut self) -> i32 {
+        if debug_hooks::call(Point::PoolBlock, FRAME_POOL_BYTES as u32, 0) != 0 {
+            return -1;
         }
         // Safe: plain system calls; the block is ours alone.
         unsafe {
@@ -102,24 +128,19 @@ impl State {
                 FRAME_POOL_BYTES as u32,
                 core::ptr::null_mut(),
             );
-            let mut base: *mut c_void = core::ptr::null_mut();
-            if block < 0
-                || sys::sceKernelGetMemBlockBase(block, &mut base) < 0
-                || gxm::sceGxmMapMemory(base, FRAME_POOL_BYTES as u32, gxm::MEMORY_ATTRIB_READ) < 0
-            {
-                if block >= 0 {
-                    sys::free_block(block);
-                }
-                log(format_args!("frame pool: no memory ({:08x})\n", block));
-                self.failed = true;
-                return false;
+            if block < 0 {
+                return block;
             }
-            self.done = gxm::sceGxmGetNotificationRegion().add(NOTIFICATION_SLOT);
-            self.set_done(0);
+            let mut base: *mut c_void = core::ptr::null_mut();
+            sys::sceKernelGetMemBlockBase(block, &mut base);
+            let mapped = gxm::sceGxmMapMemory(base, FRAME_POOL_BYTES as u32, gxm::MEMORY_ATTRIB_READ);
+            if mapped < 0 {
+                sys::free_block(block);
+                return mapped;
+            }
             self.memory = base as *mut u8;
         }
-        log(format_args!("frame pool ready: {} KiB\n", FRAME_POOL_BYTES / 1024));
-        true
+        0
     }
 
     /// Waits until the GPU has finished segment `id`. False if it didn't
@@ -148,7 +169,7 @@ impl State {
     fn finish_everything(&mut self) {
         // Safe: display thread, the context is vita2d's.
         unsafe { gxm::finish(drain::FRAME_POOL) };
-        let all_closed = self.pool.open_segment().wrapping_sub(1);
+        let all_closed = self.gpu.pool.open_segment().wrapping_sub(1);
         self.set_done(all_closed);
     }
 }
@@ -157,13 +178,12 @@ impl State {
 /// for the current frame, or null (no pool, the frame needs more than the
 /// ring holds, or the GPU didn't finish in time).
 pub fn alloc(size: u32, align: u32) -> *mut c_void {
-    // Safe: display thread only (see the module's head).
-    let state = unsafe { STATE.get() };
+    let state = state();
     if !state.ready() {
         return core::ptr::null_mut();
     }
     loop {
-        match state.pool.allocate(size, align, state.done()) {
+        match state.gpu.pool.allocate(size, align, state.done()) {
             // Safe: the pool only hands out offsets inside the block.
             Allocation::At(offset) => return unsafe { state.memory.add(offset as usize) } as *mut c_void,
             Allocation::WaitFor(segment) => {
@@ -199,13 +219,9 @@ pub static FENCE_FRAMES: AtomicU32 = AtomicU32::new(2);
 /// `RETIRE_FRAMES` frames ago is no longer read. Nothing to wait for while
 /// the GPU keeps up.
 pub fn fence_frame(now: u32) {
-    // Safe: display thread only.
-    let state = unsafe { STATE.get() };
-    if state.memory.is_null() {
-        return;
-    }
+    let state = state();
     let back = FENCE_FRAMES.load(Ordering::Relaxed).min(nativeres_core::texture_cache::RETIRE_FRAMES);
-    let Some(segment) = state.fence.must_finish_back(now, back) else { return };
+    let Some(segment) = state.gpu.must_finish_back(now, back) else { return };
     if segment_done(state.done(), segment) {
         return;
     }
@@ -227,70 +243,47 @@ pub fn fence_frame(now: u32) {
 }
 
 /// The newest display frame (`render_count`) the GPU has finished, if it
-/// has finished any of the last few (`FrameFence::newest_finished`; None
-/// without a frame pool: nothing known).
+/// has finished any of the last few (`FrameFence::newest_finished`).
 pub fn newest_finished_frame() -> Option<u32> {
-    // Safe: display thread only.
-    let state = unsafe { STATE.get() };
-    if state.memory.is_null() {
-        return None;
-    }
-    state.fence.newest_finished(state.done())
-}
-
-/// Whether the pool exists, so `newest_finished_frame` follows the GPU.
-pub fn tracks_frames() -> bool {
-    // Safe: display thread only.
-    !unsafe { STATE.get() }.memory.is_null()
+    let state = state();
+    state.gpu.newest_finished(state.done())
 }
 
 /// Whether the GPU has finished every frame of ours sent to it so far
-/// (`FrameFence::all_finished`; true without a frame pool). One uncached
-/// read of the notification word.
+/// (`FrameFence::all_finished`). One uncached read of the notification word.
 pub fn gpu_idle() -> bool {
-    // Safe: display thread only.
-    let state = unsafe { STATE.get() };
-    state.memory.is_null() || state.fence.all_finished(state.done())
+    let state = state();
+    state.gpu.all_finished(state.done())
 }
 
 /// The number of the segment `alloc` takes from now (a block stays until the
 /// GPU has finished the scene that closes it).
 pub fn open_segment() -> u32 {
-    // Safe: display thread only.
-    unsafe { STATE.get() }.pool.open_segment()
+    state().gpu.pool.open_segment()
 }
 
 /// At the end of display frame `frame`'s last scene: closes the segment of
 /// everything allocated since the last call and returns the notification
-/// for sceGxmEndScene's fragment notification (null without a frame pool).
+/// for sceGxmEndScene's fragment notification.
 pub fn close_segment(frame: u32) -> *const gxm::Notification {
-    // Safe: display thread only.
-    let state = unsafe { STATE.get() };
-    if state.memory.is_null() {
-        return core::ptr::null();
-    }
+    let state = state();
     // (Memory for a frame that wasn't drawn then.)
     crate::draw_ahead::let_go();
-    if state.pool.segments_full() {
-        let oldest = state.pool.oldest_segment().unwrap_or(0);
+    if state.gpu.pool.segments_full() {
+        let oldest = state.gpu.pool.oldest_segment().unwrap_or(0);
         if !state.wait_for(oldest) {
             state.finish_everything();
         }
-        state.pool.release(state.done());
+        state.gpu.pool.release(state.done());
     }
-    let id = state.pool.close_segment();
-    state.fence.closed(frame, id);
+    let id = state.gpu.close(frame);
     state.notification = gxm::Notification { address: state.done, value: id };
     &state.notification
 }
 
 /// sceGxmEndScene failed: its notification will never come.
 pub fn scene_failed() {
-    // Safe: display thread only.
-    let state = unsafe { STATE.get() };
-    if !state.memory.is_null() {
-        state.finish_everything();
-    }
+    state().finish_everything();
 }
 
 /// Times the display thread waited for the GPU since the last call
