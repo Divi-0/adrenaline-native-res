@@ -431,7 +431,7 @@ impl ReadVariant {
     /// None for any other.
     pub fn for_white_add(self) -> Option<ReadVariant> {
         match self {
-            ReadVariant::Fast { way: ReadWay::Add, keep_alpha: false, dither: true, green6: false, fogless: false, wide: false, stencil_test: false } => {
+            ReadVariant::Fast { way: ReadWay::Add, keep_alpha: false, dither: true, green6: false, wide: false, stencil_test: false, .. } => {
                 Some(ReadVariant::Fast { way: ReadWay::AddWhite, keep_alpha: false, dither: true, green6: false, fogless: true, wide: false, stencil_test: false })
             }
             _ => None,
@@ -605,10 +605,10 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
         return ReadVariant::Generic; // no 565 programs keep the alpha
     }
     // Textured draws without fog: the fog-free programs (565: every way;
-    // 5551: the normal and off ways undithered, writing the alpha).
-    let short_5551 = !dither
-        && writes_alpha
-        && matches!(way, ReadWay::Normal | ReadWay::Off)
+    // 5551: the normal, add and off ways that write the alpha, where there
+    // is one: vita programs.rs `with_made_fog`).
+    let short_5551 = writes_alpha
+        && matches!(way, ReadWay::Normal | ReadWay::Add | ReadWay::Off)
         && SHORT_5551.load(core::sync::atomic::Ordering::Relaxed);
     let fogless = (green6 || short_5551) && flags & draw_flags::TEXTURED != 0 && flags & draw_flags::FOG == 0;
     ReadVariant::Fast { way, keep_alpha: !writes_alpha, dither, green6, fogless, wide: false, stencil_test: false }
@@ -4840,6 +4840,26 @@ mod tests {
             }
         }
 
+        /// The opaque way without fog, dithered: clamped, then the dither, then the cut's one floor.
+        #[test]
+        fn an_opaque_colour_without_fog_is_dithered_and_cut_once() {
+            for scale in [1u32, 2] {
+                for plus_one in 1..=256u32 {
+                    for texel in (0..=255u32).step_by(if plus_one % 16 == 0 { 1 } else { 15 }) {
+                        let wanted = ((plus_one * texel * scale) >> 8).min(255) as i32;
+                        for error in ULPS {
+                            let x = plus_one as f32 * (texel as f32 / 255.0 * error) * (scale as f32 * (0.125 * (255.0 / 256.0) * BIAS));
+                            for dither in -8..=7 {
+                                let sample = (dither + 8) as f32 / 255.0 * error;
+                                let y = (x.min(255.5 / 8.0) + (sample * (255.0 / 8.0) + (1.0 / 4096.0 - 1.0))).max(0.0);
+                                assert_eq!(widened(y), quantize_like_the_ge(wanted, dither, 5), "{plus_one} x {texel} x {scale}, dither {dither}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         #[test]
         fn blended_values_are_cut_as_the_ges() {
             for value in 0..=255u32 {
@@ -4879,14 +4899,18 @@ mod tests {
         assert_eq!(variant(textured, 0), fast(ReadWay::Off, false, true));
         assert_eq!(variant(textured, normal), fast(ReadWay::Normal, false, true));
         assert_eq!(crate::opaque_source::for_opaque_source(variant(textured, normal)), fast(ReadWay::Off, false, true));
-        // With fog, dithered, untextured, or keeping the alpha: as before.
+        // Phantasy Star Portable's 2D: added, or dithered.
+        assert_eq!(variant(textured, add), fast(ReadWay::Add, false, true));
+        assert_eq!(variant(textured | draw_flags::DITHER, normal), fast(ReadWay::Normal, true, true));
+        assert_eq!(variant(textured | draw_flags::DITHER, 0), fast(ReadWay::Off, true, true));
+        // With fog, untextured, or keeping the alpha: as before.
         assert_eq!(variant(textured | draw_flags::FOG, normal), fast(ReadWay::Normal, false, false));
-        assert_eq!(variant(textured | draw_flags::DITHER, normal), fast(ReadWay::Normal, true, false));
+        assert_eq!(variant(textured | draw_flags::FOG | draw_flags::DITHER, add), fast(ReadWay::Add, true, false));
         assert_eq!(variant(textured & !draw_flags::TEXTURED, normal), fast(ReadWay::Normal, false, false));
         assert!(matches!(read_variant(textured, normal, true, true), ReadVariant::Fast { keep_alpha: true, fogless: false, .. }));
         // The camp's light: only the dithered add has a white program.
         let light = variant(textured | draw_flags::DITHER, add);
-        assert_eq!(light, fast(ReadWay::Add, true, false));
+        assert_eq!(light, fast(ReadWay::Add, true, true));
         assert_eq!(light.for_white_add(), Some(fast(ReadWay::AddWhite, true, true)));
         for other in [variant(textured, add), variant(textured | draw_flags::DITHER, normal), ReadVariant::Generic] {
             assert_eq!(other.for_white_add(), None);

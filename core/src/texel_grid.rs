@@ -68,6 +68,7 @@ use crate::frame::{draw_flags, Draw, Frame, FrameVertex, RawCamera, RawTransform
 use crate::ge_grid::ReadVertices;
 use crate::ge_math;
 use crate::texel_turns::{any_turns, Sprites};
+use crate::vertex::VertexFormat;
 use crate::vertex_room::{Copied, VertexRoom};
 
 pub mod line_tiles;
@@ -91,6 +92,15 @@ pub static UV_CENTRE: AtomicBool = AtomicBool::new(true);
 /// cover the PSP's whole pixels (`placed_corners`; debug `pixeledges`,
 /// default on); off: the 2x pixels their own edges cover.
 pub static PIXEL_EDGES: AtomicBool = AtomicBool::new(true);
+
+/// Of a draw sampled at the centre whose alpha test fails alpha 0,
+/// `placed_corners` gives the triangles with three corners of alpha 0 no
+/// area: nothing of them is ever written (`zero_alpha::rejects_zero`), and
+/// the draw's triangles stay counted as they are (offsets, runs of one
+/// depth). Phantasy Star Portable's title fades its glow in and out letter by
+/// letter in one draw. Debug `fadedtriangles`, default on; off: drawn, the
+/// test failing each fragment.
+pub static FADED_TRIANGLES: AtomicBool = AtomicBool::new(true);
 
 /// Draws near one texel per pixel along one axis only and stretched along the
 /// other are sampled at the PSP pixel's centre too (`unit_one_way`; debug
@@ -330,6 +340,51 @@ pub fn copy_in_place(frame: &Frame, draw: &Draw, room: &mut VertexRoom, read: Re
     }
 }
 
+/// A raw draw is asked for its first triangle's scale before all else
+/// (`off_at_first_triangle`): the same results. Debug `gridfirst`, default
+/// on; off: every corner worked out first.
+pub static GRID_FIRST: AtomicBool = AtomicBool::new(true);
+
+/// Whether raw `draw` is off the grid by its first triangle alone: neither
+/// axis near one texel per PSP pixel, by twice what `classify` lets pass
+/// (`texel_map`, `near_unit`, `unit_one_way` all want one of them). Places
+/// and texture coordinates only: `RawCorners` (colors, fog, cutting) of the
+/// same three cost ~10 times that, and Phantasy Star Portable's title asks 19
+/// such layers a frame. False: not known.
+#[inline(never)]
+fn off_at_first_triangle(frame: &Frame, draw: &Draw, setup: &Setup, copied: Option<Copied>) -> bool {
+    let in_place = draw.flags & draw_flags::RAW_PSP_RAM != 0;
+    if draw.flags & draw_flags::RAW_VERTICES == 0 || setup.nearest || setup.sprites || draw.bones != 0 || !GRID_FIRST.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some((transform, camera)) = frame.raw_transform_of(draw) else { return false };
+    let (bytes, skipped) = match copied {
+        Some(copied) => (copied.bytes, copied.skipped),
+        None if in_place => return false,
+        None => (frame.raw_bytes().get(draw.first_vertex as usize..).unwrap_or(&[]), 0),
+    };
+    let colors = frame.raw_colors_of(draw).copied().unwrap_or_default();
+    let Some(places) = crate::ge_grid::RawPlaces::new(draw, transform, camera, &colors) else { return false };
+    let stride = VertexFormat(draw.vertex_format).layout().size as usize;
+    if skipped % stride != 0 {
+        return false;
+    }
+    let mut indices = frame.draw_indices(draw);
+    let mut corner = || {
+        let corner = places.corner(bytes, (indices.next()? as usize).checked_sub(skipped / stride)?)?;
+        // (Well inside the GE's screen range: a triangle past it is left out.)
+        let on_screen = |value: f32, offset: f32| (16.0..4080.0).contains(&(value + offset));
+        (on_screen(corner.x, camera.depth[2]) && on_screen(corner.y, camera.depth[3])).then_some(corner)
+    };
+    let (Some(a), Some(b), Some(c)) = (corner(), corner(), corner()) else { return false };
+    let (e1, e2) = ((b.x - a.x, b.y - a.y), (c.x - a.x, c.y - a.y));
+    let det = e1.0 * e2.1 - e1.1 * e2.0;
+    let across = ((b.u - a.u) * e2.1 - (c.u - a.u) * e1.1) * setup.size.0 / det;
+    let down = ((c.v - a.v) * e1.0 - (b.v - a.v) * e2.0) * setup.size.1 / det;
+    let far = |scale: f32| (scale.abs() - 1.0).abs() > 2.0 * NEAR_UNIT_TOLERANCE;
+    det.abs() > 1.0 && far(across) && far(down)
+}
+
 /// `grid_sampling`, the corners it came across into `kept` (a new one).
 /// `copied`: as for `grid_sampling_over`.
 pub fn grid_sampling_keeping(frame: &Frame, draw: &Draw, copied: Option<Copied>, kept: &mut KeptCorners) -> Option<GridSampling> {
@@ -363,6 +418,10 @@ pub fn grid_sampling_memo(frame: &Frame, draw: &Draw, copied: Option<Copied>, me
         return quick;
     }
     let setup = setup(frame, draw)?;
+    if off_at_first_triangle(frame, draw, &setup, copied) {
+        memo.turned_down += 1;
+        return None;
+    }
     let offsets = TEXEL_SNAP.load(Ordering::Relaxed);
     let centre = offsets && UV_CENTRE.load(Ordering::Relaxed);
     let mut sampling = GridSampling { triangles: 0, offsets: [[0; 2]; MAX_TRIANGLES], centre: false, upright: false, turns: false };
@@ -454,13 +513,15 @@ pub struct GridMemo {
     entries: [[MemoEntry; 2]; GridMemo::SETS],
     /// Draws answered from the memo (counted for the stats; wraps).
     pub hits: u32,
+    /// ... and by their first triangle (`off_at_first_triangle`).
+    pub turned_down: u32,
 }
 
 impl GridMemo {
     const SETS: usize = 32;
 
     pub const fn new() -> Self {
-        GridMemo { entries: [[EMPTY_ENTRY; 2]; Self::SETS], hits: 0 }
+        GridMemo { entries: [[EMPTY_ENTRY; 2]; Self::SETS], hits: 0, turned_down: 0 }
     }
 
     fn find(&mut self, key: &MemoKey) -> Option<Option<GridSampling>> {
@@ -920,23 +981,36 @@ pub fn placed_corners(frame: &Frame, draw: &Draw, grid: &GridSampling, copied: O
     }
     let sprites = draw.flags & (draw_flags::RECTANGLES | draw_flags::RAW_SPRITES) != 0;
     let centre = viewport_centre(frame, draw);
+    // (Turned ones keep theirs: `Sprites::place` above gives the same corners.)
+    let way = PlaceWay { sprites, turns, faded: !turns && FADED_TRIANGLES.load(Ordering::Relaxed) && crate::zero_alpha::rejects_zero(draw) };
     match kept.and_then(|kept| kept.all(out.len())) {
-        Some(kept) => place_all(&mut kept.iter().copied(), sprites, centre, size, turns, out),
-        None => place_draw(frame, draw, copied, sprites, centre, size, turns, out),
+        Some(kept) => place_all(&mut kept.iter().copied(), way, centre, size, out),
+        None => place_draw(frame, draw, copied, way, centre, size, out),
     }
+}
+
+/// How `place_all` takes a draw's corners.
+#[derive(Clone, Copy)]
+struct PlaceWay {
+    /// Six corners a sprite, not three a triangle.
+    sprites: bool,
+    /// `turn`, not `place`.
+    turns: bool,
+    /// Triangles of three corners of alpha 0 get no area (`FADED_TRIANGLES`).
+    faded: bool,
 }
 
 /// `place_all` for the corners of `draw`. (Not inlined: they are read by an
 /// iterator of 2.5 KiB, no part of the caller's stack.)
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn place_draw(frame: &Frame, draw: &Draw, copied: Option<Copied>, sprites: bool, centre: Option<(f32, f32)>, size: (f32, f32), turns: bool, out: &mut [FrameVertex]) -> bool {
-    place_all(&mut frame.screen_corners_over(draw, copied), sprites, centre, size, turns, out)
+fn place_draw(frame: &Frame, draw: &Draw, copied: Option<Copied>, way: PlaceWay, centre: Option<(f32, f32)>, size: (f32, f32), out: &mut [FrameVertex]) -> bool {
+    place_all(&mut frame.screen_corners_over(draw, copied), way, centre, size, out)
 }
 
 /// `placed_corners` for the draw's `corners`; false if they aren't as many
 /// as `out` holds.
-fn place_all(corners: &mut dyn Iterator<Item = FrameVertex>, sprites: bool, centre: Option<(f32, f32)>, size: (f32, f32), turns: bool, out: &mut [FrameVertex]) -> bool {
+fn place_all(corners: &mut dyn Iterator<Item = FrameVertex>, way: PlaceWay, centre: Option<(f32, f32)>, size: (f32, f32), out: &mut [FrameVertex]) -> bool {
+    let PlaceWay { sprites, turns, faded } = way;
     // A triangle at a time, a sprite's two together. (`out` is GPU memory,
     // slow to read: worked on here, then written.)
     for slots in out.chunks_mut(if sprites { 6 } else { 3 }) {
@@ -948,7 +1022,10 @@ fn place_all(corners: &mut dyn Iterator<Item = FrameVertex>, sprites: bool, cent
                 None => return false,
             }
         }
-        if turns {
+        if faded && part.iter().all(|corner| corner.color >> 24 == 0) {
+            let first = part[0];
+            part.iter_mut().for_each(|corner| (corner.x, corner.y) = (first.x, first.y));
+        } else if turns {
             turn(part, size, centre);
         } else {
             place(part, sprites, centre, size);
@@ -1033,6 +1110,20 @@ fn is_upright(corners: &[FrameVertex]) -> bool {
 fn half_rectangle([a, b, c]: [f32; 3]) -> bool {
     let same = |p: f32, q: f32| (p - q).abs() < 1.0 / 32.0;
     same(a, b) as u8 + same(b, c) as u8 + same(a, c) as u8 == 1
+}
+
+/// The uTexSize of the short TEXEL_SNAP programs (nativeres_textured_read_f.cg
+/// SNAP_SHORT) for a texture of `size` texels: `centre`, sampled at the PSP
+/// pixel's centre: 16 x the size and 1 / that; else, a triangle `offset` 16ths
+/// of a texel from the texel's centre (`GridSampling::offset`): half a texel
+/// toward the neighbour mixed in, and the fractions of the mix.
+pub fn short_snap_size(size: [f32; 2], offset: [i8; 2], centre: bool) -> [f32; 4] {
+    if centre {
+        let sixteenths = [16.0 * size[0], 16.0 * size[1]];
+        return [sixteenths[0], sixteenths[1], 1.0 / sixteenths[0], 1.0 / sixteenths[1]];
+    }
+    let half = |axis: usize| if offset[axis] < 0 { -0.5 / size[axis] } else { 0.5 / size[axis] };
+    [half(0), half(1), (offset[0] & 15) as f32 / 16.0, (offset[1] & 15) as f32 / 16.0]
 }
 
 /// The viewport centre (screen offset taken off) of a draw the GE
@@ -1754,7 +1845,7 @@ mod tests {
             assert!(grid.turns && grid.is_placed() && grid.is_nearest() && !grid.is_centre());
             assert_eq!(grid.triangles, 2);
             let mut placed = [FrameVertex::default(); 6];
-            assert!(place_all(&mut quad.iter().copied(), sprites, None, size, true, &mut placed));
+            assert!(place_all(&mut quad.iter().copied(), PlaceWay { sprites, turns: true, faded: false }, None, size, &mut placed));
             for y in 0..24 {
                 for x in 0..20 {
                     assert_eq!(texel_at_2x(&placed, size, 2 * 187 + x, 2 * 43 + y), (156 + x / 2, 48 + y / 2), "2x pixel {x},{y}");
@@ -1763,7 +1854,7 @@ mod tests {
         }
         // Both triangles alike: the corners they share stay shared.
         let mut placed = [FrameVertex::default(); 6];
-        place_all(&mut quad.iter().copied(), false, None, size, true, &mut placed);
+        place_all(&mut quad.iter().copied(), PlaceWay { sprites: false, turns: true, faded: false }, None, size, &mut placed);
         assert_eq!((placed[1].x, placed[1].u, placed[2].y, placed[2].v), (placed[3].x, placed[3].u, placed[5].y, placed[5].v));
     }
 
@@ -1773,7 +1864,7 @@ mod tests {
         let quad = nearest_quad(corner(20.0, 10.0, 41.5 / 256.0, 0.0), corner(30.0, 18.0, 32.5 / 256.0, 8.0 / 128.0));
         assert!(nearest_sampling(&quad, size, false).is_some());
         let mut placed = [FrameVertex::default(); 6];
-        place_all(&mut quad.iter().copied(), false, None, size, true, &mut placed);
+        place_all(&mut quad.iter().copied(), PlaceWay { sprites: false, turns: true, faded: false }, None, size, &mut placed);
         for x in 0..20 {
             assert_eq!(texel_at_2x(&placed, size, 40 + x, 20).0, 41 - x / 2);
         }
@@ -1797,7 +1888,7 @@ mod tests {
         both[6..].copy_from_slice(&quad(60.0, 16.0, 32.5, 15.0));
         assert!(nearest_sampling(&both, size, false).is_some_and(|grid| grid.triangles == 4));
         let mut placed = [FrameVertex::default(); 12];
-        assert!(place_all(&mut both.iter().copied(), false, None, size, true, &mut placed));
+        assert!(place_all(&mut both.iter().copied(), PlaceWay { sprites: false, turns: true, faded: false }, None, size, &mut placed));
         assert_eq!(placed[..6], both[..6]);
         assert_eq!((placed[6].u * 256.0, placed[7].u * 256.0), (32.0, 48.0));
     }
@@ -2158,5 +2249,93 @@ mod tests {
         let mut far = corner(48.0, 16.0, 48.0 / 512.0, 0.0);
         far.w = 2.0;
         assert!(!whole_sprite([&corner(32.0, 16.0, 32.0 / 512.0, 0.0), &far, &corner(32.0, 32.0, 32.0 / 512.0, 16.0 / 512.0)], size));
+    }
+
+    /// Phantasy Star Portable's title: letters of one draw, some faded out.
+    #[test]
+    fn faded_triangles_of_a_placed_draw_have_no_area() {
+        let corner = |x: f32, y: f32, color: u32| FrameVertex { x, y, z: 0.5, w: 1.0, u: x / 256.0, v: y / 256.0, color, fog: 1.0 };
+        let quad = |x: f32, colors: [u32; 4]| {
+            let [a, b, c, d] = [corner(x, 8.0, colors[0]), corner(x + 16.0, 8.0, colors[1]), corner(x, 24.0, colors[2]), corner(x + 16.0, 24.0, colors[3])];
+            [a, b, c, c, b, d]
+        };
+        let (shown, gone) = (0x40FF_FFFF, 0x00FF_FFFF);
+        // Shown; faded; its second triangle with one corner that isn't.
+        let corners = [quad(0.0, [shown; 4]), quad(16.0, [gone; 4]), quad(32.0, [gone, gone, gone, shown])].concat();
+        let area = |part: &[FrameVertex]| ((part[1].x - part[0].x) * (part[2].y - part[0].y) - (part[2].x - part[0].x) * (part[1].y - part[0].y)).abs();
+        let placed = |faded: bool| {
+            let mut out = vec![FrameVertex::default(); corners.len()];
+            assert!(place_all(&mut corners.iter().copied(), PlaceWay { sprites: false, turns: false, faded }, None, (256.0, 256.0), &mut out));
+            out
+        };
+        let (all, left) = (placed(false), placed(true));
+        assert_eq!(left.len(), all.len(), "the triangles stay counted");
+        for (k, (all, left)) in all.chunks(3).zip(left.chunks(3)).enumerate() {
+            assert_eq!(area(all), 256.0, "{k}");
+            let faded = matches!(k, 2 | 3 | 4);
+            assert_eq!(area(left), if faded { 0.0 } else { 256.0 }, "{k}");
+            // The rest of them as before (the depth a run of them is drawn at).
+            assert!(all.iter().zip(left).all(|(a, b)| a.z == b.z && a.color == b.color), "{k}");
+            if !faded {
+                assert_eq!(all, left);
+            }
+        }
+    }
+
+    /// nativeres_textured_read_f.cg SNAP_SHORT against TEXEL_SNAP's own steps
+    /// (`SnapTexel`): the texel and the fraction of the mix, at every 16th of a
+    /// texel and for every offset, well inside what the texture unit resolves.
+    #[test]
+    fn the_short_programs_gather_the_same_texels() {
+        // A gather at `at` takes the texels floor(at x size - 1/2) and the next.
+        let gathered = |at: f32, size: f32| at * size - 0.5;
+        for size in [8.0f32, 64.0, 256.0, 512.0] {
+            for p in 0..16 * size as i32 {
+                // The GE's sample: half a texel back.
+                let (texel, fraction) = ((p - 8) >> 4, (p - 8) & 15);
+                for within in [0.001f32, 0.5, 0.999] {
+                    let uv = (p as f32 + within) / 16.0 / size;
+                    let [sixteenths, _, step, _] = short_snap_size([size; 2], [CENTRE_OFFSET; 2], true);
+                    let whole = (uv * sixteenths).floor();
+                    let from = gathered(whole * step + 0.5 * step, size);
+                    assert!(from > texel as f32 + 1.0 / 64.0 && from < texel as f32 + 1.0 - 1.0 / 64.0, "{p} of {size}: {from}, not in texel {texel}");
+                    let half = whole * (1.0 / 16.0) + 0.5;
+                    assert_eq!(half - half.floor(), fraction as f32 / 16.0);
+                }
+            }
+            for offset in -8..=8i8 {
+                let [half, _, fraction, _] = short_snap_size([size; 2], [offset; 2], false);
+                for texel in [0, 1, size as i32 - 1] {
+                    // (At 2x our samples lie a quarter of a texel from the centre.)
+                    for within in [0.25f32, 0.75] {
+                        let p = 16 * texel + offset as i32;
+                        let from = gathered((texel as f32 + within) / size + half, size);
+                        assert!(from > (p >> 4) as f32 + 0.1 && from < (p >> 4) as f32 + 0.9, "{texel} + {offset}/16 of {size}: {from}");
+                        assert_eq!(fraction, (p & 15) as f32 / 16.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Its mix: weights x 255 and the 1/32 with the first of them, against
+    /// the GE's integers and `SnapTexel`'s steps.
+    #[test]
+    fn the_short_programs_mix_the_same() {
+        for fraction in 0..16i32 {
+            let f = fraction as f32 / 16.0;
+            for a in 0..=255i32 {
+                for b in 0..=255i32 {
+                    for error in [1.0 - 2.0e-7f32, 1.0, 1.0 + 2.0e-7] {
+                        let (x, y) = (a as f32 / 255.0 * error, b as f32 / 255.0 * error);
+                        let short = (y * (f * 255.0) + (x * ((1.0 - f) * 255.0) + 1.0 / 32.0)).floor();
+                        assert_eq!(short, ((x + (y - x) * f) * 255.0 + 1.0 / 32.0).floor(), "{a} {b} {fraction}");
+                        assert_eq!(short as i32, (a * (16 - fraction) + b * fraction) >> 4);
+                        // The rows, whole numbers: exact.
+                        assert_eq!((a as f32 * (1.0 - f) + b as f32 * f).floor() as i32, (a * (16 - fraction) + b * fraction) >> 4);
+                    }
+                }
+            }
+        }
     }
 }

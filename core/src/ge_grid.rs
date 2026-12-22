@@ -304,7 +304,7 @@ pub fn magnified(frame: &Frame, draw: &Draw, size: (u32, u32), linear: bool, rea
 /// Where a raw draw's vertices lie on the screen and their texture
 /// coordinates, nothing else: `RawCorners` (colours, fog, cutting) took 5 ms
 /// a frame for Phantasy Star Portable's title.
-struct RawPlaces {
+pub(crate) struct RawPlaces {
     uv: crate::zero_alpha::RawUv,
     stride: usize,
     /// The position's place in a vertex, its type (1: s8, 2: s16, 3: float).
@@ -316,7 +316,7 @@ struct RawPlaces {
 }
 
 impl RawPlaces {
-    fn new(draw: &Draw, transform: &RawTransform, camera: &RawCamera, colors: &RawColors) -> Option<Self> {
+    pub(crate) fn new(draw: &Draw, transform: &RawTransform, camera: &RawCamera, colors: &RawColors) -> Option<Self> {
         let format = crate::vertex::VertexFormat(draw.vertex_format);
         let uv = crate::zero_alpha::RawUv::new(format, camera, colors)?;
         let layout = format.layout();
@@ -339,7 +339,7 @@ impl RawPlaces {
 
     /// Vertex `vertex` of `bytes`; None behind the near plane or outside.
     #[inline]
-    fn corner(&self, bytes: &[u8], vertex: usize) -> Option<FrameVertex> {
+    pub(crate) fn corner(&self, bytes: &[u8], vertex: usize) -> Option<FrameVertex> {
         let from = vertex * self.stride + self.at;
         let [x, y, z] = match self.kind {
             1 => bytes.get(from..from + 3).map(|b| [b[0] as i8 as f32, b[1] as i8 as f32, b[2] as i8 as f32])?,

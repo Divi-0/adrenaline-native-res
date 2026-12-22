@@ -445,6 +445,14 @@ pub static SNAP_PROGRAMS: AtomicI32 = AtomicI32::new(1);
 /// instructions a pixel, the generic one's 218).
 pub static CENTRE_PROGRAMS: AtomicU32 = AtomicU32::new(3);
 
+/// Layers on the texel grid into 5551 targets without fog take the short
+/// twins of their programs where there are any (programs.rs
+/// `short_snap_program`): the additive way has no other twin (the generic
+/// program's 218 instructions a pixel), the normal and opaque ones a longer
+/// one. The same pixels. 1 = on (default), 0 = as before 2026-12-22. Debug
+/// `shortsnap`.
+pub static SHORT_SNAPS: AtomicU32 = AtomicU32::new(1);
+
 /// Draws into 16-bit targets with a separate specular colour (LIGHTMODE 1)
 /// by the fast program that adds it (core `ReadVariant::with_specular`), or
 /// by the plain fast ones where no light gives a specular part
@@ -4121,7 +4129,7 @@ impl Draws {
         let on_grid;
         // (Small draws answered from the memo when their corners repeat:
         // the same result, the GE's plane maths not done again.)
-        let memo_hits = self.grid_memo.hits;
+        let (memo_hits, turned_down) = (self.grid_memo.hits, self.grid_memo.turned_down);
         let ahead = draw_ahead::of_draw(draw);
         self.vertex_room.clear();
         let grid = match ahead {
@@ -4136,6 +4144,7 @@ impl Draws {
         if self.grid_memo.hits != memo_hits {
             stats().texel_grid_memo_hits += 1;
         }
+        stats().texel_grid_turned_down += self.grid_memo.turned_down.wrapping_sub(turned_down);
         // Where its corners go (core ge_math `draw_positions`; not on the
         // GE's grid for a draw on the texel grid, which places its pixels).
         let ge_centre = nativeres_core::texel_grid::viewport_centre(frame, draw);
@@ -4394,8 +4403,11 @@ impl Draws {
         let centre_programs = CENTRE_PROGRAMS.load(Ordering::Relaxed);
         let centre_twins = centre && centre_programs & 2 != 0;
         let snaps = centre_programs & 1 == 0 || (!from_target && uv_scale == [1.0, 1.0] && !mask_program);
+        // (The short twins: without fog, in the normal set.)
+        let short_snaps = SHORT_SNAPS.load(Ordering::Relaxed) != 0 && draw.flags & draw_flags::FOG == 0 && snap.is_some_and(|grid| grid.upright || !centre);
         if centre
             && snaps
+            && !(short_snaps && choice.is_some_and(|variant| crate::programs::has_short_snap(tested, variant, true)))
             && SNAP_PROGRAMS.load(Ordering::Relaxed) != 0
             && choice.is_some_and(|variant| variant != ReadVariant::Generic && !crate::programs::has_read_snap(tested, variant, centre_twins))
         {
@@ -4748,10 +4760,18 @@ impl Draws {
             };
             nativeres_core::texture_cache::gpu::gather_texture(width, height, levels, strided, from_target)
         };
+        let short_program = match snap {
+            Some(_) if short_snaps && read && snap_gather => self.programs.short_snap_program(tested, read_variant, centre),
+            _ => None,
+        };
+        let snap_uniform = |size: [f32; 2], offset: [i8; 2]| if short_program.is_some() { nativeres_core::texel_grid::short_snap_size(size, offset, centre) } else { snap_size(size, offset) };
         let snap = match snap {
             // (Wide textures only in the PSP-depth set, point-sampled there:
             // their k x 257 / 65535 = k / 255 as an 8-bit texel's.)
-            Some(grid) if !fragment.is_null() && (snap_gather || psp_snap) => match if read {
+            Some(grid) if !fragment.is_null() && (snap_gather || psp_snap) => match if short_program.is_some() {
+                stats().short_snap_draws += 1;
+                short_program
+            } else if read {
                 self.programs.read_snap_program(tested, read_variant, centre_twins)
             } else {
                 self.programs.snap_program(fragment)
@@ -4761,7 +4781,7 @@ impl Draws {
                     stats().texel_snap_draws += 1;
                     // Safe: a texture description of ours.
                     let size = unsafe { [gxm::sceGxmTextureGetWidth(&texture.gxm).max(1) as f32, gxm::sceGxmTextureGetHeight(&texture.gxm).max(1) as f32] };
-                    snap_first = Some((parameter, snap_size(size, grid.offset(0))));
+                    snap_first = Some((parameter, snap_uniform(size, grid.offset(0))));
                     // The PSP-depth set's twin takes the offset in the GE
                     // filter's uTexSize: not overwritten with the filter's size.
                     if psp_snap {
@@ -5103,7 +5123,7 @@ impl Draws {
                         self.take_layer_depth(frame, draw, depth, placed.is_some());
                     }
                     if first != 0 {
-                        self.slope_uniform = Some((parameter, snap_size(size, offset)));
+                        self.slope_uniform = Some((parameter, snap_uniform(size, offset)));
                         if read {
                             self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
                         } else {

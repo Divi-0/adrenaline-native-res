@@ -148,7 +148,7 @@ fn remembered_grid_results_equal_testing_anew() {
     };
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
     std::fs::create_dir_all(&out).unwrap();
-    let (mut checked, mut hits, mut quick, mut triangles, mut asked) = (0, 0u64, 0u64, 0u64, 0u64);
+    let (mut checked, mut hits, mut quick, mut triangles, mut asked, mut turned_down) = (0, 0u64, 0u64, 0u64, 0u64, 0u64);
     for game in games.flatten() {
         let Ok(scenes) = std::fs::read_dir(game.path()) else { continue };
         for scene in scenes.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|e| e == "bin")) {
@@ -177,11 +177,14 @@ fn remembered_grid_results_equal_testing_anew() {
                 triangles += count(" triangles there");
                 asked += count(" of them asked");
                 hits += number("memo");
+                let first = text.lines().find_map(|line| line.strip_prefix("grid first triangle: ")?.split(' ').next()?.parse::<u64>().ok());
+                turned_down += first.expect("no first triangle line");
                 checked += 1;
             }
         }
     }
-    println!("grid memo: {checked} replays checked, {hits} memo hits; texel_turns: {quick} sprites, {triangles} triangles, {asked} of them asked turn");
+    println!("grid memo: {checked} replays checked, {hits} memo hits; texel_turns: {quick} sprites, {triangles} triangles, {asked} of them asked turn; {turned_down} turned down by the first triangle");
+    assert!(!dumps.join("psp1_ULES01218/title.bin").exists() || turned_down > 0, "no raw draw turned down by its first triangle");
     assert!(checked == 0 || hits > 0, "the memo never answered");
     assert!(!dumps.join("ff1_ULES00986/menu.bin").exists() || quick > 0, "no sprite placed by texel_turns");
     // (Persona 2's whole picture: none of them needs `turn`.)

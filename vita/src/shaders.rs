@@ -580,6 +580,13 @@ embed_packed!(nativeres_textured_read_normal565nofogtestcentre_f);
 embed_packed!(nativeres_textured_read_off565nofogcentre_f);
 embed_packed!(nativeres_textured_read_off565nofogdithercentre_f);
 embed_packed!(nativeres_textured_read_off565nofogtestcentre_f);
+// ... and the shorter ones of the 5551 ways Phantasy Star Portable's upright
+// layers take, fogless (SNAP_SHORT; programs.rs `short_snap_program`).
+embed_packed!(nativeres_textured_read_normaltestcentreshort_f);
+embed_packed!(nativeres_textured_read_normaltestdithercentreshort_f);
+embed_packed!(nativeres_textured_read_addtestcentreshort_f);
+embed_packed!(nativeres_textured_read_addtestdithercentreshort_f);
+embed_packed!(nativeres_textured_read_offsnapshort_f);
 embed_packed!(nativeres_textured_flat_slope_f);
 // Draws into the PSP's 16-bit framebuffers: frame-read programs that blend
 // themselves and cut the colour as the GE does (textured and untextured).
@@ -679,6 +686,11 @@ embed_packed!(nativeres_color_read_normalwhitekeepdither_f);
 // Textured 5551 draws without fog (core frame.rs `SHORT_5551`).
 embed_packed!(nativeres_textured_read_normalnofog_f);
 embed_packed!(nativeres_textured_read_offnofog_f);
+embed_packed!(nativeres_textured_read_offnofogdither_f);
+embed_packed!(nativeres_textured_read_normalnofogtest_f);
+embed_packed!(nativeres_textured_read_normalnofogtestdither_f);
+embed_packed!(nativeres_textured_read_addnofogtest_f);
+embed_packed!(nativeres_textured_read_addnofogtestdither_f);
 embed_packed!(nativeres_textured_read_addwhitedither_f);
 // 8-bit targets (core frame.rs `wide_variant`): the GE's normal / additive
 // blend without a cut, the target's alpha kept.

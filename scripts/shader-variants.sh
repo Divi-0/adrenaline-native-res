@@ -48,6 +48,8 @@
 #                                   a white source with vertex alphas <= 15)
 #   nativeres_textured_read_{normal,off}nofog_f.cg
 #                                   the 5551 normal and off ways + NO_FOG (draws without fog, undithered, untested)
+#   nativeres_textured_read_{normal,add}nofogtest[dither]_f.cg, nativeres_textured_read_offnofogdither_f.cg
+#                                   the same with the alpha test, added too, and dithered (Phantasy Star Portable)
 #   nativeres_textured_read_addwhitedither_f.cg
 #                                   READ_ADD_WHITE READ_DITHER (5551 dithered adds of a white source of one alpha)
 #   nativeres_textured_read_{normal[keep],off}[test][dither]snap_f.cg
@@ -61,6 +63,8 @@
 #   nativeres_textured_read_{normal,off}565nofog[test|dither]centre_f.cg
 #                                   the fogless 565 normal and off ways + TEXEL_SNAP SNAP_CENTRE (2D a hair off
 #                                   one texel per pixel: Need for Speed Underground Rivals)
+#   nativeres_textured_read_{normal,add}test[dither]centreshort_f.cg, nativeres_textured_read_offsnapshort_f.cg
+#                                   5551 ways + NO_FOG TEXEL_SNAP [SNAP_CENTRE] SNAP_SHORT (Phantasy Star Portable)
 #   nativeres_textured_read_<way>widekeep[nofog][test][snap]_f.cg, nativeres_color_read_<way>widekeep_f.cg
 #                                   8-bit targets (READ_WIDE READ_KEEP_ALPHA: the normal / add blend as
 #                                   the GE does, no cut; frame read)
@@ -175,6 +179,11 @@ for dither in "" dither; do
     # 5551 draws without fog (ReadVariant::Fast `fogless`), undithered and untested only.
     variant nativeres_textured_read_f "READ_NORMAL NO_FOG" nativeres_textured_read_normalnofog_f
     variant nativeres_textured_read_f "READ_OFF NO_FOG" nativeres_textured_read_offnofog_f
+    variant nativeres_textured_read_f "READ_OFF NO_FOG READ_DITHER" nativeres_textured_read_offnofogdither_f
+    variant nativeres_textured_read_f "READ_NORMAL NO_FOG READ_TEST" nativeres_textured_read_normalnofogtest_f
+    variant nativeres_textured_read_f "READ_NORMAL NO_FOG READ_TEST READ_DITHER" nativeres_textured_read_normalnofogtestdither_f
+    variant nativeres_textured_read_f "READ_ADD NO_FOG READ_TEST" nativeres_textured_read_addnofogtest_f
+    variant nativeres_textured_read_f "READ_ADD NO_FOG READ_TEST READ_DITHER" nativeres_textured_read_addnofogtestdither_f
   fi
 done
 # PSP-depth twins last (they copy the variants above): each program in
@@ -303,5 +312,13 @@ for way in normal off; do
   variant nativeres_textured_read_f "$WAY READ_565 NO_FOG READ_DITHER TEXEL_SNAP SNAP_CENTRE" nativeres_textured_read_${way}565nofogdithercentre_f
   variant nativeres_textured_read_f "$WAY READ_565 NO_FOG READ_TEST TEXEL_SNAP SNAP_CENTRE" nativeres_textured_read_${way}565nofogtestcentre_f
 done
+# Upright layers into 5551 targets (Phantasy Star Portable's 2D), fogless: the ways it
+# takes, sampled at the PSP pixel's centre, and an opaque picture off the texel's centre.
+for way in normal add; do
+  WAY=READ_$(echo $way | tr a-z A-Z)
+  variant nativeres_textured_read_f "$WAY NO_FOG READ_TEST TEXEL_SNAP SNAP_CENTRE SNAP_SHORT" nativeres_textured_read_${way}testcentreshort_f
+  variant nativeres_textured_read_f "$WAY NO_FOG READ_TEST READ_DITHER TEXEL_SNAP SNAP_CENTRE SNAP_SHORT" nativeres_textured_read_${way}testdithercentreshort_f
+done
+variant nativeres_textured_read_f "READ_OFF NO_FOG TEXEL_SNAP SNAP_SHORT" nativeres_textured_read_offsnapshort_f
 twins
 magnified_twins

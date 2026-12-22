@@ -878,6 +878,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
             TRIANGLES_ASKED.load(Relaxed) - triangles_asked_before
         );
         println!("grid in place: {in_place} raw draws twice, {in_place_grid} on the grid");
+        println!("grid first triangle: {} draws turned down", memo.turned_down);
         println!("grid memo check: {} draws twice, {grid} on the grid, {} memo hits, {differ} differ", frame.draws().len(), memo.hits);
     }
     let broken = frame.unfogged_draws_with_fog();

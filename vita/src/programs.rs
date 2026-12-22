@@ -912,19 +912,34 @@ const READ_PROGRAMS: usize = READ_TEXTURED + 1 + 2 * READ_FAST_SLOTS + READ_SHOR
 /// would give it slots for every target and texturedness).
 const READ_WHITE_SLOTS: usize = 2;
 
-/// The textured 5551 programs without fog (core `SHORT_5551`), before the
-/// white ones: normal, off, `ReadWay::AddWhite`; undithered but for the last,
-/// without the alpha test, the alpha written.
-const READ_SHORT_SLOTS: usize = 3;
+/// The textured 5551 programs without fog (core `SHORT_5551`), the alpha
+/// written, before the white ones: their places (`short_slot`).
+const READ_SHORT_SLOTS: usize = 8;
 
-/// `variant` as a program exists for it: a 5551 draw without fog that has
-/// the alpha test takes the program with fog (the fog step then changes
+/// The place of the textured 5551 program without fog among
+/// `READ_SHORT_SLOTS`; None: there is none for this way. (The opaque way
+/// drops its alpha test; Phantasy Star Portable's 2D is tested, added or
+/// blended, some of it dithered.)
+fn short_slot(way: ReadWay, tested: bool, dither: bool) -> Option<usize> {
+    Some(match (way, tested, dither) {
+        (ReadWay::Normal, false, false) => 0,
+        (ReadWay::Off, false, false) => 1,
+        (ReadWay::AddWhite, ..) => 2,
+        (ReadWay::Normal, true, _) => 3 + dither as usize,
+        (ReadWay::Add, true, _) => 5 + dither as usize,
+        (ReadWay::Off, false, true) => 7,
+        _ => return None,
+    })
+}
+
+/// `variant` as a program exists for it: a 5551 draw without fog of another
+/// way (`short_slot`) takes the program with fog (the fog step then changes
 /// nothing), and so does every one in the PSP-depth set, which has no twins
 /// of the programs without it.
 fn with_made_fog(tested: bool, variant: ReadVariant) -> ReadVariant {
     match variant {
-        ReadVariant::Fast { way: way @ (ReadWay::Normal | ReadWay::Off), keep_alpha, dither, green6: false, fogless: true, wide: false, stencil_test }
-            if tested || shaders::psp_depth() =>
+        ReadVariant::Fast { way: way @ (ReadWay::Normal | ReadWay::Add | ReadWay::Off), keep_alpha, dither, green6: false, fogless: true, wide: false, stencil_test }
+            if short_slot(way, tested, dither).is_none() || shaders::psp_depth() =>
         {
             ReadVariant::Fast { way, keep_alpha, dither, green6: false, fogless: false, wide: false, stencil_test }
         }
@@ -957,12 +972,8 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
         }
     };
     match (textured, with_made_fog(tested, variant)) {
-        (true, ReadVariant::Fast { way, green6: false, fogless: true, wide: false, .. }) => {
-            let slot = match way {
-                ReadWay::Normal => 0,
-                ReadWay::Off => 1,
-                _ => 2, // AddWhite
-            };
+        (true, ReadVariant::Fast { way, dither, green6: false, fogless: true, wide: false, .. }) => {
+            let slot = short_slot(way, tested, dither).unwrap_or(0); // (`with_made_fog`: there is one)
             READ_PROGRAMS - READ_WHITE_SLOTS - READ_SHORT_SLOTS + slot
         }
         // Untextured dithered 5551 only (`ReadVariant::for_white_source`);
@@ -1018,6 +1029,31 @@ fn read_centre_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Pro
         (ReadWay::Off | ReadWay::Precut, false, true) => gxp(&nativeres_textured_read_off565nofogtestcentre_f),
         _ => return None,
     })
+}
+
+/// The short twins (`short_snap`) and their places in `Programs::short_snaps`.
+const SHORT_SNAPS: usize = 5;
+
+/// The place of the shorter TEXEL_SNAP twin (SNAP_SHORT, fogless) of a 5551
+/// way: the normal and add ones with the alpha test at the PSP pixel's centre
+/// (`centre`), the opaque one at a triangle's offset from the texel's centre.
+/// Phantasy Star Portable's 2D takes these; the other ways have none.
+fn short_snap(tested: bool, variant: ReadVariant, centre: bool) -> Option<usize> {
+    let ReadVariant::Fast { way, keep_alpha: false, dither, green6: false, wide: false, stencil_test: false, .. } = variant else {
+        return None;
+    };
+    match (way, centre, tested, dither) {
+        (ReadWay::Normal, true, true, _) => Some(dither as usize),
+        (ReadWay::Add, true, true, _) => Some(2 + dither as usize),
+        (ReadWay::Off, false, false, false) => Some(4),
+        _ => None,
+    }
+}
+
+/// Whether frame-read `variant` has a short twin (`Programs::
+/// short_snap_program`) for a draw without fog; not in the PSP-depth set.
+pub fn has_short_snap(tested: bool, variant: ReadVariant, centre: bool) -> bool {
+    !shaders::psp_depth() && short_snap(tested, variant, centre).is_some()
 }
 
 fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Program> {
@@ -1249,6 +1285,11 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
         return match (way, keep_alpha, tested, dither) {
             (Normal, false, false, false) => gxp(&nativeres_textured_read_normalnofog_f),
             (Off, false, false, false) => gxp(&nativeres_textured_read_offnofog_f),
+            (Off, false, false, true) => gxp(&nativeres_textured_read_offnofogdither_f),
+            (Normal, false, true, false) => gxp(&nativeres_textured_read_normalnofogtest_f),
+            (Normal, false, true, true) => gxp(&nativeres_textured_read_normalnofogtestdither_f),
+            (Add, false, true, false) => gxp(&nativeres_textured_read_addnofogtest_f),
+            (Add, false, true, true) => gxp(&nativeres_textured_read_addnofogtestdither_f),
             (AddWhite, false, false, true) => gxp(&nativeres_textured_read_addwhitedither_f),
             _ => null(),
         };
@@ -1455,7 +1496,18 @@ pub struct Programs {
     /// Textured programs and their SLOPE_LOD siblings (`slope_program`).
     slope: [SlopeSibling; MAX_SLOPE_SIBLINGS],
     slope_count: usize,
+    /// The short TEXEL_SNAP twins and their uTexSize (`short_snap_program`).
+    short_snaps: [ShortSnap; SHORT_SNAPS],
 }
+
+#[derive(Clone, Copy)]
+struct ShortSnap {
+    tried: bool,
+    program: *mut gxm::FragmentProgram,
+    tex_size: *const ProgramParameter,
+}
+
+const NO_SHORT_SNAP: ShortSnap = ShortSnap { tried: false, program: null_mut(), tex_size: null() };
 
 const NO_BLEND_PROGRAM: BlendProgram = BlendProgram { kind: Kind::Color, blend: 0, alpha: AlphaOut::AsColor, program: null_mut() };
 
@@ -1829,6 +1881,7 @@ impl Programs {
             nodepth_last: (null_mut(), null_mut()),
             slope: [NO_SLOPE_SIBLING; MAX_SLOPE_SIBLINGS],
             slope_count: 0,
+            short_snaps: [NO_SHORT_SNAP; SHORT_SNAPS],
         }
     }
 
@@ -1885,6 +1938,7 @@ impl Programs {
             slope.add(i).write(NO_SLOPE_SIBLING);
         }
         addr_of_mut!((*place).slope_count).write(0);
+        addr_of_mut!((*place).short_snaps).write([NO_SHORT_SNAP; SHORT_SNAPS]);
     }
 
     /// Notes `point`, made from `fragment_gxp` with `info` for `vertex_gxp`,
@@ -2173,6 +2227,43 @@ impl Programs {
             }
         }
         (!program.snap.is_null() && !program.snap_tex_size.is_null()).then_some((program.snap, program.snap_tex_size))
+    }
+
+    /// The short twin of textured frame-read program `variant`
+    /// (`short_snap`; made with `read_program` before) and its uTexSize
+    /// (draw.rs `short_snap_size`), made on first use; None if it has none or
+    /// it couldn't be made. For draws without fog; `centre`: at the PSP
+    /// pixel's centre, triangles that are halves of upright rectangles.
+    pub fn short_snap_program(&mut self, tested: bool, variant: ReadVariant, centre: bool) -> Option<(*mut gxm::FragmentProgram, *const ProgramParameter)> {
+        if !has_short_snap(tested, variant, centre) {
+            return None;
+        }
+        let place = short_snap(tested, variant, centre)?;
+        let short = &mut self.short_snaps[place];
+        if !short.tried {
+            short.tried = true;
+            let twin = match place {
+                0 => gxp(&shaders::nativeres_textured_read_normaltestcentreshort_f),
+                1 => gxp(&shaders::nativeres_textured_read_normaltestdithercentreshort_f),
+                2 => gxp(&shaders::nativeres_textured_read_addtestcentreshort_f),
+                3 => gxp(&shaders::nativeres_textured_read_addtestdithercentreshort_f),
+                _ => gxp(&shaders::nativeres_textured_read_offsnapshort_f),
+            };
+            let fits = extends_uniforms(read_gxp(true, tested, variant), twin, b"uTexSize\0");
+            if fits {
+                if let Some(id) = register(twin) {
+                    let info = read_blend_info(variant);
+                    let info_pointer = info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
+                    short.program = basic_programs::fragment_program(id, info_pointer, gxp(&shaders::nativeres_textured_v));
+                    short.tex_size = parameter(twin, b"uTexSize\0");
+                }
+            }
+            render_log::line(format_args!(
+                "short snap program ({variant:?}): {}\n",
+                if !fits { "other uniforms (not used)" } else if short.program.is_null() { "failed" } else { "ready" }
+            ));
+        }
+        (!short.program.is_null() && !short.tex_size.is_null()).then_some((short.program, short.tex_size))
     }
 
     /// The frame-read program made before (`read_program`).

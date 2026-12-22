@@ -443,7 +443,44 @@ float2 SnapPosition(float2 uv, float4 size, float2 position)
 	return size.z > 32.0f ? centre : grid;
 #endif
 }
-#ifndef GE_FILTER
+#ifdef SNAP_SHORT
+// SNAP_SHORT (the fogless 5551 ways' ..short_f twins, programs.rs
+// `short_snap_program`): the same values in fewer instructions, for draws whose
+// triangles are halves of upright rectangles, in ONE_CUT's steps (only there:
+// the texel comes back negated). uTexSize as draw.rs `short_snap_size`:
+// - with SNAP_CENTRE xy = 16 x the texture's size, zw = 1 / that. u changes
+//   along x only and v along y only. P = floor(uv x size x 16) as above, half a
+//   texel ahead of the GE's sample: its texel is (P - 8) >> 4, the fraction
+//   (P - 8) & 15, and the gather at P + 1/2 takes that texel and the next (a
+//   32nd of a texel inside at least).
+// - without it (a triangle's offset from the texel's centre) xy = half a texel
+//   toward the neighbour mixed in, zw = the fractions: nothing per pixel.
+// The mix as weights x 255 with the 1/32 in its first step, and a floor each
+// as "0 - floor(x)", one instruction. The results are the same: the old and
+// the new sum differ by rounding only, a 32nd from the next whole number.
+float4 SnapTexel(sampler2D tex, float2 uv, float4 size, float2 position)
+{
+#ifdef SNAP_CENTRE
+	float2 toCentre = 1.0f - 2.0f * frac(position * 0.5f);
+	float2 centreUv = uv + float2(ddx(uv.x), ddy(uv.y)) * toCentre;
+	float2 p = FLOOR(centreUv * size.xy);
+	float2 fraction = frac(p * (1.0f / 16.0f) + 0.5f);
+	float2 at = p * size.zw + 0.5f * size.zw;
+#else
+	float2 fraction = size.zw;
+	float2 at = uv + size.xy;
+#endif
+	float4 weights = float4(1.0f - fraction, fraction) * float4(255.0f, 1.0f, 255.0f, 1.0f);
+	float4 t[4];
+	tex2D_gather4(tex, at, t);
+	float4 top = t[1] * weights.z + (t[0] * weights.x + (1.0f / 32.0f));
+	float4 bottom = t[3] * weights.z + (t[2] * weights.x + (1.0f / 32.0f));
+	top = 0.0f - (abs(top) - frac(abs(top)));
+	bottom = 0.0f - (abs(bottom) - frac(abs(bottom)));
+	float4 mixed = bottom * weights.w + top * weights.y;
+	return 0.0f - (abs(mixed) - frac(abs(mixed)));
+}
+#elif !defined(GE_FILTER)
 // The four texels from one gather at the corner they share (as
 // nativeres_textured_test_f.cg's SnapTexel; the texture LINEAR-filtered for
 // it, draw.rs, debug `snapgather`). 1 read instead of 4 (2026-11-30).
@@ -478,7 +515,7 @@ float4 SnapTexel(sampler2D tex, float2 uv, float4 size, float2 position)
 	float4 bottom = FLOOR((c + (d - c) * fraction.x) * 255.0f + (1.0f / 32.0f));
 	return FLOOR(top + (bottom - top) * fraction.y);
 }
-#endif // GE_FILTER
+#endif // SNAP_SHORT, GE_FILTER
 #undef SAMPLE
 #define SAMPLE(tex, uv) SnapTexel(tex, uv, uTexSize, vPosition.xy)
 #endif
@@ -670,6 +707,12 @@ __nativecolor __regformat unsigned char4 main(
 #ifdef READ_TEST
 	if (abs(x.a) < uAlphaTest.x + 0.5f)
 		discard;
+#endif
+#ifdef READ_DITHER
+	// The colour a multiple of 1/2048 here: half a one against the dither
+	// sample's error, as with fog below; clamped before it, as the GE does.
+	float added = tex2D(uDitherTexture, vPosition.xy * (1.0f / 16.0f)).x * (255.0f / 8.0f);
+	x.rgb = max(min(abs(x.rgb), 255.5f / 8.0f) + (added + (1.0f / 4096.0f - 1.0f)), 0.0f);
 #endif
 	float4 h = float4((0.46875f / 8.25f).xxx, 0.46875f) - WHOLE(x);
 	return (unsigned char4)(abs(h) * float4((8.25f).xxx, 1.0f));
