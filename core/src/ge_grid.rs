@@ -349,45 +349,55 @@ const CHUNK_CORNERS: usize = 48;
 pub const READ_WORDS: usize = 512;
 
 /// The draws found magnified not long ago: they are taken for magnified
-/// without a look at their vertices. Always the right picture, as the
-/// programs with the centre texels draw every pixel right; a draw that is no
-/// longer magnified gets its plain program `WAIT` frames late at most. So the
-/// entries needn't be exact either (two draws in one place).
+/// without a look. Always the right picture, as the programs with the centre
+/// texels draw every pixel right; a draw that is no longer magnified gets its
+/// plain program some frames late. So the entries needn't be exact either
+/// (two draws taken for one).
 pub struct MagnifiedMemo {
-    /// The key's upper bits << 5 | frames left.
-    slots: [u16; 1 << Self::SLOT_BITS],
+    /// Per set of two: the key's upper bits << 5 | the frame number (its low
+    /// 5 bits) in which the draw is looked at again.
+    slots: [[u16; 2]; 1 << Self::SET_BITS],
 }
 
 impl MagnifiedMemo {
-    const SLOT_BITS: u32 = 10;
+    const SET_BITS: u32 = 10;
+    /// Frames without a look: `WAIT` and up to 15 more by the key, so that a
+    /// scene's draws aren't all looked at in the same one.
     const WAIT: u32 = 16;
 
     pub const fn new() -> Self {
-        Self { slots: [0; 1 << Self::SLOT_BITS] }
+        Self { slots: [[0; 2]; 1 << Self::SET_BITS] }
     }
 
-    /// Where `key` lies, and its tag.
+    /// The set of `key`, and its tag (never 0: a free entry).
     fn place(key: u32) -> (usize, u16) {
         let hash = key.wrapping_mul(0x9E37_79B1);
-        ((hash >> (32 - Self::SLOT_BITS)) as usize, (hash >> 6) as u16 & 0xFFE0)
+        ((hash >> (32 - Self::SET_BITS)) as usize, (hash >> 6) as u16 & 0xFFE0 | 0x20)
     }
 
-    /// True (and one frame less left) while the draw with `key` counts as magnified.
-    pub fn known(&mut self, key: u32) -> bool {
-        let (place, tag) = Self::place(key);
-        let slot = &mut self.slots[place];
-        let known = *slot & 0xFFE0 == tag && *slot & 31 != 0;
-        *slot -= known as u16;
-        known
+    /// Whether the draw with `key` counts as magnified in frame `frame`.
+    #[inline]
+    pub fn known(&self, key: u32, frame: u32) -> bool {
+        let (set, tag) = Self::place(key);
+        self.slots[set].iter().any(|&slot| slot & 0xFFE0 == tag && slot & 31 != frame as u16 & 31)
     }
 
-    /// The draw with `key` was read and found magnified (not one that is so
-    /// without a look: MHF's fly-over has ~500 of those, and they threw the
-    /// others out). (Up to 15 frames more by the
-    /// key: a scene's draws aren't all looked at in the same frame.)
-    pub fn note(&mut self, key: u32) {
-        let (place, tag) = Self::place(key);
-        self.slots[place] = tag | (Self::WAIT + (key.wrapping_mul(0x9E37_79B1) >> 2 & 15)) as u16;
+    /// The draw with `key` was looked at in frame `frame`: `magnified` or not
+    /// (then it is looked at every frame).
+    pub fn note(&mut self, key: u32, frame: u32, magnified: bool) {
+        let (set, tag) = Self::place(key);
+        let set = &mut self.slots[set];
+        let own = set.iter().position(|&slot| slot & 0xFFE0 == tag);
+        if !magnified {
+            if let Some(own) = own {
+                set[own] = 0;
+            }
+            return;
+        }
+        // Its own entry, a free one, or by turns.
+        let place = own.or_else(|| set.iter().position(|&slot| slot == 0)).unwrap_or(frame as usize & 1);
+        let wait = Self::WAIT + (key.wrapping_mul(0x9E37_79B1) >> 2 & 15);
+        set[place] = tag | (frame.wrapping_add(wait) & 31) as u16;
     }
 }
 
@@ -584,18 +594,26 @@ mod tests {
         assert!(seen.iter().all(|&count| count > 20_000), "{seen:?}");
     }
 
-    /// A draw noted waits 16 to 31 frames, others are looked at.
+    /// A magnified draw waits 16 to 31 frames, however many draws of a frame
+    /// share its key; one found plain is looked at every frame from then on.
     #[test]
     fn magnified_draws_wait() {
         let mut memo = MagnifiedMemo::new();
-        assert!(!memo.known(0) && !memo.known(0x0890_1234));
-        for key in [0u32, 0x0890_1234, 0x0890_1240, u32::MAX] {
-            memo.note(key);
-            assert!(!memo.known(key ^ 0x10_0000));
-            let frames = (0..100).take_while(|_| memo.known(key)).count();
+        assert!((0..64).all(|frame| !memo.known(0, frame) && !memo.known(0x0890_1234, frame)));
+        for (key, now) in [(0u32, 5u32), (0x0890_1234, 1000), (0x0890_1240, 31), (u32::MAX, u32::MAX - 3)] {
+            memo.note(key, now, true);
+            assert!(!memo.known(key ^ 0x10_0000, now + 1));
+            let frames = (0..100).take_while(|k| (0..3).all(|_| memo.known(key, now.wrapping_add(*k)))).count();
             assert!((16..32).contains(&frames), "{frames}");
-            assert!(!memo.known(key));
+            memo.note(key, now.wrapping_add(frames as u32), false);
+            assert!((0..64).all(|frame| !memo.known(key, frame)));
         }
+        // Three draws of one set: the third takes a place, one of the others is looked at.
+        let keys: Vec<u32> = (0..100_000).filter(|&key| MagnifiedMemo::place(key).0 == 7).take(3).collect();
+        for &key in &keys {
+            memo.note(key, 0, true);
+        }
+        assert_eq!(keys.iter().filter(|&&key| memo.known(key, 1)).count(), 2);
     }
     use crate::ge_math::psp_centre_axes;
 

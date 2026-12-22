@@ -90,6 +90,9 @@ const MAX_BLEND_PROGRAMS: usize = 96;
 /// frame-read programs.
 const MAX_WIDE_SIBLINGS: usize = 96;
 
+/// Entries of `Programs::magnified_last` (a power of two).
+const MAGNIFIED_LAST: usize = 16;
+
 /// A GE_FILTER fragment program of the PSP-depth set and, made on first
 /// use, the same program from its GE_WIDE twin (nativeres_x_pspwide_f:
 /// two LINEAR reads of a U16x4 texture instead of four point samples),
@@ -1436,6 +1439,9 @@ pub struct Programs {
     /// The last `wide_program` answer (point, wide): consecutive draws
     /// mostly share their program.
     wide_last: (*mut gxm::FragmentProgram, *mut gxm::FragmentProgram),
+    /// The programs `magnified_program` found last, by their address (a
+    /// frame's draws take turns with a few of them, and the list is long).
+    magnified_last: [(*mut gxm::FragmentProgram, *mut gxm::FragmentProgram); MAGNIFIED_LAST],
     /// The same for `gather_program`.
     gather_last: (*mut gxm::FragmentProgram, *mut gxm::FragmentProgram),
     /// The last `nodepth_program` answer (program, its sibling or null).
@@ -1812,6 +1818,7 @@ impl Programs {
             wide: [NO_WIDE_SIBLING; MAX_WIDE_SIBLINGS],
             wide_count: 0,
             wide_last: (null_mut(), null_mut()),
+            magnified_last: [(null_mut(), null_mut()); MAGNIFIED_LAST],
             gather_last: (null_mut(), null_mut()),
             nodepth_last: (null_mut(), null_mut()),
             slope: [NO_SLOPE_SIBLING; MAX_SLOPE_SIBLINGS],
@@ -1864,6 +1871,7 @@ impl Programs {
         }
         addr_of_mut!((*place).wide_count).write(0);
         addr_of_mut!((*place).wide_last).write((null_mut(), null_mut()));
+        addr_of_mut!((*place).magnified_last).write([(null_mut(), null_mut()); MAGNIFIED_LAST]);
         addr_of_mut!((*place).gather_last).write((null_mut(), null_mut()));
         addr_of_mut!((*place).nodepth_last).write((null_mut(), null_mut()));
         let slope = addr_of_mut!((*place).slope) as *mut SlopeSibling;
@@ -1929,8 +1937,9 @@ impl Programs {
     /// same uniforms and `uGeGrid` in its own buffer. None if `point` has
     /// none, or it couldn't be made.
     pub fn magnified_program(&mut self, point: *mut gxm::FragmentProgram) -> Option<*mut gxm::FragmentProgram> {
-        if self.wide_last.0 == point && !point.is_null() {
-            return (!self.wide_last.1.is_null()).then_some(self.wide_last.1);
+        let last = (point as usize >> 5 ^ point as usize >> 9) & (MAGNIFIED_LAST - 1);
+        if self.magnified_last[last].0 == point && !point.is_null() {
+            return (!self.magnified_last[last].1.is_null()).then_some(self.magnified_last[last].1);
         }
         if shaders::psp_depth() {
             return None;
@@ -1953,7 +1962,7 @@ impl Programs {
                 if twin_gxp.is_null() { "not unpacked" } else if !fits { "other uniforms (not used)" } else if sibling.wide.is_null() { "failed" } else { "ready" }
             ));
         }
-        self.wide_last = (point, sibling.wide);
+        self.magnified_last[last] = (point, sibling.wide);
         (!sibling.wide.is_null()).then_some(sibling.wide)
     }
 

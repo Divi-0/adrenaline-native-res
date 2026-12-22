@@ -2695,11 +2695,9 @@ impl Draws {
                 !frame.textures().get(draw.texture as usize).map_or(0, |texture| texture.address)
             };
             let key = place ^ draw.index_count << 20;
-            let magnified = raw && self.magnified_memo.known(key) || {
+            let magnified = raw && self.magnified_memo.known(key, frame.frame_number) || {
                 let window = if raw { raw_window(frame, draw) } else { None };
-                let mut looked = false;
                 let mut read = |offset: usize, bytes: usize, room: &mut [u32; ge_grid::READ_WORDS]| {
-                    looked = true;
                     let (place, end) = window?;
                     let from = place + offset;
                     let skip = from & 3;
@@ -2713,8 +2711,8 @@ impl Draws {
                     Some(skip)
                 };
                 let magnified = ge_grid::magnified(frame, draw, (width, height), linear, &mut read);
-                if magnified && looked {
-                    self.magnified_memo.note(key);
+                if raw {
+                    self.magnified_memo.note(key, frame.frame_number, magnified);
                 }
                 magnified
             };
