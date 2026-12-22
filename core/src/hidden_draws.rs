@@ -46,12 +46,31 @@
 //! 15: a depth mask drawn with every colour bit masked and a depth clear,
 //! ~5.5 ms of frame reads).
 //!
+//! Backdrops (`BACKDROPS`): a full-screen layer drawn with the PSP's stencil
+//! left alone (the usual state: `BLEND_WRITES_ALPHA` clear) occludes too, but
+//! only draws that leave the alpha alone as well; and one drawn from raw
+//! vertices, if it faces the screen (core `facing`: one depth, one w), its
+//! corners worked out as the vertex program does. Phantasy Star Portable's
+//! hub adds its (black) bloom over the whole screen and then paints a
+//! full-screen picture over it. Looked for among the frame's first
+//! `BACKDROP_DRAWS` draws: a backdrop comes early, and each draw looked at
+//! costs a cache miss.
+//!
 //! The display skips hidden draws; the PC replay too, so the regression
 //! pictures check that the picture stays the same.
+
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::blend::{Blend, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use crate::frame::{draw_flags, test_flags, Draw, Frame, FrameVertex, MAX_DRAWS};
 use crate::opaque_source::samples_only_rows;
+
+/// Backdrops occlude (module comment): raw ones facing the screen, and ones
+/// that keep the target's alpha. Debug `backdrops`.
+pub static BACKDROPS: AtomicBool = AtomicBool::new(true);
+
+/// The draws of a frame, from its first, that may be backdrops.
+pub const BACKDROP_DRAWS: usize = 32;
 
 /// What becomes of a draw (`find`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -274,6 +293,38 @@ fn screen_space_corners(frame: &Frame, draw: &Draw, out: &mut [FrameVertex; MAX_
     Some(count)
 }
 
+/// The corners of raw `draw` on the screen (three per triangle), if it faces
+/// the screen (core `facing`) and has not more than `MAX_CORNERS`.
+/// `psp_ram(address)`: as for `find_with_backdrops`.
+fn facing_corners(frame: &Frame, draw: &Draw, psp_ram: PspRam, out: &mut [FrameVertex; MAX_CORNERS]) -> Option<usize> {
+    let (transform, camera) = frame.raw_transform_of(draw)?;
+    if draw.bones != 0 || transform.light_set != 0 || !crate::facing::faces_screen(transform, camera) {
+        return None;
+    }
+    let (bytes, window) = match draw.flags & draw_flags::RAW_PSP_RAM {
+        0 => (frame.raw_bytes(), draw.first_vertex as usize),
+        _ => (psp_ram(draw.first_vertex)?, 0),
+    };
+    let mut corners = crate::raw_vertex::RawCorners::new(
+        frame,
+        draw.first_vertex,
+        draw.vertex_format,
+        (*transform, *camera),
+        frame.raw_colors_of(draw).copied().unwrap_or_default(),
+        &[],
+        Frame::corners_of_stored(draw, frame.stored_indices(draw)?),
+        draw.flags & draw_flags::RAW_SPRITES != 0,
+    )
+    .over(&bytes[window.min(bytes.len())..]);
+    let mut count = 0;
+    for corner in &mut corners {
+        *out.get_mut(count)? = corner;
+        count += 1;
+    }
+    // (Behind or cut at the near plane: not all of it on the screen.)
+    (!corners.left_out).then_some(count)
+}
+
 /// The one depth all `corners` have, if they do.
 fn single_depth(corners: &[FrameVertex]) -> Option<f32> {
     let z = corners.first()?.z;
@@ -377,19 +428,33 @@ fn occluder(frame: &Frame, draw: &Draw, corners: &[FrameVertex], depths: &Depths
         return None;
     }
     let z = single_depth(corners);
-    depth_passes_everywhere(draw, z, depths).then(|| depth_always(draw) && writes_depth(draw))
+    // A raw draw's depth is the GPU's own arithmetic, or floored (core
+    // `plane_depth`): a unit either way must pass too.
+    let near = |z: f32, step: f32| depth_passes_everywhere(draw, Some(z + step), depths);
+    let sure = draw.flags & draw_flags::RAW_VERTICES == 0 || z.is_none_or(|z| near(z, -1.0 / 65535.0) && near(z, 1.0 / 65535.0));
+    (sure && depth_passes_everywhere(draw, z, depths)).then(|| depth_always(draw) && writes_depth(draw))
 }
 
 /// True if `draw`'s state lets it occlude the screen (`occluder` checks
 /// its corners, opacity and depth test then): a few compares, so that most
 /// draws cost nothing more.
-fn may_occlude(frame: &Frame, draw: &Draw) -> bool {
-    replaces_pixels(draw) && frame.draw_index_count(draw) as usize <= MAX_CORNERS
+fn may_occlude(frame: &Frame, draw: &Draw, backdrops: bool) -> bool {
+    (replaces_pixels(draw) || (backdrops && replaces_colors(draw))) && frame.draw_index_count(draw) as usize <= MAX_CORNERS
+}
+
+/// True if `draw` may write the target's alpha.
+fn writes_alpha(draw: &Draw) -> bool {
+    draw.blend & BLEND_WRITES_ALPHA != 0 || crate::blend::stencil_index(draw.blend).is_some()
 }
 
 /// True if `draw`'s state lets a fragment of alpha 255 replace its pixel,
 /// colour and alpha, whatever was there, anywhere on the screen.
 pub fn replaces_pixels(draw: &Draw) -> bool {
+    draw.blend & BLEND_WRITES_ALPHA != 0 && replaces_colors(draw)
+}
+
+/// `replaces_pixels` for the colour alone: the alpha may be kept.
+fn replaces_colors(draw: &Draw) -> bool {
     let blend = draw.blend;
     draw.flags & draw_flags::CULL == 0
         && draw.scissor_left == 0
@@ -397,7 +462,6 @@ pub fn replaces_pixels(draw: &Draw) -> bool {
         && draw.scissor_right >= 479
         && draw.scissor_bottom >= 271
         && draw.tests & (test_flags::STENCIL_TEST | test_flags::LOGIC_OP | test_flags::COLOR_TEST) == 0
-        && blend & BLEND_WRITES_ALPHA != 0
         && blend & (BLEND_ALPHA_ONLY | BLEND_FIX_B_ALPHA) == 0
         // Only a normal alpha blend (of an opaque source) gives the source.
         && (blend & BLEND_ENABLED == 0 || (blend & 0xF, (blend >> 4) & 0xF, (blend >> 8) & 7) == (4, 5, 0))
@@ -456,10 +520,20 @@ fn bounds(vertices: &[FrameVertex]) -> [f32; 4] {
 /// top of frame texture `t` have only opaque texels (`texture::opaque_rows`,
 /// `ALL_ROWS_OPAQUE`: all; 0 when not known).
 pub fn find(frame: &Frame, texture_rows: &dyn Fn(usize) -> u16, out: &mut HiddenDraws) {
+    find_with_backdrops(frame, texture_rows, &|_| None, out)
+}
+
+/// The bytes the GPU reads from a PSP address on (`draw_flags::RAW_PSP_RAM`).
+pub type PspRam<'a> = &'a dyn Fn(u32) -> Option<&'a [u8]>;
+
+/// `find`, with the PSP RAM raw draws read in place lie in (`psp_ram`; None:
+/// such a draw is no backdrop).
+pub fn find_with_backdrops(frame: &Frame, texture_rows: &dyn Fn(usize) -> u16, psp_ram: PspRam, out: &mut HiddenDraws) {
     let draws = frame.draws();
     out.clear(draws.len());
+    let backdrops = if BACKDROPS.load(Ordering::Relaxed) { BACKDROP_DRAWS.min(draws.len()) } else { 0 };
     // No draw after this one could be an occluder (`maybe_occluder`).
-    let end = (frame.occluders_end as usize).min(draws.len());
+    let end = (frame.occluders_end as usize).min(draws.len()).max(backdrops);
     let shown = frame.shown_framebuffer;
     let mut depths = Depths::Unknown;
     let mut corners = [FrameVertex::default(); MAX_CORNERS];
@@ -474,12 +548,22 @@ pub fn find(frame: &Frame, texture_rows: &dyn Fn(usize) -> u16, out: &mut Hidden
         // occluder, their depths unknown here.
         let screen_space = draw.flags & (draw_flags::RAW_VERTICES | draw_flags::CACHED_VERTICES) == 0 && draw.transform == 0;
         if !screen_space {
+            if index < backdrops && draw.flags & draw_flags::RAW_VERTICES != 0 && may_occlude(frame, draw, true) {
+                if let Some(count) = facing_corners(frame, draw, psp_ram, &mut corners) {
+                    if let Some(overwrites_depth) = occluder(frame, draw, &corners[..count], &depths, texture_rows) {
+                        settle_before(frame, settled, index, overwrites_depth, texture_rows, out);
+                        if overwrites_depth && writes_alpha(draw) {
+                            settled = index;
+                        }
+                    }
+                }
+            }
             if writes_depth(draw) {
                 depths = Depths::Unknown;
             }
             continue;
         }
-        let candidate = may_occlude(frame, draw);
+        let candidate = may_occlude(frame, draw, index < backdrops);
         if !candidate && !writes_depth(draw) {
             continue; // most 2D draws: nothing to work out
         }
@@ -488,7 +572,7 @@ pub fn find(frame: &Frame, texture_rows: &dyn Fn(usize) -> u16, out: &mut Hidden
         if candidate && count.is_some() {
             if let Some(overwrites_depth) = occluder(frame, draw, corners, &depths, texture_rows) {
                 settle_before(frame, settled, index, overwrites_depth, texture_rows, out);
-                if overwrites_depth {
+                if overwrites_depth && writes_alpha(draw) {
                     settled = index;
                 }
             }
@@ -519,13 +603,20 @@ pub fn find(frame: &Frame, texture_rows: &dyn Fn(usize) -> u16, out: &mut Hidden
 /// colour is the occluder's everywhere; a depth writer is hidden where its
 /// depths aren't read, else drawn depth-only (in full where depth-only
 /// could change its depths). Draws into other framebuffers and
-/// stencil-tested ones are drawn.
+/// stencil-tested ones are drawn, and under an occluder that keeps the
+/// target's alpha those that write it (or left as an occluder before that
+/// wrote it decided: it is still drawn).
 fn settle_before(frame: &Frame, settled: usize, occluder: usize, overwrites_depth: bool, texture_rows: &dyn Fn(usize) -> u16, out: &mut HiddenDraws) {
     let draws = frame.draws();
     let shown = frame.shown_framebuffer;
     let mut depth_read = !overwrites_depth;
+    let covers_alpha = writes_alpha(&draws[occluder]);
     for index in (settled..occluder).rev() {
         let draw = &draws[index];
+        if !covers_alpha && draw.framebuffer == shown && writes_alpha(draw) {
+            depth_read |= !out.is_hidden(index) && draw.tests & test_flags::DEPTH_TEST != 0;
+            continue;
+        }
         let fate = if draw.framebuffer != shown {
             Fate::Drawn
         } else if draw.tests & test_flags::STENCIL_TEST != 0 {
@@ -731,6 +822,45 @@ mod tests {
         push(&mut alpha_kept, full(0, 0, 0, 0, shown), &quad(0.0, 0.0, 480.0, 272.0, 0.0, 0xFFFF_FFFF));
         find(&alpha_kept, &|_| ALL_ROWS_OPAQUE, &mut hidden);
         assert_eq!(hidden.count(), 0);
+    }
+
+    /// Phantasy Star Portable's hub: layers added over the whole screen, then
+    /// a full-screen picture, all of them leaving the target's alpha (the
+    /// PSP's stencil) alone. The picture hides what leaves the alpha alone
+    /// too, not what writes it, nor what lies under a layer that keeps some
+    /// of the target.
+    #[test]
+    fn backdrop_keeping_the_alpha() {
+        use crate::frame::new_boxed_frame as new_test_frame;
+        let shown = 0x0400_0000;
+        let full = |blend: u32, flags: u32, texture: u32| Draw {
+            flags,
+            blend,
+            texture,
+            framebuffer: shown,
+            scissor_right: 479,
+            scissor_bottom: 271,
+            ..Default::default()
+        };
+        let add = BLEND_ENABLED | 10 | 10 << 4;
+        let normal = BLEND_ENABLED | 4 | 5 << 4;
+        let textured = draw_flags::TEXTURED | draw_flags::BLEND | draw_flags::CLAMP_U | draw_flags::CLAMP_V;
+        let screen = |color: u32| quad(0.0, 0.0, 480.0, 272.0, 0.5, color);
+        let build = |under: u32, over: u32| {
+            let mut frame = new_test_frame();
+            frame.shown_framebuffer = shown;
+            let (layer, picture) = (texture(&mut frame, 16), texture(&mut frame, 16));
+            push(&mut frame, full(BLEND_WRITES_ALPHA, 0, 0), &screen(0xFF00_0000));
+            push(&mut frame, full(add | under, textured, layer), &screen(0xFFFF_FFFF));
+            push(&mut frame, full(normal, textured, picture), &screen(over));
+            push(&mut frame, full(add, textured, layer), &quad(15.0, 3.0, 200.0, 150.0, 0.5, 0xFFFF_FFFF));
+            assert_eq!(frame.draws().len(), 4);
+            fates(&frame)
+        };
+        // The clear writes the alpha: drawn. The added layer: hidden.
+        assert_eq!(build(0, 0xFFFF_FFFF), ".h..");
+        assert_eq!(build(BLEND_WRITES_ALPHA, 0xFFFF_FFFF), "....");
+        assert_eq!(build(0, 0xFEFF_FFFF), "....");
     }
 
     /// NFS UR's title: draw 13 (every colour bit masked, depth "always" at

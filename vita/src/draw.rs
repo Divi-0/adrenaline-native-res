@@ -6552,6 +6552,14 @@ pub fn draw_state(vertices: &[FrameVertex], draw: &Draw, indices: DrawIndices) {
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
 }
 
+/// The bytes the GPU reads from PSP address `address` on, to the end of the
+/// block mapped for it (`arenas::psp_ram_for_gpu`).
+pub fn psp_ram_for_gpu(address: u32) -> Option<&'static [u8]> {
+    let (place, region, bytes) = arenas::psp_ram_for_gpu(address)?;
+    // Safe: `place` lies in the mapped block of `bytes` at `region`, which stays mapped.
+    Some(unsafe { core::slice::from_raw_parts(place as *const u8, region + bytes as usize - place) })
+}
+
 /// After `draw_state`: whether `draw` (its indices: `indices`) lies at one
 /// floored depth (core `plane_depth::depths`), which it then takes from the
 /// viewport. Not with the PSP-depth programs (God of War): they floor every

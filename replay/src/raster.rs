@@ -373,6 +373,10 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 _ => 0,
             }
         };
+        // (REPLAY_BACKDROPS=0: debug `backdrops 0`.)
+        if std::env::var("REPLAY_BACKDROPS").is_ok_and(|value| value == "0") {
+            hidden_draws::BACKDROPS.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         hidden_draws::find(frame, &rows, &mut hidden);
         let boxes = |index: usize| match textures.get(index) {
             Some(Some(texture)) if rows(index) != ALL_ROWS_OPAQUE && matches!(frame.textures()[index].format, format::DXT1 | format::DXT5) => {

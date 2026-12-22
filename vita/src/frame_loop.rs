@@ -1260,7 +1260,7 @@ impl FrameLoop {
         let start = draw::draw_clock();
         let rows = &self.opaque_rows;
         let texture_rows = |texture: usize| rows.get(texture).copied().unwrap_or(0);
-        hidden_draws::find(frame, &texture_rows, &mut self.hidden);
+        hidden_draws::find_with_backdrops(frame, &texture_rows, &draw::psp_ram_for_gpu, &mut self.hidden);
         if COVERED_TILES.load(Ordering::Relaxed) {
             self.cover = covered_tiles::find(frame, &texture_rows, &textures::opaque_box);
             if let Some(cover) = &self.cover {
