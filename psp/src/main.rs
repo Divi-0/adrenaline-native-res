@@ -38,7 +38,7 @@ use nativeres_core::event_ring::{
     GE_STATE_REGISTERS, GE_STATE_TEXGEN, GE_STATE_VIEW, GE_STATE_WORDS, GE_STATE_WORLD, MAGIC, RING_ADDRESS,
     SYNC_TIMEOUT_US, SYNC_WANTED, VERSION, COPIES_AT_SYNC,
 };
-use nativeres_core::psp_copy::SyncStall;
+use nativeres_core::psp_copy::{StallHold, StallUpdate, SyncStall};
 use nativeres_core::psp_link::{copy_method, VramRequestTable, VRAM_REQUESTS_ADDRESS};
 
 use sys::*;
@@ -236,11 +236,37 @@ pub fn without_interrupts<R>(work: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Appends one event to the ring, after the stall update held back, if any.
+/// The stall update of a list in VRAM whose words may still be written
+/// (core `psp_copy::StallHold`); used with interrupts off only.
+static STALL_HOLD: Global<StallHold> = Global::new(StallHold::new());
+
+/// A stall update goes to the Vita side: first the words it releases.
+fn send_stall_update(update: StallUpdate) {
+    copy::copy_released(update.range);
+    push_stall_update(update.args);
+}
+
+/// The update in `STALL_HOLD` goes out now: another event or a wait for the
+/// GE follows. Not with interrupts off: the copy may wait for the GPU.
+fn release_stall_update() {
+    // Asked first with interrupts on: Persona 2 comes here 1,300 times a
+    // frame with nothing held (its list is in main RAM).
+    // Safe: a plain read on the PSP's one CPU.
+    if !unsafe { STALL_HOLD.get() }.is_holding() {
+        return;
+    }
+    // Safe: see `STALL_HOLD`.
+    if let Some(update) = without_interrupts(|| unsafe { STALL_HOLD.get() }.take()) {
+        send_stall_update(update);
+    }
+}
+
+/// Appends one event to the ring, after the stall updates held back, if any.
 /// Interrupts are off so two game threads calling GE functions at the same
 /// time can't write the same slot.
 #[inline(never)]
 fn push_event(event_type: u32, args: [u32; 4]) {
+    release_stall_update();
     without_interrupts(|| {
         // Safe: `STALL_MERGE` is used with interrupts off only.
         if let Some(held) = unsafe { STALL_MERGE.get() }.take() {
@@ -266,8 +292,9 @@ fn push_stall_update(args: [u32; 4]) {
     });
 }
 
-/// The stall update held back goes out now: the game waits for the GE next.
+/// The stall updates held back go out now: the game waits for the GE next.
 fn flush_stall_update() {
+    release_stall_update();
     without_interrupts(|| {
         // Safe: as in `push_event`.
         if let Some(held) = unsafe { STALL_MERGE.get() }.take() {
@@ -412,11 +439,20 @@ unsafe extern "C" fn ge_restore_context_hook(context: u32) -> i32 {
 unsafe extern "C" fn ge_list_update_stall_addr_hook(queue: i32, stall: u32) -> i32 {
     let original: StallFn = core::mem::transmute(original(&ORIGINAL_UPDATE_STALL));
     let result = original(queue, stall);
-    if result >= 0 {
-        copy::stall_moved(queue, stall);
-    }
+    let range = if result >= 0 { copy::stall_moved(queue, stall) } else { None };
     send_called_lists(queue, stall);
-    push_stall_update([queue as u32, stall, result as u32, 0]);
+    let update = StallUpdate { args: [queue as u32, stall, result as u32, 0], range };
+    match copy::last_released_word(range) {
+        Some(last_word) => {
+            // Safe: see `STALL_HOLD`.
+            let now = without_interrupts(|| unsafe { STALL_HOLD.get() }.moved(update, last_word));
+            now.into_iter().flatten().for_each(send_stall_update);
+        }
+        None => {
+            release_stall_update();
+            send_stall_update(update);
+        }
+    }
     result
 }
 

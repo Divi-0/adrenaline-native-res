@@ -897,11 +897,12 @@ pub fn set_vram_whole_bytes(bytes: u32) {
 /// whole copies under the hold drop cached lines per piece (A/B); bit 8: a
 /// starving copy thread isn't raised (A/B); bit 9: the list words an
 /// enqueue or stall update releases aren't copied (`psp_copy::StallCopies`,
-/// A/B). Off by default.
+/// A/B); bit 10: they are copied at once, not held for the words written
+/// after them (`psp_copy::StallHold`, A/B). Off by default.
 static VRAM_VERIFY: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_copy_verify(on: u32) {
-    VRAM_VERIFY.store(on & 1023, Ordering::Relaxed);
+    VRAM_VERIFY.store(on & 2047, Ordering::Relaxed);
 }
 
 /// Debug `copyhold 0|1`: while the GPU draws vertices from the plugin's

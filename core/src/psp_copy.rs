@@ -342,6 +342,67 @@ impl StallCopies {
     }
 }
 
+/// A stall update of a game: its event's args (queue id, stall address
+/// first) and the VRAM range it releases ([`StallCopies::stall_moved`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StallUpdate {
+    pub args: [u32; 4],
+    pub range: Option<(u32, u32)>,
+}
+
+/// The stall update of a list in VRAM held back until the game's next one,
+/// or its next GE call or flip, and copied only then.
+///
+/// Why: the words before a stall are what the GE *may* run, but a game can
+/// still be writing them while the GE is busy further back. Phantasy Star
+/// Portable's menus put each text's vertices into the list itself, release
+/// the PRIM that draws them and write them after that. Its GE reads them
+/// some 100 us later; our copy, taken at the stall update, still had the
+/// frame before's bytes there. They are the same while the menu stands
+/// still, so it showed only when the text's place in the list moved: the
+/// whole text gone for a frame at a cursor move in the character creator
+/// (58 of the copy's 64-byte lines old, 2026-12-22).
+///
+/// By the update after it such a write was over at every layout change
+/// measured, and a game that waits for the GE has to be done with it. The
+/// copy is made once, as before, only later. The update that ends the list (END right before its
+/// stall) has nothing left to be written and goes out at once: the walk is
+/// done no later than before, as nothing follows it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StallHold {
+    held: Option<StallUpdate>,
+}
+
+impl StallHold {
+    pub const fn new() -> Self {
+        StallHold { held: None }
+    }
+
+    /// A new update; `last_word`: the list's word right before its stall
+    /// (0 if it releases nothing in VRAM). The updates to copy and send now,
+    /// in this order: the one held, then this one if it needn't wait.
+    pub fn moved(&mut self, update: StallUpdate, last_word: u32) -> [Option<StallUpdate>; 2] {
+        let before = self.held.take();
+        let ends = (last_word >> 24) as u8 == crate::command::op::END;
+        if update.range.is_none() || ends {
+            return [before, Some(update)];
+        }
+        self.held = Some(update);
+        [before, None]
+    }
+
+    /// Whether an update is held back.
+    pub fn is_holding(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// The update held back, to be copied and sent now: another event or a
+    /// wait for the GE follows.
+    pub fn take(&mut self) -> Option<StallUpdate> {
+        self.held.take()
+    }
+}
+
 fn physical(address: u32) -> u32 {
     address & 0x0FFF_FFFF
 }

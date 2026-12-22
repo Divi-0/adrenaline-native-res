@@ -810,12 +810,26 @@ pub fn list_enqueued(id: i32, list: u32, stall: u32) {
     copy_released(range);
 }
 
-/// At sceGeListUpdateStallAddr, before the Vita side hears of it: the
-/// words the GE may run now, from the list's previous stall on, copied.
-pub fn stall_moved(id: i32, stall: u32) {
+/// At sceGeListUpdateStallAddr: the words the GE may run now, from the
+/// list's previous stall on, for `copy_released` before the Vita side hears
+/// of the update.
+pub fn stall_moved(id: i32, stall: u32) -> Option<(u32, u32)> {
     // Safe: as in `list_enqueued`.
-    let range = without_interrupts(|| unsafe { STALL_COPIES.get() }.stall_moved(id, stall));
-    copy_released(range);
+    without_interrupts(|| unsafe { STALL_COPIES.get() }.stall_moved(id, stall))
+}
+
+/// Debug `copyverify` bit 10: stall updates of lists in VRAM are copied and
+/// sent at once, not held for the words written after them (core
+/// `psp_copy::StallHold`), as before 2026-12-22 (A/B).
+const VERIFY_NO_STALL_HOLD: u32 = 1024;
+
+/// The word before the end of a range `stall_moved` gave, as the GE sees
+/// it, for `StallHold::moved`; `None`: the update isn't held (no range, or
+/// the A/B switch).
+pub fn last_released_word(range: Option<(u32, u32)>) -> Option<u32> {
+    let (offset, size) = range.filter(|_| get!(verify_copies) & VERIFY_NO_STALL_HOLD == 0)?;
+    // Safe: the range is inside VRAM and at least a word long (core `released`).
+    Some(unsafe { read_volatile(uncached_vram(offset + size - 4)) })
 }
 
 /// Copies a list's released words into the copy (core
@@ -824,7 +838,7 @@ pub fn stall_moved(id: i32, stall: u32) {
 /// blocks count as changed (the walk keeps no older read of them). Under
 /// the copy hold only the pieces that differ, each after the hold, as the
 /// whole copies at the enqueue.
-fn copy_released(range: Option<(u32, u32)>) {
+pub fn copy_released(range: Option<(u32, u32)>) {
     let Some((offset, size)) = range else { return };
     if known().count == 0 || get!(verify_copies) & VERIFY_NO_STALL_COPIES != 0 {
         return;

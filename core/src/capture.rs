@@ -1070,6 +1070,76 @@ mod tests {
         assert_eq!((menu.lists_finished, menu.lists_pending, menu.draws), (1, 0, 2));
     }
 
+    /// Phantasy Star Portable's character creator (2026-12-22) in small: the
+    /// menu's text is a PRIM whose vertices lie in the list itself, in VRAM,
+    /// behind a JUMP. The game releases the PRIM first and writes the
+    /// vertices after (its GE is still busy with the commands before), the
+    /// next stall update releases FINISH/END. Another row marked: the text's
+    /// place in the list moves. Returns the first vertex word each frame's
+    /// walk read, for a frame of each layout; `hold`: the updates go out as
+    /// the plugin sends them (`psp_copy::StallHold`), else each at once.
+    fn text_written_after_its_release(hold: bool) -> [u32; 2] {
+        use crate::psp_copy::{StallCopies, StallHold, StallUpdate};
+        struct Vertices(u32);
+        impl CommandVisitor for Vertices {
+            fn visit<M: PspMemory>(&mut self, command: Command, ge: &GeState, memory: &mut M) {
+                if command.opcode() == op::PRIM {
+                    self.0 = memory.read_u32(ge.vertex_address).unwrap();
+                }
+            }
+        }
+        const LIST: u32 = 0x4413_0000;
+        const WHOLE: (u32, u32) = (0x13_0000, 64);
+        let mut vram = [0u32; 16];
+        let mut copy = TestMemory::default();
+        let copy_range = |vram: &[u32; 16], copy: &mut TestMemory, (offset, size): (u32, u32)| {
+            let first = ((offset - WHOLE.0) / 4) as usize;
+            copy.write(0x0400_0000 + offset, &vram[first..first + size as usize / 4]);
+        };
+        let (mut capture, mut stalls, mut held) = (Capture::new(), StallCopies::new(), StallHold::new());
+        [(0u32, 0x1111_1111u32), (1, 0x2222_2222)].map(|(shift, text)| {
+            let id = 7 + shift as i32;
+            let mut seen = Vertices(0);
+            // The enqueue's whole copy: the frame before's list.
+            copy_range(&vram, &mut copy, WHOLE);
+            capture.handle(Event::ListEnqueued { list: LIST, stall: LIST, id, context: 0 }, &mut copy, None);
+            stalls.enqueued(id, LIST, LIST);
+            // NOPs up to the text, JUMP over its vertex, the vertex, PRIM; FINISH, END.
+            let (first, vertex) = (shift as usize, LIST + 4 * (shift + 4));
+            let commands = [cmd(op::BASE, 0x04_0000), cmd(op::VERTEX_ADDRESS, vertex & 0xFF_FFFF), cmd(op::BASE, 0x04_0000), cmd(op::JUMP, (vertex + 4) & 0xFF_FFFF)];
+            vram[..first].fill(cmd(op::NOP, 0));
+            vram[first..first + 4].copy_from_slice(&commands);
+            vram[first + 5] = cmd(op::PRIM, 1);
+            let mut send = |vram: &[u32; 16], update: StallUpdate, seen: &mut Vertices| {
+                if let Some(range) = update.range {
+                    copy_range(vram, &mut copy, range);
+                }
+                capture.handle_traced(Event::StallUpdated { id, stall: update.args[1] }, &mut copy, None, seen);
+            };
+            for (words, last) in [(first + 6, false), (first + 8, true)] {
+                if last {
+                    vram[first + 6..first + 8].copy_from_slice(&[cmd(op::FINISH, 0), cmd(op::END, 0)]);
+                }
+                let stall = LIST + 4 * words as u32;
+                let update = StallUpdate { args: [id as u32, stall, 0, 0], range: stalls.stall_moved(id, stall) };
+                let now = if hold { held.moved(update, vram[words - 1]) } else { [None, Some(update)] };
+                now.into_iter().flatten().for_each(|update| send(&vram, update, &mut seen));
+                // Written once the PRIM is out.
+                vram[first + 4] = text;
+            }
+            assert!(!held.is_holding(), "the update that ends the list went out at once");
+            capture.handle(shown(), &mut copy, None).unwrap();
+            seen.0
+        })
+    }
+
+    #[test]
+    fn vertices_written_after_their_stall_update_are_read_as_the_ge_reads_them() {
+        let at_once = text_written_after_its_release(false);
+        assert_ne!(at_once, [0x1111_1111, 0x2222_2222], "the fault: the walk was there before the vertices");
+        assert_eq!(text_written_after_its_release(true), [0x1111_1111, 0x2222_2222]);
+    }
+
     /// NFS Underground Rivals (2026-12-12): the frame's list calls a list of
     /// two words on the game's stack. By the time the capture walked it, the
     /// stack held floats and heap pointers, and the walk ran through them
