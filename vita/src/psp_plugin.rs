@@ -15,7 +15,7 @@ use core::ffi::c_void;
 
 use nativeres_core::psp_copy::{plugins_txt_with, PluginsTxtEntry, OUR_PLUGINS_TXT_ENTRY};
 
-use crate::{adrenaline, render_log, sys, SingleThreaded};
+use crate::{adrenaline, render_log, sys};
 
 static PRX: &[u8] = include_bytes!("../../target/nativeres.prx");
 
@@ -31,8 +31,41 @@ struct Buffers {
     chunk: [u8; CHUNK],
 }
 
-static BUFFERS: SingleThreaded<Buffers> =
-    SingleThreaded::new(Buffers { existing: [0; PLUGINS_TXT_MAX], updated: [0; PLUGINS_TXT_MAX + 256], chunk: [0; CHUNK] });
+/// `Buffers` in a memory block of their own, freed when dropped: they are
+/// needed for a moment at the start only (as a static they held five pages
+/// of the image for good).
+struct BuffersBlock {
+    uid: sys::SceUID,
+    buffers: *mut Buffers,
+}
+
+impl BuffersBlock {
+    fn new() -> Option<BuffersBlock> {
+        // Safe: plain system calls; a new block is zeroed, which `Buffers`
+        // (bytes only) may be.
+        unsafe {
+            let uid = sys::alloc_block(
+                b"NativeResInstall\0".as_ptr(),
+                sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+                sys::pages(core::mem::size_of::<Buffers>()),
+                core::ptr::null_mut(),
+            );
+            if uid < 0 {
+                return None;
+            }
+            let mut base = core::ptr::null_mut();
+            sys::sceKernelGetMemBlockBase(uid, &mut base);
+            Some(BuffersBlock { uid, buffers: base as *mut Buffers })
+        }
+    }
+}
+
+impl Drop for BuffersBlock {
+    fn drop(&mut self) {
+        // Safe: our block; nothing uses it any more.
+        unsafe { sys::free_block(self.uid) };
+    }
+}
 
 /// "<ms0><suffix>", NUL-terminated.
 fn path<'a>(buffer: &'a mut [u8; 64], suffix: &[u8]) -> &'a [u8] {
@@ -137,12 +170,16 @@ pub fn install() {
 
 /// Installs `prx` as `<ms0><file>` (written only when it differs) and
 /// `entry`'s plugins.txt line (added only when no line mentions the file),
-/// logging the outcome as `label`. Start thread only (its buffers), before
+/// logging the outcome as `label`. Start thread only, before
 /// the PSP side boots; also for an extension's own PSP plugin.
 pub fn install_prx(prx_bytes: &[u8], file: &[u8], entry: &PluginsTxtEntry, label: &str) {
     let start = sys::now_us();
-    // Safe: the start thread is the only user.
-    let buffers = unsafe { BUFFERS.get() };
+    let Some(block) = BuffersBlock::new() else {
+        crate::user_log::line(format_args!("ERROR: {}: no memory to install it", label));
+        return;
+    };
+    // Safe: the block holds a zeroed `Buffers`, ours alone.
+    let buffers = unsafe { &mut *block.buffers };
     let (mut directory, mut prx, mut list) = ([0u8; 64], [0u8; 64], [0u8; 64]);
     let directory = path(&mut directory, b"/seplugins");
     let prx = path(&mut prx, file);

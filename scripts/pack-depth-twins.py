@@ -48,6 +48,13 @@ def twin_names():
     return names
 
 
+def packing_order(name):
+    # Programs of one kind and near sizes are mostly near copies of each
+    # other: next to each other they fall into zlib's 32 KB window (77.6 KB
+    # packed instead of 85.2 in the list's order).
+    return name[-1], (shaders / f"{name}.gxp").stat().st_size, name
+
+
 def fnv1a(data):
     h = 0x811C9DC5
     for byte in data:
@@ -56,7 +63,7 @@ def fnv1a(data):
 
 
 def main():
-    names = twin_names()
+    names = sorted(twin_names(), key=packing_order)
     table_bytes = len(names) * (NAME_BYTES + 8)
     offset = 16 + table_bytes
     table = bytearray()
@@ -82,7 +89,7 @@ def main():
         f"pub const DEPTH_PACK_HASH: u32 = 0x{fnv1a(body):08X};\n"
         f"/// The unpacked depth pack's size in bytes.\n"
         f"pub const DEPTH_PACK_BYTES: usize = {len(pack)};\n"
-        f"/// Programs in it (psp_depth_twins.txt's lines).\n"
+        f"/// Programs in it (psp_depth_twins.txt's lines and their twins).\n"
         f"pub const DEPTH_PACK_COUNT: usize = {len(names)};\n"
     )
     target = shaders / "psp_depth_pack.rs"
