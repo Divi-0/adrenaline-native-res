@@ -66,17 +66,22 @@ static UNPACKED: SingleThreaded<Unpacked> =
 const NOT_MADE: *const u8 = 1 as *const u8;
 
 /// The programs unpacked so far: their bytes, how many, how many failed, and
-/// the longest time one took (us). Debug renderstats `unpacked=`.
+/// the longest time one took and those of a burst together (less than 10 ms
+/// apart: a scene's first frame), in us. Debug renderstats `unpacked=`.
 pub static UNPACKED_BYTES: AtomicU32 = AtomicU32::new(0);
 pub static UNPACKED_COUNT: AtomicU32 = AtomicU32::new(0);
 pub static UNPACK_FAILURES: AtomicU32 = AtomicU32::new(0);
 pub static UNPACK_LONGEST_US: AtomicU32 = AtomicU32::new(0);
+pub static UNPACK_BURST_US: AtomicU32 = AtomicU32::new(0);
+/// The burst so far, and when it last unpacked one.
+static BURST: SingleThreaded<(u32, u64)> = SingleThreaded::new((0, 0));
 
 /// Memory taken at a time for unpacked programs (~1 KB a fragment program,
 /// ~3.5 KB a vertex program).
 const UNPACKED_ROOM_BYTES: usize = 16 * 1024;
-/// Such blocks counted in the memory plan (a game with more takes more).
-const PLANNED_ROOMS: usize = 3;
+/// Such blocks counted in the memory plan (a game with more takes more; the
+/// most seen: Need for Speed's race, 42 programs, 58 KB).
+const PLANNED_ROOMS: usize = 4;
 
 /// Memory plan (tools/memcheck.py): the unpacked programs.
 #[no_mangle]
@@ -135,7 +140,13 @@ fn unpacked(place: usize) -> Option<*const u8> {
     }
     let start = sys::now_us();
     let program = unpack(place);
-    UNPACK_LONGEST_US.fetch_max((sys::now_us() - start) as u32, Ordering::Relaxed);
+    let end = sys::now_us();
+    let us = (end - start) as u32;
+    // Safe: display thread only.
+    let burst = unsafe { BURST.get() };
+    *burst = (us + if start - burst.1 < 10_000 { burst.0 } else { 0 }, end);
+    UNPACK_LONGEST_US.fetch_max(us, Ordering::Relaxed);
+    UNPACK_BURST_US.fetch_max(burst.0, Ordering::Relaxed);
     if program.is_none() {
         render_log::line(format_args!("program {place}: not unpacked\n"));
         UNPACK_FAILURES.fetch_add(1, Ordering::Relaxed);

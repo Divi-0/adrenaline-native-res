@@ -374,7 +374,7 @@ pub struct FrameLoop {
     /// alpha but 0 and 255 (core `palette_texture_cutout`).
     cutout: [bool; MAX_TEXTURES],
     /// This frame's draws a later one paints over (`HIDE_DRAWS`), and
-    /// whether they are left out (`hiding`: not in a frame drawn in runs)
+    /// whether they are left out (`hiding`: in a frame drawn in runs, within a run)
     /// and depth-only ones drawn so (`depth_only`).
     hidden: HiddenDraws,
     hiding: bool,
@@ -1250,6 +1250,11 @@ impl FrameLoop {
     /// The frame's draws a later draw paints over completely (core
     /// `hidden_draws`, `HIDE_DRAWS`), from the textures' opaque rows.
     fn find_hidden(&mut self, frame: &Frame) {
+        self.find_hidden_in(frame, false);
+    }
+
+    /// `find_hidden`; `in_runs`: within the runs of the shown framebuffer.
+    fn find_hidden_in(&mut self, frame: &Frame, in_runs: bool) {
         let hide = HIDE_DRAWS.load(Ordering::Relaxed);
         self.hiding = hide != 0 && DRAW_ONLY_COUNT.load(Ordering::Relaxed) == 0;
         self.depth_only = hide == 1;
@@ -1261,7 +1266,11 @@ impl FrameLoop {
         let start = draw::draw_clock();
         let rows = &self.opaque_rows;
         let texture_rows = |texture: usize| rows.get(texture).copied().unwrap_or(0);
-        hidden_draws::find_with_backdrops(frame, &texture_rows, &draw::psp_ram_for_gpu, &mut self.hidden);
+        hidden_draws::find_with_backdrops(frame, &texture_rows, &draw::psp_ram_for_gpu, in_runs, &mut self.hidden);
+        if in_runs {
+            stats().hidden_us += draw::draw_clock().wrapping_sub(start);
+            return;
+        }
         if COVERED_TILES.load(Ordering::Relaxed) {
             self.cover = covered_tiles::find(frame, &texture_rows, &textures::opaque_box);
             if let Some(cover) = &self.cover {
@@ -1687,10 +1696,9 @@ impl FrameLoop {
             }
             end_result = self.draw_scene(targets, frame, target, shown, 0..0, 0..draws.len(), true, (false, false)).min(end_result);
         } else {
-            // The shown framebuffer in several scenes: hidden draws are not
-            // worked out across them (its depth reaches a later scene only
-            // where `depth_carries` carries it), so nothing is left out.
-            self.hiding = false;
+            // The shown framebuffer in several scenes: draws are hidden only
+            // within a run (below), and until then not at all.
+            let hides = core::mem::replace(&mut self.hiding, false);
             // Targets drawn in several scenes: made for that many, else each
             // scene past the first waits for the GPU (Target::ensure_scenes).
             let mut framebuffers = [0u32; targets::OFFSCREEN_COUNT + 1];
@@ -1760,6 +1768,15 @@ impl FrameLoop {
             } else {
                 stats().depth_carry_frames += 1;
                 stats().depth_carry_cdram += Targets::split_depth_in_cdram() as u32;
+            }
+            // An occluder's depth test counts on the depths earlier scenes
+            // left: only where they are carried. (Looked for again only if
+            // the whole frame as one had any.)
+            let depth_kept = !carrying || carries.iter().any(|&(load, store)| load || store);
+            if hides && depth_kept && hidden_draws::RUN_HIDING.load(Ordering::Relaxed) && self.hidden.count() + self.hidden.depth_only_count() != 0 {
+                let cover = self.cover.take();
+                self.find_hidden_in(frame, true);
+                self.cover = cover;
             }
             let mut link_number = 0;
             for (number, (framebuffer, range)) in offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {

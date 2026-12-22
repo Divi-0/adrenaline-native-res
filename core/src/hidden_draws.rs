@@ -56,6 +56,12 @@
 //! `BACKDROP_DRAWS` draws: a backdrop comes early, and each draw looked at
 //! costs a cache miss.
 //!
+//! In a frame whose shown framebuffer is drawn in several scenes, off-screen
+//! draws between them may read the screen as it was then: there a draw hides
+//! only draws of its own run (`in_runs`, `RUN_HIDING`), between which
+//! nothing reads the screen. The hub above: clears, the bloom's off-screen
+//! passes, then the layers and the picture in one run.
+//!
 //! The display skips hidden draws; the PC replay too, so the regression
 //! pictures check that the picture stays the same.
 
@@ -68,6 +74,10 @@ use crate::opaque_source::samples_only_rows;
 /// Backdrops occlude (module comment): raw ones facing the screen, and ones
 /// that keep the target's alpha. Debug `backdrops`.
 pub static BACKDROPS: AtomicBool = AtomicBool::new(true);
+
+/// Draws are hidden in frames that draw the screen in several scenes too,
+/// within a run (module comment); off: none there (debug `runhiding`).
+pub static RUN_HIDING: AtomicBool = AtomicBool::new(true);
 
 /// The draws of a frame, from its first, that may be backdrops.
 pub const BACKDROP_DRAWS: usize = 32;
@@ -520,15 +530,16 @@ fn bounds(vertices: &[FrameVertex]) -> [f32; 4] {
 /// top of frame texture `t` have only opaque texels (`texture::opaque_rows`,
 /// `ALL_ROWS_OPAQUE`: all; 0 when not known).
 pub fn find(frame: &Frame, texture_rows: &dyn Fn(usize) -> u16, out: &mut HiddenDraws) {
-    find_with_backdrops(frame, texture_rows, &|_| None, out)
+    find_with_backdrops(frame, texture_rows, &|_| None, false, out)
 }
 
 /// The bytes the GPU reads from a PSP address on (`draw_flags::RAW_PSP_RAM`).
 pub type PspRam<'a> = &'a dyn Fn(u32) -> Option<&'a [u8]>;
 
 /// `find`, with the PSP RAM raw draws read in place lie in (`psp_ram`; None:
-/// such a draw is no backdrop).
-pub fn find_with_backdrops(frame: &Frame, texture_rows: &dyn Fn(usize) -> u16, psp_ram: PspRam, out: &mut HiddenDraws) {
+/// such a draw is no backdrop). `in_runs`: a draw hides only draws of its own
+/// run (`RUN_HIDING`).
+pub fn find_with_backdrops(frame: &Frame, texture_rows: &dyn Fn(usize) -> u16, psp_ram: PspRam, in_runs: bool, out: &mut HiddenDraws) {
     let draws = frame.draws();
     out.clear(draws.len());
     let backdrops = if BACKDROPS.load(Ordering::Relaxed) { BACKDROP_DRAWS.min(draws.len()) } else { 0 };
@@ -542,6 +553,9 @@ pub fn find_with_backdrops(frame: &Frame, texture_rows: &dyn Fn(usize) -> u16, p
     let mut settled = 0;
     for (index, draw) in draws.iter().enumerate().take(end) {
         if draw.framebuffer != shown {
+            if in_runs {
+                settled = index + 1; // the next run starts after it
+            }
             continue;
         }
         // Raw, cached or model-space vertices (most 3D draws): never an
@@ -822,6 +836,34 @@ mod tests {
         push(&mut alpha_kept, full(0, 0, 0, 0, shown), &quad(0.0, 0.0, 480.0, 272.0, 0.0, 0xFFFF_FFFF));
         find(&alpha_kept, &|_| ALL_ROWS_OPAQUE, &mut hidden);
         assert_eq!(hidden.count(), 0);
+    }
+
+    /// Drawn in several scenes, a layer hides what its own run drew before it;
+    /// not what an earlier run drew, which the off-screen draw between them
+    /// may read, nor that run's clear.
+    #[test]
+    fn hidden_within_a_run() {
+        use crate::frame::new_boxed_frame as new_test_frame;
+        let shown = 0x0400_0000;
+        let mut frame = new_test_frame();
+        frame.shown_framebuffer = shown;
+        let full = |tests: u32, blend: u32, framebuffer: u32| Draw { tests, blend, framebuffer, scissor_right: 479, scissor_bottom: 271, ..Default::default() };
+        let depth_always_write = test_flags::DEPTH_TEST | 1 << test_flags::DEPTH_FUNCTION_SHIFT;
+        let normal = BLEND_ENABLED | BLEND_WRITES_ALPHA | 4 | 5 << 4;
+        let screen = |z: f32, color: u32| quad(0.0, 0.0, 480.0, 272.0, z, color);
+        push(&mut frame, full(depth_always_write, BLEND_WRITES_ALPHA, shown), &screen(1.0, 0xFF00_0000));
+        push(&mut frame, full(0, normal, shown), &screen(0.0, 0x80FF_FFFF));
+        push(&mut frame, full(0, normal, 0x040c_c000), &screen(0.0, 0x80FF_FFFF));
+        push(&mut frame, full(0, normal, shown), &screen(0.0, 0x80FF_FFFF));
+        push(&mut frame, full(depth_always_write, BLEND_WRITES_ALPHA, shown), &screen(0.5, 0xFF10_2030));
+        let mut hidden = HiddenDraws::new();
+        let mut fates = |in_runs: bool| {
+            find_with_backdrops(&frame, &|_| ALL_ROWS_OPAQUE, &|_| None, in_runs, &mut hidden);
+            assert_eq!(hidden.depth_only_count(), 0);
+            (0..5).map(|i| hidden.is_hidden(i)).collect::<Vec<_>>()
+        };
+        assert_eq!(fates(false), [true, true, false, true, false]);
+        assert_eq!(fates(true), [false, false, false, true, false]);
     }
 
     /// Phantasy Star Portable's hub: layers added over the whole screen, then
