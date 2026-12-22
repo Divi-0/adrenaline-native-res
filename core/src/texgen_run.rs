@@ -258,6 +258,12 @@ impl F4 {
         unsafe { F4(core::arch::arm::vaddq_f32(self.0, other.0)) }
     }
 
+    /// The smaller one per lane (NaN: NaN).
+    #[inline(always)]
+    pub(crate) fn min(self, other: F4) -> F4 {
+        unsafe { F4(core::arch::arm::vminq_f32(self.0, other.0)) }
+    }
+
     #[inline(always)]
     fn mul(self, other: F4) -> F4 {
         unsafe { F4(core::arch::arm::vmulq_f32(self.0, other.0)) }
@@ -437,6 +443,11 @@ impl F4 {
     #[inline(always)]
     pub(crate) fn add(self, other: F4) -> F4 {
         self.zip(other, |a, b| a + b)
+    }
+
+    #[inline(always)]
+    pub(crate) fn min(self, other: F4) -> F4 {
+        self.zip(other, |a, b| if a < b || a.is_nan() { a } else { b })
     }
 
     #[inline(always)]
