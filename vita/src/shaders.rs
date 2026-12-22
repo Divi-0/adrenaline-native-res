@@ -28,68 +28,113 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::{render_log, sys, SingleThreaded};
 
 include!("../shaders/psp_depth_pack.rs");
-include!("../shaders/magnified_pack.rs");
+include!("../shaders/programs_pack.rs");
 
-/// A GE_MAGNIFIED twin in the pack (`MAGNIFIED_TWINS`, generated).
-struct MagnifiedTwin {
-    /// Its plain program, the dictionary it is deflated with (behind twin
-    /// `MAGNIFIED_REFERENCE`, but for that one).
-    base: &'static [u8],
+/// A program in the pack (`PACKED_PROGRAMS`, generated).
+struct PackedProgram {
+    /// The programs it is deflated with as the dictionary, the second behind
+    /// the first: numbers in the pack, or behind PACKED_COUNT in
+    /// EMBEDDED_WORDS (NO_WORDS: none). A twin's second one is its plain
+    /// program.
+    words: [u16; 2],
+    /// Its size.
+    bytes: u16,
     /// Where its deflated bytes end in the pack (they start where those of
-    /// the twin before end), and its own size.
+    /// the program before end).
     end: u32,
-    bytes: u32,
 }
 
-/// The twins, deflated one by one (raw streams).
-static MAGNIFIED_PACK: &[u8] = include_bytes!("../shaders/magnified.pak");
+const NO_WORDS: u16 = 0xFFFF;
+
+/// The programs, deflated one by one (raw streams).
+static PACK: &[u8] = include_bytes!("../shaders/programs.pak");
 
 /// Programs unpacked so far (null: not yet), and the room for more: GXM keeps
 /// pointers into them, they are never freed. Display thread only.
-struct MagnifiedPrograms {
-    made: [*const u8; MAGNIFIED_TWINS.len()],
+struct Unpacked {
+    made: [*const u8; PACKED_COUNT],
     room: *mut u8,
     left: usize,
+    blocks: usize,
 }
 
-static MAGNIFIED_PROGRAMS: SingleThreaded<MagnifiedPrograms> =
-    SingleThreaded::new(MagnifiedPrograms { made: [core::ptr::null(); MAGNIFIED_TWINS.len()], room: core::ptr::null_mut(), left: 0 });
+static UNPACKED: SingleThreaded<Unpacked> =
+    SingleThreaded::new(Unpacked { made: [core::ptr::null(); PACKED_COUNT], room: core::ptr::null_mut(), left: 0, blocks: 0 });
 
-/// Memory taken at a time for unpacked twins (~2 KB each).
-const MAGNIFIED_ROOM_BYTES: usize = 16 * 1024;
+/// Memory taken at a time for unpacked programs (~1 KB a fragment program,
+/// ~3.5 KB a vertex program).
+const UNPACKED_ROOM_BYTES: usize = 16 * 1024;
+/// Such blocks counted in the memory plan (a game with more takes more).
+const PLANNED_ROOMS: usize = 3;
 
-fn magnified_index(program: *const crate::gxm::Program) -> Option<usize> {
-    MAGNIFIED_TWINS.iter().position(|twin| twin.base.as_ptr() == program as *const u8)
+/// Memory plan (tools/memcheck.py): the unpacked programs.
+#[no_mangle]
+#[used]
+pub static nativeres_plan_fixed_unpacked_programs: u32 = PLANNED_ROOMS as u32 * sys::pages(UNPACKED_ROOM_BYTES);
+
+/// The program with number `words` (`PackedProgram::words`), if it is there.
+fn words_start(words: u16) -> *const u8 {
+    let place = words as usize;
+    if place < PACKED_COUNT {
+        // Safe: display thread only.
+        unsafe { UNPACKED.get() }.made[place]
+    } else {
+        EMBEDDED_WORDS.get(place - PACKED_COUNT).map_or(core::ptr::null(), |program| program.as_ptr())
+    }
+}
+
+/// The same as bytes, unpacked if need be; empty for NO_WORDS.
+fn words_of(words: u16) -> Option<&'static [u8]> {
+    let place = words as usize;
+    if words == NO_WORDS {
+        Some(&[])
+    } else if place < PACKED_COUNT {
+        let start = unpacked(place)?;
+        // Safe: a whole program, unpacked and never freed.
+        Some(unsafe { core::slice::from_raw_parts(start, PACKED_PROGRAMS[place].bytes as usize) })
+    } else {
+        EMBEDDED_WORDS.get(place - PACKED_COUNT).copied()
+    }
+}
+
+fn magnified_place(program: *const crate::gxm::Program) -> Option<usize> {
+    (MAGNIFIED_START..PACKED_COUNT).find(|&place| words_start(PACKED_PROGRAMS[place].words[1]) == program as *const u8 && !program.is_null())
 }
 
 /// Whether the normal set's program `program` has a twin with the centre
 /// texels.
 pub fn has_magnified_twin(program: *const crate::gxm::Program) -> bool {
-    magnified_index(program).is_some()
+    magnified_place(program).is_some()
 }
 
 /// The twin with the centre texels of the normal set's program `program`,
 /// unpacked on first use (display thread); None if it has none or there is
 /// no memory.
 pub fn magnified_twin(program: *const crate::gxm::Program) -> Option<*const crate::gxm::Program> {
-    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
-    let index = magnified_index(program)?;
-    let reference = if index == MAGNIFIED_REFERENCE {
-        &[][..]
+    unpacked(magnified_place(program)?).map(|start| start as *const crate::gxm::Program)
+}
+
+/// The packed program at `place` of the table, unpacked on first use (display
+/// thread only: programs are made there); None if there is no memory.
+fn unpacked(place: usize) -> Option<*const u8> {
+    // Safe: display thread only.
+    let made = unsafe { UNPACKED.get() }.made[place];
+    if made.is_null() {
+        unpack(place)
     } else {
-        let program = magnified_twin(MAGNIFIED_TWINS[MAGNIFIED_REFERENCE].base.as_ptr() as *const crate::gxm::Program)?;
-        // Safe: a whole twin, unpacked and never freed.
-        unsafe { core::slice::from_raw_parts(program as *const u8, MAGNIFIED_TWINS[MAGNIFIED_REFERENCE].bytes as usize) }
-    };
-    // Safe: display thread only (programs are made there); the call above is done with them.
-    let programs = unsafe { MAGNIFIED_PROGRAMS.get() };
-    if !programs.made[index].is_null() {
-        return Some(programs.made[index] as *const crate::gxm::Program);
+        Some(made)
     }
-    let twin = &MAGNIFIED_TWINS[index];
-    let start = if index == 0 { 0 } else { MAGNIFIED_TWINS[index - 1].end as usize };
-    let packed = MAGNIFIED_PACK.get(start..twin.end as usize)?;
-    let (words, bytes) = (reference.len() + twin.base.len(), twin.bytes as usize);
+}
+
+#[cold]
+#[inline(never)]
+fn unpack(place: usize) -> Option<*const u8> {
+    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
+    let program = &PACKED_PROGRAMS[place];
+    let (first, second) = (words_of(program.words[0])?, words_of(program.words[1])?);
+    let start = if place == 0 { 0 } else { PACKED_PROGRAMS[place - 1].end as usize };
+    let packed = PACK.get(start..program.end as usize)?;
+    let (words, bytes) = (first.len() + second.len(), program.bytes as usize);
     let block = |name: &'static [u8], bytes: usize| -> Option<(sys::SceUID, *mut u8)> {
         let mut place: *mut c_void = core::ptr::null_mut();
         // Safe: plain system calls; the block is ours.
@@ -98,34 +143,49 @@ pub fn magnified_twin(program: *const crate::gxm::Program) -> Option<*const crat
             (uid >= 0 && sys::sceKernelGetMemBlockBase(uid, &mut place) >= 0).then_some((uid, place as *mut u8))
         }
     };
+    // Safe: display thread only; the calls above are done with it.
+    let programs = unsafe { UNPACKED.get() };
     let needed = bytes.next_multiple_of(16);
     if programs.left < needed {
-        let (_, place) = block(b"NativeResTwins\0", MAGNIFIED_ROOM_BYTES.max(needed))?;
-        (programs.room, programs.left) = (place, MAGNIFIED_ROOM_BYTES.max(needed));
+        let (_, room) = block(b"NativeResPrograms\0", UNPACKED_ROOM_BYTES.max(needed))?;
+        (programs.room, programs.left) = (room, UNPACKED_ROOM_BYTES.max(needed));
+        programs.blocks += 1;
+        render_log::line(format_args!("programs: block {} for unpacked ones\n", programs.blocks));
     }
     // The inflater's state, the dictionary, then the program behind it: in a
     // block of their own for this once (no room for them on the stack).
     let state_bytes = core::mem::size_of::<DecompressorOxide>().next_multiple_of(16);
-    let (work, place) = block(b"NativeResInflate\0", state_bytes + words + bytes)?;
+    let (work, base) = block(b"NativeResInflate\0", state_bytes + words + bytes)?;
     // Safe: the two blocks just made have room for what is written.
     unsafe {
-        let state = place as *mut DecompressorOxide;
+        let state = base as *mut DecompressorOxide;
         state.write(DecompressorOxide::new());
-        let output = core::slice::from_raw_parts_mut(place.add(state_bytes), words + bytes);
-        output[..reference.len()].copy_from_slice(reference);
-        output[reference.len()..words].copy_from_slice(twin.base);
+        let output = core::slice::from_raw_parts_mut(base.add(state_bytes), words + bytes);
+        output[..first.len()].copy_from_slice(first);
+        output[first.len()..words].copy_from_slice(second);
         let (_, _, written) = decompress(&mut *state, packed, output, words, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
         let whole = written == bytes;
         if whole {
             core::ptr::copy_nonoverlapping(output.as_ptr().add(words), programs.room, bytes);
-            programs.made[index] = programs.room;
+            programs.made[place] = programs.room;
             programs.room = programs.room.add(needed);
             programs.left -= needed;
         } else {
-            render_log::line(format_args!("magnified twin {index}: unpacked {written} of {bytes} bytes\n"));
+            render_log::line(format_args!("program {place}: unpacked {written} of {bytes} bytes\n"));
         }
         sys::free_block(work);
-        whole.then_some(programs.made[index] as *const crate::gxm::Program)
+        whole.then_some(programs.made[place])
+    }
+}
+
+/// A program carried in the pack, by its place there: `start` unpacks it on
+/// first use (display thread), null if there is no memory for it
+/// (basic_programs `register` refuses that).
+pub struct Packed(u16);
+
+impl Program for Packed {
+    fn start(&self) -> *const u8 {
+        unpacked(self.0 as usize).unwrap_or(core::ptr::null())
     }
 }
 
@@ -156,13 +216,13 @@ impl<const BYTES: usize> Program for Gxp<BYTES> {
 /// the twin by name from the unpacked depth pack (`load_depth_pack`, which made sure
 /// every twin is there before `set_psp_depth` turns them on).
 #[repr(C)]
-pub struct Twin<const BASE: usize> {
-    pub base: Gxp<BASE>,
+pub struct Twin<B: Program> {
+    pub base: B,
     /// The twin's name (its stem, e.g. b"nativeres_raw_pspdepth_v").
     pub depth: &'static [u8],
 }
 
-impl<const BASE: usize> Program for Twin<BASE> {
+impl<B: Program> Program for Twin<B> {
     fn start(&self) -> *const u8 {
         if psp_depth() {
             depth_program(self.depth).unwrap_or(self.base.start())
@@ -391,10 +451,26 @@ macro_rules! embed_gxp {
 macro_rules! embed_twin {
     ($name:ident, $depth:ident) => {
         #[allow(non_upper_case_globals)]
-        pub static $name: Twin<{ include_bytes!(concat!("../shaders/", stringify!($name), ".gxp")).len() }> = Twin {
+        pub static $name: Twin<Gxp<{ include_bytes!(concat!("../shaders/", stringify!($name), ".gxp")).len() }>> = Twin {
             base: Gxp(*include_bytes!(concat!("../shaders/", stringify!($name), ".gxp"))),
             depth: stringify!($depth).as_bytes(),
         };
+    };
+}
+
+/// `embed_gxp` for a program carried in the pack (scripts/pack-programs.py).
+macro_rules! embed_packed {
+    ($name:ident) => {
+        #[allow(non_upper_case_globals)]
+        pub static $name: Packed = Packed(packed_place::$name);
+    };
+}
+
+/// `embed_twin` for a program carried in the pack.
+macro_rules! embed_packed_twin {
+    ($name:ident, $depth:ident) => {
+        #[allow(non_upper_case_globals)]
+        pub static $name: Twin<Packed> = Twin { base: Packed(packed_place::$name), depth: stringify!($depth).as_bytes() };
     };
 }
 
@@ -418,180 +494,180 @@ embed_twin!(nativeres_textured_testmask_f, nativeres_textured_testmask_pspdepth_
 embed_twin!(nativeres_textured_fix_f, nativeres_textured_fix_pspdepth_f);
 embed_twin!(nativeres_textured_test_fix_f, nativeres_textured_test_fix_pspdepth_f);
 // Both with the GE's bilinear filter, for draws reading our targets.
-embed_gxp!(nativeres_textured_ge_f);
-embed_gxp!(nativeres_textured_fix_ge_f);
+embed_packed!(nativeres_textured_ge_f);
+embed_packed!(nativeres_textured_fix_ge_f);
 // SLOPE_LOD siblings of the textured, BLEND_FIX, alpha-test and flat
 // programs (setting `slopemip`): the GE's slope level mode per pixel.
-embed_gxp!(nativeres_textured_slope_f);
-embed_gxp!(nativeres_textured_fix_slope_f);
-embed_gxp!(nativeres_textured_test_slope_f);
-embed_gxp!(nativeres_textured_test_fix_slope_f);
-embed_gxp!(nativeres_textured_test_snap_f);
-embed_gxp!(nativeres_textured_test_fix_snap_f);
-embed_gxp!(nativeres_textured_read_normalwidekeepsnap_f);
-embed_gxp!(nativeres_textured_read_normalwidekeeptestsnap_f);
-embed_gxp!(nativeres_textured_read_normalwidekeepnofogsnap_f);
-embed_gxp!(nativeres_textured_read_normalwidekeepnofogtestsnap_f);
+embed_packed!(nativeres_textured_slope_f);
+embed_packed!(nativeres_textured_fix_slope_f);
+embed_packed!(nativeres_textured_test_slope_f);
+embed_packed!(nativeres_textured_test_fix_slope_f);
+embed_packed!(nativeres_textured_test_snap_f);
+embed_packed!(nativeres_textured_test_fix_snap_f);
+embed_packed!(nativeres_textured_read_normalwidekeepsnap_f);
+embed_packed!(nativeres_textured_read_normalwidekeeptestsnap_f);
+embed_packed!(nativeres_textured_read_normalwidekeepnofogsnap_f);
+embed_packed!(nativeres_textured_read_normalwidekeepnofogtestsnap_f);
 embed_gxp!(nativeres_textured_read_addwidekeepsnap_f);
-embed_gxp!(nativeres_textured_read_addwidekeeptestsnap_f);
-embed_gxp!(nativeres_textured_read_addwidekeepnofogsnap_f);
-embed_gxp!(nativeres_textured_read_addwidekeepnofogtestsnap_f);
-embed_gxp!(nativeres_textured_read_fixbwidekeepsnap_f);
+embed_packed!(nativeres_textured_read_addwidekeeptestsnap_f);
+embed_packed!(nativeres_textured_read_addwidekeepnofogsnap_f);
+embed_packed!(nativeres_textured_read_addwidekeepnofogtestsnap_f);
+embed_packed!(nativeres_textured_read_fixbwidekeepsnap_f);
 // 8-bit targets: the normal and additive blends that write the draw's
 // stencil value (READ_STENCIL), without and with the alpha test.
-embed_gxp!(nativeres_textured_read_normalwidestencil_f);
-embed_gxp!(nativeres_textured_read_normalwidestenciltest_f);
-embed_gxp!(nativeres_textured_read_addwidestencil_f);
-embed_gxp!(nativeres_textured_read_addwidestenciltest_f);
+embed_packed!(nativeres_textured_read_normalwidestencil_f);
+embed_packed!(nativeres_textured_read_normalwidestenciltest_f);
+embed_packed!(nativeres_textured_read_addwidestencil_f);
+embed_packed!(nativeres_textured_read_addwidestenciltest_f);
 // ... and without the fog step (draws whose fog changes nothing, core fog_proof.rs).
-embed_gxp!(nativeres_textured_read_normalwidestencilnofog_f);
-embed_gxp!(nativeres_textured_read_normalwidestencilnofogtest_f);
-embed_gxp!(nativeres_textured_read_addwidestencilnofog_f);
-embed_gxp!(nativeres_textured_read_addwidestencilnofogtest_f);
+embed_packed!(nativeres_textured_read_normalwidestencilnofog_f);
+embed_packed!(nativeres_textured_read_normalwidestencilnofogtest_f);
+embed_packed!(nativeres_textured_read_addwidestencilnofog_f);
+embed_packed!(nativeres_textured_read_addwidestencilnofogtest_f);
 // The 8-bit targets' normal blend with the stencil test, the stencil kept
 // (core frame.rs `wide_stencil_test_variant`; no PSP-depth twins).
-embed_gxp!(nativeres_textured_read_normalwidestest_f);
-embed_gxp!(nativeres_textured_read_normalwidestesttest_f);
-embed_gxp!(nativeres_textured_read_normalwidestestnofog_f);
-embed_gxp!(nativeres_textured_read_normalwidestestnofogtest_f);
-embed_gxp!(nativeres_textured_read_snap_f);
+embed_packed!(nativeres_textured_read_normalwidestest_f);
+embed_packed!(nativeres_textured_read_normalwidestesttest_f);
+embed_packed!(nativeres_textured_read_normalwidestestnofog_f);
+embed_packed!(nativeres_textured_read_normalwidestestnofogtest_f);
+embed_packed!(nativeres_textured_read_snap_f);
 // ... and of the 5551 normal and off ways (frame-read programs below).
-embed_gxp!(nativeres_textured_read_normalsnap_f);
-embed_gxp!(nativeres_textured_read_normaltestsnap_f);
-embed_gxp!(nativeres_textured_read_normalkeepsnap_f);
-embed_gxp!(nativeres_textured_read_normalkeeptestsnap_f);
-embed_gxp!(nativeres_textured_read_normaldithersnap_f);
-embed_gxp!(nativeres_textured_read_normaltestdithersnap_f);
-embed_gxp!(nativeres_textured_read_normalkeepdithersnap_f);
+embed_packed!(nativeres_textured_read_normalsnap_f);
+embed_packed!(nativeres_textured_read_normaltestsnap_f);
+embed_packed!(nativeres_textured_read_normalkeepsnap_f);
+embed_packed!(nativeres_textured_read_normalkeeptestsnap_f);
+embed_packed!(nativeres_textured_read_normaldithersnap_f);
+embed_packed!(nativeres_textured_read_normaltestdithersnap_f);
+embed_packed!(nativeres_textured_read_normalkeepdithersnap_f);
 embed_gxp!(nativeres_textured_read_normalkeeptestdithersnap_f);
-embed_gxp!(nativeres_textured_read_offsnap_f);
-embed_gxp!(nativeres_textured_read_offtestsnap_f);
-embed_gxp!(nativeres_textured_read_offdithersnap_f);
-embed_gxp!(nativeres_textured_read_offtestdithersnap_f);
+embed_packed!(nativeres_textured_read_offsnap_f);
+embed_packed!(nativeres_textured_read_offtestsnap_f);
+embed_packed!(nativeres_textured_read_offdithersnap_f);
+embed_packed!(nativeres_textured_read_offtestdithersnap_f);
 // ... and of the fogless 565 normal and off ways, for draws sampled at the
 // PSP pixel's centre only (SNAP_CENTRE).
-embed_gxp!(nativeres_textured_read_normal565nofogcentre_f);
-embed_gxp!(nativeres_textured_read_normal565nofogdithercentre_f);
-embed_gxp!(nativeres_textured_read_normal565nofogtestcentre_f);
-embed_gxp!(nativeres_textured_read_off565nofogcentre_f);
-embed_gxp!(nativeres_textured_read_off565nofogdithercentre_f);
-embed_gxp!(nativeres_textured_read_off565nofogtestcentre_f);
-embed_gxp!(nativeres_textured_flat_slope_f);
+embed_packed!(nativeres_textured_read_normal565nofogcentre_f);
+embed_packed!(nativeres_textured_read_normal565nofogdithercentre_f);
+embed_packed!(nativeres_textured_read_normal565nofogtestcentre_f);
+embed_packed!(nativeres_textured_read_off565nofogcentre_f);
+embed_packed!(nativeres_textured_read_off565nofogdithercentre_f);
+embed_packed!(nativeres_textured_read_off565nofogtestcentre_f);
+embed_packed!(nativeres_textured_flat_slope_f);
 // Draws into the PSP's 16-bit framebuffers: frame-read programs that blend
 // themselves and cut the colour as the GE does (textured and untextured).
-embed_twin!(nativeres_textured_read_f, nativeres_textured_read_pspdepth_f);
-embed_gxp!(nativeres_color_read_f);
+embed_packed_twin!(nativeres_textured_read_f, nativeres_textured_read_pspdepth_f);
+embed_packed!(nativeres_color_read_f);
 // Their fast variants for 5551 targets (one blend each; the keep ones
 // leave the target's alpha; "off" reads no frame).
 // Their fast variants for 565 targets (green cut to 6 bits, READ_565).
 // (textured, without fog: NO_FOG)
-embed_twin!(nativeres_textured_read_normal565nofog_f, nativeres_textured_read_normal565nofog_pspdepth_f);
-embed_twin!(nativeres_textured_read_normal565nofogtest_f, nativeres_textured_read_normal565nofogtest_pspdepth_f);
-embed_twin!(nativeres_textured_read_normal565nofogdither_f, nativeres_textured_read_normal565nofogdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_normal565nofogtestdither_f, nativeres_textured_read_normal565nofogtestdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_add565nofog_f, nativeres_textured_read_add565nofog_pspdepth_f);
-embed_twin!(nativeres_textured_read_add565nofogtest_f, nativeres_textured_read_add565nofogtest_pspdepth_f);
-embed_twin!(nativeres_textured_read_add565nofogdither_f, nativeres_textured_read_add565nofogdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_add565nofogtestdither_f, nativeres_textured_read_add565nofogtestdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_off565nofog_f, nativeres_textured_read_off565nofog_pspdepth_f);
-embed_twin!(nativeres_textured_read_off565nofogtest_f, nativeres_textured_read_off565nofogtest_pspdepth_f);
-embed_twin!(nativeres_textured_read_off565nofogdither_f, nativeres_textured_read_off565nofogdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_off565nofogtestdither_f, nativeres_textured_read_off565nofogtestdither_pspdepth_f);
-embed_gxp!(nativeres_color_read_normal565_f);
-embed_gxp!(nativeres_color_read_normal565dither_f);
-embed_gxp!(nativeres_color_read_add565_f);
-embed_gxp!(nativeres_color_read_add565dither_f);
-embed_gxp!(nativeres_color_read_off565_f);
-embed_gxp!(nativeres_color_read_off565dither_f);
-embed_gxp!(nativeres_color_read_invisible565_f);
-embed_gxp!(nativeres_color_read_invisible565dither_f);
+embed_packed_twin!(nativeres_textured_read_normal565nofog_f, nativeres_textured_read_normal565nofog_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normal565nofogtest_f, nativeres_textured_read_normal565nofogtest_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normal565nofogdither_f, nativeres_textured_read_normal565nofogdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normal565nofogtestdither_f, nativeres_textured_read_normal565nofogtestdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_add565nofog_f, nativeres_textured_read_add565nofog_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_add565nofogtest_f, nativeres_textured_read_add565nofogtest_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_add565nofogdither_f, nativeres_textured_read_add565nofogdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_add565nofogtestdither_f, nativeres_textured_read_add565nofogtestdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_off565nofog_f, nativeres_textured_read_off565nofog_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_off565nofogtest_f, nativeres_textured_read_off565nofogtest_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_off565nofogdither_f, nativeres_textured_read_off565nofogdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_off565nofogtestdither_f, nativeres_textured_read_off565nofogtestdither_pspdepth_f);
+embed_packed!(nativeres_color_read_normal565_f);
+embed_packed!(nativeres_color_read_normal565dither_f);
+embed_packed!(nativeres_color_read_add565_f);
+embed_packed!(nativeres_color_read_add565dither_f);
+embed_packed!(nativeres_color_read_off565_f);
+embed_packed!(nativeres_color_read_off565dither_f);
+embed_packed!(nativeres_color_read_invisible565_f);
+embed_packed!(nativeres_color_read_invisible565dither_f);
 // One, one, add, textured 565 undithered without fog (ReadWay::One).
-embed_gxp!(nativeres_textured_read_one565nofog_f);
+embed_packed!(nativeres_textured_read_one565nofog_f);
 // The larger of colour and target, for the same draws (ReadWay::Max).
-embed_gxp!(nativeres_textured_read_max565nofog_f);
+embed_packed!(nativeres_textured_read_max565nofog_f);
 // The normal and off ways with the separate specular colour
 // (ReadWay::NormalSpecular, OffSpecular).
-embed_gxp!(nativeres_textured_read_normalspec565nofog_f);
-embed_gxp!(nativeres_textured_read_normalspec565nofogtest_f);
-embed_gxp!(nativeres_textured_read_offspec565nofog_f);
-embed_gxp!(nativeres_textured_read_offspec565nofogtest_f);
+embed_packed!(nativeres_textured_read_normalspec565nofog_f);
+embed_packed!(nativeres_textured_read_normalspec565nofogtest_f);
+embed_packed!(nativeres_textured_read_offspec565nofog_f);
+embed_packed!(nativeres_textured_read_offspec565nofogtest_f);
 // One, one, reverse subtract, untextured 565 undithered (ReadWay::Subtract).
-embed_gxp!(nativeres_color_read_subtract565_f);
-embed_twin!(nativeres_textured_read_normal565_f, nativeres_textured_read_normal565_pspdepth_f);
-embed_twin!(nativeres_textured_read_normal565test_f, nativeres_textured_read_normal565test_pspdepth_f);
-embed_twin!(nativeres_textured_read_normal565dither_f, nativeres_textured_read_normal565dither_pspdepth_f);
-embed_twin!(nativeres_textured_read_normal565testdither_f, nativeres_textured_read_normal565testdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_add565_f, nativeres_textured_read_add565_pspdepth_f);
-embed_twin!(nativeres_textured_read_add565test_f, nativeres_textured_read_add565test_pspdepth_f);
+embed_packed!(nativeres_color_read_subtract565_f);
+embed_packed_twin!(nativeres_textured_read_normal565_f, nativeres_textured_read_normal565_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normal565test_f, nativeres_textured_read_normal565test_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normal565dither_f, nativeres_textured_read_normal565dither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normal565testdither_f, nativeres_textured_read_normal565testdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_add565_f, nativeres_textured_read_add565_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_add565test_f, nativeres_textured_read_add565test_pspdepth_f);
 embed_twin!(nativeres_textured_read_add565dither_f, nativeres_textured_read_add565dither_pspdepth_f);
 embed_twin!(nativeres_textured_read_add565testdither_f, nativeres_textured_read_add565testdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_off565_f, nativeres_textured_read_off565_pspdepth_f);
-embed_twin!(nativeres_textured_read_off565test_f, nativeres_textured_read_off565test_pspdepth_f);
-embed_twin!(nativeres_textured_read_off565dither_f, nativeres_textured_read_off565dither_pspdepth_f);
-embed_twin!(nativeres_textured_read_off565testdither_f, nativeres_textured_read_off565testdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_normal_f, nativeres_textured_read_normal_pspdepth_f);
-embed_twin!(nativeres_textured_read_normalkeep_f, nativeres_textured_read_normalkeep_pspdepth_f);
-embed_twin!(nativeres_textured_read_add_f, nativeres_textured_read_add_pspdepth_f);
-embed_twin!(nativeres_textured_read_addkeep_f, nativeres_textured_read_addkeep_pspdepth_f);
-embed_twin!(nativeres_textured_read_off_f, nativeres_textured_read_off_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_off565_f, nativeres_textured_read_off565_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_off565test_f, nativeres_textured_read_off565test_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_off565dither_f, nativeres_textured_read_off565dither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_off565testdither_f, nativeres_textured_read_off565testdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normal_f, nativeres_textured_read_normal_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normalkeep_f, nativeres_textured_read_normalkeep_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_add_f, nativeres_textured_read_add_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_addkeep_f, nativeres_textured_read_addkeep_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_off_f, nativeres_textured_read_off_pspdepth_f);
 // With the alpha test.
-embed_twin!(nativeres_textured_read_normaltest_f, nativeres_textured_read_normaltest_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normaltest_f, nativeres_textured_read_normaltest_pspdepth_f);
 embed_twin!(nativeres_textured_read_normalkeeptest_f, nativeres_textured_read_normalkeeptest_pspdepth_f);
-embed_twin!(nativeres_textured_read_addtest_f, nativeres_textured_read_addtest_pspdepth_f);
-embed_twin!(nativeres_textured_read_addkeeptest_f, nativeres_textured_read_addkeeptest_pspdepth_f);
-embed_twin!(nativeres_textured_read_offtest_f, nativeres_textured_read_offtest_pspdepth_f);
-embed_gxp!(nativeres_color_read_normal_f);
+embed_packed_twin!(nativeres_textured_read_addtest_f, nativeres_textured_read_addtest_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_addkeeptest_f, nativeres_textured_read_addkeeptest_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_offtest_f, nativeres_textured_read_offtest_pspdepth_f);
+embed_packed!(nativeres_color_read_normal_f);
 embed_gxp!(nativeres_color_read_normalkeep_f);
-embed_gxp!(nativeres_color_read_add_f);
-embed_gxp!(nativeres_color_read_addkeep_f);
-embed_gxp!(nativeres_color_read_off_f);
+embed_packed!(nativeres_color_read_add_f);
+embed_packed!(nativeres_color_read_addkeep_f);
+embed_packed!(nativeres_color_read_off_f);
 // With the GE's dither (READ_DITHER).
-embed_twin!(nativeres_textured_read_normaldither_f, nativeres_textured_read_normaldither_pspdepth_f);
-embed_twin!(nativeres_textured_read_normalkeepdither_f, nativeres_textured_read_normalkeepdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_adddither_f, nativeres_textured_read_adddither_pspdepth_f);
-embed_twin!(nativeres_textured_read_addkeepdither_f, nativeres_textured_read_addkeepdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_offdither_f, nativeres_textured_read_offdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_normaltestdither_f, nativeres_textured_read_normaltestdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_normalkeeptestdither_f, nativeres_textured_read_normalkeeptestdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_addtestdither_f, nativeres_textured_read_addtestdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_addkeeptestdither_f, nativeres_textured_read_addkeeptestdither_pspdepth_f);
-embed_twin!(nativeres_textured_read_offtestdither_f, nativeres_textured_read_offtestdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normaldither_f, nativeres_textured_read_normaldither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normalkeepdither_f, nativeres_textured_read_normalkeepdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_adddither_f, nativeres_textured_read_adddither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_addkeepdither_f, nativeres_textured_read_addkeepdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_offdither_f, nativeres_textured_read_offdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normaltestdither_f, nativeres_textured_read_normaltestdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normalkeeptestdither_f, nativeres_textured_read_normalkeeptestdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_addtestdither_f, nativeres_textured_read_addtestdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_addkeeptestdither_f, nativeres_textured_read_addkeeptestdither_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_offtestdither_f, nativeres_textured_read_offtestdither_pspdepth_f);
 embed_gxp!(nativeres_color_read_normaldither_f);
-embed_gxp!(nativeres_color_read_normalkeepdither_f);
-embed_gxp!(nativeres_color_read_adddither_f);
-embed_gxp!(nativeres_color_read_addkeepdither_f);
-embed_gxp!(nativeres_color_read_offdither_f);
+embed_packed!(nativeres_color_read_normalkeepdither_f);
+embed_packed!(nativeres_color_read_adddither_f);
+embed_packed!(nativeres_color_read_addkeepdither_f);
+embed_packed!(nativeres_color_read_offdither_f);
 // Untextured normal blends of alpha 0 (core frame.rs `ReadWay::Invisible`):
 // the target dithered and cut again, alpha written or kept, undithered and
 // dithered.
-embed_gxp!(nativeres_color_read_invisible_f);
-embed_gxp!(nativeres_color_read_invisiblekeep_f);
-embed_gxp!(nativeres_color_read_invisibledither_f);
-embed_gxp!(nativeres_color_read_invisiblekeepdither_f);
+embed_packed!(nativeres_color_read_invisible_f);
+embed_packed!(nativeres_color_read_invisiblekeep_f);
+embed_packed!(nativeres_color_read_invisibledither_f);
+embed_packed!(nativeres_color_read_invisiblekeepdither_f);
 // Untextured dithered 5551 normal blends of a white source with low alphas
 // (core frame.rs `ReadWay::NormalWhite`).
-embed_gxp!(nativeres_color_read_normalwhitedither_f);
-embed_gxp!(nativeres_color_read_normalwhitekeepdither_f);
+embed_packed!(nativeres_color_read_normalwhitedither_f);
+embed_packed!(nativeres_color_read_normalwhitekeepdither_f);
 // Textured 5551 draws without fog (core frame.rs `SHORT_5551`).
-embed_gxp!(nativeres_textured_read_normalnofog_f);
-embed_gxp!(nativeres_textured_read_offnofog_f);
-embed_gxp!(nativeres_textured_read_addwhitedither_f);
+embed_packed!(nativeres_textured_read_normalnofog_f);
+embed_packed!(nativeres_textured_read_offnofog_f);
+embed_packed!(nativeres_textured_read_addwhitedither_f);
 // 8-bit targets (core frame.rs `wide_variant`): the GE's normal / additive
 // blend without a cut, the target's alpha kept.
-embed_twin!(nativeres_textured_read_normalwidekeep_f, nativeres_textured_read_normalwidekeep_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normalwidekeep_f, nativeres_textured_read_normalwidekeep_pspdepth_f);
 embed_twin!(nativeres_textured_read_normalwidekeeptest_f, nativeres_textured_read_normalwidekeeptest_pspdepth_f);
-embed_twin!(nativeres_textured_read_normalwidekeepnofog_f, nativeres_textured_read_normalwidekeepnofog_pspdepth_f);
-embed_twin!(nativeres_textured_read_normalwidekeepnofogtest_f, nativeres_textured_read_normalwidekeepnofogtest_pspdepth_f);
-embed_gxp!(nativeres_color_read_normalwidekeep_f);
+embed_packed_twin!(nativeres_textured_read_normalwidekeepnofog_f, nativeres_textured_read_normalwidekeepnofog_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_normalwidekeepnofogtest_f, nativeres_textured_read_normalwidekeepnofogtest_pspdepth_f);
+embed_packed!(nativeres_color_read_normalwidekeep_f);
 // Its sibling for triangles of one color each (ReadWay::NormalFlat).
 embed_gxp!(nativeres_color_read_normalflatwidekeep_f);
-embed_twin!(nativeres_textured_read_addwidekeep_f, nativeres_textured_read_addwidekeep_pspdepth_f);
-embed_twin!(nativeres_textured_read_addwidekeeptest_f, nativeres_textured_read_addwidekeeptest_pspdepth_f);
-embed_twin!(nativeres_textured_read_addwidekeepnofog_f, nativeres_textured_read_addwidekeepnofog_pspdepth_f);
-embed_twin!(nativeres_textured_read_addwidekeepnofogtest_f, nativeres_textured_read_addwidekeepnofogtest_pspdepth_f);
-embed_gxp!(nativeres_color_read_addwidekeep_f);
+embed_packed_twin!(nativeres_textured_read_addwidekeep_f, nativeres_textured_read_addwidekeep_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_addwidekeeptest_f, nativeres_textured_read_addwidekeeptest_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_addwidekeepnofog_f, nativeres_textured_read_addwidekeepnofog_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_addwidekeepnofogtest_f, nativeres_textured_read_addwidekeepnofogtest_pspdepth_f);
+embed_packed!(nativeres_color_read_addwidekeep_f);
 // FIX B onto 8-bit targets with the stencil test (ReadWay::FixB).
-embed_twin!(nativeres_textured_read_fixbwidekeep_f, nativeres_textured_read_fixbwidekeep_pspdepth_f);
+embed_packed_twin!(nativeres_textured_read_fixbwidekeep_f, nativeres_textured_read_fixbwidekeep_pspdepth_f);
 // Decoded vertices in model space: the GPU transforms and lights them.
 embed_twin!(nativeres_3d_v, nativeres_3d_pspdepth_v);
 // Raw PSP vertices, read by the GPU as the game wrote them: with up to
@@ -600,64 +676,64 @@ embed_twin!(nativeres_3d_v, nativeres_3d_pspdepth_v);
 // sets (programs.rs `RawVariant::Lit1Flat`), and sprites (two corners per
 // rectangle).
 embed_twin!(nativeres_raw_v, nativeres_raw_pspdepth_v);
-embed_twin!(nativeres_raw_plain_v, nativeres_raw_plain_pspdepth_v);
-embed_twin!(nativeres_raw_plain4_v, nativeres_raw_plain4_pspdepth_v);
-embed_twin!(nativeres_raw_lit1_v, nativeres_raw_lit1_pspdepth_v);
-embed_twin!(nativeres_raw_lit4_v, nativeres_raw_lit4_pspdepth_v);
-embed_twin!(nativeres_raw_lit1flat_v, nativeres_raw_lit1flat_pspdepth_v);
-embed_twin!(nativeres_raw_lit4flat_v, nativeres_raw_lit4flat_pspdepth_v);
+embed_packed_twin!(nativeres_raw_plain_v, nativeres_raw_plain_pspdepth_v);
+embed_packed_twin!(nativeres_raw_plain4_v, nativeres_raw_plain4_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1_v, nativeres_raw_lit1_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4_v, nativeres_raw_lit4_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1flat_v, nativeres_raw_lit1flat_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4flat_v, nativeres_raw_lit4flat_pspdepth_v);
 // The lit ones for light sets with point lights (generic colour only).
-embed_twin!(nativeres_raw_lit1point_v, nativeres_raw_lit1point_pspdepth_v);
-embed_twin!(nativeres_raw_lit4point_v, nativeres_raw_lit4point_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1point_v, nativeres_raw_lit1point_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4point_v, nativeres_raw_lit4point_pspdepth_v);
 // Texture coordinates from the normal (programs.rs `RawVariant::NormalTexgen`); no PSP-depth twin.
-embed_gxp!(nativeres_raw_normaltexgen_v);
+embed_packed!(nativeres_raw_normaltexgen_v);
 // Each of those six with the vertex colour format fixed (programs.rs
 // `RawColor`): without colour (the material), 5650, 5551, 4444, 8888.
-embed_twin!(nativeres_raw_plain_none_v, nativeres_raw_plain_none_pspdepth_v);
-embed_twin!(nativeres_raw_plain_5650_v, nativeres_raw_plain_5650_pspdepth_v);
-embed_twin!(nativeres_raw_plain_5551_v, nativeres_raw_plain_5551_pspdepth_v);
-embed_twin!(nativeres_raw_plain_4444_v, nativeres_raw_plain_4444_pspdepth_v);
-embed_twin!(nativeres_raw_plain_8888_v, nativeres_raw_plain_8888_pspdepth_v);
-embed_twin!(nativeres_raw_plain4_none_v, nativeres_raw_plain4_none_pspdepth_v);
+embed_packed_twin!(nativeres_raw_plain_none_v, nativeres_raw_plain_none_pspdepth_v);
+embed_packed_twin!(nativeres_raw_plain_5650_v, nativeres_raw_plain_5650_pspdepth_v);
+embed_packed_twin!(nativeres_raw_plain_5551_v, nativeres_raw_plain_5551_pspdepth_v);
+embed_packed_twin!(nativeres_raw_plain_4444_v, nativeres_raw_plain_4444_pspdepth_v);
+embed_packed_twin!(nativeres_raw_plain_8888_v, nativeres_raw_plain_8888_pspdepth_v);
+embed_packed_twin!(nativeres_raw_plain4_none_v, nativeres_raw_plain4_none_pspdepth_v);
 embed_twin!(nativeres_raw_plain4_5650_v, nativeres_raw_plain4_5650_pspdepth_v);
-embed_twin!(nativeres_raw_plain4_5551_v, nativeres_raw_plain4_5551_pspdepth_v);
-embed_twin!(nativeres_raw_plain4_4444_v, nativeres_raw_plain4_4444_pspdepth_v);
-embed_twin!(nativeres_raw_plain4_8888_v, nativeres_raw_plain4_8888_pspdepth_v);
-embed_twin!(nativeres_raw_lit1_none_v, nativeres_raw_lit1_none_pspdepth_v);
-embed_twin!(nativeres_raw_lit1_5650_v, nativeres_raw_lit1_5650_pspdepth_v);
-embed_twin!(nativeres_raw_lit1_5551_v, nativeres_raw_lit1_5551_pspdepth_v);
-embed_twin!(nativeres_raw_lit1_4444_v, nativeres_raw_lit1_4444_pspdepth_v);
-embed_twin!(nativeres_raw_lit1_8888_v, nativeres_raw_lit1_8888_pspdepth_v);
-embed_twin!(nativeres_raw_lit4_none_v, nativeres_raw_lit4_none_pspdepth_v);
-embed_twin!(nativeres_raw_lit4_5650_v, nativeres_raw_lit4_5650_pspdepth_v);
-embed_twin!(nativeres_raw_lit4_5551_v, nativeres_raw_lit4_5551_pspdepth_v);
-embed_twin!(nativeres_raw_lit4_4444_v, nativeres_raw_lit4_4444_pspdepth_v);
-embed_twin!(nativeres_raw_lit4_8888_v, nativeres_raw_lit4_8888_pspdepth_v);
-embed_twin!(nativeres_raw_lit1flat_none_v, nativeres_raw_lit1flat_none_pspdepth_v);
+embed_packed_twin!(nativeres_raw_plain4_5551_v, nativeres_raw_plain4_5551_pspdepth_v);
+embed_packed_twin!(nativeres_raw_plain4_4444_v, nativeres_raw_plain4_4444_pspdepth_v);
+embed_packed_twin!(nativeres_raw_plain4_8888_v, nativeres_raw_plain4_8888_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1_none_v, nativeres_raw_lit1_none_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1_5650_v, nativeres_raw_lit1_5650_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1_5551_v, nativeres_raw_lit1_5551_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1_4444_v, nativeres_raw_lit1_4444_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1_8888_v, nativeres_raw_lit1_8888_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4_none_v, nativeres_raw_lit4_none_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4_5650_v, nativeres_raw_lit4_5650_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4_5551_v, nativeres_raw_lit4_5551_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4_4444_v, nativeres_raw_lit4_4444_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4_8888_v, nativeres_raw_lit4_8888_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1flat_none_v, nativeres_raw_lit1flat_none_pspdepth_v);
 embed_twin!(nativeres_raw_lit1flat_5650_v, nativeres_raw_lit1flat_5650_pspdepth_v);
-embed_twin!(nativeres_raw_lit1flat_5551_v, nativeres_raw_lit1flat_5551_pspdepth_v);
-embed_twin!(nativeres_raw_lit1flat_4444_v, nativeres_raw_lit1flat_4444_pspdepth_v);
-embed_twin!(nativeres_raw_lit1flat_8888_v, nativeres_raw_lit1flat_8888_pspdepth_v);
-embed_twin!(nativeres_raw_lit4flat_none_v, nativeres_raw_lit4flat_none_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1flat_5551_v, nativeres_raw_lit1flat_5551_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1flat_4444_v, nativeres_raw_lit1flat_4444_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit1flat_8888_v, nativeres_raw_lit1flat_8888_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4flat_none_v, nativeres_raw_lit4flat_none_pspdepth_v);
 embed_twin!(nativeres_raw_lit4flat_5650_v, nativeres_raw_lit4flat_5650_pspdepth_v);
-embed_twin!(nativeres_raw_lit4flat_5551_v, nativeres_raw_lit4flat_5551_pspdepth_v);
-embed_twin!(nativeres_raw_lit4flat_4444_v, nativeres_raw_lit4flat_4444_pspdepth_v);
-embed_twin!(nativeres_raw_lit4flat_8888_v, nativeres_raw_lit4flat_8888_pspdepth_v);
-embed_twin!(nativeres_raw_sprite_v, nativeres_raw_sprite_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4flat_5551_v, nativeres_raw_lit4flat_5551_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4flat_4444_v, nativeres_raw_lit4flat_4444_pspdepth_v);
+embed_packed_twin!(nativeres_raw_lit4flat_8888_v, nativeres_raw_lit4flat_8888_pspdepth_v);
+embed_packed_twin!(nativeres_raw_sprite_v, nativeres_raw_sprite_pspdepth_v);
 // Raw sprites added onto 565 targets (ReadWay::SpriteAdd): the vertex program
 // that works out the fragment program's factors, and that one (alpha-tested).
-embed_gxp!(nativeres_raw_sprite_factors_v);
-embed_gxp!(nativeres_sprite_add565test_f);
+embed_packed!(nativeres_raw_sprite_factors_v);
+embed_packed!(nativeres_sprite_add565test_f);
 // The basic programs (basic_programs.rs): untextured draws and clears;
 // full-screen quads and textured draws without our textured program.
-embed_gxp!(nativeres_color_v);
+embed_packed!(nativeres_color_v);
 embed_gxp!(nativeres_color_f);
 // The color handed on: opaque draws of one color per triangle (core flat_color).
 embed_gxp!(nativeres_color_plain_f);
-embed_gxp!(nativeres_texture_v);
+embed_packed!(nativeres_texture_v);
 embed_gxp!(nativeres_texture_tint_f);
 // Wide copies of off-screen targets (wide_targets.rs).
-embed_gxp!(nativeres_widecopy_f);
+embed_packed!(nativeres_widecopy_f);
 // The screen's depth into an off-screen scene that shares it (targets.rs
 // `fill_screen_depth`).
-embed_gxp!(nativeres_depthfill_f);
+embed_packed!(nativeres_depthfill_f);

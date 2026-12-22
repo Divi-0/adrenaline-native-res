@@ -283,9 +283,11 @@ pub fn gxp<P: shaders::Program>(program: &P) -> *const gxm::Program {
 pub fn register(program: *const gxm::Program) -> Option<PatcherId> {
     let patcher = patcher();
     let mut id: PatcherId = null_mut();
-    // Safe: plain calls; the program is embedded and 16-byte aligned.
+    // Safe: plain calls; the program is embedded or unpacked for good (null:
+    // no memory for it), and 16-byte aligned.
     unsafe {
         (!patcher.is_null()
+            && !program.is_null()
             && gxm::sceGxmProgramCheck(program) >= 0
             && gxm::sceGxmShaderPatcherRegisterProgram(patcher, program, &mut id) >= 0)
             .then_some(id)

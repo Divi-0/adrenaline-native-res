@@ -196,7 +196,7 @@ magnified_twins() {
   # The centre texels (GE_MAGNIFIED) of the normal set: each program named in
   # magnified_twins.txt again, nativeres_x_f -> nativeres_x_magnified_f, for
   # draws that may have pixels magnified past the GE's sample steps (core
-  # ge_grid.rs). scripts/pack-magnified-twins.py packs them.
+  # ge_grid.rs). scripts/pack-programs.py packs them.
   grep -v '^#' magnified_twins.txt | tr -d '\r' | while read -r stem; do
     [ -n "$stem" ] || continue
     variant "$stem" GE_MAGNIFIED "${stem%_f}_magnified_f"
