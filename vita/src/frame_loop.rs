@@ -26,7 +26,7 @@ use nativeres_core::lit_tiles::{Lit, Tiles, LIT_TILES};
 use nativeres_core::frame::{draw_flags, test_flags, texture_flags, Draw, Frame, TextureDescriptor, MAX_TEXTURES};
 use nativeres_core::covered_tiles::{self, Cover, COVERED_TILES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
-use nativeres_core::offscreen;
+use nativeres_core::offscreen::{self, DepthFrom, DepthLink};
 use nativeres_core::stencil_tiles::{self, STENCIL_TILES};
 use nativeres_core::opaque_source::{palette_texture_cutout, palette_texture_lowest_alpha, palette_texture_opaque};
 use nativeres_core::texture::ALL_ROWS_OPAQUE;
@@ -1692,9 +1692,9 @@ impl FrameLoop {
         {
             let offscreen_runs = || offscreen::runs(draws).filter(|(framebuffer, _)| has_target(*framebuffer));
             for (framebuffer, range) in offscreen_runs() {
-                end_result = self.draw_scene(targets, frame, target, framebuffer, 0..0, range, false, (false, false)).min(end_result);
+                end_result = self.draw_scene(targets, frame, target, framebuffer, 0..0, range, false, DepthLink::default()).min(end_result);
             }
-            end_result = self.draw_scene(targets, frame, target, shown, 0..0, 0..draws.len(), true, (false, false)).min(end_result);
+            end_result = self.draw_scene(targets, frame, target, shown, 0..0, 0..draws.len(), true, DepthLink::default()).min(end_result);
         } else {
             // The shown framebuffer in several scenes: draws are hidden only
             // within a run (below), and until then not at all.
@@ -1734,7 +1734,7 @@ impl FrameLoop {
                 (ahead, joined)
             };
             if let Some(first) = draws.get(apart.start).filter(|_| !apart.is_empty() && joined.is_none()) {
-                end_result = self.draw_scene(targets, frame, target, first.framebuffer, 0..0, apart.clone(), false, (false, false)).min(end_result);
+                end_result = self.draw_scene(targets, frame, target, first.framebuffer, 0..0, apart.clone(), false, DepthLink::default()).min(end_result);
             }
             let drawn = |framebuffer: u32| framebuffer == shown || has_target(framebuffer);
             let last = offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).count();
@@ -1749,9 +1749,10 @@ impl FrameLoop {
                 }
             }
             let in_chain = |framebuffer: u32, range: &Range<usize>| {
-                framebuffer == shown || (framebuffer != 0 && sharing.contains(&framebuffer) && offscreen::reads_depth(&draws[range.clone()]))
+                let run = &draws[range.clone()];
+                framebuffer == shown || (framebuffer != 0 && sharing.contains(&framebuffer) && (offscreen::reads_depth(run) || offscreen::writes_depth(run)))
             };
-            let mut chain: [(Range<usize>, bool); 8] = Default::default();
+            let mut chain: [(Range<usize>, bool); offscreen::MAX_DEPTH_RUNS] = Default::default();
             let mut chain_count = 0;
             for (framebuffer, range) in offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)) {
                 if in_chain(framebuffer, &range) {
@@ -1761,10 +1762,23 @@ impl FrameLoop {
                     chain_count += 1;
                 }
             }
-            let mut carries = offscreen::depth_chain_carries(draws, &chain[..chain_count.min(chain.len())]);
-            let carrying = carries.iter().any(|&(load, store)| load || store);
-            if !carrying || SCENE_DEPTH.load(Ordering::Relaxed) == 0 || chain_count > chain.len() || !Targets::can_carry() {
-                carries = [(false, false); 8];
+            let planned = &chain[..chain_count.min(chain.len())];
+            let mut carries = [DepthLink::default(); offscreen::MAX_DEPTH_RUNS];
+            let most = if planned.iter().any(|(range, screen)| !*screen && offscreen::writes_depth(&draws[range.clone()])) {
+                // Off-screen runs that write it: the next ones take it from them.
+                carries = offscreen::written_depth_links(frame, planned).unwrap_or(carries);
+                chain.len()
+            } else {
+                let plain = offscreen::depth_chain_carries(draws, planned);
+                for (link, (load, store)) in carries.iter_mut().zip(plain) {
+                    *link = DepthLink { load: if load { DepthFrom::Screen } else { DepthFrom::Nothing }, store };
+                }
+                plain.len()
+            };
+            let carried = |carries: &[DepthLink]| carries.iter().any(|link| *link != DepthLink::default());
+            let carrying = carried(&carries);
+            if !carrying || SCENE_DEPTH.load(Ordering::Relaxed) == 0 || chain_count > most || !Targets::can_carry() {
+                carries = [DepthLink::default(); offscreen::MAX_DEPTH_RUNS];
             } else {
                 stats().depth_carry_frames += 1;
                 stats().depth_carry_cdram += Targets::split_depth_in_cdram() as u32;
@@ -1772,7 +1786,7 @@ impl FrameLoop {
             // An occluder's depth test counts on the depths earlier scenes
             // left: only where they are carried. (Looked for again only if
             // the whole frame as one had any.)
-            let depth_kept = !carrying || carries.iter().any(|&(load, store)| load || store);
+            let depth_kept = !carrying || carried(&carries);
             if hides && depth_kept && hidden_draws::RUN_HIDING.load(Ordering::Relaxed) && self.hidden.count() + self.hidden.depth_only_count() != 0 {
                 let cover = self.cover.take();
                 self.find_hidden_in(frame, true);
@@ -1782,9 +1796,9 @@ impl FrameLoop {
             for (number, (framebuffer, range)) in offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {
                 let carry = if in_chain(framebuffer, &range) {
                     link_number += 1;
-                    carries[link_number - 1]
+                    carries.get(link_number - 1).copied().unwrap_or_default()
                 } else {
-                    (false, false)
+                    DepthLink::default()
                 };
                 let prefix = if joined == Some(range.start) { apart.clone() } else { 0..0 };
                 end_result = self.draw_scene(targets, frame, target, framebuffer, prefix, range, number + 1 == last, carry).min(end_result);
@@ -1797,13 +1811,13 @@ impl FrameLoop {
     /// One scene of `draw_runs`: the draws in `range` into `framebuffer`
     /// (the shown one: `target`; else its off-screen target). Returns
     /// sceGxmEndScene's result. `carry`: the shown framebuffer's depth
-    /// (load, store) from and for its other scenes (`SCENE_DEPTH`); for an
-    /// off-screen run that shares it, load: the screen's depth filled in
-    /// (`Targets::fill_screen_depth`). `prefix`: a run of the same
+    /// from and for its other scenes (`SCENE_DEPTH`); for an off-screen run
+    /// that shares it: the screen's filled in (`Targets::fill_screen_depth`),
+    /// or what the off-screen run before left (core `written_depth_links`). `prefix`: a run of the same
     /// framebuffer from earlier in the frame drawn first (core
     /// `offscreen::join_later`; else empty).
     #[allow(clippy::too_many_arguments)]
-    fn draw_scene(&mut self, targets: &mut Targets, frame: &Frame, target: usize, framebuffer: u32, prefix: Range<usize>, range: Range<usize>, is_last: bool, carry: (bool, bool)) -> i32 {
+    fn draw_scene(&mut self, targets: &mut Targets, frame: &Frame, target: usize, framebuffer: u32, prefix: Range<usize>, range: Range<usize>, is_last: bool, carry: DepthLink) -> i32 {
         let begin_start = now();
         let (base, origin_x) = offscreen::placement(frame.textures(), framebuffer);
         let offscreen_target = targets.find_offscreen(base).filter(|_| framebuffer != frame.shown_framebuffer);
@@ -1823,7 +1837,11 @@ impl FrameLoop {
                 let start_depth = (copy.address != 0 && copy.address == base && !copy.start_depth.is_nan()).then_some(copy.start_depth);
                 let target = &targets.offscreen[k];
                 let (cleared, known) = (target.needs_clear, target.generation == self.lit_generation);
-                targets.begin_offscreen_scene(k, self.render_count, origin_x, start_depth);
+                // Without memory for an off-screen run's depth the next one
+                // starts with the screen's.
+                let kept = Targets::can_keep_offscreen_depth();
+                let own = (kept && carry.load == DepthFrom::Offscreen, kept && carry.store);
+                targets.begin_offscreen_scene(k, self.render_count, origin_x, start_depth, own);
                 if framebuffer == frame.feedback.framebuffer {
                     if cleared {
                         self.lit.clear();
@@ -1832,7 +1850,7 @@ impl FrameLoop {
                     }
                     self.lit_generation = targets.offscreen[k].generation;
                 }
-                if carry.0 {
+                if carry.load != DepthFrom::Nothing && !own.0 {
                     // Where this scene's draws test it (the glow buffer's
                     // sprites: their tiles).
                     let tiles = if framebuffer == frame.feedback.framebuffer {
@@ -1849,7 +1867,7 @@ impl FrameLoop {
                 let first = !self.shown_scene_begun;
                 self.shown_scene_begun = true;
                 let start = if first { start_depth(frame) } else { None };
-                match carry {
+                match (carry.load == DepthFrom::Screen, carry.store) {
                     (false, false) => targets.begin_scene(target, start),
                     (load, store) => targets.begin_carried_scene(target, start, load, store),
                 }

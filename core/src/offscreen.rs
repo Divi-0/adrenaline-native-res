@@ -387,9 +387,10 @@ pub static SHARED_DEPTH: core::sync::atomic::AtomicBool = core::sync::atomic::At
 /// 0x040cc000 test "less or equal" against the screen's depth and write
 /// none, so the car body hides them; drawn against a depth of their own,
 /// the tail lights' red halo lay over the car's rear). Only a framebuffer
-/// at its own x (not a tile of a wider one, `placement`) and whose runs
-/// write no depth: the Vita's off-screen targets are 1:1 and can take the
-/// screen's depth in but not give one back.
+/// at its own x (not a tile of a wider one, `placement`). The Vita's
+/// off-screen targets are 1:1 and can take the screen's depth in but not
+/// give one back: one whose runs write depth shares it only where the screen
+/// never goes on with what they wrote (`written_depth_links`).
 pub fn shares_screen_depth(frame: &crate::frame::Frame, framebuffer: u32) -> bool {
     let (base, x) = placement(frame.textures(), framebuffer);
     let shown = frame.shown_framebuffer;
@@ -399,9 +400,143 @@ pub fn shares_screen_depth(frame: &crate::frame::Frame, framebuffer: u32) -> boo
     match (frame.depth_buffer_of(framebuffer), frame.depth_buffer_of(shown)) {
         (Some(own), Some(screen)) if own == screen => {
             let draws = frame.draws();
-            runs(draws).all(|(run_framebuffer, range)| run_framebuffer != framebuffer || !writes_depth(&draws[range]))
+            if runs(draws).all(|(run_framebuffer, range)| run_framebuffer != framebuffer || !writes_depth(&draws[range])) {
+                return true;
+            }
+            // (The run the game copies to RAM is drawn apart, `copy_back`.)
+            if frame.copy_back.address == framebuffer {
+                return false;
+            }
+            // The screen's runs as they are drawn: joined over framebuffers without a target.
+            let mut chain: [(Range<usize>, bool); MAX_DEPTH_RUNS] = Default::default();
+            let mut count = 0;
+            for (run_framebuffer, range) in runs(draws).filter(|(run_framebuffer, _)| *run_framebuffer == shown || *run_framebuffer == framebuffer) {
+                if count == chain.len() {
+                    return false;
+                }
+                chain[count] = (range, run_framebuffer == shown);
+                count += 1;
+            }
+            written_depth_links(frame, &chain[..count]).is_some()
         }
         _ => false,
+    }
+}
+
+/// Off-screen runs that write depth share the screen's depth buffer too
+/// (`written_depth_links`; true, default since 2026-12-22); false: each
+/// starts at a depth of its own, as before. Debug `writtendepth`, replay
+/// `--no-written-depth`.
+pub static WRITTEN_DEPTH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Runs `written_depth_links` plans at most.
+pub const MAX_DEPTH_RUNS: usize = 16;
+
+/// The depth a run starts with.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum DepthFrom {
+    /// The background value: it reads none, or clears it first.
+    #[default]
+    Nothing,
+    /// What the screen's last run that stored it left.
+    Screen,
+    /// What the last off-screen run that stored it left.
+    Offscreen,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DepthLink {
+    pub load: DepthFrom,
+    /// A later run loads what this one leaves.
+    pub store: bool,
+}
+
+/// `depth_chain_carries` for a frame with off-screen runs that write the
+/// depth buffer they share with the screen: where each run of `chain`
+/// (range, true for the screen's) gets its depth from. Phantasy Star
+/// Portable's character creator (2026-12-22) fades from one race to the next
+/// so: each character drawn, with depth, into 0x040cc000 (its colour cleared,
+/// not its depth), that buffer blended over the screen, the next character.
+/// With a depth of their own (1, the near end: they test "greater or equal")
+/// nothing of them was drawn.
+///
+/// The GE's one buffer exactly, or None where the Vita can't follow it: the
+/// screen's draws test or add to a depth an off-screen run wrote (its target
+/// has a pixel per PSP pixel, the screen four), the depth before the frame's
+/// first run is asked for, or there are more than `MAX_DEPTH_RUNS` runs.
+pub fn written_depth_links(frame: &crate::frame::Frame, chain: &[(Range<usize>, bool)]) -> Option<[DepthLink; MAX_DEPTH_RUNS]> {
+    if !WRITTEN_DEPTH.load(core::sync::atomic::Ordering::Relaxed) || chain.len() > MAX_DEPTH_RUNS {
+        return None;
+    }
+    let mut links = [DepthLink::default(); MAX_DEPTH_RUNS];
+    // The run whose depth the buffer holds now.
+    let mut holder: Option<(usize, bool)> = None;
+    for (k, (range, screen)) in chain.iter().enumerate() {
+        let draws = &frame.draws()[range.clone()];
+        let writes = writes_depth(draws);
+        if !reads_depth(draws) && !writes {
+            continue;
+        }
+        if !clears_depth_first(frame, draws) {
+            // What it leaves is what it found, plus its own.
+            match holder {
+                // The screen's start depth: the caller's (core depth_carry).
+                None if *screen && k == 0 => {}
+                Some((from, true)) => {
+                    links[k].load = DepthFrom::Screen;
+                    links[from].store = true;
+                }
+                Some((from, false)) if !*screen => {
+                    links[k].load = DepthFrom::Offscreen;
+                    links[from].store = true;
+                }
+                _ => return None,
+            }
+        }
+        if writes {
+            holder = Some((k, *screen));
+        }
+    }
+    Some(links)
+}
+
+/// Whether the first of `draws` that tests depth sets the whole screen's,
+/// whatever was there: no depth from before them is seen.
+fn clears_depth_first(frame: &crate::frame::Frame, draws: &[Draw]) -> bool {
+    use crate::frame::draw_flags::{CACHED_VERTICES, CULL, RAW_VERTICES};
+    use crate::frame::test_flags::{ALPHA_TEST, COLOR_TEST, DEPTH_FUNCTION_SHIFT, DEPTH_TEST, DEPTH_WRITE_DISABLED, STENCIL_TEST};
+    let Some(draw) = draws.iter().find(|draw| draw.tests & DEPTH_TEST != 0) else {
+        return false;
+    };
+    if draw.tests & (ALPHA_TEST | COLOR_TEST | STENCIL_TEST | DEPTH_WRITE_DISABLED) != 0
+        || (draw.tests >> DEPTH_FUNCTION_SHIFT) & 7 != 1
+        || draw.flags & (RAW_VERTICES | CACHED_VERTICES | CULL) != 0
+        || draw.transform != 0
+        || (draw.scissor_left, draw.scissor_top) != (0, 0)
+        || draw.scissor_right < 479
+        || draw.scissor_bottom < 271
+    {
+        return false;
+    }
+    // One rectangle, or games' clears in upright strips side by side (the
+    // corners of each: two triangles).
+    let (mut corners, mut right) = (frame.draw_corners(draw), 0.0f32);
+    loop {
+        let mut strip = [crate::frame::FrameVertex::default(); 6];
+        for (k, corner) in strip.iter_mut().enumerate() {
+            match corners.next() {
+                Some(next) => *corner = *next,
+                None => return k == 0 && right >= 480.0,
+            }
+        }
+        let left = strip.iter().fold(f32::MAX, |least, corner| least.min(corner.x));
+        let end = strip.iter().fold(f32::MIN, |most, corner| most.max(corner.x));
+        // Widened to the screen's sides, a whole strip covers the screen.
+        let widened = strip.map(|corner| crate::frame::FrameVertex { x: if corner.x == left { 0.0 } else if corner.x == end { 480.0 } else { f32::NAN }, ..corner });
+        if left > right || !crate::hidden_draws::covers_screen(&widened) {
+            return false;
+        }
+        right = right.max(end);
     }
 }
 
@@ -653,9 +788,102 @@ mod tests {
         }
         assert_eq!(frame.depth_buffer_of(TRAIL), None);
         assert!(!shares_screen_depth(&frame, TRAIL));
-        // Its draws write depth.
+        // Its draws write depth and the screen goes on with it.
         frame.depth_buffers[1].address = depth;
         frame.draws[1].tests &= !DEPTH_WRITE_DISABLED;
+        frame.draws[2] = road;
+        frame.draw_count = 3;
+        assert!(!shares_screen_depth(&frame, TRAIL));
+    }
+
+    /// The draws of Phantasy Star Portable's character creator while its race
+    /// changes (2026-12-22): the background on the screen, then per
+    /// character the off-screen buffer cleared (its colour only), the
+    /// character drawn into it with depth, and the buffer blended over the
+    /// screen without a depth test; last the depth cleared for the menu.
+    fn race_fade(passes: usize) -> Box<crate::frame::Frame> {
+        use crate::frame::draw_flags::TEXTURED;
+        use crate::frame::test_flags::{DEPTH_FUNCTION_SHIFT, DEPTH_TEST, DEPTH_WRITE_DISABLED};
+        let clear = Draw { tests: DEPTH_TEST | 1 << DEPTH_FUNCTION_SHIFT, first_vertex: 0, vertex_count: 6, first_index: 0, index_count: 6, scissor_right: 479, scissor_bottom: 271, ..draw(SHOWN) };
+        let model = |framebuffer| Draw { tests: DEPTH_TEST | 7 << DEPTH_FUNCTION_SHIFT, ..draw(framebuffer) };
+        let blend = Draw { tests: DEPTH_WRITE_DISABLED, flags: TEXTURED, texture: 0, ..draw(SHOWN) };
+        let mut draws = vec![clear, model(SHOWN)];
+        for _ in 0..passes {
+            draws.extend([draw(TRAIL), model(TRAIL), model(TRAIL), blend]);
+        }
+        draws.extend([clear, model(SHOWN)]);
+        let mut frame = crate::frame::new_boxed_frame();
+        frame.shown_framebuffer = SHOWN;
+        frame.draws[..draws.len()].copy_from_slice(&draws);
+        frame.draw_count = draws.len() as u32;
+        for (k, (x, y)) in [(0.0, 0.0), (480.0, 0.0), (0.0, 272.0), (480.0, 0.0), (480.0, 272.0), (0.0, 272.0)].into_iter().enumerate() {
+            frame.vertices[k] = crate::frame::FrameVertex { x, y, ..Default::default() };
+            frame.indices[k] = k as u16;
+        }
+        (frame.vertex_count, frame.index_count) = (6, 6);
+        frame.textures[0] = texture(TRAIL, format::ABGR5551);
+        frame.texture_count = 1;
+        let (_, mut catalog) = frame.split();
+        catalog.note_depth_buffer(SHOWN, 0x0408_8000, 512);
+        catalog.note_depth_buffer(TRAIL, 0x0408_8000, 512);
+        frame
+    }
+
+    fn fade_chain(frame: &crate::frame::Frame) -> Vec<(Range<usize>, bool)> {
+        runs(frame.draws()).map(|(framebuffer, range)| (range, framebuffer == SHOWN)).collect()
+    }
+
+    /// The characters vanished during the fade: their buffer has the
+    /// screen's depth buffer and they write depth, so it started at a depth
+    /// of its own, 1, where "greater or equal" passes nothing.
+    #[test]
+    fn an_offscreen_run_that_writes_depth_shares_it_too() {
+        use DepthFrom::{Nothing, Offscreen, Screen};
+        let frame = race_fade(4);
+        assert!(shares_screen_depth(&frame, TRAIL));
+        assert!(shared_depth_read_late(&frame, |framebuffer| framebuffer == TRAIL));
+        let links = written_depth_links(&frame, &fade_chain(&frame)).unwrap();
+        let link = |load, store| DepthLink { load, store };
+        // Background; character, blend, ... the menu, which clears it first.
+        assert_eq!(links[0], link(Nothing, true));
+        assert_eq!(links[1], link(Screen, true), "the first character: the screen's depth");
+        assert_eq!(links[2], link(Nothing, false), "a blend has nothing to do with it");
+        assert_eq!(links[3], link(Offscreen, true), "the next one: what the first left");
+        assert_eq!(links[5], link(Offscreen, true));
+        assert_eq!(links[7], link(Offscreen, false), "nobody reads the last one's");
+        assert_eq!(links[8], link(Nothing, false));
+        let one = race_fade(1);
+        let links = written_depth_links(&one, &fade_chain(&one)).unwrap();
+        assert_eq!(links[..3], [link(Nothing, true), link(Screen, false), link(Nothing, false)]);
+    }
+
+    /// The Vita can't give an off-screen target's depth back to the screen
+    /// (it has a pixel per PSP pixel, the screen four): a screen that goes on
+    /// with what such a run wrote keeps the old way, as do longer chains.
+    #[test]
+    fn depth_written_off_screen_and_read_on_the_screen_is_not_shared() {
+        use crate::frame::test_flags::{DEPTH_TEST, DEPTH_WRITE_DISABLED};
+        let last_clear = |frame: &crate::frame::Frame| frame.draws().len() - 2;
+        // The last clear leaves out a part of the screen.
+        let mut frame = race_fade(2);
+        let clear = last_clear(&frame);
+        frame.draws[clear].scissor_right = 100;
+        assert!(!shares_screen_depth(&frame, TRAIL));
+        // No clear at all.
+        let mut frame = race_fade(2);
+        frame.draws[clear].tests = 0;
+        assert!(!shares_screen_depth(&frame, TRAIL));
+        // A blend that tests the depth.
+        let mut frame = race_fade(2);
+        frame.draws[5].tests = DEPTH_TEST | DEPTH_WRITE_DISABLED | 6 << crate::frame::test_flags::DEPTH_FUNCTION_SHIFT;
+        assert!(!shares_screen_depth(&frame, TRAIL));
+        // More runs than are planned.
+        assert!(shares_screen_depth(&race_fade(7), TRAIL));
+        assert!(!shares_screen_depth(&race_fade(8), TRAIL));
+        // Off-screen first in the frame: the depth before it is unknown.
+        let mut frame = race_fade(2);
+        frame.draws[0].framebuffer = 0x0420_0000;
+        frame.draws[1].framebuffer = 0x0420_0000;
         assert!(!shares_screen_depth(&frame, TRAIL));
     }
 

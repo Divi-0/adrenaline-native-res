@@ -159,6 +159,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-vertex-fog") {
         nativeres_core::transform::FOG_8BIT.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-written-depth`: those that write depth keep one of their own, as
+    // before 2026-12-22 (core `offscreen::WRITTEN_DEPTH`).
+    if args.iter().any(|arg| arg == "--no-written-depth") {
+        nativeres_core::offscreen::WRITTEN_DEPTH.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-shared-depth`: off-screen runs that share the screen's depth
     // buffer test a depth of their own, as before 2026-12-10 (core
     // `offscreen::SHARED_DEPTH`).

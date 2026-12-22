@@ -502,6 +502,8 @@ pub unsafe fn targets() -> &'static mut Targets {
     TARGETS.get()
 }
 
+/// `offscreen_depth`'s surfaces, made at first use.
+static OFFSCREEN_DEPTH: SingleThreaded<Option<[gxm::DepthStencilSurface; 3]>> = SingleThreaded::new(None);
 /// The depth/stencil surface all targets (and the GPU unswizzle) share,
 /// made on first use; null if it can't be.
 static SHARED_DEPTH: SingleThreaded<Option<gxm::DepthStencilSurface>> = SingleThreaded::new(None);
@@ -712,6 +714,22 @@ pub fn release_split_depth() -> bool {
     }
     render_log::line(format_args!("split depth: CDRAM given back{}\n", if borrowed { " to the movies' reserve" } else { " for an off-screen target" }));
     true
+}
+
+/// Surfaces to keep an off-screen run's depth in for the next one (store,
+/// load, both: `split_surfaces`), in the shared depth's memory: GXM leaves
+/// that alone in scenes that don't force a store. None while the split depth
+/// itself lies there (no CDRAM for it): the screen's depth is in it.
+fn offscreen_depth() -> Option<&'static [gxm::DepthStencilSurface; 3]> {
+    // Safe: display thread only; the statics never move, the memory is never freed.
+    let (split, shared, own) = unsafe { (SPLIT_DEPTH.get(), *SHARED_DEPTH_BASE.get(), OFFSCREEN_DEPTH.get()) };
+    if split.cdram.is_none() || shared.is_null() {
+        return None;
+    }
+    if own.is_none() {
+        *own = split_surfaces(shared);
+    }
+    own.as_ref()
 }
 
 pub fn shared_depth() -> *const gxm::DepthStencilSurface {
@@ -966,11 +984,18 @@ impl Targets {
     /// (`draw::set_target_size`). Before its end the caller sets the size
     /// back to 960x544. `start_depth`: the depth the scene starts with
     /// (core `copy_back::start_depth`); None: GXM's default, 1.
-    pub fn begin_offscreen_scene(&mut self, index: usize, render_count: u32, origin_x: u32, start_depth: Option<f32>) {
+    /// `own`: the depth the last off-screen run left loaded, and this one's
+    /// stored for the next (`offscreen_depth`; core `written_depth_links`).
+    pub fn begin_offscreen_scene(&mut self, index: usize, render_count: u32, origin_x: u32, start_depth: Option<f32>, own: (bool, bool)) {
         let target = &mut self.offscreen[index];
         target.last_used = render_count;
         target.generation = next_generation();
-        let depth = with_background(shared_depth(), start_depth);
+        let depth = match (offscreen_depth(), own) {
+            (Some(surfaces), (true, true)) => &surfaces[2] as *const gxm::DepthStencilSurface,
+            (Some(surfaces), (true, false)) => &surfaces[1] as *const gxm::DepthStencilSurface,
+            (Some(surfaces), (false, true)) => with_background(&surfaces[0], start_depth),
+            _ => with_background(shared_depth(), start_depth),
+        };
         // Safe: the display thread's context; a target that exists has the
         // shared depth surface (960 wide, so it covers 480x272).
         let result = unsafe {
@@ -1093,6 +1118,12 @@ impl Targets {
     /// first: `SplitDepth`). Once per frame, before its scenes.
     pub fn can_split() -> bool {
         split_depth(false).is_some()
+    }
+
+    /// Whether an off-screen run's depth can be kept for the next one
+    /// (`offscreen_depth`).
+    pub fn can_keep_offscreen_depth() -> bool {
+        offscreen_depth().is_some()
     }
 
     /// `can_split` for a frame whose scenes of the screen carry the depth
