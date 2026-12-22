@@ -170,9 +170,11 @@ pub fn ge_positions(title_id: &[u8]) -> bool {
 /// Vita draws, 2026-12-22) some games get closer with it (Phantasy Star
 /// Portable's hub 3.623 -> 3.574, Need for Speed's guard rail 2.957 ->
 /// 2.663), others farther: Final Fantasy's field 2.119 -> 2.142 and Monster
-/// Hunter's camp 5.363 -> 5.388, nearly all of it by one full-screen light
-/// layer each, which the offset makes 0.05 .. 0.08 level brighter where our
-/// picture is 0.5 .. 0.8 level too bright already.
+/// Hunter's camp 5.363 -> 5.388, all of it by one full-screen blended layer
+/// each, which the offset makes 0.05 .. 0.08 level brighter where our picture
+/// is 0.5 .. 0.8 level too bright already. (Monster Hunter's intro, 12.577 ->
+/// 12.629, by its terrain.) No property of the draws was found that tells
+/// the two kinds apart.
 const SHIFTED_GAMES: &[&[u8]] = &[];
 
 /// Whether the game `title_id` (NUL-terminated or not) is one of them.
