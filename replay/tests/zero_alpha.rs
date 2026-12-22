@@ -38,14 +38,15 @@ fn replay(dump: &Path, picture: &Path, on: &str, texels: &str) -> String {
 /// than `least` triangles left out (with `texels` "1" also those that sample
 /// only transparent texels, more than `least_texels` of them).
 fn same_picture_with_fewer_triangles(name: &str, texels: &str, least: u32, least_texels: u32) {
-    let dump = tests_dir().join(format!("dumps/gow_UCES00842/{name}.bin"));
+    let dump = tests_dir().join(format!("dumps/{name}.bin"));
     if !dump.exists() {
         eprintln!("skipped: no {}", dump.display());
         return;
     }
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
     std::fs::create_dir_all(&out).unwrap();
-    let (all, culled) = (out.join(format!("gow-{name}-alpha-all.png")), out.join(format!("gow-{name}-alpha-culled-{texels}.png")));
+    let name = name.replace('/', "-");
+    let (all, culled) = (out.join(format!("{name}-alpha-all.png")), out.join(format!("{name}-alpha-culled-{texels}.png")));
     replay(&dump, &all, "0", "0");
     let text = replay(&dump, &culled, "1", texels);
     // "zero alpha: <kept> triangles kept, <culled> culled (<n> by their texels)"
@@ -63,24 +64,24 @@ fn same_picture_with_fewer_triangles(name: &str, texels: &str, least: u32, least
 
 #[test]
 fn zero_alpha_triangles_change_nothing_in_god_of_wars_gameplay() {
-    same_picture_with_fewer_triangles("game", "0", LEAST_GAME, 0);
+    same_picture_with_fewer_triangles("gow_UCES00842/game", "0", LEAST_GAME, 0);
 }
 
 /// God of War's light streaks: 256x32 index
 /// textures transparent but for a few columns.
 #[test]
 fn transparent_texel_triangles_change_nothing_in_god_of_wars_gameplay() {
-    same_picture_with_fewer_triangles("game", "1", LEAST_GAME + LEAST_GAME_TEXELS, LEAST_GAME_TEXELS);
+    same_picture_with_fewer_triangles("gow_UCES00842/game", "1", LEAST_GAME + LEAST_GAME_TEXELS, LEAST_GAME_TEXELS);
 }
 
 #[test]
 fn transparent_texel_triangles_change_nothing_on_god_of_wars_title() {
-    same_picture_with_fewer_triangles("title", "1", LEAST_TITLE + LEAST_TITLE_TEXELS, LEAST_TITLE_TEXELS);
+    same_picture_with_fewer_triangles("gow_UCES00842/title", "1", LEAST_TITLE + LEAST_TITLE_TEXELS, LEAST_TITLE_TEXELS);
 }
 
 #[test]
 fn zero_alpha_triangles_change_nothing_on_god_of_wars_title() {
-    same_picture_with_fewer_triangles("title", "0", LEAST_TITLE, 0);
+    same_picture_with_fewer_triangles("gow_UCES00842/title", "0", LEAST_TITLE, 0);
 }
 
 /// 2026-11-26: the triangles left out in the two dumps (the frame drawn twice).
@@ -89,3 +90,12 @@ const LEAST_TITLE: u32 = 450; // 507 of 1,471
 /// 2026-11-26: by their texels as well (lab count: 426 and 60, frame drawn twice).
 const LEAST_GAME_TEXELS: u32 = 300;
 const LEAST_TITLE_TEXELS: u32 = 40;
+
+/// Phantasy Star Portable's faded-out layers: "alpha > 0" into 5551, dithered
+/// and with depth written, which only the alpha test keeps from the target
+/// (`zero_alpha::rejects_zero`).
+#[test]
+fn faded_layers_change_nothing_on_phantasy_star_portables_title_and_menu() {
+    same_picture_with_fewer_triangles("psp1_ULES01218/title", "0", 40, 0);
+    same_picture_with_fewer_triangles("psp1_ULES01218/menu", "0", 200, 0);
+}

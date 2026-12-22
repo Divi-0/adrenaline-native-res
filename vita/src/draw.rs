@@ -1468,6 +1468,12 @@ pub static INVISIBLE_SOURCES: AtomicI32 = AtomicI32::new(1);
 /// 2026-12-21, the test left to the blend (a dithered one moved the pixels).
 pub static REJECTED_COLORS: AtomicI32 = AtomicI32::new(1);
 
+/// Raw layers facing the screen at one depth (core `plane_depth`) whose alpha
+/// test fails alpha 0 join the zero-alpha cull whatever they write (core
+/// `zero_alpha::rejects_zero`): the GE writes nothing there. 1 = on
+/// (default), 0 = drawn, the test killing every fragment. Debug `fadedlayers`.
+pub static FADED_LAYERS: AtomicI32 = AtomicI32::new(1);
+
 /// Untextured dithered normal alpha blends into 5551 whose vertices are all
 /// white with alphas of at most 15 get the white-source frame-read program
 /// (core frame.rs `ReadWay::NormalWhite`: the same picture without the
@@ -3540,7 +3546,8 @@ impl Draws {
     /// `draw_indices`, drawn as `self.index_primitive`) without the
     /// triangles whose three corners end up with alpha 0, built in the frame
     /// pool, where a fragment of alpha 0 leaves the target as it is (core
-    /// `zero_alpha::keeps_target`): the same picture. Raw vertices by their
+    /// `zero_alpha::keeps_target`; or fails the alpha test, `FADED_LAYERS`):
+    /// the same picture. Raw vertices by their
     /// own alpha bytes, where the colour rules keep 0 at 0 (God of War's
     /// cloud layer, ~40 short strips), the frame's screen-space vertices as
     /// they are. Raw vertices left in PSP RAM (zero copy) are in memory that
@@ -3556,20 +3563,27 @@ impl Draws {
         if ZERO_ALPHA.load(Ordering::Relaxed) == 0
             || index_count == 0
             || index_count as usize > ZERO_ALPHA_MOST_INDICES
-            || !zero_alpha::keeps_target(frame, draw)
         {
             return None;
         }
+        let keeps_target = zero_alpha::keeps_target(frame, draw);
+        // (Only layers the CPU looked at for their depth already: 3D games
+        // draw hundreds of alpha-tested meshes that never fade out.)
+        let faded = || FADED_LAYERS.load(Ordering::Relaxed) != 0 && self.plane.is_some() && draw.flags & draw_flags::RAW_VERTICES != 0 && zero_alpha::rejects_zero(draw);
+        if !keeps_target && !faded() {
+            return None;
+        }
         let start = draw_clock();
-        let list = self.zero_alpha_list(frame, draw, source, indices, index_count);
+        let list = self.zero_alpha_list(frame, draw, source, indices, index_count, keeps_target);
         stats().alpha0_us += draw_clock().wrapping_sub(start);
         list
     }
 
-    /// `cull_zero_alpha` for a draw that keeps the target where its alpha is 0.
+    /// `cull_zero_alpha` for a draw that keeps the target where its alpha is 0
+    /// (`by_texels`: the texels' too).
     /// Not inlined: its two index lists (16 KiB of stack) exist only while it runs.
     #[inline(never)]
-    fn zero_alpha_list(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, indices: *const u16, index_count: u32) -> Option<(*const u16, u32)> {
+    fn zero_alpha_list(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, indices: *const u16, index_count: u32, by_texels: bool) -> Option<(*const u16, u32)> {
         let stored = source.stored?;
         let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
         let strip = self.index_primitive == gxm::PRIMITIVE_TRIANGLE_STRIP;
@@ -3596,7 +3610,7 @@ impl Draws {
         if mode != 3 && remembered && !self.zero_alpha_memo.due(key, draw.index_count) {
             return None;
         }
-        let texels = texel_test(frame, draw);
+        let texels = if by_texels { texel_test(frame, draw) } else { None };
         // What is known of the corners: raw vertices' alpha bytes (where
         // the colour rules keep 0 at 0) and texture coordinates (where the
         // texel test applies), or the frame's vertices as they are.

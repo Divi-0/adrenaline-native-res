@@ -18,6 +18,11 @@
 //! of ~100 triangles that fades to alpha 0 over most of the sky (62 % of the
 //! layer's fragments in its first gameplay scene, ~0.9 screens a frame).
 //!
+//! An alpha test that fails alpha 0 does the same for any blend, target
+//! format, dither, depth or stencil write: the GE writes nothing for such a
+//! fragment (`rejects_zero`). Phantasy Star Portable's title draws layers
+//! that are faded out over up to the whole screen, "alpha > 0" into 5551.
+//!
 //! - `keeps_target`: the draw's blend and state.
 //! - `raw_zero_stays_zero`, `RawAlphas`: raw vertices (in PSP RAM or the
 //!   raw arena), whose final alpha the vertex program works out from the
@@ -100,6 +105,13 @@ pub fn alpha_test_passes(tests: u32, alpha: u8) -> bool {
         6 => value > reference,
         _ => value >= reference,
     }
+}
+
+/// True if a fragment of `draw` with alpha 0 fails its alpha test: the GE
+/// writes nothing for it then, no colour, depth or stencil (DrawPixel.cpp
+/// DrawSinglePixel, the `return` after AlphaTestPassed).
+pub fn rejects_zero(draw: &Draw) -> bool {
+    !alpha_test_passes(draw.tests, 0)
 }
 
 /// True if the alpha test of `tests` fails every alpha from `lowest` to
@@ -693,6 +705,12 @@ mod tests {
         assert!(!alpha_test_rejects_all(0xFF00_6703, 255, 255));
         // No test, "always": everything passes; "never": nothing does.
         assert!(!alpha_test_rejects_all(0, 0, 0));
+        // `rejects_zero`: Phantasy Star Portable's title layers ("alpha > 0"
+        // into 5551, dithered, depth written); not without a test or one that
+        // passes 0 (">= 0", "always").
+        let layer = Draw { blend: BLEND_ENABLED | 4 | 1 << 4, tests: 0xFF00_6703, ..Draw::default() };
+        assert!(rejects_zero(&layer));
+        assert!([test_flags::DEPTH_TEST, 0xFF00_7703, 0xFF00_1703].iter().all(|&tests| !rejects_zero(&Draw { tests, ..layer })));
         assert!(!alpha_test_rejects_all(test(1, 0, 0xFF), 0, 0));
         assert!(alpha_test_rejects_all(test(0, 0, 0xFF), 0, 255));
         // ">= 128" of alphas 0..127, both ends; "< 64" of 64..255.

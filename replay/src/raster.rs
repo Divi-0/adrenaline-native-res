@@ -1171,12 +1171,20 @@ fn draw_one_black(
 
 /// True where the Vita's draw loop leaves `draw`'s triangles with three
 /// corners of alpha 0 out (draw.rs `cull_zero_alpha`): the draw keeps the
-/// target there (core `zero_alpha::keeps_target`), and its vertices' final
+/// target there (core `zero_alpha::keeps_target`, or fails its alpha test,
+/// `zero_alpha::rejects_zero`), and its vertices' final
 /// alphas are known: raw vertices with a colour of their own that the colour
 /// rules leave at 0, or screen-space vertices of the frame.
 fn culls_zero_alpha(frame: &Frame, draw: &Draw) -> bool {
     use nativeres_core::zero_alpha;
-    if !zero_alpha::keeps_target(frame, draw) {
+    // (Faded layers: draw.rs `FADED_LAYERS`.)
+    let one_depth = || {
+        use nativeres_core::plane_depth::{depths, Vertices};
+        let stored = frame.stored_indices(draw)?;
+        depths(frame, draw, stored, Vertices::of(frame, draw, None)?).one()
+    };
+    let faded = || draw.flags & draw_flags::RAW_VERTICES != 0 && zero_alpha::rejects_zero(draw) && one_depth().is_some();
+    if !zero_alpha::keeps_target(frame, draw) && !faded() {
         return false;
     }
     if draw.flags & draw_flags::RAW_VERTICES != 0 {
