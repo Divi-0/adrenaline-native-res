@@ -115,5 +115,6 @@ pub mod triple_buffer;
 pub mod uniform_layout;
 pub mod vertex;
 pub mod vertex_cache;
+pub mod vertex_room;
 pub mod vram_requests;
 pub mod zero_alpha;

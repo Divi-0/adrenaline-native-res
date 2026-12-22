@@ -2356,19 +2356,41 @@ impl Frame {
     /// `screen_corners` with `part` of a GPU-lit colour as the corners'
     /// colour (`lighting::LitPart`; corners not lit by the GPU keep theirs).
     pub fn screen_corners_part<'a>(&'a self, draw: &Draw, part: crate::lighting::LitPart) -> impl Iterator<Item = FrameVertex> + 'a {
+        self.corners_part_over(draw, part, None)
+    }
+
+    /// `screen_corners`, those of a raw draw from `copied` if it is given: a
+    /// copy of the vertices the GPU reads in place (`draw_flags::
+    /// RAW_PSP_RAM`), which gives no corners without one.
+    pub fn screen_corners_over<'a>(&'a self, draw: &Draw, copied: Option<crate::vertex_room::Copied<'a>>) -> impl Iterator<Item = FrameVertex> + 'a {
+        self.corners_part_over(draw, crate::lighting::LitPart::Whole, copied)
+    }
+
+    fn corners_part_over<'a>(
+        &'a self,
+        draw: &Draw,
+        part: crate::lighting::LitPart,
+        copied: Option<crate::vertex_room::Copied<'a>>,
+    ) -> impl Iterator<Item = FrameVertex> + 'a {
         let transform = self.transform_of(draw).copied();
         let raw = match self.raw_transform_of(draw) {
-            Some((transform, camera)) if draw.flags & draw_flags::RAW_PSP_RAM == 0 => Some(crate::raw_vertex::RawCorners::new(
-                self,
-                draw.first_vertex,
-                draw.vertex_format,
-                (*transform, *camera),
-                self.raw_colors_of(draw).copied().unwrap_or_default(),
-                self.bones_of(draw),
-                self.draw_indices(draw),
-                draw.flags & draw_flags::RAW_SPRITES != 0,
-            )
-            .with_part(part)),
+            Some((transform, camera)) if copied.is_some() || draw.flags & draw_flags::RAW_PSP_RAM == 0 => {
+                let corners = crate::raw_vertex::RawCorners::new(
+                    self,
+                    draw.first_vertex,
+                    draw.vertex_format,
+                    (*transform, *camera),
+                    self.raw_colors_of(draw).copied().unwrap_or_default(),
+                    self.bones_of(draw),
+                    self.draw_indices(draw),
+                    draw.flags & draw_flags::RAW_SPRITES != 0,
+                )
+                .with_part(part);
+                Some(match copied {
+                    Some(copied) => corners.over_from(copied.bytes, copied.skipped),
+                    None => corners,
+                })
+            }
             _ => None,
         };
         let lights = transform.and_then(|transform| self.light_set_of(&transform)).copied();

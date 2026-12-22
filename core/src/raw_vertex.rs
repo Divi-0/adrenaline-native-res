@@ -311,6 +311,8 @@ pub struct RawCorners<'a, I: Iterator<Item = u16>> {
     indices: I,
     bytes: &'a [u8],
     window: usize,
+    /// Bytes after vertex 0 missing at the start of `bytes` (`over_from`).
+    skipped: usize,
     stride: usize,
     format: VertexFormat,
     layout: VertexLayout,
@@ -379,6 +381,7 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
             indices,
             bytes: frame.raw_bytes(),
             window: window as usize,
+            skipped: 0,
             stride: layout.size as usize,
             format,
             layout,
@@ -417,8 +420,14 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
 
     /// The vertices read from `bytes` (vertex 0 at the start) instead of
     /// the frame's raw arena: copies of those the GPU reads from PSP RAM.
-    pub fn over(mut self, bytes: &'a [u8]) -> Self {
-        (self.bytes, self.window) = (bytes, 0);
+    pub fn over(self, bytes: &'a [u8]) -> Self {
+        self.over_from(bytes, 0)
+    }
+
+    /// `over` with a copy of the vertices from byte `skipped` after vertex 0
+    /// on, before which no index of the draw reads.
+    pub fn over_from(mut self, bytes: &'a [u8], skipped: usize) -> Self {
+        (self.bytes, self.window, self.skipped) = (bytes, 0, skipped);
         self
     }
 
@@ -435,7 +444,7 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
     }
 
     fn clip_vertex(&self, index: u16) -> Option<ClipVertex> {
-        let offset = self.window + index as usize * self.stride;
+        let offset = (self.window + index as usize * self.stride).checked_sub(self.skipped)?;
         let fields = decode_raw(self.bytes, offset, self.format, &self.layout)?;
         let (model, normal) = raw_blocks::model_space(self.format, self.bones, fields.position, &fields.weights, fields.normal);
         let mut vertex = raw_blocks::clip_vertex(&self.transform, &self.camera, &self.colors, &self.uv, model, self.texcoord(&fields), fields.color);
@@ -454,7 +463,7 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
     /// unskinned positions only; the camera's depth scale and centre back
     /// to float24 values (they were divided by 65535).
     fn exact_z(&self, index: u16) -> Option<f32> {
-        let offset = self.window + index as usize * self.stride;
+        let offset = (self.window + index as usize * self.stride).checked_sub(self.skipped)?;
         let fields = decode_raw(self.bytes, offset, self.format, &self.layout)?;
         let (model, _) = raw_blocks::model_space(self.format, self.bones, fields.position, &fields.weights, fields.normal);
         let float24 = |value: f32| f32::from_bits((value.to_bits() + 0x80) & 0xFFFF_FF00);
@@ -469,7 +478,7 @@ impl<'a, I: Iterator<Item = u16>> RawCorners<'a, I> {
     /// colour and depth from B, flat (w 1). `None` if a corner is behind
     /// the near plane (the sprite is left out) or unreadable.
     fn sprite_corner(&self, index: u16) -> Option<FrameVertex> {
-        let offset = self.window + 2 * index as usize * self.stride;
+        let offset = (self.window + 2 * index as usize * self.stride).checked_sub(self.skipped)?;
         let corner = |offset: usize| -> Option<FrameVertex> {
             let fields = decode_raw(self.bytes, offset, self.format, &self.layout)?;
             let (model, _) = raw_blocks::model_space(self.format, &[], fields.position, &[], fields.normal);

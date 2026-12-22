@@ -62,6 +62,18 @@ pub fn faces_screen(transform: &RawTransform, camera: &RawCamera) -> bool {
     })
 }
 
+/// Whether a layer that faces the screen (`faces_screen`) is turned on it, or
+/// skewed: clip x depends on its model y, or y on x. (Not its z: a projection
+/// may shift the layers sideways by their depth, as Phantasy Star Portable's
+/// does; each is upright all the same.) Products of exact zeros only.
+pub fn turned(transform: &RawTransform, camera: &RawCamera) -> bool {
+    let depends = |row: usize, column: usize| {
+        let through = |k: usize| (0..3).map(|r| (camera.view[k][r] * transform.world[r][column]).abs()).sum::<f32>();
+        (0..3).any(|k| camera.projection[row][k] != 0.0 && through(k) != 0.0)
+    };
+    depends(0, 1) || depends(1, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

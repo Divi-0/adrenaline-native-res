@@ -238,6 +238,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-texel-snap") {
         nativeres_core::texel_grid::TEXEL_SNAP.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-raw-layers`: raw layers facing the screen in perspective are not
+    // on the texel grid (core `texel_grid::RAW_LAYERS`, debug `rawlayers 0`).
+    if args.iter().any(|arg| arg == "--no-raw-layers") {
+        nativeres_core::texel_grid::RAW_LAYERS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-uv-centre`: draws a hair off one texel per pixel keep their own
     // filter, as before 2026-12-10 (core `texel_grid::UV_CENTRE`, debug
     // `uvcentre 0`).
@@ -749,6 +754,38 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         frame.bone_float_count,
         nativeres_core::frame::MAX_BONE_FLOATS
     );
+    // REPLAY_GRID_COST=1: what asking the frame's draws whether they are on
+    // the texel grid takes: the raw layers in perspective (core
+    // `texel_grid::RAW_LAYERS`) and the others apart; 2: each such layer.
+    if let Some(level) = std::env::var_os("REPLAY_GRID_COST") {
+        use nativeres_core::{frame::draw_flags, texel_grid};
+        use std::sync::atomic::Ordering::Relaxed;
+        // Draws asked, their corners, corners looked at, draws on the grid, corners placed.
+        let mut sums = [[0usize; 5]; 2];
+        let on = texel_grid::RAW_LAYERS.load(Relaxed);
+        for (index, draw) in frame.draws().iter().enumerate().filter(|(_, draw)| texel_grid::may_be_on_grid(&frame, draw)) {
+            texel_grid::RAW_LAYERS.store(false, Relaxed);
+            let layer = draw.flags & draw_flags::RAW_VERTICES != 0 && !texel_grid::may_be_on_grid(&frame, draw);
+            texel_grid::RAW_LAYERS.store(on, Relaxed);
+            let mut kept = texel_grid::KeptCorners::new();
+            let grid = texel_grid::grid_sampling_keeping(&frame, draw, None, &mut kept);
+            let corners: Vec<u16> = frame.draw_indices(draw).collect();
+            let placed = grid.filter(|grid| grid.is_placed()).map_or(0, |grid| 3 * grid.triangles);
+            for (sum, add) in sums[layer as usize].iter_mut().zip([1, corners.len(), kept.looked_at(), grid.is_some() as usize, placed]) {
+                *sum += add;
+            }
+            if layer && level == "2" {
+                let stride = nativeres_core::vertex::VertexFormat(draw.vertex_format).layout().size as usize;
+                let span = corners.iter().max().map_or(0, |&last| (last - corners.iter().min().unwrap_or(&0)) as usize + 1);
+                let kind = grid.map_or("no", |grid| if grid.is_centre() { "centre" } else if grid.turns { "turns" } else if grid.is_nearest() { "nearest" } else { "offsets" });
+                let invisible = !frame.screen_corners(draw).any(|corner| corner.color >> 24 != 0);
+                println!("grid layer: draw {index}, {} corners, {} looked at, {} vertices of {stride} bytes, depth tested {}, invisible {invisible}: {kind}", corners.len(), kept.looked_at(), span, draw.tests & nativeres_core::frame::test_flags::DEPTH_TEST != 0);
+            }
+        }
+        for (name, [asked, corners, looked, on, placed]) in ["others", "raw layers"].iter().zip(sums) {
+            println!("grid cost: {name}: {asked} asked with {corners} corners, {looked} looked at, {on} on the grid, {placed} corners placed");
+        }
+    }
     // REPLAY_GRID_MEMO_CHECK=1: every draw's texel grid result through the
     // display thread's memo (core `texel_grid::grid_sampling_memo`), once
     // when it is new and once remembered, against testing it anew: must be
@@ -757,21 +794,51 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
     if std::env::var_os("REPLAY_GRID_MEMO_CHECK").is_some() {
         let mut memo = nativeres_core::texel_grid::GridMemo::new();
         let (mut grid, mut differ) = (0, 0);
+        let (mut in_place, mut in_place_grid) = (0, 0);
+        let mut room = nativeres_core::vertex_room::VertexRoom::new();
         for _ in 0..2 {
             for draw in frame.draws() {
                 let fresh = nativeres_core::texel_grid::grid_sampling(&frame, draw);
-                let remembered = nativeres_core::texel_grid::grid_sampling_memo(&frame, draw, &mut memo);
+                let remembered = nativeres_core::texel_grid::grid_sampling_memo(&frame, draw, None, &mut memo);
                 grid += fresh.is_some() as u32;
                 let mut kept = nativeres_core::texel_grid::KeptCorners::new();
-                let keeping = nativeres_core::texel_grid::grid_sampling_keeping(&frame, draw, &mut kept);
+                let keeping = nativeres_core::texel_grid::grid_sampling_keeping(&frame, draw, None, &mut kept);
                 differ += (fresh != remembered || fresh != keeping) as u32;
+                // A raw draw as if the GPU read its vertices in place from PSP
+                // RAM, from a copy of them (`copy_in_place`): the same.
+                let bytes = frame.raw_bytes();
+                let mut from_ram = *draw;
+                from_ram.flags |= nativeres_core::frame::draw_flags::RAW_PSP_RAM;
+                nativeres_core::texel_grid::copy_in_place(&frame, &from_ram, &mut room, &mut |offset, count, words| {
+                    // (Not at the room's start, as a copy from a word begins.)
+                    let skip = offset & 3;
+                    let from = bytes.get(draw.first_vertex as usize + offset..)?.get(..count)?;
+                    words.fill(0x7FC0_DEAD);
+                    let end = skip + count;
+                    for (at, byte) in (skip..end).zip(from) {
+                        words[at / 4] = words[at / 4] & !(0xFF << (at % 4 * 8)) | (*byte as u32) << (at % 4 * 8);
+                    }
+                    Some(skip)
+                });
+                if draw.flags & nativeres_core::frame::draw_flags::RAW_VERTICES != 0 && room.copied().is_some() {
+                    in_place += 1;
+                    in_place_grid += fresh.is_some() as u32;
+                    let mut kept = nativeres_core::texel_grid::KeptCorners::new();
+                    differ += (fresh != nativeres_core::texel_grid::grid_sampling_over(&frame, &from_ram, room.copied())) as u32;
+                    differ += (fresh != nativeres_core::texel_grid::grid_sampling_memo(&frame, &from_ram, room.copied(), &mut memo)) as u32;
+                    differ += (fresh != nativeres_core::texel_grid::grid_sampling_keeping(&frame, &from_ram, room.copied(), &mut kept)) as u32;
+                }
                 let Some(sampling) = fresh.filter(|sampling| sampling.is_centre()) else { continue };
-                let placed = |kept| {
+                let placed_from = |draw: &nativeres_core::frame::Draw, copied, kept| {
                     let mut out = vec![nativeres_core::frame::FrameVertex::default(); 3 * sampling.triangles];
-                    let whole = nativeres_core::texel_grid::placed_corners(&frame, draw, &sampling, kept, &mut out);
+                    let whole = nativeres_core::texel_grid::placed_corners(&frame, draw, &sampling, copied, kept, &mut out);
                     whole.then(|| out.iter().map(|corner| [corner.x, corner.y, corner.z, corner.w, corner.u, corner.v, corner.fog, f32::from_bits(corner.color)].map(f32::to_bits)).collect::<Vec<_>>())
                 };
-                differ += (placed(None) != placed(Some(&kept))) as u32;
+                let placed = placed_from(draw, None, None);
+                differ += (placed != placed_from(draw, None, Some(&kept))) as u32;
+                if room.copied().is_some() {
+                    differ += (placed != placed_from(&from_ram, room.copied(), None)) as u32;
+                }
             }
         }
         // Nearest draws by `texel_turns` and by `turn` alone: the same.
@@ -786,7 +853,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
                 let sampling = nativeres_core::texel_grid::grid_sampling(&frame, draw);
                 let placed = sampling.filter(|sampling| sampling.turns).map(|sampling| {
                     let mut out = vec![nativeres_core::frame::FrameVertex::default(); 3 * sampling.triangles];
-                    let whole = nativeres_core::texel_grid::placed_corners(&frame, draw, &sampling, None, &mut out);
+                    let whole = nativeres_core::texel_grid::placed_corners(&frame, draw, &sampling, None, None, &mut out);
                     (whole, out.iter().map(|corner| [corner.x, corner.y, corner.z, corner.w, corner.u, corner.v, corner.fog, f32::from_bits(corner.color)].map(f32::to_bits)).collect::<Vec<_>>())
                 });
                 (sampling, placed)
@@ -810,6 +877,7 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
             TRIANGLES.load(Relaxed) - triangles_before,
             TRIANGLES_ASKED.load(Relaxed) - triangles_asked_before
         );
+        println!("grid in place: {in_place} raw draws twice, {in_place_grid} on the grid");
         println!("grid memo check: {} draws twice, {grid} on the grid, {} memo hits, {differ} differ", frame.draws().len(), memo.hits);
     }
     let broken = frame.unfogged_draws_with_fog();
