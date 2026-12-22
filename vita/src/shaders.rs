@@ -80,7 +80,7 @@ static BURST: SingleThreaded<(u32, u64)> = SingleThreaded::new((0, 0));
 /// ~3.5 KB a vertex program).
 const UNPACKED_ROOM_BYTES: usize = 16 * 1024;
 /// Such blocks counted in the memory plan (a game with more takes more; the
-/// most seen: Need for Speed's race, 42 programs, 58 KB).
+/// most seen: God of War and Monster Hunter Freedom, 64 KB).
 const PLANNED_ROOMS: usize = 4;
 
 /// Memory plan (tools/memcheck.py): the unpacked programs.
