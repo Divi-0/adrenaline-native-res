@@ -207,6 +207,9 @@ fn slope_gxp(kind: Kind) -> Option<*const gxm::Program> {
 /// 0): uniforms set through the parameters of `a` land where `b` reads them.
 /// (`extra` in a buffer of its own adds an unnamed parameter for the buffer.)
 fn extends_uniforms(a: *const gxm::Program, b: *const gxm::Program, extra: &[u8]) -> bool {
+    if a.is_null() || b.is_null() {
+        return false; // (a packed program that couldn't be unpacked)
+    }
     // Safe: checked programs; parameters and names come from them.
     unsafe {
         let count = gxm::sceGxmProgramGetParameterCount(a);
@@ -242,6 +245,9 @@ fn extends_uniforms(a: *const gxm::Program, b: *const gxm::Program, extra: &[u8]
 /// places, sizes) and default uniform buffer: uniforms set through the
 /// parameters of `a` land where `b` reads them.
 fn same_uniforms(a: *const gxm::Program, b: *const gxm::Program) -> bool {
+    if a.is_null() || b.is_null() {
+        return false; // (a packed program that couldn't be unpacked)
+    }
     // Safe: checked programs; parameters and names come from them.
     unsafe {
         let count = gxm::sceGxmProgramGetParameterCount(a);

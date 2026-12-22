@@ -878,7 +878,7 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} stencil_tile_draws={} stencil_tiles={}/{} masked_alpha_tests={} mask_test_draws={} nospec_draws={} plain_program_draws={} magnified_draws={} magnified_missed={} magnified={}us",
+        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} stencil_tile_draws={} stencil_tiles={}/{} masked_alpha_tests={} mask_test_draws={} nospec_draws={} plain_program_draws={} magnified_draws={} magnified_missed={} magnified={}us unpacked={}/{}/{}/{}us",
         s.stencil_fix_draws / frames,
         s.stencil_zero_draws / frames,
         s.stencil_read_draws / frames,
@@ -893,7 +893,11 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.plain_program_draws / frames,
         s.magnified_draws / frames,
         s.magnified_missed / frames,
-        s.magnified_us / frames as u64
+        s.magnified_us / frames as u64,
+        crate::shaders::UNPACKED_BYTES.load(core::sync::atomic::Ordering::Relaxed),
+        crate::shaders::UNPACKED_COUNT.load(core::sync::atomic::Ordering::Relaxed),
+        crate::shaders::UNPACK_FAILURES.load(core::sync::atomic::Ordering::Relaxed),
+        crate::shaders::UNPACK_LONGEST_US.load(core::sync::atomic::Ordering::Relaxed)
     );
     let _ = write!(
         text,

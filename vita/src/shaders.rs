@@ -23,7 +23,7 @@
 //! it (`magnified_twin`).
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::{render_log, sys, SingleThreaded};
 
@@ -49,17 +49,28 @@ const NO_WORDS: u16 = 0xFFFF;
 /// The programs, deflated one by one (raw streams).
 static PACK: &[u8] = include_bytes!("../shaders/programs.pak");
 
-/// Programs unpacked so far (null: not yet), and the room for more: GXM keeps
-/// pointers into them, they are never freed. Display thread only.
+/// Programs unpacked so far (null: not yet; `NOT_MADE`: it failed, not tried
+/// again), and the room for more: GXM keeps pointers into them, they are never
+/// freed. Display thread only.
 struct Unpacked {
     made: [*const u8; PACKED_COUNT],
     room: *mut u8,
     left: usize,
-    blocks: usize,
 }
 
 static UNPACKED: SingleThreaded<Unpacked> =
-    SingleThreaded::new(Unpacked { made: [core::ptr::null(); PACKED_COUNT], room: core::ptr::null_mut(), left: 0, blocks: 0 });
+    SingleThreaded::new(Unpacked { made: [core::ptr::null(); PACKED_COUNT], room: core::ptr::null_mut(), left: 0 });
+
+/// `Unpacked::made` of a program that couldn't be made: no memory, or an
+/// entry of the pack that is not whole.
+const NOT_MADE: *const u8 = 1 as *const u8;
+
+/// The programs unpacked so far: their bytes, how many, how many failed, and
+/// the longest time one took (us). Debug renderstats `unpacked=`.
+pub static UNPACKED_BYTES: AtomicU32 = AtomicU32::new(0);
+pub static UNPACKED_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static UNPACK_FAILURES: AtomicU32 = AtomicU32::new(0);
+pub static UNPACK_LONGEST_US: AtomicU32 = AtomicU32::new(0);
 
 /// Memory taken at a time for unpacked programs (~1 KB a fragment program,
 /// ~3.5 KB a vertex program).
@@ -119,11 +130,19 @@ pub fn magnified_twin(program: *const crate::gxm::Program) -> Option<*const crat
 fn unpacked(place: usize) -> Option<*const u8> {
     // Safe: display thread only.
     let made = unsafe { UNPACKED.get() }.made[place];
-    if made.is_null() {
-        unpack(place)
-    } else {
-        Some(made)
+    if !made.is_null() {
+        return (made != NOT_MADE).then_some(made);
     }
+    let start = sys::now_us();
+    let program = unpack(place);
+    UNPACK_LONGEST_US.fetch_max((sys::now_us() - start) as u32, Ordering::Relaxed);
+    if program.is_none() {
+        render_log::line(format_args!("program {place}: not unpacked\n"));
+        UNPACK_FAILURES.fetch_add(1, Ordering::Relaxed);
+        // Safe: display thread only.
+        unsafe { UNPACKED.get() }.made[place] = NOT_MADE;
+    }
+    program
 }
 
 #[cold]
@@ -149,8 +168,6 @@ fn unpack(place: usize) -> Option<*const u8> {
     if programs.left < needed {
         let (_, room) = block(b"NativeResPrograms\0", UNPACKED_ROOM_BYTES.max(needed))?;
         (programs.room, programs.left) = (room, UNPACKED_ROOM_BYTES.max(needed));
-        programs.blocks += 1;
-        render_log::line(format_args!("programs: block {} for unpacked ones\n", programs.blocks));
     }
     // The inflater's state, the dictionary, then the program behind it: in a
     // block of their own for this once (no room for them on the stack).
@@ -170,8 +187,8 @@ fn unpack(place: usize) -> Option<*const u8> {
             programs.made[place] = programs.room;
             programs.room = programs.room.add(needed);
             programs.left -= needed;
-        } else {
-            render_log::line(format_args!("program {place}: unpacked {written} of {bytes} bytes\n"));
+            UNPACKED_BYTES.fetch_add(needed as u32, Ordering::Relaxed);
+            UNPACKED_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         sys::free_block(work);
         whole.then_some(programs.made[place])
