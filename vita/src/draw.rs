@@ -2864,7 +2864,7 @@ impl Draws {
         self.state.texture = Some(*texture);
     }
 
-    /// Puts the GE's dither matrix `matrix` (`Frame::dither_matrix`) on
+    /// Puts the GE's dither matrix `matrix` (`Frame::dither_matrix_of`) on
     /// texture unit 1 for the fast dithered frame-read programs
     /// (READ_DITHER, uDitherTexture): an 8x8 texture, texel (x, y) = the
     /// matrix entry (x % 4, y % 4) + 8 in red, which they sample at WPOS / 16
@@ -3220,7 +3220,7 @@ impl Draws {
                 stats().cut_off_draws += 1;
             }
             if dither {
-                self.use_dither_texture(frame.dither_matrix);
+                self.use_dither_texture(frame.dither_matrix_of(draw));
             }
             if textured.is_none() {
                 return;
@@ -3252,7 +3252,7 @@ impl Draws {
             }
             // The GE's matrix (zeros for an undithered draw).
             let rows: [[f32; 4]; 4] = core::array::from_fn(|y| {
-                core::array::from_fn(|x| if dither_flag { nativeres_core::frame::dither_value(frame.dither_matrix, x, y) as f32 } else { 0.0 })
+                core::array::from_fn(|x| if dither_flag { nativeres_core::frame::dither_value(frame.dither_matrix_of(draw), x, y) as f32 } else { 0.0 })
             });
             for (parameter, row) in generic_uniforms.dither.iter().zip(&rows) {
                 list.push(*parameter, row);

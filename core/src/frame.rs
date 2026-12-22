@@ -63,6 +63,16 @@ pub const MAX_RAW_COLORS: usize = 64;
 /// `Draw::blend`). God of War's gameplay uses ~10. When full, draws are
 /// approximated as before (fragment alpha, no test).
 pub const MAX_STENCIL_STATES: usize = 63;
+/// Entries of `Frame::dither_matrices` (two bits in `Draw::tests`). Phantasy
+/// Star Portable sets three matrices in a frame, Monster Hunter Freedom two.
+pub const MAX_DITHER_MATRICES: usize = 4;
+/// Each draw dithered with the matrix the GE has when it is drawn (true, the
+/// default; PPSSPP: GPU/Software/DrawPixel.cpp, the matrix is part of the
+/// draw's pixel state). False: the frame's last one for all of them, the old
+/// way: Phantasy Star Portable's character creator had its background's
+/// pattern turned around for races whose page ends on another matrix. Debug
+/// `drawdither`; acts at capture.
+pub static DITHER_PER_DRAW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// Floats of `Frame::bone_floats` (96 KiB; every frame slot has them): the
 /// bones of raw draws skinned in the shader, 12 per bone. MTX's race start
 /// changes bones before nearly every rider part (4,584 floats used). When
@@ -191,7 +201,7 @@ pub mod draw_flags {
     pub const TARGET_565: u32 = 1;
     pub const TARGET_5551: u32 = 2;
     pub const TARGET_4444: u32 = 3;
-    /// With a 16-bit target: dithering on, `Frame::dither_matrix` added to
+    /// With a 16-bit target: dithering on, `Frame::dither_matrix_of` added to
     /// the colour before it is cut.
     pub const DITHER: u32 = 1 << 27;
     /// With `MIPS`: the draw is in the GE's "slope" level mode and setting
@@ -258,7 +268,7 @@ pub fn target_channel_bits(flags: u32) -> Option<[u32; 4]> {
 }
 
 /// Entry (`x`, `y`) of a dither matrix as the GE keeps it
-/// (`Frame::dither_matrix`: row r in bits 16r..16r+16, four signed 4-bit
+/// (`Frame::dither_matrices`: row r in bits 16r..16r+16, four signed 4-bit
 /// entries, column 0 lowest), for PSP pixel (`x`, `y`).
 pub fn dither_value(matrix: u64, x: usize, y: usize) -> i32 {
     let nibble = (matrix >> (16 * (y % 4) + 4 * (x % 4))) & 0xF;
@@ -830,6 +840,11 @@ pub mod test_flags {
     pub const DEPTH_WRITE_DISABLED: u32 = 1 << 5;
     /// Depth compare function (ZTEST register) in bits 8..11.
     pub const DEPTH_FUNCTION_SHIFT: u32 = 8;
+    /// The draw's dither matrix (`draw_flags::DITHER`) in bits 6..8: its
+    /// index in `Frame::dither_matrices`. Here because draws merge only with
+    /// equal `tests`.
+    pub const DITHER_MATRIX_SHIFT: u32 = 6;
+    pub const DITHER_MATRIX_MASK: u32 = 3 << DITHER_MATRIX_SHIFT;
     /// Alpha compare function (ALPHA_TEST bits 0..3) in bits 12..15,
     /// reference value in bits 16..24, mask in bits 24..32 (both sides
     /// are ANDed with it before the compare).
@@ -1287,6 +1302,11 @@ fn corners_at_one_depth(draw: &Draw, vertices: &[FrameVertex]) -> bool {
 }
 
 impl Draw {
+    /// Its dither matrix's index in `Frame::dither_matrices`.
+    pub fn dither_matrix_index(&self) -> usize {
+        ((self.tests & test_flags::DITHER_MATRIX_MASK) >> test_flags::DITHER_MATRIX_SHIFT) as usize
+    }
+
     /// Notes the viewport's centre (PSP pixels, screen offset taken off) of
     /// a draw the CPU transformed, in `vertex_format`: x and y in 1/16
     /// pixels, 16 bits each (the GE's registers are multiples of it). The GE
@@ -1520,10 +1540,10 @@ pub struct Frame {
     /// (`frame_builder`) go between them when the frame is finished. Part of
     /// the geometry.
     pub draw_merge_floor: u32,
-    /// The GE's dither matrix (`dither_value`), for draws with
-    /// `draw_flags::DITHER`: the one of the frame's last draw whose state was
-    /// worked out with dithering on. Part of the catalog.
-    pub dither_matrix: u64,
+    /// The GE's dither matrices (`dither_value`) of the frame's draws with
+    /// `draw_flags::DITHER` (`Frame::dither_matrix_of`). Part of the catalog.
+    pub dither_matrix_count: u32,
+    pub dither_matrices: [u64; MAX_DITHER_MATRICES],
     /// The exact stencil states draws name (`blend::stencil_index`). Part
     /// of the catalog.
     pub stencil_state_count: u32,
@@ -1721,6 +1741,7 @@ impl Frame {
         self.memo_indices = core::ptr::null();
         self.raw_colors_count = 0;
         self.stencil_state_count = 0;
+        self.dither_matrix_count = 0;
         self.bone_float_count = 0;
         self.raw_transform_count = 0;
         self.raw_camera_count = 0;
@@ -1776,7 +1797,8 @@ impl Frame {
             palette_word_count,
             overflowed,
             last_texture,
-            dither_matrix,
+            dither_matrix_count,
+            dither_matrices,
             stencil_state_count,
             stencil_states,
             vertices,
@@ -1850,7 +1872,8 @@ impl Frame {
                 palette_word_count,
                 overflowed,
                 last_texture,
-                dither_matrix,
+                dither_matrix_count,
+                dither_matrices,
                 stencil_state_count,
                 stencil_states,
                 textures,
@@ -1955,7 +1978,8 @@ impl Frame {
             palette_word_count: &mut *addr_of_mut!((*frame).palette_word_count),
             overflowed: &mut *addr_of_mut!((*frame).overflowed),
             last_texture: &mut *addr_of_mut!((*frame).last_texture),
-            dither_matrix: &mut *addr_of_mut!((*frame).dither_matrix),
+            dither_matrix_count: &mut *addr_of_mut!((*frame).dither_matrix_count),
+            dither_matrices: &mut *addr_of_mut!((*frame).dither_matrices),
             stencil_state_count: &mut *addr_of_mut!((*frame).stencil_state_count),
             stencil_states: &mut *addr_of_mut!((*frame).stencil_states),
             textures: &mut *addr_of_mut!((*frame).textures),
@@ -2418,6 +2442,11 @@ impl Frame {
         };
         let count = crate::vertex::VertexFormat(draw.vertex_format).weight_count() as usize;
         self.bone_floats[..self.bone_float_count as usize].get(first..first + 12 * count).unwrap_or(&[])
+    }
+
+    /// The GE's dither matrix for `draw` (one with `draw_flags::DITHER`).
+    pub fn dither_matrix_of(&self, draw: &Draw) -> u64 {
+        self.dither_matrices[draw.dither_matrix_index()]
     }
 
     /// A draw's exact stencil state (`blend::stencil_index`), if it has one.
@@ -3663,7 +3692,8 @@ pub struct Catalog<'a> {
     palette_word_count: &'a mut u32,
     overflowed: &'a mut u32,
     last_texture: &'a mut u32,
-    dither_matrix: &'a mut u64,
+    dither_matrix_count: &'a mut u32,
+    dither_matrices: &'a mut [u64; MAX_DITHER_MATRICES],
     stencil_state_count: &'a mut u32,
     stencil_states: &'a mut [crate::blend::StencilState; MAX_STENCIL_STATES],
     textures: &'a mut [TextureDescriptor; MAX_TEXTURES],
@@ -3725,9 +3755,28 @@ impl Catalog<'_> {
         }
     }
 
-    /// Notes the GE's dither matrix for the frame (`Frame::dither_matrix`).
-    pub fn set_dither_matrix(&mut self, matrix: u64) {
-        *self.dither_matrix = matrix;
+    /// The index of the GE's dither matrix `matrix` in
+    /// `Frame::dither_matrices`, added if new; with the table full it takes
+    /// the last entry's place.
+    pub fn add_dither_matrix(&mut self, matrix: u64) -> usize {
+        let count = (*self.dither_matrix_count as usize).min(MAX_DITHER_MATRICES);
+        if !DITHER_PER_DRAW.load(core::sync::atomic::Ordering::Relaxed) {
+            self.dither_matrices[0] = matrix;
+            *self.dither_matrix_count = 1;
+            return 0;
+        }
+        if let Some(index) = self.dither_matrices[..count].iter().position(|&known| known == matrix) {
+            return index;
+        }
+        let index = count.min(MAX_DITHER_MATRICES - 1);
+        self.dither_matrices[index] = matrix;
+        *self.dither_matrix_count = index as u32 + 1;
+        index
+    }
+
+    /// The dither matrix `draw` names, if the frame has it.
+    pub fn dither_matrix_of(&self, draw: &Draw) -> Option<u64> {
+        self.dither_matrices[..(*self.dither_matrix_count as usize).min(MAX_DITHER_MATRICES)].get(draw.dither_matrix_index()).copied()
     }
 
     /// The index of `state` in `Frame::stencil_states`, added if new;

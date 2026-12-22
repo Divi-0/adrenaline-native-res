@@ -159,6 +159,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--no-vertex-fog") {
         nativeres_core::transform::FOG_8BIT.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--no-draw-dither`: every draw dithered with the frame's last matrix, as
+    // before 2026-12-23 (core `frame::DITHER_PER_DRAW`).
+    if args.iter().any(|arg| arg == "--no-draw-dither") {
+        nativeres_core::frame::DITHER_PER_DRAW.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-written-depth`: those that write depth keep one of their own, as
     // before 2026-12-22 (core `offscreen::WRITTEN_DEPTH`).
     if args.iter().any(|arg| arg == "--no-written-depth") {

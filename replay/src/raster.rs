@@ -1027,7 +1027,7 @@ fn draw_one_black(
             let corner = |x: f32, y: f32| FrameVertex { x, y, z: split.z, w: 1.0, color: line.color, fog: 1.0, ..FrameVertex::default() };
             let (top_right, bottom_left) = (corner(right, top), corner(left, bottom));
             for corners in [[corner(left, top), top_right, bottom_left], [top_right, corner(right, bottom), bottom_left]] {
-                draw_triangle(screen, depth, &lines, None, corners, frame.dither_matrix, None);
+                draw_triangle(screen, depth, &lines, None, corners, frame.dither_matrix_of(&lines), None);
             }
         }
         // Debugging: REPLAY_SHOW_GRID=1.
@@ -1161,7 +1161,7 @@ fn draw_one_black(
             }
         }
         let before = CENTRE_COUNTS.with(|cell| *cell.borrow());
-        draw_triangle(screen, depth, draw, texture, [a, b, c], frame.dither_matrix, frame.stencil_state_of(draw).filter(|_| {
+        draw_triangle(screen, depth, draw, texture, [a, b, c], frame.dither_matrix_of(draw), frame.stencil_state_of(draw).filter(|_| {
             // Debugging: REPLAY_NO_STENCIL=<first>-<last> draws those draws
             // without their stencil state (which marks or tests matter).
             let range = std::env::var("REPLAY_NO_STENCIL").ok().and_then(|value| {

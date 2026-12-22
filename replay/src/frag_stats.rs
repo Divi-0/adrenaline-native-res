@@ -386,7 +386,7 @@ pub fn print(frame: &Frame) {
         let mut state = state.borrow_mut();
         state.end_scene();
         let dithered = frame.draws().iter().filter(|draw| draw.flags & draw_flags::DITHER != 0).count();
-        println!("frag dither: matrix {:016x}, {dithered} of {} draws dithered", frame.dither_matrix, frame.draws().len());
+        println!("frag dither: matrices {:016x?}, {dithered} of {} draws dithered", &frame.dither_matrices[..frame.dither_matrix_count as usize], frame.draws().len());
         for (index, counts) in state.draws.iter() {
             let draw = &frame.draws()[*index];
             let texture = frame.textures().get(draw.texture as usize);

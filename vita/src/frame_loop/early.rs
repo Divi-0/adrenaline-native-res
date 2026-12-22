@@ -756,7 +756,7 @@ impl FrameLoop {
         if draw.framebuffer != early.framebuffer {
             return false;
         }
-        // (The dither matrix is the frame's last writer's, known at its end.)
+        // (A full table's last dither matrix changes until the frame's end.)
         if draw.flags & draw_flags::DITHER != 0 {
             return false;
         }

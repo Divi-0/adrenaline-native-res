@@ -5042,6 +5042,10 @@ impl DrawStateCache {
                 return false;
             }
         }
+        // Its dither matrix too.
+        if state.draw.flags & draw_flags::DITHER != 0 && catalog.dither_matrix_of(&state.draw) != Some(ge_dither_matrix(ge)) {
+            return false;
+        }
         if !state.uses_palette || self.palette_generation == palette.generation {
             return true;
         }
@@ -5071,6 +5075,12 @@ impl DrawStateCache {
 /// add of its glow buffer had to dither the whole screen again. Debug
 /// `zerodither`; acts at capture.
 pub static ZERO_DITHER_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The GE's dither matrix as `Frame::dither_matrices` keeps it.
+fn ge_dither_matrix(ge: &GeState) -> u64 {
+    let row = |index: u8| (ge.register(op::DITHER_ROW_0 + index) & 0xFFFF) as u64;
+    row(0) | row(1) << 16 | row(2) << 32 | row(3) << 48
+}
 
 /// Works out a draw's state: render target, tests, scissor, texture (added
 /// to the frame with its palette) and blending. `None` if the frame is full.
@@ -5103,12 +5113,11 @@ fn work_out_draw_state(catalog: &mut Catalog, stats: &mut FrameStats, palette: &
     draw.flags |= target << draw_flags::TARGET_FORMAT_SHIFT;
     let colour_masked = ge.register(op::COLOR_MASK) & 0x00FF_FFFF == 0x00FF_FFFF;
     if target != 0 && ge.register(op::DITHER_ENABLE) & 1 != 0 && !ge.is_clear_mode() && !colour_masked {
-        let row = |index: u8| (ge.register(op::DITHER_ROW_0 + index) & 0xFFFF) as u64;
-        let matrix = row(0) | row(1) << 16 | row(2) << 32 | row(3) << 48;
+        let matrix = ge_dither_matrix(ge);
         // A matrix of zeros adds nothing: not dithered (`ZERO_DITHER_OFF`).
         if matrix != 0 || !ZERO_DITHER_OFF.load(core::sync::atomic::Ordering::Relaxed) {
             draw.flags |= draw_flags::DITHER;
-            catalog.set_dither_matrix(matrix);
+            draw.tests |= (catalog.add_dither_matrix(matrix) as u32) << test_flags::DITHER_MATRIX_SHIFT;
         }
     }
     // Back-face culling; never in clear mode (`draw_flags::CULL`).
@@ -5493,6 +5502,43 @@ mod tests {
         memory.write(address, &[(v as u32) << 16 | u as u32, color, (y as u16 as u32) << 16 | x as u16 as u32, 0]);
     }
 
+    /// Phantasy Star Portable sets up to three dither matrices in a frame:
+    /// each draw keeps the one the GE has when it is drawn, draws of one
+    /// matrix share its entry, and draws of two never merge.
+    #[test]
+    fn each_draw_is_dithered_with_the_matrix_set_when_it_is_drawn() {
+        let mut frame = new_boxed_frame();
+        let (mut stats, mut palette, mut ge) = (FrameStats::new(), LoadedPalette::new(), GeState::new());
+        ge.set_register(cmd(op::FRAMEBUFFER_PIXEL_FORMAT, 1));
+        ge.set_register(cmd(op::DITHER_ENABLE, 1));
+        let background = [0x1d0c, 0xf3e2, 0x0c1d, 0xe2f3];
+        let text = [0xf304, 0x1d2e, 0x04f3, 0x2e1d];
+        let word = |rows: [u32; 4]| rows.iter().enumerate().fold(0u64, |matrix, (row, &value)| matrix | (value as u64) << (16 * row));
+        let frame_pointer: *mut Frame = &mut *frame;
+        // Safe: one thread; the catalog is only used here.
+        let mut catalog = unsafe { Frame::catalog_raw(frame_pointer) };
+        let draws = [background, text, background].map(|rows| {
+            for (row, value) in rows.into_iter().enumerate() {
+                ge.set_register(cmd(op::DITHER_ROW_0 + row as u8, value));
+            }
+            work_out_draw_state(&mut catalog, &mut stats, &mut palette, &ge).unwrap().draw
+        });
+        drop(catalog);
+        assert_eq!(draws.each_ref().map(|draw| frame.dither_matrix_of(draw)), [word(background), word(text), word(background)]);
+        assert_eq!(draws[0].tests, draws[2].tests, "one entry per matrix");
+        assert_ne!(draws[0].tests, draws[1].tests, "never merged");
+
+        // More matrices than entries: the newest keeps its own.
+        let frame_pointer: *mut Frame = &mut *frame;
+        // Safe: as above.
+        let mut catalog = unsafe { Frame::catalog_raw(frame_pointer) };
+        for row_0 in 1..8 {
+            ge.set_register(cmd(op::DITHER_ROW_0, row_0));
+            let draw = work_out_draw_state(&mut catalog, &mut stats, &mut palette, &ge).unwrap().draw;
+            assert_eq!(catalog.dither_matrix_of(&draw).map(|matrix| matrix & 0xFFFF), Some(row_0 as u64));
+        }
+    }
+
     /// `ge_state::DRAW_STATE_REGISTERS` is complete: for many GE states
     /// (random register values, so enables, texture formats with and
     /// without palettes, clear mode and blend modes all come up), changing
@@ -5518,7 +5564,7 @@ mod tests {
         assert_ne!(state.draw.flags & draw_flags::DITHER, 0);
         drop(catalog);
         let matrix = 0x000f0f | 0x00f0f1 << 16 | 0x000f0f << 32 | 0x0000f1 << 48;
-        assert_eq!(frame.dither_matrix, matrix);
+        assert_eq!(frame.dither_matrix_of(&state.draw), matrix);
 
         // Dithering on with a matrix of zeros (all of Need for Speed
         // Underground Rivals): nothing is added, so the draw isn't dithered,
@@ -5533,7 +5579,7 @@ mod tests {
         let state = work_out_draw_state(&mut catalog, &mut stats, &mut palette, &ge).unwrap();
         assert_eq!(state.draw.flags & draw_flags::DITHER, 0);
         drop(catalog);
-        assert_eq!(frame.dither_matrix, matrix);
+        assert_eq!(frame.dither_matrix_of(&state.draw), matrix);
 
         let frame_pointer: *mut Frame = &mut *frame;
         // Safe: as above.
