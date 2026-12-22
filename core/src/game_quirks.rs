@@ -164,18 +164,22 @@ pub fn ge_positions(title_id: &[u8]) -> bool {
 }
 
 /// Games drawn with the mean of the GE's cut to 1/16 texel taken off their
-/// texture coordinates (ge_grid `TEXEL_SHIFT`). None: the offset is the GE's
-/// in every game (the coordinates of its own planes, cut, lie 0.02 .. 0.04
-/// texel below ours on average), but against Sony's pictures (replay as the
-/// Vita draws, 2026-12-22) some games get closer with it (Phantasy Star
-/// Portable's hub 3.623 -> 3.574, Need for Speed's guard rail 2.957 ->
-/// 2.663), others farther: Final Fantasy's field 2.119 -> 2.142 and Monster
-/// Hunter's camp 5.363 -> 5.388, all of it by one full-screen blended layer
-/// each, which the offset makes 0.05 .. 0.08 level brighter where our picture
-/// is 0.5 .. 0.8 level too bright already. (Monster Hunter's intro, 12.577 ->
-/// 12.629, by its terrain.) No property of the draws was found that tells
-/// the two kinds apart.
-const SHIFTED_GAMES: &[&[u8]] = &[];
+/// texture coordinates (ge_grid `TEXEL_SHIFT`): those whose pictures get
+/// closer to Sony's with it at the PSP's resolution, on the Vita as in the
+/// replay (2026-12-22):
+///
+/// - Phantasy Star Portable (ULES01218): hub 3.623 -> 3.574, title 4.413 ->
+///   4.366, every scene closer.
+///
+/// The offset is the GE's in every game (the coordinates of its own planes,
+/// cut, lie 0.02 .. 0.04 texel below ours on average), but others get farther
+/// off: Final Fantasy's field 2.119 -> 2.142 and Monster Hunter's camp 5.363
+/// -> 5.388, all of it by one full-screen blended layer each, which the
+/// offset makes 0.05 .. 0.08 level brighter where our picture is 0.5 .. 0.8
+/// level too bright already. (Monster Hunter's intro, 12.577 -> 12.629, by
+/// its terrain.) No property of the draws was found that tells the two kinds
+/// apart.
+const SHIFTED_GAMES: &[&[u8]] = &[b"ULES01218"];
 
 /// Whether the game `title_id` (NUL-terminated or not) is one of them.
 pub fn texel_shift(title_id: &[u8]) -> bool {
@@ -197,9 +201,12 @@ mod tests {
     }
 
     #[test]
-    fn no_game_shifts_its_texture_coordinates() {
-        for game in [&b"ULES01218\0"[..], b"ULES00986", b"ULES00318", b"ULES00025", b"ULUS10442", b"ULES00581", b"ULJM06081", b"UCES00842", b"\0", b""] {
-            assert!(!texel_shift(game), "{:?}", game);
+    fn only_listed_games_shift_their_texture_coordinates() {
+        for game in [&b"ULES01218\0"[..], b"ULES01218"] {
+            assert!(texel_shift(game), "{:?}", game);
+        }
+        for other in [&b"ULES00986\0"[..], b"ULES00318", b"ULES00025", b"ULUS10442", b"ULES00581", b"ULJM06081", b"UCES00842", b"\0", b""] {
+            assert!(!texel_shift(other), "{:?}", other);
         }
     }
 

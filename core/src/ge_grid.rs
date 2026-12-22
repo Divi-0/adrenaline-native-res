@@ -76,7 +76,7 @@ pub static PLAIN_PROGRAMS: AtomicBool = AtomicBool::new(true);
 /// The texel shift: what the texel cut does to the picture, as one constant
 /// offset of a draw's texture coordinates (`shift`). Added where the vertices
 /// or their uniforms are made, it costs the fragment programs nothing. Debug
-/// `texelshift`, replay `--texel-shift`; off, per game (game_quirks
+/// `texelshift`, replay `--texel-shift`; per game (game_quirks
 /// `texel_shift`).
 ///
 /// - Bilinear: the GE cuts a coordinate to 1/16 texel downward (`texel_fixed`,
