@@ -146,15 +146,10 @@ pub fn exact_blends(title_id: &[u8]) -> bool {
 
 /// Games drawn without the GE's corner positions and texel rules (ge_math
 /// `GE_POSITIONS`, ge_grid `CENTRE_TEXELS`), at our float positions as
-/// before 2026-12-21:
-///
-/// - Kenka Bancho (ULUS10442): with the positions and centre texels alone
-///   its pinned scenes measure farther from Sony's pictures in the replay
-///   (word game 1.22 -> 1.31, move list glow 0.93 -> 1.01, the street car
-///   5.91 -> 6.03, enemy health bars 2.15 -> 2.22, 4.81 -> 4.86); the texel
-///   cut and the nearest tie bring them back, but cost ~30 % of the GPU
-///   time and move four other games farther (2026-12-21).
-const FLOAT_POSITION_GAMES: &[&[u8]] = &[b"ULUS10442"];
+/// before 2026-12-21. None: Kenka Bancho (ULUS10442) was here, farther from
+/// Sony's pictures with them alone (word game 1.22 -> 1.31, move list glow
+/// 0.93 -> 1.01); with the texel offset too (`SHIFTED_GAMES`) its pins hold.
+const FLOAT_POSITION_GAMES: &[&[u8]] = &[];
 
 /// Whether the game `title_id` (NUL-terminated or not) is drawn with the
 /// GE's positions and centre texels (not one of `FLOAT_POSITION_GAMES`).
@@ -170,6 +165,8 @@ pub fn ge_positions(title_id: &[u8]) -> bool {
 ///
 /// - Phantasy Star Portable (ULES01218): hub 3.623 -> 3.574, title 4.413 ->
 ///   4.366, every scene closer.
+/// - Kenka Bancho (ULUS10442), with the GE's positions, on the Vita: moves
+///   0.772 -> 0.538, word game 1.183 -> 1.061, shop 0.330 -> 0.304.
 ///
 /// Not Need for Speed Underground Rivals (ULES00025): closer in the replay
 /// (guard rail 2.957 -> 2.663, tyre smoke 4.300 -> 3.849), farther on the
@@ -184,7 +181,7 @@ pub fn ge_positions(title_id: &[u8]) -> bool {
 /// level too bright already. (Monster Hunter's intro, 12.577 -> 12.629, by
 /// its terrain.) No property of the draws was found that tells the two kinds
 /// apart.
-const SHIFTED_GAMES: &[&[u8]] = &[b"ULES01218"];
+const SHIFTED_GAMES: &[&[u8]] = &[b"ULES01218", b"ULUS10442"];
 
 /// Whether the game `title_id` (NUL-terminated or not) is one of them.
 pub fn texel_shift(title_id: &[u8]) -> bool {
@@ -197,20 +194,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kenka_bancho_keeps_its_float_positions() {
-        assert!(!ge_positions(b"ULUS10442\0"));
-        assert!(!ge_positions(b"ULUS10442"));
-        for game in [&b"ULES00318\0"[..], b"ULES00581", b"ULES00986", b"UCES00842", b"ULES00025", b"ULJM06081", b"ULES01218", b"\0", b""] {
+    fn every_game_has_the_ges_positions() {
+        for game in [&b"ULUS10442\0"[..], b"ULUS10442", b"ULES00318\0", b"ULES00581", b"ULES00986", b"UCES00842", b"ULES00025", b"ULJM06081", b"ULES01218", b"\0", b""] {
             assert!(ge_positions(game));
         }
     }
 
     #[test]
     fn only_listed_games_shift_their_texture_coordinates() {
-        for game in [&b"ULES01218\0"[..], b"ULES01218"] {
+        for game in [&b"ULES01218\0"[..], b"ULES01218", b"ULUS10442"] {
             assert!(texel_shift(game), "{:?}", game);
         }
-        for other in [&b"ULES00986\0"[..], b"ULES00318", b"ULES00025", b"ULUS10442", b"ULES00581", b"ULJM06081", b"UCES00842", b"\0", b""] {
+        for other in [&b"ULES00986\0"[..], b"ULES00318", b"ULES00025", b"ULES00581", b"ULJM06081", b"UCES00842", b"\0", b""] {
             assert!(!texel_shift(other), "{:?}", other);
         }
     }
