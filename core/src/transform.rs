@@ -1211,13 +1211,18 @@ impl Transform {
     /// y over the glow texture; with the normals as they lie in memory only
     /// a sliver of the glow showed.
     pub fn apply_texgen(&self, texgen: &Texgen, raw: &Raw3d, normal: Option<[f32; 3]>, vertex: &mut FrameVertex) {
+        (vertex.u, vertex.v, vertex.w) = divided(self.texgen_stq(texgen, raw, normal), vertex.w);
+    }
+
+    /// The s, t and q `apply_texgen` divides (q 1 when not projective).
+    pub fn texgen_stq(&self, texgen: &Texgen, raw: &Raw3d, normal: Option<[f32; 3]>) -> [f32; 3] {
         if self.bone_count == 0 || !TEXGEN_SKINNED.load(core::sync::atomic::Ordering::Relaxed) {
-            return texgen.apply(raw, normal, vertex);
+            return texgen.stq(raw, normal);
         }
         // The skinned position has its scale already.
         let skinned = Raw3d { position: self.model_position(raw), ..*raw };
         let normal = normal.map(|normal| self.skin_normal(&raw.weights, normal));
-        Texgen { position_scale: 1.0, ..*texgen }.apply(&skinned, normal, vertex)
+        Texgen { position_scale: 1.0, ..*texgen }.stq(&skinned, normal)
     }
 
     /// A lit vertex's normal in model space (for `Lights::color`): skinned
@@ -1452,14 +1457,30 @@ impl Transform {
 
     /// Gives `corner` the corners of the triangles the GE draws of one with
     /// these vertices and colours (`near_cut::cut`), on the screen and in
-    /// clip space, until it returns false: false then.
+    /// clip space, until it returns false: false then. `made`: their s, t
+    /// and q where the GE makes the texture coordinates (`texgen_stq`): the
+    /// GE interpolates those along a cut edge and divides after it
+    /// (ppsspp-ref GPU/Software/TransformUnit.h `ClipVertexData::Lerp`).
     // One copy: the CPU route is compiled once per kind of memory.
     #[inline(never)]
-    pub fn cut_triangle(&self, vertices: &[Vertex; 3], colors: &[u32; 3], corner: &mut dyn FnMut(&Vertex, &ClipVertex) -> bool) -> bool {
-        let clipped = [0, 1, 2].map(|k| self.to_clip(&vertices[k], colors[k]));
+    pub fn cut_triangle(&self, vertices: &[Vertex; 3], colors: &[u32; 3], made: Option<&[[f32; 3]; 3]>, corner: &mut dyn FnMut(&Vertex, &ClipVertex) -> bool) -> bool {
+        let mut clipped = [0, 1, 2].map(|k| self.to_clip(&vertices[k], colors[k]));
+        let viewport = self.ge_viewport();
         let mut pieces = [clipped[0]; 6];
-        let count = crate::near_cut::cut(&clipped, &self.ge_viewport(), &mut pieces);
-        pieces[..count].iter().all(|clip| corner(&self.to_screen(clip), clip))
+        let Some(made) = made else {
+            let count = crate::near_cut::cut(&clipped, &viewport, &mut pieces);
+            return pieces[..count].iter().all(|clip| corner(&self.to_screen(clip), clip));
+        };
+        // q goes through the same cut in a second run's u.
+        let mut with_q = pieces;
+        clipped.iter_mut().zip(made).for_each(|(clip, &[_, _, q])| clip.u = q);
+        crate::near_cut::cut(&clipped, &viewport, &mut with_q);
+        clipped.iter_mut().zip(made).for_each(|(clip, &[s, t, _])| (clip.u, clip.v) = (s, t));
+        let count = crate::near_cut::cut(&clipped, &viewport, &mut pieces);
+        pieces[..count].iter().zip(&with_q).all(|(clip, with_q)| {
+            let (u, v, w) = divided([clip.u, clip.v, with_q.u], clip.w);
+            corner(&Vertex { u, v, ..self.to_screen(clip) }, &ClipVertex { u, v, w, ..*clip })
+        })
     }
 
     /// Where corners lie on the GE's screen before the screen offset (`near_cut`).
@@ -2167,13 +2188,12 @@ impl Texgen {
     /// normal (scaled, `VertexFormat::decode_normal`; `None`: none decoded,
     /// taken as (0, 0, 1) like PPSSPP's default source).
     pub fn uv(&self, raw: &Raw3d, normal: Option<[f32; 3]>) -> (f32, f32) {
-        let (u, v, _) = self.uvq(raw, normal);
+        let (u, v, _) = divided(self.stq(raw, normal), 1.0);
         (u, v)
     }
 
-    /// `uv` and the projective q it divided by (1 when not projective or
-    /// q = 0, where nothing is divided).
-    fn uvq(&self, raw: &Raw3d, normal: Option<[f32; 3]>) -> (f32, f32, f32) {
+    /// The s, t and q `uv` divides (q 1 when not projective).
+    fn stq(&self, raw: &Raw3d, normal: Option<[f32; 3]>) -> [f32; 3] {
         let source = match self.source {
             0 => raw.position.map(|value| value * self.position_scale),
             1 => [raw.texcoord[0] * self.texcoord_scale, raw.texcoord[1] * self.texcoord_scale, 0.0],
@@ -2181,28 +2201,27 @@ impl Texgen {
         };
         let m = &self.matrix;
         let row = |i: usize| source[0] * m[i] + source[1] * m[3 + i] + source[2] * m[6 + i] + m[9 + i];
-        let (u, v) = (row(0), row(1));
-        if self.projective {
-            let w = row(2);
-            if w != 0.0 {
-                return (u / w, v / w, w);
-            }
-        }
-        (u, v, 1.0)
+        [row(0), row(1), if self.projective { row(2) } else { 1.0 }]
     }
 
-    /// Sets `vertex`'s texture coordinates (`uv`) from its raw fields and
-    /// normal; `vertex` comes from `Transform::frame_vertex`. A projective
-    /// texgen with q > 0 also takes w / q as the vertex's w
-    /// (`PROJECTIVE_PER_PIXEL`): the GPU's perspective interpolation of u, v
-    /// then gives the GE's per-pixel s / q, t / q.
+    /// Sets the texture coordinates of `vertex` (from
+    /// `Transform::frame_vertex`) from its raw fields and normal.
     pub fn apply(&self, raw: &Raw3d, normal: Option<[f32; 3]>, vertex: &mut FrameVertex) {
-        let (u, v, q) = self.uvq(raw, normal);
-        (vertex.u, vertex.v) = (u, v);
-        if self.projective && q > 0.0 && PROJECTIVE_PER_PIXEL.load(core::sync::atomic::Ordering::Relaxed) {
-            vertex.w /= q;
-        }
+        (vertex.u, vertex.v, vertex.w) = divided(self.stq(raw, normal), vertex.w);
     }
+}
+
+/// The u, v and w of a corner with this s, t, q and w: s and t divided by q
+/// (q 0: as they are), and with q > 0 w too (`PROJECTIVE_PER_PIXEL`): the
+/// GPU's perspective interpolation of u, v then gives the GE's per-pixel
+/// s / q, t / q.
+#[inline]
+fn divided([s, t, q]: [f32; 3], w: f32) -> (f32, f32, f32) {
+    if q == 1.0 || q == 0.0 {
+        return (s, t, w);
+    }
+    let per_pixel = q > 0.0 && PROJECTIVE_PER_PIXEL.load(core::sync::atomic::Ordering::Relaxed);
+    (s / q, t / q, if per_pixel { w / q } else { w })
 }
 
 #[cfg(test)]

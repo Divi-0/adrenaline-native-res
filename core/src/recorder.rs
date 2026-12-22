@@ -2491,7 +2491,7 @@ fn record_on_cpu(
                     } else if screen.contains(&Corner::OffRange) {
                         // Thrown away whole, whatever its other corners (`near_cut`).
                     } else {
-                        cut_triangle(geometry, &mut corners, transform, lit.as_ref(), indices, &color_of, &to_frame, first_vertex)?;
+                        cut_triangle(geometry, &mut corners, transform, lit.as_ref(), prepared.texgen.as_ref(), indices, &color_of, &to_frame, first_vertex)?;
                     }
                 }
             }
@@ -2676,13 +2676,15 @@ fn finish_on_cpu(geometry: &mut Geometry, stats: &mut FrameStats, call: PrimCall
 /// `record_on_cpu`'s triangles with a corner behind the near plane: the
 /// GE's pieces of it (`near_cut::cut`), new vertices each used once. Rare:
 /// the vertices are read and transformed again. Lit draws take their
-/// colours from `lit`, others from `color_of`.
+/// colours from `lit`, others from `color_of`; texture coordinates the GE
+/// makes (`texgen`) are made before the cut, as on the GE.
 #[allow(clippy::too_many_arguments)]
 fn cut_triangle<M: PspMemory>(
     geometry: &mut Geometry,
     corners: &mut VertexReader<M>,
     transform: &Transform,
     lit: Option<&VertexLighting>,
+    texgen: Option<&Texgen>,
     indices: [u32; 3],
     color_of: &impl Fn(&Vertex) -> u32,
     to_frame: &impl Fn(&Vertex, u32, f32, f32) -> FrameVertex,
@@ -2697,7 +2699,14 @@ fn cut_triangle<M: PspMemory>(
             *color = corners.lit_color(index, lighting).ok_or(Failure::Unreadable)?;
         }
     }
-    let fits = transform.cut_triangle(&[a, b, c], &colors, &mut |corner, clip| {
+    let mut made = [[0.0; 3]; 3];
+    if let Some(texgen) = texgen {
+        for (coordinates, index) in made.iter_mut().zip(indices) {
+            let (raw, normal) = corners.get_3d_lit(index).ok_or(Failure::Unreadable)?;
+            *coordinates = transform.texgen_stq(texgen, &raw, normal);
+        }
+    }
+    let fits = transform.cut_triangle(&[a, b, c], &colors, texgen.map(|_| &made), &mut |corner, clip| {
         let vertex = to_frame(corner, clip.color, clip.fog, clip.w);
         geometry.add_corner(first_vertex, vertex).is_some()
     });
@@ -2982,7 +2991,7 @@ fn record_texgen_run<M: PspMemory>(
         _ if count >= 3 => count,
         _ => 0,
     };
-    let (format, layout, first_vertex, lit) = (run.format, run.layout, run.first_vertex, run.lit);
+    let (format, layout, first_vertex, lit, texgen) = (run.format, run.layout, run.first_vertex, run.lit, run.texgen);
     let stride = layout.size;
     let bytes_used = format.bytes_used(layout);
     // Filled in only when first needed (as `TexgenScratch`).
@@ -3006,7 +3015,7 @@ fn record_texgen_run<M: PspMemory>(
         crate::cycles::add(crate::cycles::TEXGEN_PASS, started);
         let mut cut = |geometry: &mut Geometry, corners: [u32; 3]| {
             let mut reader = VertexReader::new(format, layout, memory, vertex_address, index_address);
-            cut_triangle(geometry, &mut reader, transform, lit, corners, color_of, to_frame, first_vertex)
+            cut_triangle(geometry, &mut reader, transform, lit, Some(&texgen), corners, color_of, to_frame, first_vertex)
         };
         let outer = crate::phase::recorder::enter(crate::phase::recorder::TEXGEN_EMIT);
         let emitted = run.emit(geometry, &mut scratch, chunk, n, behind, &mut cut);
@@ -6126,6 +6135,50 @@ mod tests {
         record_prim_data(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, (primitive::LINES << 16) | 2);
         let xs: Vec<f32> = frame.vertices().iter().map(|v| v.x).collect();
         assert!(!xs.is_empty() && xs.iter().all(|&x| (80.0..=95.0).contains(&x)), "framebuffer x 80 .. 95: {xs:?}");
+    }
+
+    /// A triangle the near plane cuts gets its made texture coordinates
+    /// before the cut, as on the GE (s, t and q interpolated along the cut
+    /// edges): Need for Speed Underground Rivals' wall next to the car.
+    #[test]
+    fn a_cut_triangle_keeps_its_made_texture_coordinates() {
+        let float24 = |value: f32| value.to_bits() >> 8;
+        // One corner behind the near plane (z < -1), then two.
+        for (name, positions) in [("one behind", [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [2.0, 4.0, -3.0]]), ("two behind", [[0.0, 0.0, 0.0], [4.0, 0.0, -3.0], [2.0, 4.0, -3.0]])] {
+            // q = 1, then q = 1 + x / 4.
+            for q_from_x in [0.0, 0.25] {
+                for indexed in [false, true] {
+                    let mut memory = TestMemory::default();
+                    let mut ge = ge_for_3d();
+                    ge.set_register(cmd(op::TEXTURE_MAP_ENABLE, 1));
+                    ge.set_register(cmd(op::TEXTURE_MAP_MODE, 1));
+                    ge.set_register(cmd(op::TEXGEN_MATRIX_NUMBER, 0));
+                    for value in [2.0, 3.0, q_from_x, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 1.0] {
+                        ge.set_register(cmd(op::TEXGEN_MATRIX_DATA, float24(value)));
+                    }
+                    positions_3d(&mut memory, &mut ge, VERTICES, &positions);
+                    if indexed {
+                        ge.set_register(cmd(op::VERTEX_TYPE, (3 << 7) | (3 << 11)));
+                        memory.write(VERTICES + 0x100, &[0u32, 1, 2]);
+                        ge.index_address = VERTICES + 0x100;
+                    }
+                    let mut frame = new_boxed_frame();
+                    record_now(&mut frame, &mut FrameStats::new(), &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, &[cmd(op::PRIM, primitive::TRIANGLES << 16 | 3)]);
+                    let corners: Vec<FrameVertex> = frame.draws().iter().flat_map(|draw| frame.screen_corners(draw)).collect();
+                    let way = format!("{name}, q from x {q_from_x}, indexed {indexed}");
+                    assert_eq!(corners.len(), if name == "one behind" { 6 } else { 3 }, "{way}");
+                    for corner in corners {
+                        // Screen x = 100 + 10 x, w = 1.
+                        let x = (corner.x - 100.0) / 10.0;
+                        let q = 1.0 + q_from_x * x;
+                        let made = [(2.0 * x + 0.25) / q, (3.0 * x + 0.5) / q, 1.0 / q];
+                        for (got, want) in [corner.u, corner.v, corner.w].into_iter().zip(made) {
+                            assert!((got - want).abs() < 1e-3, "{way}, x {x}: {got} instead of {want}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A 3D triangle with a corner in front of the camera but off the GE's
