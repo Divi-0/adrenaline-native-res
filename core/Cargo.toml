@@ -18,6 +18,10 @@ instrument = []
 # own code (its thread timeline). Off (the release plugin), none of it is in
 # the binary.
 debug-hooks = []
+# A frame four times the Vita's (frame.rs `MAX_VERTICES`), for the PC replay:
+# with every vertex decoded instead of drawn from PSP memory, Need for Speed's
+# races need up to 1.5 times the Vita's.
+large-frame = []
 
 [lib]
 name = "nativeres_core"

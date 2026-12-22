@@ -101,6 +101,11 @@ fn replay(name: &str, dump: &Path, out_dir: &Path, mode: &Mode) -> std::result::
     if let Some(gap) = text.lines().find(|line| line.starts_with("dump gap: ") && !known(line)) {
         return Err(format!("{gap}: take the dump again with a plugin that records them"));
     }
+    // The replay's frame is larger than the Vita's (core `large-frame`): what
+    // the Vita draws has to fit into its own.
+    if let Some(full) = text.lines().find(|line| mode.flags.contains(&"--raw") && line.starts_with("more than the Vita's frame holds")) {
+        return Err(full.to_string());
+    }
     let summary = text.lines().find_map(|line| line.strip_prefix("frame: ")).unwrap_or("").to_string();
 
     let diff = text

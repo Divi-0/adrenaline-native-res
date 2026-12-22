@@ -11,7 +11,12 @@
 /// Mototrax's Los Angeles race ~54,000 (10,400 draws, mostly 4-6 vertex
 /// strips; as plain triangles that would be ~93,000, which is why 3D draws
 /// are indexed).
-pub const MAX_VERTICES: usize = 65536;
+pub const VITA_VERTICES: usize = 65536;
+/// `VITA_VERTICES`, or with the feature `large-frame` (the PC replay) four
+/// times that: replayed with every vertex decoded, the way a frame takes most
+/// room, Need for Speed's races need ~97,000 vertices, and in a Vita's frame
+/// a third of their draws was left out.
+pub const MAX_VERTICES: usize = if cfg!(feature = "large-frame") { 4 * VITA_VERTICES } else { VITA_VERTICES };
 /// Three per triangle.
 pub const MAX_INDICES: usize = 3 * MAX_VERTICES;
 /// A draw's indices are 16 bits, counted from its first vertex (the Vita
@@ -1662,10 +1667,10 @@ const _: () = assert!(core::mem::size_of::<GpuTransform>() == 192);
 const _: () = assert!(core::mem::size_of::<GpuLights>() == 416);
 const _: () = assert!(core::mem::size_of::<TextureDescriptor>() == 32);
 // 9 header words, vertices, indices: draws start here (the header checks the same).
-const _: () = assert!(core::mem::offset_of!(Frame, draws) == 2_490_404);
+const _: () = assert!(cfg!(feature = "large-frame") || core::mem::offset_of!(Frame, draws) == 2_490_404);
 // The transform table at the end (the header checks the same).
-const _: () = assert!(core::mem::offset_of!(Frame, transforms) == 3_295_276);
-const _: () = assert!(core::mem::offset_of!(Frame, vertex_cache) == 3_344_432);
+const _: () = assert!(cfg!(feature = "large-frame") || core::mem::offset_of!(Frame, transforms) == 3_295_276);
+const _: () = assert!(cfg!(feature = "large-frame") || core::mem::offset_of!(Frame, vertex_cache) == 3_344_432);
 const _: () = assert!(core::mem::size_of::<RawCamera>() == 44 * 4);
 const _: () = assert!(core::mem::size_of::<RawTransform>() == 64);
 const _: () = assert!(core::mem::size_of::<FramePalette>() == 12);
@@ -5503,12 +5508,12 @@ mod tests {
         // 16-bit indices reach vertex 65535: one draw can fill the frame.
         let mut frame = new_boxed_frame();
         let draw = Draw::default();
-        for _ in 0..MAX_VERTICES {
+        for _ in 0..MAX_DRAW_VERTICES {
             frame.add_corner(0, FrameVertex::default()).unwrap();
         }
         frame.finish_draw(draw);
         assert_eq!(frame.draws()[0].vertex_count, MAX_DRAW_VERTICES);
-        assert_eq!(frame.indices()[MAX_VERTICES - 1], 65535);
+        assert_eq!(frame.indices()[MAX_DRAW_VERTICES as usize - 1], 65535);
         assert!(!frame.is_overflowed());
     }
 

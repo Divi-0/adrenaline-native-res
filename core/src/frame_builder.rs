@@ -113,7 +113,7 @@ pub struct DirectLists {
 }
 
 // One MiB of phycont memory on the Vita (its blocks come in whole MiB).
-const _: () = assert!(core::mem::size_of::<DirectLists>() <= 1024 * 1024);
+const _: () = assert!(cfg!(feature = "large-frame") || core::mem::size_of::<DirectLists>() <= 1024 * 1024);
 
 impl DirectLists {
     /// Makes the lists in zeroed memory at `place` (their contents are

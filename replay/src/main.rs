@@ -961,6 +961,10 @@ fn run(dump_path: &str, png_path: &str, trace: bool) -> Result<(), String> {
         frame.is_overflowed() as u32,
         frame.description_hash()
     );
+    let (vertices, indices) = (frame.vertex_count as usize, frame.index_count as usize);
+    if vertices > nativeres_core::frame::VITA_VERTICES || indices > 3 * nativeres_core::frame::VITA_VERTICES {
+        println!("more than the Vita's frame holds: {vertices} vertices, {indices} indices stored");
+    }
     // The capture's texture samples (`recorder::sample_texture`; not in the
     // description hash): the same with and without a copier thread.
     let samples: Vec<u32> = (0..frame.textures().len()).map(|index| frame.texture_sample(index)).collect();

@@ -11,7 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 # The measuring hooks on: NATIVERES_EXPERIMENT A/Bs of the same frame.
-nativeres-core = { path = "../core", features = ["instrument"] }
+# A frame with room for every vertex decoded (`large-frame`).
+nativeres-core = { path = "../core", features = ["instrument", "large-frame"] }
 
 [features]
 # REPLAY_EARLY=1: Stage C's early draws checked against the finished frames
