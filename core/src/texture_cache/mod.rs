@@ -160,6 +160,19 @@ pub static KEEP_DRAWN_SMALL: core::sync::atomic::AtomicBool = core::sync::atomic
 /// the other was: a 128 KiB tile set used the budget up first, and the field
 /// came back for a frame with the old layers in the new ones' palettes.
 pub static RECHECK_RETURNED: AtomicBool = AtomicBool::new(true);
+/// Small RAM textures the frame before didn't draw are re-checked at their
+/// next use whatever the interval and the deadline, up to
+/// `RETURNED_BYTES_PER_FRAME` (debug `recheckram`, default on). Off: only when
+/// the capture's samples differ or `VERIFY_INTERVAL` is over, as before
+/// 2026-12-22. Phantasy Star Portable's character creator builds the character
+/// into three places in turn at each step of an option; its faces differ in no
+/// word the samples read, so the first place, drawn again two frames later,
+/// kept the old face for up to 0.4 s, in the new one's palette.
+pub static RECHECK_RETURNED_RAM: AtomicBool = AtomicBool::new(true);
+/// Bytes of RAM textures coming back re-checked per frame, beside
+/// `VERIFY_BYTES_PER_FRAME`: a 3D scene's textures come and go all the time.
+/// The creator's character has under 48 KiB.
+pub const RETURNED_BYTES_PER_FRAME: u32 = 64 * 1024;
 /// Texture work per frame: once this long has passed since the display loop
 /// started, new textures wait for the next frame and re-checks are skipped.
 /// Final Fantasy's battle start brings ~25 new textures at once (a 50 ms
@@ -404,7 +417,8 @@ pub struct TextureStats {
     /// (`TextureCache::moved_on_from`), and watched RAM ones
     /// (`TextureCache::rewritten_since`).
     pub kept_drawn: u32,
-    /// Small VRAM textures back in use re-checked (`RECHECK_RETURNED`).
+    /// Small textures back in use re-checked (`RECHECK_RETURNED`,
+    /// `RECHECK_RETURNED_RAM`).
     pub returned_checks: u32,
     /// Textures kept although their whole sample changed: the frame reads
     /// only their top rows, which hadn't (`TextureCache::moved_on`).
@@ -603,6 +617,8 @@ pub struct TextureCache {
     work_start_us: u32,
     /// Re-check bytes left this frame.
     verify_budget: u32,
+    /// What is left of `RETURNED_BYTES_PER_FRAME` in this frame.
+    returned_budget: u32,
     frame_hashes: [FrameHash; FRAME_HASHES],
     frame_hash_count: usize,
     /// The entry `check_ahead` goes on at, and the frame it is checking after.
@@ -684,6 +700,7 @@ impl TextureCache {
             loop_start_us: 0,
             work_start_us: 0,
             verify_budget: VERIFY_BYTES_PER_FRAME,
+            returned_budget: RETURNED_BYTES_PER_FRAME,
             frame_hashes: [FrameHash { address: 0, size: 0, data_size: 0, hash: 0, quick: 0, top: 0 }; FRAME_HASHES],
             frame_hash_count: 0,
             ahead_next: 0,
@@ -1211,6 +1228,7 @@ impl TextureCache {
         self.trim(host);
         self.wide_room = if self.wide { self.arena_reclaimable() } else { 0 };
         self.verify_budget = if after_gap { u32::MAX } else { VERIFY_BYTES_PER_FRAME };
+        self.returned_budget = RETURNED_BYTES_PER_FRAME;
         self.frame_hash_count = 0;
         self.times.trim_us = host.now_us() - begin_us;
     }
@@ -1622,6 +1640,11 @@ impl TextureCache {
                 && is_in_vram(wanted)
                 && render_count.wrapping_sub(entry.last_used) > VERIFY_INTERVAL
                 && RECHECK_RETURNED.load(Ordering::Relaxed);
+            // (The capture samples these, but a few words miss a change.)
+            let returned_ram = !big
+                && !is_in_vram(wanted)
+                && render_count.wrapping_sub(entry.last_used) > 1
+                && RECHECK_RETURNED_RAM.load(Ordering::Relaxed);
             entry.last_used = render_count;
             // Changed at its last re-check: re-checked now, past the budgets.
             let mut changing = entry.changes > 0 && !vram_pending;
@@ -1664,7 +1687,16 @@ impl TextureCache {
             }
             // Copied because the capture saw other pixels than in the frame
             // before: compared (with the copy), whatever the samples say.
-            if !changing && !self.lookup_copied {
+            let mut recheck_now = false;
+            if returned_ram && !changing && !self.lookup_copied && self.entries[slot].verified_at != render_count {
+                let size = StagedLayout::of(wanted).size;
+                if size <= self.returned_budget {
+                    self.returned_budget -= size;
+                    self.stats.returned_checks += 1;
+                    recheck_now = true;
+                }
+            }
+            if !changing && !recheck_now && !self.lookup_copied {
                 if render_count.wrapping_sub(self.entries[slot].verified_at) < VERIFY_INTERVAL || vram_pending {
                     return self.ready(slot);
                 }

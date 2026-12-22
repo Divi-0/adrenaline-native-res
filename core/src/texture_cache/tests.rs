@@ -983,6 +983,52 @@ fn small_vram_textures_coming_back_are_rechecked_past_the_budget() {
     assert_eq!(test.cache.take_stats().returned_checks, 0);
 }
 
+/// Phantasy Star Portable's character creator builds the character anew three
+/// times at each step of an option, each time in the next of three places in
+/// RAM, and ends in the first one, drawn two frames before. The faces' 64x64
+/// index textures differ in 100 to 2000 bytes, never in a word the quick
+/// sample reads: the old face was drawn with the new one's palette until the
+/// next re-check (filmed 2026-12-22).
+#[test]
+fn a_texture_rewritten_while_other_places_were_drawn_shows_its_new_pixels() {
+    let mut test = Test::new();
+    let places = [0x40_0000, 0x40_8500, 0x40_C200].map(|offset| texture(RAM_START + offset / 2, 64, 64, format::CLUT8));
+    for _ in 0..3 {
+        test.use_texture_captured(&places[0]);
+    }
+    let face = |test: &mut Test, place: &TextureDescriptor| {
+        let sample = quick_hash(&test.host, place);
+        for word in 1..27 {
+            test.host.write(place.address + 4 * word, 0xB8B9_BAB0 + word);
+        }
+        assert_eq!(quick_hash(&test.host, place), sample, "a change the sample misses");
+    };
+    for place in [1, 2, 0] {
+        face(&mut test, &places[place]);
+        let lookup = test.use_texture_captured(&places[place]);
+        assert_eq!(test.host.shows(lookup), test.host.data_hash(&places[place]), "place {place}");
+    }
+    // Drawn in every frame again, it keeps to the interval (after the one
+    // check that finds it no longer changing).
+    test.use_texture_captured(&places[0]);
+    test.cache.take_stats();
+    test.use_texture_captured(&places[0]);
+    assert_eq!(test.cache.take_stats().hashed_bytes, 0);
+}
+
+/// Textures of a 3D scene come and go all the time: those coming back are
+/// re-checked up to `RETURNED_BYTES_PER_FRAME` a frame, not all of them.
+#[test]
+fn ram_textures_coming_back_are_rechecked_within_their_own_budget() {
+    let mut test = Test::new();
+    let scene: Vec<_> = (0..24).map(|k| texture(RAM_START + 0x8000 * k, 128, 128, format::CLUT8)).collect();
+    test.frame(&scene);
+    test.idle_frames(1);
+    test.cache.take_stats();
+    test.frame(&scene);
+    assert_eq!(test.cache.take_stats().hashed_bytes, RETURNED_BYTES_PER_FRAME as u64);
+}
+
 /// The same past the deadline: a frame that waited for the plugin's copy
 /// looks them up late.
 #[test]
@@ -1087,7 +1133,8 @@ fn rechecks_share_a_budget_per_frame() {
     test.idle_frames(VERIFY_INTERVAL - 1);
     let decodes = test.host.decodes;
     test.frame(&textures);
-    assert_eq!(test.host.decodes - decodes, VERIFY_BYTES_PER_FRAME / (16 * 1024));
+    // (The idle frames made them due, and textures coming back too.)
+    assert_eq!(test.host.decodes - decodes, (VERIFY_BYTES_PER_FRAME + RETURNED_BYTES_PER_FRAME) / (16 * 1024));
     test.frame(&textures);
     assert_eq!(test.host.decodes - decodes, 16, "the rest in the next frame");
 }
