@@ -1013,6 +1013,31 @@ fn publish_placed(frame_end: bool) -> bool {
     (0..STABILITY_WORDS).any(|index| placed.word(index) != 0)
 }
 
+/// The blocks the game's display lists are written into (core
+/// `psp_copy::ListBlocks`; capture thread only).
+static LISTS: SingleThreaded<nativeres_core::psp_copy::ListBlocks> = SingleThreaded::new(nativeres_core::psp_copy::ListBlocks::new());
+
+/// Before a list's event is handled: the VRAM it releases to the GE counts
+/// as the game's list memory from here on, a flip counts the frames
+/// (`raw_arena::LIST_BLOCKS`).
+fn note_list_blocks(event: &event_ring::RawEvent) {
+    if !nativeres_core::raw_arena::vram_direct_active() {
+        return;
+    }
+    // Safe: capture thread only.
+    let lists = unsafe { LISTS.get() };
+    let args = event.args;
+    match event.event_type {
+        event_ring::EVENT_LIST_ENQUEUE | event_ring::EVENT_LIST_ENQUEUE_HEAD => lists.enqueued(args[2] as i32, args[0], args[1]),
+        event_ring::EVENT_STALL_UPDATE => lists.stall_moved(args[0] as i32, args[1]),
+        event_ring::EVENT_FRAMEBUFFER_FLIP => lists.frame_end(),
+        _ => return,
+    }
+    for (index, word) in nativeres_core::raw_arena::LIST_BLOCKS.iter().enumerate() {
+        word.store(lists.word(index), Ordering::Relaxed);
+    }
+}
+
 /// At a list's enqueue, before its walk: the plugin's unstable blocks
 /// (`raw_arena::UNSTABLE`; it marked what it changed at this enqueue before
 /// we heard of it). All stable with a plugin that has none (a savestate's).
@@ -2744,6 +2769,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     begin_walk_waits();
                 }
             }
+            note_list_blocks(&event);
             let completed = state.handle(&event, frame, Some(&ring));
             if state.capture.waiting_for_vram().is_some() {
                 state.settle_vram_waits(&ring, recording, missing_before);

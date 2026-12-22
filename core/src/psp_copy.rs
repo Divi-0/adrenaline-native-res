@@ -567,6 +567,68 @@ impl PlacedBlocks {
     }
 }
 
+/// The VRAM blocks the game's own display lists are written into, for the
+/// Vita side's placing (`raw_arena::LIST_BLOCKS`): a game that writes its
+/// list in VRAM bit by bit while the GE runs it (a stall address) puts the
+/// vertices of its 2D quads between the commands. They are data of this one
+/// frame, but a menu or HUD that stands still writes the same bytes every
+/// frame, so [`BlockStability`] calls the blocks stable and the quads were
+/// drawn from the copy; the next change of the HUD then had to wait for
+/// the GPU in the game's thread, up to [`HOLD_TIMEOUT_US`] (Phantasy Star
+/// Portable, list at 0x04130000: ~0.1-0.2 s in which the game stood still, at
+/// every such change, 2026-12-21). Spans in these blocks are copied, as
+/// before the copy was drawn from.
+///
+/// The blocks between a list's start and its stalls count
+/// ([`StallCopies`]), as long as a list was there in this or the last epoch
+/// ([`PlacedBlocks`]). Lists called from it and lists without a stall are
+/// data the game keeps: they stay with the stability rule.
+#[derive(Clone, Copy, Debug)]
+pub struct ListBlocks {
+    stalls: StallCopies,
+    blocks: PlacedBlocks,
+}
+
+impl Default for ListBlocks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ListBlocks {
+    pub const fn new() -> Self {
+        ListBlocks { stalls: StallCopies::new(), blocks: PlacedBlocks::new() }
+    }
+
+    /// List `id` enqueued at `list` with `stall` (0: none).
+    pub fn enqueued(&mut self, id: i32, list: u32, stall: u32) {
+        let range = self.stalls.enqueued(id, list, stall);
+        self.written(range);
+    }
+
+    /// List `id` may now run up to `stall`.
+    pub fn stall_moved(&mut self, id: i32, stall: u32) {
+        let range = self.stalls.stall_moved(id, stall);
+        self.written(range);
+    }
+
+    fn written(&mut self, range: Option<(u32, u32)>) {
+        if let Some((offset, size)) = range {
+            self.blocks.place(offset, size);
+        }
+    }
+
+    /// A frame ended ([`PlacedBlocks::frame_end`]).
+    pub fn frame_end(&mut self) {
+        self.blocks.frame_end();
+    }
+
+    /// Word `index` of the bitmap (a bit per block).
+    pub fn word(&self, index: usize) -> u32 {
+        self.blocks.word(index)
+    }
+}
+
 /// Whether the count `handled` has reached `target` (wrapping counts).
 pub fn reached(handled: u32, target: u32) -> bool {
     handled.wrapping_sub(target) as i32 >= 0
@@ -1227,5 +1289,60 @@ mod tests {
         assert_eq!(plugins_txt_with(&out[..n], &mut again, &OTHER), None);
         // Ours is still added to a file with only the other line.
         assert!(plugins_txt_with_ours(b"vsh, ms0:/seplugins/other_tool.prx, on\n", &mut again).is_some());
+    }
+
+    /// Phantasy Star Portable's HUD in small: its list at 0x04130000, written
+    /// anew every frame between the enqueue and the stall updates, holds the
+    /// quads' vertices; the bytes stay the same for 20 frames, then one
+    /// changes. Returns how often the plugin held the game's thread for it.
+    fn holds_for_a_list_with_its_vertices(list_rule: bool) -> u32 {
+        const LIST: u32 = 0x0413_0000;
+        const VERTICES: (u32, u32) = (0x13_0AC8, 0x40);
+        let (mut stability, mut placed, mut lists) = (BlockStability::new(), PlacedBlocks::new(), ListBlocks::new());
+        let mut holds = 0;
+        for frame in 0..200u32 {
+            lists.enqueued(frame as i32 & 63, LIST, LIST);
+            if frame % 20 == 0 {
+                holds += u32::from(hold_needed(|word| placed.word(word), |word| stability.bits[word], true, VERTICES.0, 16));
+                stability.mark_changed(VERTICES.0, 16);
+            }
+            lists.stall_moved(frame as i32 & 63, LIST + 0x1000);
+            let own = |word| if list_rule { lists.word(word) } else { 0 };
+            if all_stable(|word| stability.bits[word] | own(word), VERTICES.0, VERTICES.1) {
+                placed.place(VERTICES.0, VERTICES.1);
+            }
+            placed.frame_end();
+            lists.frame_end();
+            stability.tick();
+        }
+        holds
+    }
+
+    #[test]
+    fn vertices_inside_the_games_own_list_never_hold_the_game() {
+        assert_eq!(holds_for_a_list_with_its_vertices(false), 9, "the fault: at every change after a still while");
+        assert_eq!(holds_for_a_list_with_its_vertices(true), 0);
+    }
+
+    #[test]
+    fn list_blocks_are_the_blocks_between_start_and_stall() {
+        let bit = |lists: &ListBlocks, address: u32| {
+            let block = (address - 0x0400_0000) / CHECK_BLOCK_BYTES;
+            lists.word(block as usize / 32) >> (block % 32) & 1 != 0
+        };
+        let mut lists = ListBlocks::new();
+        lists.enqueued(1, 0x4410_0010, 0x4410_0010);
+        assert!(!bit(&lists, 0x0410_0000), "nothing written yet");
+        lists.stall_moved(1, 0x4410_0404);
+        assert!(bit(&lists, 0x0410_0000) && bit(&lists, 0x0410_0400) && !bit(&lists, 0x0410_0800));
+        // A list without a stall (kept data), one in main RAM: none.
+        lists.enqueued(2, 0x0412_0000, 0);
+        lists.enqueued(3, 0x0890_0000, 0x0890_1000);
+        assert!(!bit(&lists, 0x0412_0000));
+        // No list there any more: forgotten within two epochs.
+        for _ in 0..2 * PLACED_EPOCH_FRAMES {
+            lists.frame_end();
+        }
+        assert!(!bit(&lists, 0x0410_0000));
     }
 }
