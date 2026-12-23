@@ -60,9 +60,105 @@ pub const fn direct(bits: u16, array: u32, index: u32) -> Option<(usize, usize)>
     Some((index as usize, total as usize))
 }
 
+/// One parameter of a program as GXM describes it, to compare two programs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Parameter<'a> {
+    /// None: the entry GXM adds for a uniform buffer of its own (`uGeGrid :
+    /// BUFFER[0]`), which has no name.
+    pub name: Option<&'a [u8]>,
+    pub category: u32,
+    pub components: u32,
+    pub container: u32,
+    pub array: u32,
+    pub index: u32,
+}
+
+/// Whether `twin` reads every one of its parameters where `base` has it:
+/// uniforms set through the parameters of `base` land where `twin` reads
+/// them. `base` may have more (the snap twins leave out the centre texels'
+/// buffer). None: a parameter that couldn't be read.
+pub fn reads_parameters_of<'a>(
+    twin: impl Iterator<Item = Option<Parameter<'a>>>,
+    base: impl Iterator<Item = Option<Parameter<'a>>> + Clone,
+) -> bool {
+    let mut twin = twin;
+    twin.all(|wanted| wanted.is_some_and(|wanted| base.clone().any(|known| known == Some(wanted))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
+    use std::{format, fs, path::Path, string::String, vec::Vec};
+
+    /// The parameter table of a compiled program (GXP file).
+    fn parameters(gxp: &[u8]) -> Vec<Option<Parameter<'_>>> {
+        let word = |at: usize| u32::from_le_bytes(gxp[at..at + 4].try_into().unwrap());
+        let table = 40 + word(40) as usize;
+        (0..word(36) as usize)
+            .map(|i| {
+                let at = table + 16 * i;
+                let name = (word(at) != 0).then(|| {
+                    let start = at + word(at) as usize;
+                    let length = gxp[start..].iter().position(|&byte| byte == 0).unwrap();
+                    &gxp[start..start + length]
+                });
+                let f = fields(word(at + 4) as u16);
+                Some(Parameter {
+                    name,
+                    category: f.category as u32,
+                    components: f.components as u32,
+                    container: f.container as u32,
+                    array: word(at + 8),
+                    index: word(at + 12),
+                })
+            })
+            .collect()
+    }
+
+    /// Every twin of God of War's PSP-depth programs is taken: refused, the
+    /// draws fall back to four point samples and to the depth output without
+    /// a wrong pixel to show it (the centre texels' unnamed buffer entry did
+    /// that to all of them).
+    #[test]
+    fn psp_depth_twins_read_their_base_programs_parameters() {
+        let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vita/shaders");
+        let names: Vec<String> = fs::read_dir(&shaders).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap()).collect();
+        let (mut taken, mut refused) = (0, Vec::new());
+        for base in names.iter().filter(|name| name.ends_with("_f.gxp")) {
+            for (from, to) in [
+                ("_pspdepth_", "_pspwide_"),
+                ("_pspdepth_", "_pspgather_"),
+                ("_pspdepth_", "_nodepth_"),
+                ("_pspdepth_", "_nodepthsnap_"),
+                ("_pspwide_", "_nodepthwide_"),
+                ("_pspgather_", "_nodepthgather_"),
+            ] {
+                let twin = base.replace(from, to);
+                if twin == *base || !names.contains(&twin) {
+                    continue;
+                }
+                let (base_gxp, twin_gxp) = (fs::read(shaders.join(base)).unwrap(), fs::read(shaders.join(&twin)).unwrap());
+                if reads_parameters_of(parameters(&twin_gxp).into_iter(), parameters(&base_gxp).into_iter()) {
+                    taken += 1;
+                } else {
+                    refused.push(format!("{base} -> {twin}"));
+                }
+            }
+        }
+        assert!(refused.is_empty(), "{taken} taken, {} refused: {refused:?}", refused.len());
+        assert!(taken >= 90, "only {taken} twins found");
+    }
+
+    #[test]
+    fn a_parameter_elsewhere_or_unknown_is_refused() {
+        let at = |index| Some(Parameter { name: Some(&b"uTexSize"[..]), category: 1, components: 4, container: 14, array: 1, index });
+        let reads = |twin: &[Option<Parameter<'static>>], base: &[Option<Parameter<'static>>]| reads_parameters_of(twin.iter().copied(), base.iter().copied());
+        assert!(reads(&[at(0)], &[at(4), at(0)]));
+        assert!(!reads(&[at(4)], &[at(0)]));
+        assert!(!reads(&[at(0)], &[]));
+        assert!(!reads(&[None], &[None]));
+    }
 
     const fn bits(category: u16, kind: u16, components: u16, container: u16) -> u16 {
         category | kind << 4 | components << 8 | container << 12

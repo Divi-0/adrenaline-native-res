@@ -28,6 +28,7 @@ use core::ffi::c_void;
 use core::mem::offset_of;
 use core::ptr::{null, null_mut};
 
+use nativeres_core::uniform_layout::{reads_parameters_of, Parameter};
 use nativeres_core::blend::{BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_STENCIL_MASK, BLEND_WRITES_ALPHA};
 use nativeres_core::frame::{FrameVertex, ReadVariant, ReadWay};
 use nativeres_core::vertex::VertexFormat;
@@ -247,46 +248,40 @@ fn extends_uniforms(a: *const gxm::Program, b: *const gxm::Program, extra: &[u8]
     }
 }
 
-/// True if programs `a` and `b` have the same parameters (names, kinds,
-/// places, sizes) and default uniform buffer: uniforms set through the
-/// parameters of `a` land where `b` reads them.
+/// The parameters of program `program`, for core `reads_parameters_of`.
+///
+/// # Safety
+/// `program` is a checked program.
+unsafe fn parameters_of(program: *const gxm::Program) -> impl Iterator<Item = Option<Parameter<'static>>> + Clone {
+    (0..gxm::sceGxmProgramGetParameterCount(program)).map(move |index| {
+        let p = gxm::sceGxmProgramGetParameter(program, index);
+        if p.is_null() {
+            return None;
+        }
+        // (A uniform buffer's own entry has no name.)
+        let name = gxm::sceGxmProgramParameterGetName(p);
+        Some(Parameter {
+            name: (!name.is_null()).then(|| core::ffi::CStr::from_ptr(name as *const _).to_bytes()),
+            category: gxm::sceGxmProgramParameterGetCategory(p),
+            components: gxm::sceGxmProgramParameterGetComponentCount(p),
+            container: gxm::sceGxmProgramParameterGetContainerIndex(p),
+            array: gxm::sceGxmProgramParameterGetArraySize(p),
+            index: gxm::sceGxmProgramParameterGetResourceIndex(p),
+        })
+    })
+}
+
+/// True if program `b` has a default uniform buffer of program `a`'s size and
+/// reads every parameter where `a` has it (names, kinds, places, sizes):
+/// uniforms set through the parameters of `a` land where `b` reads them.
 fn same_uniforms(a: *const gxm::Program, b: *const gxm::Program) -> bool {
     if a.is_null() || b.is_null() {
         return false; // (a packed program that couldn't be unpacked)
     }
     // Safe: checked programs; parameters and names come from them.
     unsafe {
-        let count = gxm::sceGxmProgramGetParameterCount(a);
-        if count != gxm::sceGxmProgramGetParameterCount(b)
-            || gxm::sceGxmProgramGetDefaultUniformBufferSize(a) != gxm::sceGxmProgramGetDefaultUniformBufferSize(b)
-        {
-            return false;
-        }
-        (0..count).all(|index| {
-            let (p, q) = (gxm::sceGxmProgramGetParameter(a, index), gxm::sceGxmProgramGetParameter(b, index));
-            if p.is_null() || q.is_null() {
-                return false;
-            }
-            let same = gxm::sceGxmProgramParameterGetCategory(p) == gxm::sceGxmProgramParameterGetCategory(q)
-                && gxm::sceGxmProgramParameterGetResourceIndex(p) == gxm::sceGxmProgramParameterGetResourceIndex(q)
-                && gxm::sceGxmProgramParameterGetContainerIndex(p) == gxm::sceGxmProgramParameterGetContainerIndex(q)
-                && gxm::sceGxmProgramParameterGetComponentCount(p) == gxm::sceGxmProgramParameterGetComponentCount(q)
-                && gxm::sceGxmProgramParameterGetArraySize(p) == gxm::sceGxmProgramParameterGetArraySize(q);
-            let (mut x, mut y) = (gxm::sceGxmProgramParameterGetName(p), gxm::sceGxmProgramParameterGetName(q));
-            if !same || x.is_null() || y.is_null() {
-                return false;
-            }
-            loop {
-                if *x != *y {
-                    return false;
-                }
-                if *x == 0 {
-                    return true;
-                }
-                x = x.add(1);
-                y = y.add(1);
-            }
-        })
+        gxm::sceGxmProgramGetDefaultUniformBufferSize(a) == gxm::sceGxmProgramGetDefaultUniformBufferSize(b)
+            && reads_parameters_of(parameters_of(b), parameters_of(a))
     }
 }
 
@@ -2425,7 +2420,7 @@ impl Programs {
             return;
         }
         let program = gxp(&shaders::nativeres_textured_nospec_f);
-        if !same_uniforms(program, gxp(&shaders::nativeres_textured_f)) {
+        if !same_uniforms(gxp(&shaders::nativeres_textured_f), program) {
             render_log::line(format_args!("no-specular program: uniforms differ from the textured program's
 "));
             return;
