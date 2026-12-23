@@ -181,17 +181,28 @@ pub struct TextureShape {
     /// Mip levels, level 0 included (1: none; `texture_flags::LEVELS_SHIFT`):
     /// laid out as `texture::mip_level_offset` says.
     pub levels: u8,
+    /// With room for its picture of shown texels after everything else
+    /// (`shown_texels`; `shown_offset`).
+    pub shown: bool,
 }
 
 impl TextureShape {
     /// A texture for `texture`'s size in `format`.
     pub fn new(texture: &TextureDescriptor, format: GpuFormat, render_target: bool) -> TextureShape {
-        TextureShape { width: texture.width, height: texture.height, format, render_target, levels: texture_level_count(texture) as u8 }
+        TextureShape { width: texture.width, height: texture.height, format, render_target, levels: texture_level_count(texture) as u8, shown: false }
     }
 
     /// The memory the host allocates for it: rows padded to 8 texels, whole
-    /// 4 KiB pages, plus a page for the colour table of palette textures.
+    /// 4 KiB pages, plus a page for the colour table of palette textures,
+    /// plus the pages of the picture of shown texels.
     pub fn bytes(&self) -> u32 {
+        let shown = if self.shown { (self.width as u32 * self.height as u32 + 0xFFF) & !0xFFF } else { 0 };
+        self.shown_offset() + shown
+    }
+
+    /// Where the picture of shown texels starts (`shown`), and the texture's
+    /// own memory ends.
+    pub fn shown_offset(&self) -> u32 {
         let texel_bytes = self.format.texel_bytes();
         // All levels: the offset a level after the last would have.
         let texels = texture::mip_level_offset(self.width as u32, self.height as u32, texel_bytes, self.levels.max(1) as u32);

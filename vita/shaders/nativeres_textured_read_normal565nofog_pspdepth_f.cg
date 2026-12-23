@@ -679,11 +679,25 @@ __nativecolor __regformat unsigned char4 main(
 #ifdef READ_DITHER
 	, uniform sampler2D uDitherTexture : TEXUNIT1
 #endif
+#ifdef SKIP_CLEAR
+	, uniform sampler2D uShownTexels : TEXUNIT1
+#endif
 	)
 #ifdef READ_OFF
 	: COLOR
 #endif
 {
+#ifdef SKIP_CLEAR
+	// Fragments whose texels are all transparent end here, before the filter
+	// and the blend: with a source alpha of 0 the normal and the additive
+	// blend leave the target as it is, and these programs' draws write no
+	// depth. uShownTexels (core shown_texels.rs): one texel for each of the
+	// texture's, 0 where it and its eight neighbors are transparent. The
+	// filter reads texels next to the one the coordinate lies in, wherever
+	// the centre texels and the 1/16 steps move it.
+	if (tex2D(uShownTexels, vTexcoord).x == 0.0f)
+		discard;
+#endif
 #ifndef UNTEXTURED
 	float2 uv = GRID_UV(vTexcoord, vPosition.xy);
 #endif

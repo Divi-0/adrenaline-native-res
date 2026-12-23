@@ -357,6 +357,14 @@ pub fn texel_mask(index: usize) -> Option<&'static nativeres_core::texture::Texe
     unsafe { DISPLAY.get() }.cache.texel_mask(index)
 }
 
+/// Display thread, after `for_frame`: where the picture of shown texels of
+/// the frame's texture `index` starts, in bytes from its first texel
+/// (`TextureCache::shown_texels`). None if it has none.
+pub fn shown_texels(index: usize) -> Option<usize> {
+    // Safe: only the display thread calls this.
+    unsafe { DISPLAY.get() }.cache.shown_texels(index)
+}
+
 /// Display thread, after `for_frame`: whether the frame waits for textures
 /// (isn't drawn).
 pub fn frame_done(waited: bool) {
@@ -721,6 +729,16 @@ impl Host for VitaHost {
         // Safe: `size` bytes staged into the texture just now
         // (`stage_into_texture`); nobody writes them while we read.
         unsafe { core::slice::from_raw_parts(gpu_textures::data(as_object(texture)), size as usize) }
+    }
+
+    fn write_shown_texels(&mut self, texture: GpuTexture, shape: &TextureShape, picture: &[u8]) {
+        let (offset, room) = (shape.shown_offset() as usize, shape.bytes() as usize);
+        if offset + picture.len() > room {
+            return; // can't happen: a picture is as big as its texture
+        }
+        // Safe: a texture made with that room at the end (`TextureShape::bytes`),
+        // which nobody else reads or writes now (fresh or retired long enough).
+        unsafe { core::slice::from_raw_parts_mut(gpu_textures::data(as_object(texture)).add(offset), picture.len()) }.copy_from_slice(picture);
     }
 
     fn gpu_unswizzle_ready(&mut self, width: u16, height: u16) -> bool {

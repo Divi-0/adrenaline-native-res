@@ -201,6 +201,8 @@ done
 # test. A stem marked SNAP also as
 # nativeres_x_nodepthsnap_f: without PSP_DEPTH, + TEXEL_SNAP (draws on the
 # texel grid without depth test; the GE filter's uTexSize carries the offset).
+# A stem marked SKIP also as nativeres_x_pspgatherskip_f and _pspwideskip_f: the
+# GE_GATHER and GE_WIDE ones + SKIP_CLEAR (fragments whose texels are all transparent end at once).
 magnified_twins() {
   # The centre texels (GE_MAGNIFIED) of the normal set: each program named in
   # magnified_twins.txt again, nativeres_x_f -> nativeres_x_magnified_f, for
@@ -236,6 +238,11 @@ twins() {
     case " $defines " in
       *" SNAP "*) snap=1; defines=$(echo " $defines " | sed 's/ SNAP / /; s/^ *//; s/ *$//') ;;
     esac
+    # SKIP is a mark too: the GE_GATHER and GE_WIDE twins also with SKIP_CLEAR (below).
+    skip=0
+    case " $defines " in
+      *" SKIP "*) skip=1; defines=$(echo " $defines " | sed 's/ SKIP / /; s/^ *//; s/ *$//') ;;
+    esac
     # The textured ones with the centre texels (GE_MAGNIFIED) in every program
     # (not in the TEXEL_SNAP one, whose draws have their own sample).
     snapped=$defines
@@ -246,6 +253,10 @@ twins() {
         variant "$stem" "PSP_DEPTH $defines GE_WIDE" "${stem%_?}_pspwide_${stem##*_}"
         variant "$stem" "PSP_DEPTH $defines GE_GATHER" "${stem%_?}_pspgather_${stem##*_}" ;;
     esac
+    if [ $skip = 1 ]; then
+      variant "$stem" "PSP_DEPTH $defines GE_GATHER SKIP_CLEAR" "${stem%_?}_pspgatherskip_${stem##*_}"
+      variant "$stem" "PSP_DEPTH $defines GE_WIDE SKIP_CLEAR" "${stem%_?}_pspwideskip_${stem##*_}"
+    fi
     if [ $nodepth = 1 ]; then
       variant "$stem" "$defines" "${stem%_?}_nodepth_${stem##*_}"
       variant "$stem" "$defines GE_WIDE" "${stem%_?}_nodepthwide_${stem##*_}"

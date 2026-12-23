@@ -293,8 +293,9 @@ pub fn create(shape: &TextureShape, arena_offset: Option<u32>) -> *mut TextureOb
         object.data_uid = block;
         gxm::sceGxmTextureInitLinear(&mut object.gxm, data, format, width, height, if levels > 1 { levels as u32 } else { 0 });
         if shape.format == GpuFormat::Palette8 {
-            // The palette in the last page.
-            gxm::sceGxmTextureSetPalette(&mut object.gxm, (data as *const u8).add(bytes as usize - 0x1000) as *const c_void);
+            // The palette in the last page of the texture's own.
+            let end = TextureShape { levels, ..*shape }.shown_offset() as usize;
+            gxm::sceGxmTextureSetPalette(&mut object.gxm, (data as *const u8).add(end - 0x1000) as *const c_void);
         }
         texture
     }

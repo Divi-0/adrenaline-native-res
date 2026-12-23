@@ -48,6 +48,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::frame::{Frame, TextureDescriptor, MAX_TEXTURES};
 use crate::opaque_source::{opaque_table_entries, palette_texture_opaque, texels_use_only_opaque_entries, USED_ENTRIES};
+use crate::shown_texels;
 use crate::texture::{self, format, DecodeError, OpaqueBox};
 use crate::texture_copies::TextureCopy;
 use crate::vram_requests::{VRAM_SIZE, VRAM_START};
@@ -245,6 +246,9 @@ pub trait Host {
     /// The first `size` bytes of `texture`'s memory (level 0), as staged
     /// there by `stage_into_texture`.
     fn texture_bytes(&self, texture: GpuTexture, size: u32) -> &[u8];
+    /// Copies `picture`, a byte a texel (`shown_texels`), to its place in the
+    /// memory of `texture`, a fresh one of `shape` (`TextureShape::shown`).
+    fn write_shown_texels(&mut self, texture: GpuTexture, shape: &TextureShape, picture: &[u8]);
     /// True if the GPU unswizzle can run for textures of this size now
     /// (its vertices, program and depth surface exist or could be made).
     fn gpu_unswizzle_ready(&mut self, width: u16, height: u16) -> bool;
@@ -495,6 +499,10 @@ struct Entry {
     /// Its `texture::TexelMask` in `TextureCache::masks` (`NO_MASK`: none),
     /// valid while that slot names this entry and its texture (`mask_of`).
     mask: u8,
+    /// Its picture of shown texels is made and worth using (`shown_texels`).
+    /// Only in the wide mode, whose palette textures have their palette in
+    /// the key: the picture goes with it.
+    shown: bool,
 }
 
 impl Entry {
@@ -552,7 +560,7 @@ const NO_DESCRIPTOR: TextureDescriptor = TextureDescriptor {
     palette_hash: 0,
 };
 
-const NO_SHAPE: TextureShape = TextureShape { width: 0, height: 0, format: GpuFormat::Rgba8888, render_target: false, levels: 1 };
+const NO_SHAPE: TextureShape = TextureShape { width: 0, height: 0, format: GpuFormat::Rgba8888, render_target: false, levels: 1, shown: false };
 
 const FREE_ENTRY: Entry = Entry {
     key: NO_DESCRIPTOR,
@@ -573,6 +581,7 @@ const FREE_ENTRY: Entry = Entry {
     opaque_with: 0,
     rows: 0,
     mask: NO_MASK,
+    shown: false,
 };
 
 const FREE_RETIRED: Retired = Retired { texture: None, shape: NO_SHAPE, ready_at: 0 };
@@ -670,6 +679,11 @@ pub struct TextureCache {
     frame_masks: [u8; MAX_TEXTURES],
     /// The mask slot of the entry the last `look_up` returned (`ready`).
     last_mask: u8,
+    /// Per texture of the last `textures_for_frame`: the 4 KiB page of its
+    /// memory its picture of shown texels starts at (0: none).
+    frame_shown: [u8; MAX_TEXTURES],
+    /// That page of the entry the last `look_up` returned (`ready`).
+    last_shown: u8,
     failed_next: usize,
     refresh: Option<PendingRefresh>,
     stats: TextureStats,
@@ -724,6 +738,8 @@ impl TextureCache {
             masks: [MaskSlot { owner: 0, texture: None, mask: texture::TexelMask::EMPTY }; MASK_SLOTS],
             frame_masks: [NO_MASK; MAX_TEXTURES],
             last_mask: NO_MASK,
+            frame_shown: [0; MAX_TEXTURES],
+            last_shown: 0,
             failed_next: 0,
             refresh: None,
             stats: TextureStats {
@@ -840,6 +856,7 @@ impl TextureCache {
         self.last_opaque_box = OpaqueBox::NONE;
         self.last_opaque_with = 0;
         self.last_mask = NO_MASK;
+        self.last_shown = 0;
         let lookup = if is_render_target(start, textures, texture) {
             Lookup::RenderTarget
         } else {
@@ -876,6 +893,7 @@ impl TextureCache {
         self.frame_opaque_rows[index] = if ready { self.last_opaque_rows } else { 0 };
         self.frame_opaque_boxes[index] = if ready { self.last_opaque_box } else { OpaqueBox::NONE };
         self.frame_masks[index] = if ready { self.last_mask } else { NO_MASK };
+        self.frame_shown[index] = if ready { self.last_shown } else { 0 };
         // Done for the frame; one that isn't ready is asked again by
         // `look_up_rest` (a VRAM copy may have come meanwhile).
         if ready {
@@ -1074,6 +1092,13 @@ impl TextureCache {
         self.masks.get(slot).map(|slot| &slot.mask)
     }
 
+    /// Where in the memory of the last `textures_for_frame`'s texture `index`
+    /// its picture of shown texels starts (`shown_texels`; bytes from its
+    /// first texel). None if it has none that is worth using.
+    pub fn shown_texels(&self, index: usize) -> Option<usize> {
+        self.frame_shown.get(index).filter(|&&page| page != 0).map(|&page| page as usize * 0x1000)
+    }
+
     /// The slot of entry `slot`'s mask, if it is still its own.
     fn mask_of(&self, slot: usize) -> u8 {
         let entry = &self.entries[slot];
@@ -1103,6 +1128,7 @@ impl TextureCache {
         self.last_opaque_rows = entry.opaque_rows;
         self.last_opaque_box = entry.opaque_box;
         self.last_opaque_with = entry.opaque_with;
+        self.last_shown = if entry.shown { (entry.shape.shown_offset() / 0x1000) as u8 } else { 0 };
         Lookup::Ready(entry.texture.unwrap())
     }
 
@@ -1807,32 +1833,34 @@ impl TextureCache {
             self.evict(slot);
         }
 
+        // Only the PSP-depth games' programs read the picture of shown texels.
+        let shown = self.wide && !self.smooth && shown_texels::suits(wanted);
         let mut format = GpuFormat::for_texture(wanted, self.smooth, self.wide);
         if format == GpuFormat::Wide16 {
             if self.wide_fits(wanted) {
-                self.wide_room -= TextureShape::new(wanted, format, false).bytes();
+                self.wide_room = self.wide_room.saturating_sub(TextureShape { shown, ..TextureShape::new(wanted, format, false) }.bytes());
             } else {
                 format = GpuFormat::for_texture(wanted, self.smooth, false);
             }
         }
         let allocate_start = host.now_us();
-        let Some(slot) = self.make_room(host, TextureShape::new(wanted, format, false).bytes()) else {
+        let Some(slot) = self.make_room(host, TextureShape { shown, ..TextureShape::new(wanted, format, false) }.bytes()) else {
             self.times.allocate_us += host.now_us() - allocate_start;
             self.remember_failure(host, wanted, data_hash, "texture cache full", -1, true);
             return Lookup::Unavailable;
         };
         let mut on_gpu = can_unswizzle_on_gpu(wanted, self.smooth);
-        let mut texture = self.acquire(host, TextureShape::new(wanted, format, on_gpu));
+        let mut texture = self.acquire(host, TextureShape { shown, ..TextureShape::new(wanted, format, on_gpu) });
         if texture.is_none() && on_gpu {
             on_gpu = false; // no render target: the CPU unswizzles
-            texture = self.acquire(host, TextureShape::new(wanted, format, false));
+            texture = self.acquire(host, TextureShape { shown, ..TextureShape::new(wanted, format, false) });
         }
         self.times.allocate_us += host.now_us() - allocate_start;
         let Some(texture) = texture else {
             self.remember_failure(host, wanted, data_hash, "out of texture memory", -1, true);
             return Lookup::Unavailable;
         };
-        let shape = TextureShape::new(wanted, format, on_gpu);
+        let shape = TextureShape { shown, ..TextureShape::new(wanted, format, on_gpu) };
 
         if !sampled && big {
             // What the next use compares with.
@@ -1850,6 +1878,7 @@ impl TextureCache {
         let mut opaque_box = OpaqueBox::NONE;
         let mut opaque_with = 0;
         let mut texel_mask = None;
+        let mut has_shown = false;
         // `Entry::sample_hash` of a small VRAM texture.
         let mut small = 0;
         // Rows decoded (`Entry::rows`).
@@ -1892,12 +1921,9 @@ impl TextureCache {
                 // Palette textures: their colours come per frame (palette tables).
                 result = host.decode(texture, format, &decoded.as_texture, data, palette, self.smooth, 0);
             }
-            // The bytes decoded.
-            let data = if into_texture {
-                host.texture_bytes(texture, staged_size)
-            } else {
-                &staging[..staged_size.min(decoded.size) as usize]
-            };
+            // The bytes decoded (and the staging buffer after them).
+            let (staged, spare) = staging.split_at_mut(staged_size.min(decoded.size) as usize);
+            let data = if into_texture { host.texture_bytes(texture, staged_size) } else { &*staged };
             if staged_now {
                 // (Top rows only: the whole sample would read the rows
                 // below from PSP memory now, not what we decoded.)
@@ -1942,6 +1968,15 @@ impl TextureCache {
                     };
                     mask.cells().iter().any(|&used| used & !transparent == 0)
                 });
+            }
+            // Where a sample shows anything, for the programs that skip the
+            // rest (`shown_texels`).
+            if shown && opaque_rows != texture::ALL_ROWS_OPAQUE && !top_only && result.is_ok() {
+                let clear = shown_texels::write(data, &decoded.as_texture, palette, spare);
+                if clear.is_some_and(|clear| shown_texels::pays(clear, wanted)) {
+                    host.write_shown_texels(texture, &shape, &spare[..wanted.width as usize * wanted.height as usize]);
+                    has_shown = true;
+                }
             }
             if format == GpuFormat::Wide16 && texture::is_vita_palette_format(wanted.format) {
                 // Decoded with its palette (part of the key): opaque as its
@@ -2053,6 +2088,7 @@ impl TextureCache {
             opaque_with,
             rows,
             mask: NO_MASK,
+            shown: has_shown,
         };
         if let Some(mask) = texel_mask {
             self.entries[slot].mask = self.keep_mask(slot, mask);

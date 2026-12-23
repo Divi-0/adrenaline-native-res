@@ -200,6 +200,7 @@ impl TextureCache {
             entry.opaque_box = result.opaque_box;
             entry.opaque_with = 0; // the worker doesn't look at the palette
             entry.mask = NO_MASK; // made from the old pixels
+            entry.shown = false; // the same
             entry.quick = 0; // copied at some point: its sample isn't known
             entry.top_quick = 0;
             entry.rows = job.key.height; // decoded whole

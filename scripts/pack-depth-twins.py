@@ -37,6 +37,10 @@ def twin_names():
         if "GE_FILTER" in defines:
             names.append(f"{head}_pspwide_{kind}")
             names.append(f"{head}_pspgather_{kind}")
+        # The gather and wide ones that end fragments of transparent texels at once.
+        if "SKIP" in defines:
+            names.append(f"{head}_pspgatherskip_{kind}")
+            names.append(f"{head}_pspwideskip_{kind}")
         # The same three without the PSP depth, for draws without depth test.
         if "NO_DEPTH" in defines:
             names.append(f"{head}_nodepth_{kind}")

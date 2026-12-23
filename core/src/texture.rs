@@ -1017,6 +1017,47 @@ pub fn texel_mask(data: &[u8], texture: &TextureDescriptor) -> Option<TexelMask>
     Some(mask)
 }
 
+/// Reads which texels of a texture are visible (alpha not 0), a row at a time.
+pub struct AlphaRows<'a> {
+    data: &'a [u8],
+    texture: &'a TextureDescriptor,
+    /// Bits a texel, and the row step in bytes.
+    bits: u32,
+    row: u32,
+}
+
+impl<'a> AlphaRows<'a> {
+    /// `texture` decoded from `data` (as `decode_texture` reads it); None if
+    /// it can't be.
+    pub fn new(data: &'a [u8], texture: &'a TextureDescriptor) -> Option<Self> {
+        let (bits, row) = check_decode(data, texture, usize::MAX, texture.width as usize).ok()?;
+        Some(AlphaRows { data, texture, bits, row })
+    }
+
+    /// Sets the bit of each visible texel of row `y` in `out` (64 texels a
+    /// word, the first in bit 0; words past the row stay as they are).
+    /// `table`: a palette texture's colors (`palette_rgba`).
+    pub fn visible(&self, y: u32, table: &[u32; 256], out: &mut [u64]) {
+        let mut bytes = [0u8; MAX_ROW_BYTES];
+        let width = self.texture.width as usize;
+        let bytes = &mut bytes[..texel_bytes(width, self.bits)];
+        read_row(self.data, self.texture, self.row, y, bytes);
+        for (x, word) in (0..width).step_by(64).zip(out) {
+            *word = (x..(x + 64).min(width)).fold(0, |bits, texel| {
+                let visible = match self.texture.format {
+                    format::CLUT4 => table[(bytes[texel / 2] >> (4 * (texel % 2)) & 0xF) as usize] >> 24 != 0,
+                    format::CLUT8 => table[bytes[texel] as usize] >> 24 != 0,
+                    format::ABGR4444 => bytes[2 * texel + 1] & 0xF0 != 0,
+                    format::ABGR5551 => bytes[2 * texel + 1] & 0x80 != 0,
+                    format::ABGR8888 => bytes[4 * texel + 3] != 0,
+                    _ => true,
+                };
+                bits | (visible as u64) << (texel - x)
+            });
+        }
+    }
+}
+
 /// The lines (`TexelMask::line`) of a 4-bit index texture that has room for
 /// them.
 fn clut4_lines(data: &[u8], texture: &TextureDescriptor, row: u32, bytes: &mut [u8], mask: &mut TexelMask) {

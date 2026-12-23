@@ -323,7 +323,7 @@ pub fn filter_test(psp_format: u8, control: bool) -> Option<(u32, u32)> {
     const OUT: u16 = 512;
     let texture = TextureDescriptor { width: SIZE, height: SIZE, buffer_width: SIZE as u32, format: psp_format, ..Default::default() };
     let raw_format = GpuFormat::raw_16_bit(&texture)?;
-    let shape = |width, format, render_target| TextureShape { width, height: width, format, render_target, levels: 1 };
+    let shape = |width, format, render_target| TextureShape { width, height: width, format, render_target, levels: 1, shown: false };
     let raw = gpu_textures::create(&shape(SIZE, raw_format, false), None);
     let wide = gpu_textures::create(&shape(SIZE, GpuFormat::Rgba8888, false), None);
     let out_raw = gpu_textures::create(&shape(OUT, GpuFormat::Rgba8888, true), None);
@@ -455,7 +455,7 @@ pub fn expand_test(psp_format: u8) -> Option<u32> {
     let (width, height) = (texture.width as u32, texture.height as u32);
     let target_format = GpuFormat::Rgba8888;
     let raw_format = GpuFormat::raw_16_bit(texture)?;
-    let shape = |format| TextureShape { width: texture.width, height: texture.height, format, render_target: true, levels: 1 };
+    let shape = |format| TextureShape { width: texture.width, height: texture.height, format, render_target: true, levels: 1, shown: false };
     let target = gpu_textures::create(&shape(target_format), None);
     let raw = gpu_textures::create(&shape(raw_format), None);
     let mut wrong = None;

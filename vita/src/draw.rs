@@ -770,6 +770,14 @@ pub static CONST_PLAIN: AtomicI32 = AtomicI32::new(1);
 /// depth-writing program. Debug `nodepthtwins`.
 pub static NO_DEPTH_TWINS: AtomicI32 = AtomicI32::new(1);
 
+/// Draws of the PSP-depth set that leave the target as it is where their
+/// alpha is 0 (core zero_alpha `keeps_target`), of a texture with many
+/// transparent texels, take their program's sibling that ends the fragments
+/// there at once (`Programs::skip_program`, core shown_texels): the same
+/// pixels, and God of War's debris and smoke sprites shade about a third of
+/// their fragments. 1 = on (default), 0 = every fragment. Debug `skipclear`.
+pub static SKIP_CLEAR: AtomicI32 = AtomicI32::new(1);
+
 /// Debug `slopeprograms`: slope-mode draws (setting `slopemip`) through
 /// their SLOPE_LOD siblings (1, default) or at level 0 (0: the picture
 /// without the setting), switchable on a paused frame for A/Bs.
@@ -1956,6 +1964,10 @@ struct GxmState {
     /// The dither matrix whose texture is on texture unit 1
     /// (`use_dither_texture`).
     dither_matrix: Option<u64>,
+    /// The picture of shown texels on texture unit 1 (null: none) and its
+    /// wrap flags (`use_shown_texels`).
+    shown_texels: *const u8,
+    shown_clamps: u32,
     /// The textured program's uDepthFar as set (0: not yet).
     textured_far: f32,
     /// The frame-read uniforms in the fragment buffer in use, if a read
@@ -2036,6 +2048,8 @@ const FORGOTTEN: GxmState = GxmState {
     positions: (false, false),
     uv_shift: [0.0; 2],
     dither_matrix: None,
+    shown_texels: null(),
+    shown_clamps: 0,
     textured_far: 0.0,
     read_uniforms: None,
     clip_slot: None,
@@ -2937,6 +2951,33 @@ impl Draws {
             gxm::sceGxmSetFragmentTexture(context(), 1, &texture);
         }
         self.state.dither_matrix = Some(matrix);
+        self.state.shown_texels = null();
+    }
+
+    /// Puts `texture`'s picture of shown texels (core shown_texels), `offset`
+    /// bytes into its memory, on texture unit 1 for the SKIP_CLEAR programs:
+    /// a byte a texel, the nearest one, wrapped as `draw` wraps the texture.
+    fn use_shown_texels(&mut self, draw: &Draw, texture: &TextureObject, offset: usize) {
+        let clamps = draw.flags & (draw_flags::CLAMP_U | draw_flags::CLAMP_V);
+        let mut shown = gxm::Texture { control_words: [0; 4] };
+        // Safe: the picture is in the texture's own memory (`TextureCache::shown_texels`).
+        let texels = unsafe { (gxm::sceGxmTextureGetData(&texture.gxm) as *const u8).add(offset) };
+        if self.state.shown_texels == texels && self.state.shown_clamps == clamps {
+            return;
+        }
+        let address = |clamp: u32| if clamps & clamp != 0 { gxm::TEXTURE_ADDR_CLAMP } else { gxm::TEXTURE_ADDR_REPEAT };
+        // Safe: our texture struct over that memory; GXM copies the texture state.
+        unsafe {
+            let (width, height) = (gxm::sceGxmTextureGetWidth(&texture.gxm), gxm::sceGxmTextureGetHeight(&texture.gxm));
+            gxm::sceGxmTextureInitLinear(&mut shown, texels as *const c_void, gxm::TEXTURE_FORMAT_U8_R, width, height, 0);
+            gxm::sceGxmTextureSetMinFilter(&mut shown, gxm::TEXTURE_FILTER_POINT);
+            gxm::sceGxmTextureSetMagFilter(&mut shown, gxm::TEXTURE_FILTER_POINT);
+            gxm::sceGxmTextureSetUAddrMode(&mut shown, address(draw_flags::CLAMP_U));
+            gxm::sceGxmTextureSetVAddrMode(&mut shown, address(draw_flags::CLAMP_V));
+            gxm::sceGxmSetFragmentTexture(context(), 1, &shown);
+        }
+        (self.state.shown_texels, self.state.shown_clamps) = (texels, clamps);
+        self.state.dither_matrix = None;
     }
 
     fn note_discard_draw(&mut self, draw: &Draw) {
@@ -4753,6 +4794,22 @@ impl Draws {
                 stats().nodepth_draws += 1;
             }
         }
+        // Many transparent texels, and nothing changes there: the sibling that
+        // ends those fragments at once (`SKIP_CLEAR`), which reads the
+        // texture's picture of shown texels on unit 1 (below).
+        let mut shown_texels = None;
+        if (gather_filter || wide_filter) && !from_target && SKIP_CLEAR.load(Ordering::Relaxed) != 0 {
+            shown_texels = crate::textures::shown_texels(draw.texture as usize).filter(|_| zero_alpha::keeps_target(frame, draw));
+            if shown_texels.is_some() {
+                match self.programs.skip_program(fragment) {
+                    Some(program) => {
+                        fragment = program;
+                        stats().skip_clear_draws += 1;
+                    }
+                    None => shown_texels = None,
+                }
+            }
+        }
         // Setting `slopemip`: a draw in the GE's slope level mode (core
         // `draw_flags::MIP_SLOPE`) takes its program's SLOPE_LOD sibling,
         // which picks the level per pixel as the PSP does (uTexSize: the
@@ -5106,6 +5163,9 @@ impl Draws {
                 stats().ge_wide_inexact += 1;
             }
             self.use_draw_texture(draw, texture, palette, linear, slope_levels);
+            if let Some(offset) = shown_texels {
+                self.use_shown_texels(draw, texture, offset);
+            }
         }
 
         if checks && !check_region.is_null() && check_stride != 0 {
