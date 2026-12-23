@@ -3,9 +3,10 @@
 //! God of War's GE_WIDE programs filter a texture as the GE from two LINEAR
 //! reads instead of four point samples, but only from a U16x4 texture
 //! holding k x 257 per channel (texture cache `GpuFormat::Wide16`; the
-//! texture unit's 8-bit lerp rounds, its 16-bit one is exact). The cache
-//! makes those for the textures it decodes. Textures the game draws from
-//! its own framebuffers come from our off-screen targets instead
+//! texture unit's 8-bit lerp rounds, its 16-bit one is exact). Decoded
+//! textures take one gather instead (GE_GATHER), which our targets' views
+//! can't (core `gather_texture`). Textures the game draws from
+//! its own framebuffers come from our off-screen targets
 //! (frame_loop.rs `use_targets_as_textures`), 8888 surfaces: point samples.
 //! In GoW's gameplay those are 43 % of the textured pixels (the bloom
 //! picture added over the screen, the six shadow tiles), magnified many

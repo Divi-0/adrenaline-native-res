@@ -191,8 +191,8 @@ done
 # by the fragment programs; only for the games core game_quirks.rs lists) and
 # the defines listed after it (GE_FILTER: the GE's texture filter),
 # nativeres_x_f -> nativeres_x_pspdepth_f. The GE_FILTER ones also as
-# nativeres_x_pspwide_f with GE_WIDE: the GE's filter from the texture cache's
-# U16x4 copies (two LINEAR reads), drawn instead
+# nativeres_x_pspwide_f with GE_WIDE: the GE's filter from the U16x4 copies of
+# our targets (vita wide_targets.rs; two LINEAR reads), drawn instead
 # of the pspdepth twin when the draw's texture is one, and as
 # nativeres_x_pspgather_f with GE_GATHER: the GE's filter from one gather of
 # the texture as it is (tex2D_gather4).
@@ -238,17 +238,19 @@ twins() {
     esac
     # The textured ones with the centre texels (GE_MAGNIFIED) in every program
     # (not in the TEXEL_SNAP one, whose draws have their own sample).
+    # Nor in the GE_WIDE ones: they draw copies of our targets only, where the
+    # rule never applies (core ge_grid.rs `applies`).
     snapped=$defines
     case $stem in nativeres_textured_*_f|nativeres_textured_f) defines="$defines GE_MAGNIFIED" ;; esac
     variant "$stem" "PSP_DEPTH $defines" "${stem%_?}_pspdepth_${stem##*_}"
     case " $defines " in
       *" GE_FILTER "*)
-        variant "$stem" "PSP_DEPTH $defines GE_WIDE" "${stem%_?}_pspwide_${stem##*_}"
+        variant "$stem" "PSP_DEPTH $snapped GE_WIDE" "${stem%_?}_pspwide_${stem##*_}"
         variant "$stem" "PSP_DEPTH $defines GE_GATHER" "${stem%_?}_pspgather_${stem##*_}" ;;
     esac
     if [ $nodepth = 1 ]; then
       variant "$stem" "$defines" "${stem%_?}_nodepth_${stem##*_}"
-      variant "$stem" "$defines GE_WIDE" "${stem%_?}_nodepthwide_${stem##*_}"
+      variant "$stem" "$snapped GE_WIDE" "${stem%_?}_nodepthwide_${stem##*_}"
       variant "$stem" "$defines GE_GATHER" "${stem%_?}_nodepthgather_${stem##*_}"
     fi
     if [ $snap = 1 ]; then

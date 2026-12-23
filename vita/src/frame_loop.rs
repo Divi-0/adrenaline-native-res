@@ -51,9 +51,10 @@ use crate::{ext, frame_pool, gxm, movie_memory, options, palettes, render_log, s
 /// upscaled original).
 pub static SMOOTH_TEXTURES: AtomicU8 = AtomicU8::new(0);
 
-/// Debug "widetex 0|1": with the PSP-depth programs (God of War), palette
-/// and 8888 textures as U16x4 for their GE_WIDE twins (1, the default;
-/// core `FrameStart::wide`), or as before (0).
+/// Debug "widetex 0|1": with the PSP-depth programs (God of War), U16x4
+/// copies of our targets for their GE_WIDE twins (wide_targets.rs), and of
+/// palette and 8888 textures up to core `WIDE_MAX` texels, none by default
+/// (1, the default), or neither (0).
 pub static WIDE_TEXTURES: AtomicU8 = AtomicU8::new(1);
 
 /// Debug "blacktexels 0|1": draws onto the screen that read only black
