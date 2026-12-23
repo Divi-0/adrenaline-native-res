@@ -139,14 +139,14 @@ const SPLIT_BACKOFF_FRAMES: u32 = 8;
 const KICK_FIRST: u32 = 0;
 const KICK_FLUSH: u32 = 1;
 const KICK_LAST: u32 = 2;
-const KICK_SCENE: u32 = 4;
+pub(crate) const KICK_SCENE: u32 = 4;
 #[inline(always)]
-fn scene_kick(kind: u32, b: u32) -> *const gxm::Notification {
+pub(crate) fn scene_kick(kind: u32, b: u32) -> *const gxm::Notification {
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::SceneKick, kind, b) as usize as *const gxm::Notification
 }
 /// The fragment notification of a `scene_kick` pair (null without one).
 #[inline(always)]
-fn kick_fragment(kick: *const gxm::Notification) -> *const gxm::Notification {
+pub(crate) fn kick_fragment(kick: *const gxm::Notification) -> *const gxm::Notification {
     if kick.is_null() { null() } else { kick.wrapping_add(1) }
 }
 /// The fewest draws a part handed over by `MID_FLUSH_PARTS` has.
@@ -183,7 +183,7 @@ pub static MEASURE_GPU: AtomicI32 = AtomicI32::new(0);
 pub static SCENE_FINISH: AtomicI32 = AtomicI32::new(0);
 
 /// After one of our scenes ended (`SCENE_FINISH`).
-fn finish_scene_if_wanted() {
+pub(crate) fn finish_scene_if_wanted() {
     if SCENE_FINISH.load(Ordering::Relaxed) != 0 {
         // Safe: the display thread's context.
         unsafe { gxm::finish(drain::SCENE_FINISH) };
@@ -1693,9 +1693,9 @@ impl FrameLoop {
         {
             let offscreen_runs = || offscreen::runs(draws).filter(|(framebuffer, _)| has_target(*framebuffer));
             for (framebuffer, range) in offscreen_runs() {
-                end_result = self.draw_scene(targets, frame, target, framebuffer, 0..0, range, false, DepthLink::default()).min(end_result);
+                end_result = self.draw_scene(targets, frame, target, framebuffer, 0..0, range, 0, false, DepthLink::default()).min(end_result);
             }
-            end_result = self.draw_scene(targets, frame, target, shown, 0..0, 0..draws.len(), true, DepthLink::default()).min(end_result);
+            end_result = self.draw_scene(targets, frame, target, shown, 0..0, 0..draws.len(), 0, true, DepthLink::default()).min(end_result);
         } else {
             // The shown framebuffer in several scenes: draws are hidden only
             // within a run (below), and until then not at all.
@@ -1735,10 +1735,10 @@ impl FrameLoop {
                 (ahead, joined)
             };
             if let Some(first) = draws.get(apart.start).filter(|_| !apart.is_empty() && joined.is_none()) {
-                end_result = self.draw_scene(targets, frame, target, first.framebuffer, 0..0, apart.clone(), false, DepthLink::default()).min(end_result);
+                end_result = self.draw_scene(targets, frame, target, first.framebuffer, 0..0, apart.clone(), 0, false, DepthLink::default()).min(end_result);
             }
             let drawn = |framebuffer: u32| framebuffer == shown || has_target(framebuffer);
-            let last = offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).count();
+            let last = offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).last().map_or(0, |(_, range)| range.start);
             // The screen's depth from each of its scenes to the next (the
             // PSP keeps one depth buffer for the frame; GXM one per scene),
             // and into the off-screen runs that test it (the same depth
@@ -1794,7 +1794,17 @@ impl FrameLoop {
                 self.cover = cover;
             }
             let mut link_number = 0;
-            for (number, (framebuffer, range)) in offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {
+            let mut joined_to = 0;
+            for (framebuffer, range) in offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)) {
+                // A tile drawn in the scene before (core `offscreen::tile_runs_end`).
+                if range.start < joined_to {
+                    continue;
+                }
+                // (Not in a frame with a glow buffer: the passes of frames not
+                // drawn go between its draws, core feedback.)
+                let joins = framebuffer != shown && apart.is_empty() && frame.feedback.framebuffer == 0;
+                let tiles_end = if joins { offscreen::tile_runs_end(draws, textures, &range, drawn) } else { range.end };
+                joined_to = tiles_end;
                 let carry = if in_chain(framebuffer, &range) {
                     link_number += 1;
                     carries.get(link_number - 1).copied().unwrap_or_default()
@@ -1802,7 +1812,7 @@ impl FrameLoop {
                     DepthLink::default()
                 };
                 let prefix = if joined == Some(range.start) { apart.clone() } else { 0..0 };
-                end_result = self.draw_scene(targets, frame, target, framebuffer, prefix, range, number + 1 == last, carry).min(end_result);
+                end_result = self.draw_scene(targets, frame, target, framebuffer, prefix, range.clone(), tiles_end, (range.start..tiles_end).contains(&last), carry).min(end_result);
             }
         }
         stats().offscreen_frames += 1;
@@ -1818,7 +1828,7 @@ impl FrameLoop {
     /// framebuffer from earlier in the frame drawn first (core
     /// `offscreen::join_later`; else empty).
     #[allow(clippy::too_many_arguments)]
-    fn draw_scene(&mut self, targets: &mut Targets, frame: &Frame, target: usize, framebuffer: u32, prefix: Range<usize>, range: Range<usize>, is_last: bool, carry: DepthLink) -> i32 {
+    fn draw_scene(&mut self, targets: &mut Targets, frame: &Frame, target: usize, framebuffer: u32, prefix: Range<usize>, range: Range<usize>, tiles_end: usize, is_last: bool, carry: DepthLink) -> i32 {
         let begin_start = now();
         let (base, origin_x) = offscreen::placement(frame.textures(), framebuffer);
         let offscreen_target = targets.find_offscreen(base).filter(|_| framebuffer != frame.shown_framebuffer);
@@ -1888,6 +1898,7 @@ impl FrameLoop {
                 self.lit.fade(feedback.fade_color);
             }
         }
+        let more = range.end..tiles_end;
         match feedback.place_in(&range).filter(|_| is_feedback) {
             _ if is_feedback && self.feedback_plan == Plan::Keep => {}
             Some(at) => {
@@ -1923,6 +1934,21 @@ impl FrameLoop {
                 if fades {
                     self.lit.fade(feedback.fade_color);
                 }
+            }
+        }
+        // The runs into other tiles of the same target (core
+        // `offscreen::tile_runs_end`): each from its own x.
+        if let Some(k) = offscreen_target.filter(|_| !more.is_empty()) {
+            for (framebuffer, run) in offscreen::runs(&frame.draws()[more.clone()]) {
+                let (tile_base, x) = offscreen::placement(frame.textures(), framebuffer);
+                if tile_base != base {
+                    continue; // without a target: left out
+                }
+                let size = (targets.offscreen[k].width, targets.offscreen[k].height);
+                draw::set_target_size(targets::OFFSCREEN_WIDTH, targets::OFFSCREEN_HEIGHT, size.0, size.1, x);
+                self.scene_offscreen = Some((k, x as i32));
+                self.draw_draws(frame, more.start + run.start..more.start + run.end, framebuffer, None, None);
+                stats().tile_runs_joined += 1;
             }
         }
         self.scene_offscreen = None;

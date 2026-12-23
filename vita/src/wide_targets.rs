@@ -47,7 +47,7 @@ use crate::basic_programs::{self, TextureVertex};
 use crate::gpu_textures::TextureObject;
 use crate::render_stats::stats;
 use crate::targets::{self, Targets, TARGET_HEIGHT, TARGET_WIDTH};
-use crate::{draw, gpu_memory, gxm, render_log, shaders, sys, textures, SingleThreaded};
+use crate::{draw, frame_loop, gpu_memory, gxm, render_log, shaders, sys, textures, SingleThreaded};
 
 /// Debug "widetargets 0|1|2", where wide textures are on (frame_loop.rs
 /// `wide`): draws into the shown framebuffer read off-screen target
@@ -408,7 +408,9 @@ pub fn flush(targets: &Targets, render_count: u32) {
                 copies.classes[c].slots[s].copied = target.generation;
                 stats().wide_copies += 1;
             }
-            gxm::sceGxmEndScene(context, null(), null());
+            let kick = frame_loop::scene_kick(frame_loop::KICK_SCENE, 0);
+            gxm::sceGxmEndScene(context, kick, frame_loop::kick_fragment(kick));
+            frame_loop::finish_scene_if_wanted();
         }
         stats().wide_copy_scenes += 1;
         draw::forget_gxm_state();

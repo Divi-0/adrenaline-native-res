@@ -302,6 +302,51 @@ pub fn run_ahead(draws: &[Draw], textures: &[TextureDescriptor], shown: u32, dra
     0..0
 }
 
+/// Consecutive runs into tiles of one off-screen framebuffer (`placement`)
+/// share a scene (`tile_runs_end`; true, default), false: a scene each.
+/// Debug `jointiles`.
+pub static JOIN_TILES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Where the scene of the off-screen run `range` ends when the runs into
+/// other tiles of its framebuffer right after it join it (`range.end` if
+/// none does). God of War draws the shadow blobs of its figures into seven
+/// 64x64 tiles of one strip, tile by tile: seven scenes of one target, each
+/// with a scene's own cost on the GPU, and more than its render target takes
+/// a frame, so that the display thread waited for the GPU.
+///
+/// Exact: the tiles lie in one target, each draw keeps its place in the
+/// order, and a scene's end only matters to draws that read what it drew or
+/// start with a depth of their own. So a run joins only if none of its draws
+/// samples that target, and none of any joined run tests or writes depth.
+/// `drawn`: which framebuffers are drawn, the screen's too (draws into others are left out).
+pub fn tile_runs_end(draws: &[Draw], textures: &[TextureDescriptor], range: &Range<usize>, drawn: impl Fn(u32) -> bool) -> usize {
+    let Some(first) = draws.get(range.start).filter(|_| JOIN_TILES.load(core::sync::atomic::Ordering::Relaxed)) else {
+        return range.end;
+    };
+    let base = |address: u32| fold_vram_mirror(placement(textures, address).0);
+    let target = base(first.framebuffer);
+    let depth = |range: &Range<usize>| reads_depth(&draws[range.clone()]) || writes_depth(&draws[range.clone()]);
+    let mut end = range.end;
+    if depth(range) {
+        return end;
+    }
+    for (framebuffer, run) in runs(&draws[range.end..]) {
+        let run = range.end + run.start..range.end + run.end;
+        if !drawn(framebuffer) {
+            continue;
+        }
+        let reads = |draw: &Draw| {
+            draw.flags & crate::frame::draw_flags::TEXTURED != 0
+                && textures.get(draw.texture as usize).is_some_and(|texture| colour_bytes(texture.format).is_some() && base(texture.address) == target)
+        };
+        if base(framebuffer) != target || depth(&run) || draws[run.clone()].iter().any(reads) {
+            break;
+        }
+        end = run.end;
+    }
+    end
+}
+
 /// The run drawn first (`run_ahead`) goes into the scene of its
 /// framebuffer's next run instead, at its start (`join_later`; true,
 /// default), false: a scene of its own before the frame's. Debug `joinlater`.
@@ -918,6 +963,53 @@ mod tests {
         ];
         assert_eq!(placement(&title, 0x0416_2400), (0x0416_2400, 0));
         assert_eq!(placement(&title, 0x0416_2600), (0x0416_2600, 0));
+    }
+
+    /// God of War's shadow strip: the runs into its tiles share one scene,
+    /// up to the first that reads the strip, needs depth or draws elsewhere.
+    #[test]
+    fn runs_into_tiles_of_one_framebuffer_share_a_scene() {
+        use crate::frame::draw_flags::TEXTURED;
+        use crate::frame::test_flags::{DEPTH_FUNCTION_SHIFT, DEPTH_TEST, DEPTH_WRITE_DISABLED};
+        let strip = 0x0416_1800;
+        let copy = 0x0418_1800;
+        let tile = |k: u32| strip + 0x80 * k;
+        let read = |address, width| TextureDescriptor { width, height: 64, buffer_width: 1024, ..texture(address, format::BGR5650) };
+        let mut textures = vec![read(strip, 512)];
+        textures.extend((1..7).map(|k| read(tile(k), 64)));
+        textures.push(texture(0x09BF_BEE0, format::DXT5));
+        let game_texture = 7;
+        let into = |framebuffer: u32, texture: u32| Draw { flags: TEXTURED, texture, ..draw(framebuffer) };
+        let mut draws: Vec<Draw> = (0..7).flat_map(|k| [into(tile(k), game_texture), into(tile(k), game_texture)]).collect();
+        draws.extend([into(copy, 3), into(strip, game_texture), draw(SHOWN)]);
+        let end = |draws: &[Draw], start: usize| tile_runs_end(draws, &textures, &(start..start + 2), |_| true);
+        assert_eq!(end(&draws, 0), 14, "all seven, not the copy");
+        assert_eq!(end(&draws, 4), 14, "from a tile in the middle");
+        assert_eq!(end(&draws, 12), 14, "nothing follows the last tile");
+        // A tile that reads another tile of the strip needs what was drawn before.
+        let mut reading = draws.clone();
+        reading[7] = into(tile(3), 1);
+        assert_eq!(end(&reading, 0), 6);
+        // Depth: a scene starts with a depth of its own.
+        let mut tested = draws.clone();
+        tested[8].tests = DEPTH_TEST | 5 << DEPTH_FUNCTION_SHIFT;
+        assert_eq!(end(&tested, 0), 8);
+        assert_eq!(end(&tested, 8), 10, "nor may a run with depth be joined to");
+        tested[8].tests = DEPTH_TEST | DEPTH_WRITE_DISABLED | 1 << DEPTH_FUNCTION_SHIFT;
+        assert_eq!(end(&tested, 0), 14, "always passes and writes none");
+        // A run into a framebuffer without a target between two tiles is left out.
+        let mut between = draws.clone();
+        between.splice(4..4, [draw(QUAD), draw(QUAD)]);
+        assert_eq!(tile_runs_end(&between, &textures, &(0..2), |framebuffer| framebuffer != QUAD), 16);
+        assert_eq!(tile_runs_end(&between, &textures, &(0..2), |_| true), 4);
+        // God of War's bloom chain: the screen copied into a target, a pass
+        // from that target back onto the screen, then the target again. The
+        // pass between is drawn, so nothing joins across it.
+        let bloom = 0x0416_2000;
+        let level = TextureDescriptor { width: 256, height: 256, ..texture(bloom, format::ABGR8888) };
+        let chain = [into(bloom, 1), into(SHOWN, 0), into(bloom, 1), into(bloom, 1)];
+        let read = [level, texture(SHOWN, format::ABGR8888)];
+        assert_eq!(tile_runs_end(&chain, &read, &(0..1), |framebuffer| framebuffer == SHOWN || framebuffer == bloom), 1);
     }
 
     #[test]

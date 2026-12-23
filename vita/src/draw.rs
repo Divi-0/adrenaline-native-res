@@ -1896,6 +1896,12 @@ pub static WIDE_PROGRAMS: AtomicU32 = AtomicU32::new(1);
 /// 1 is the default; 0: the four point samples.
 pub static GE_GATHER: AtomicU32 = AtomicU32::new(1);
 
+/// Debug "targetgather 0|1": the same for a texture that is a whole
+/// off-screen target of ours (1, the default): a plain linear texture, as a
+/// decoded one; views of a part stay strided and never gathered from.
+/// 0: four point samples.
+pub static TARGET_GATHER: AtomicBool = AtomicBool::new(true);
+
 /// Debug "snapgather 0|1": the TEXEL_SNAP twins of the normal set read their
 /// four texels with one gather (SnapTexel, nativeres_textured_test_f.cg),
 /// so their texture is LINEAR-filtered (1, the default). 0: the texture
@@ -4939,7 +4945,7 @@ impl Draws {
         // The twin's grouped size x 16 is the four
         // point samples' product only for powers of two; with mip levels the
         // unit would gather from the level it picks. Never a strided texture
-        // or a view of one of our targets (core `gather_texture`): the
+        // or a view of a part of one of our targets (core `gather_texture`): the
         // texture unit does not apply the stride to a gather, God of War's
         // target parts gave a wrong picture that way (most of the screen
         // darker) and a lab scene of that kind crashed the GPU.
@@ -4954,7 +4960,9 @@ impl Draws {
                     gxm::sceGxmTextureGetType(&texture.gxm) == gxm::TEXTURE_TYPE_LINEAR_STRIDED,
                 )
             };
-            if nativeres_core::texture_cache::gpu::gather_texture(width, height, levels, strided, from_target) {
+            // (A whole target is a plain texture like a decoded one.)
+            let part = from_target && !TARGET_GATHER.load(Ordering::Relaxed);
+            if nativeres_core::texture_cache::gpu::gather_texture(width, height, levels, strided, part) {
                 match self.programs.gather_program(fragment) {
                     Some(program) => {
                         fragment = program;
