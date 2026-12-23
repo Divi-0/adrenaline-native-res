@@ -64,6 +64,8 @@ pub mod ge_math;
 pub mod ge_context;
 pub mod ge_grid;
 pub mod ge_state;
+#[cfg(test)]
+mod ge_steps;
 pub mod ge_writes;
 pub mod heap;
 pub mod hidden_draws;

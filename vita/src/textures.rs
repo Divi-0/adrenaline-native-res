@@ -115,7 +115,7 @@ pub struct FrameInfo {
     pub render_count: u32,
     /// Menu "NativeRes Texture Filter": always bilinear.
     pub smooth: bool,
-    /// Palette and 8888 textures as U16x4 for the GE_WIDE programs (core
+    /// Palette and 8888 textures up to a size as U16x4 (core
     /// `FrameStart::wide`).
     pub wide: bool,
     /// The texture address whose lookups are logged (0: none).

@@ -919,6 +919,17 @@ mod tests {
         assert!(!applies(true, false, 0) && !applies(false, true, 0) && !applies(false, false, 4));
     }
 
+    /// The GE_WIDE programs have no centre texels: they draw copies of our
+    /// targets only (vita draw.rs), where the rule never applies.
+    #[test]
+    fn textures_from_our_targets_never_take_the_centre() {
+        for on_grid in [false, true] {
+            for levels in 0..8 {
+                assert!(!applies(on_grid, true, levels));
+            }
+        }
+    }
+
     fn corner(x: f32, y: f32, w: f32, u: f32, v: f32) -> FrameVertex {
         FrameVertex { x, y, w, u, v, ..FrameVertex::default() }
     }

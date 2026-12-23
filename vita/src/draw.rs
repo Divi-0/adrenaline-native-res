@@ -2828,7 +2828,8 @@ impl Draws {
     /// applies (`ge_grid::applies`; `on_grid`: on the texel grid), and
     /// whether the draw needs such a program: true if a pixel of it may be
     /// magnified that far (`ge_grid::magnified`). The PSP-depth set's
-    /// textured programs all have them: never asked there. Also the draw's
+    /// textured programs all have them (but the GE_WIDE ones, for textures
+    /// the rule leaves out): never asked there. Also the draw's
     /// `uv_shift`, for a program filtering by the texture unit (it is in the
     /// vertices' uniforms: the same for both programs), and whether the draw
     /// takes the GE's own filter (`ge_filtered`: `uGeGrid` holds the texture's
@@ -4910,16 +4911,19 @@ impl Draws {
         if ge_size.is_some() && (draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) {
             self.uv_shift = [0.0; 2];
         }
-        // Wide textures (core `GpuFormat::Wide16`: God of War's palette and
-        // 8888 textures as U16x4): the GE filter by the program's GE_WIDE
+        // Wide textures (core `GpuFormat::Wide16`: U16x4 copies of our
+        // targets, wide_targets.rs): the GE filter by the program's GE_WIDE
         // sibling, two LINEAR reads instead of four point samples, the same
-        // pixels. Without a sibling the
+        // pixels. Only for those copies: the siblings have no centre texels,
+        // which never apply to our targets (core ge_grid `applies`) but may
+        // to a decoded texture (wide only with debug "widemax" above 0).
+        // Without a sibling the
         // program's point samples of the wide texture give them too.
         // Safe: a texture description of ours.
         let wide_texture = unsafe { gxm::sceGxmTextureGetFormat(&texture.gxm) } == gxm::TEXTURE_FORMAT_U16U16U16U16_ABGR;
         let mut wide_filter = false;
         if wide_texture && ge_size.is_some() && !ge_target_read && !psp_snap {
-            match self.programs.wide_program(fragment) {
+            match if from_target { self.programs.wide_program(fragment) } else { None } {
                 Some(program) if WIDE_PROGRAMS.load(Ordering::Relaxed) != 0 => {
                     fragment = program;
                     wide_filter = true;
@@ -4975,7 +4979,7 @@ impl Draws {
         // ends those fragments at once (`SKIP_CLEAR`), which reads the
         // texture's picture of shown texels on unit 1 (below).
         let mut shown_texels = None;
-        if (gather_filter || wide_filter) && !from_target {
+        if gather_filter && !from_target {
             shown_texels = shown_texels_of(frame, draw);
             if shown_texels.is_some() {
                 match self.programs.skip_program(fragment) {
@@ -5599,7 +5603,7 @@ impl Draws {
             let wide = format == gxm::TEXTURE_FORMAT_U16U16U16U16_ABGR;
             let gathers = nativeres_core::texture_cache::gpu::gather_texture(width, height, levels, kind == gxm::TEXTURE_TYPE_LINEAR_STRIDED, false);
             // (With a picture of shown texels the program is another one, `SKIP_CLEAR`.)
-            let shown = (wide || gathers) && shown_texels_of(frame, draw).is_some();
+            let shown = gathers && shown_texels_of(frame, draw).is_some();
             ((wide as u32) << 11 | (gathers as u32) << 12 | (shown as u32) << 14, width | height << 16)
         } else {
             (0, 0)

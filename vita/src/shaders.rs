@@ -325,13 +325,13 @@ pub fn gather_twin(program: *const crate::gxm::Program) -> Option<*const crate::
 }
 
 /// The SKIP_CLEAR twin of the pack's program `program` (a
-/// nativeres_x_pspwide_f or _pspgather_f whose stem is marked SKIP in
-/// psp_depth_twins.txt): nativeres_x_pspwideskip_f, _pspgatherskip_f, the
-/// same program that first ends the fragments whose texels are all
-/// transparent (core shown_texels). None for any other program.
+/// nativeres_x_pspgather_f whose stem is marked SKIP in
+/// psp_depth_twins.txt): nativeres_x_pspgatherskip_f, the same program that
+/// first ends the fragments whose texels are all transparent (core
+/// shown_texels). None for any other program. (The GE_WIDE ones draw copies
+/// of our targets, which have no such picture.)
 pub fn skip_twin(program: *const crate::gxm::Program) -> Option<*const crate::gxm::Program> {
-    const FORMS: [(&[u8], &[u8]); 2] = [(b"_pspwide_", b"_pspwideskip_"), (b"_pspgather_", b"_pspgatherskip_")];
-    FORMS.iter().find_map(|(from, to)| renamed_twin(program, from, to))
+    renamed_twin(program, b"_pspgather_", b"_pspgatherskip_")
 }
 
 /// The twin WITHOUT the PSP depth of the pack's program `program` (a

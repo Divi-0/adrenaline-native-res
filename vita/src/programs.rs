@@ -118,10 +118,10 @@ struct WideSibling {
     /// output (`Programs::nodepth_program`; null: not made).
     nodepth: [*mut gxm::FragmentProgram; 3],
     nodepth_tried: [bool; 3],
-    /// The wide and gather program again that ends fragments of transparent
-    /// texels at once (`Programs::skip_program`; null: not made).
-    skip: [*mut gxm::FragmentProgram; 2],
-    skip_tried: [bool; 2],
+    /// The gather program again that ends fragments of transparent texels at
+    /// once (`Programs::skip_program`; null: not made).
+    skip: *mut gxm::FragmentProgram,
+    skip_tried: bool,
     /// In the normal set: the same with the GE's bilinear filter, without and
     /// with the centre texels (`Programs::getexel_program`; null: not made).
     getexel: [*mut gxm::FragmentProgram; 2],
@@ -139,8 +139,8 @@ const NO_WIDE_SIBLING: WideSibling = WideSibling {
     gather_tried: false,
     nodepth: [null_mut(); 3],
     nodepth_tried: [false; 3],
-    skip: [null_mut(); 2],
-    skip_tried: [false; 2],
+    skip: null_mut(),
+    skip_tried: false,
     getexel: [null_mut(); 2],
     getexel_tried: [false; 2],
     fragment_gxp: null(),
@@ -2183,8 +2183,8 @@ impl Programs {
     /// texels are all transparent before the filter and the blend, for a draw
     /// that leaves the target as it is there (draw.rs `SKIP_CLEAR`): it also
     /// reads the texture's picture of shown texels, on texture unit 1.
-    /// `program`: the wide or gather sibling of a GE-filtered program of the
-    /// PSP-depth set. Made on first use from the twin `shaders::skip_twin`
+    /// `program`: the gather sibling of a GE-filtered program of the PSP-depth
+    /// set (the wide ones draw copies of our targets, which have none). Made on first use from the twin `shaders::skip_twin`
     /// names, with the same blending and vertex program; None as
     /// `nodepth_program`: the draw then keeps `program`, the same pixels.
     pub fn skip_program(&mut self, program: *mut gxm::FragmentProgram) -> Option<*mut gxm::FragmentProgram> {
@@ -2195,32 +2195,28 @@ impl Programs {
             return (!self.skip_last.1.is_null()).then_some(self.skip_last.1);
         }
         self.skip_last = (program, null_mut());
-        let (index, form) = (0..self.wide_count).find_map(|i| {
-            let sibling = &self.wide[i];
-            [sibling.wide, sibling.gather].iter().position(|&known| known == program).map(|form| (i, form))
-        })?;
+        let index = self.wide[..self.wide_count].iter().position(|sibling| sibling.gather == program)?;
         let sibling = &mut self.wide[index];
-        if !sibling.skip_tried[form] {
-            sibling.skip_tried[form] = true;
-            let form_gxp = if form == 0 { shaders::wide_twin(sibling.fragment_gxp) } else { shaders::gather_twin(sibling.fragment_gxp) };
-            if let Some(twin_gxp) = form_gxp.and_then(shaders::skip_twin) {
-                let fits = adds_sampler(form_gxp.unwrap_or(null()), twin_gxp, c"uShownTexels");
+        if !sibling.skip_tried {
+            sibling.skip_tried = true;
+            let gather_gxp = shaders::gather_twin(sibling.fragment_gxp);
+            if let Some(twin_gxp) = gather_gxp.and_then(shaders::skip_twin) {
+                let fits = adds_sampler(gather_gxp.unwrap_or(null()), twin_gxp, c"uShownTexels");
                 if fits {
                     if let Some(id) = register(twin_gxp) {
                         let info = sibling.info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
-                        sibling.skip[form] = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
+                        sibling.skip = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
                     }
                 }
                 render_log::line(format_args!(
-                    "skip program {} (form {}): {}\n",
+                    "skip program {}: {}\n",
                     index,
-                    form,
-                    if !fits { "other uniforms (not used)" } else if sibling.skip[form].is_null() { "failed" } else { "ready" }
+                    if !fits { "other uniforms (not used)" } else if sibling.skip.is_null() { "failed" } else { "ready" }
                 ));
             }
         }
-        self.skip_last = (program, sibling.skip[form]);
-        (!sibling.skip[form].is_null()).then_some(sibling.skip[form])
+        self.skip_last = (program, sibling.skip);
+        (!sibling.skip.is_null()).then_some(sibling.skip)
     }
 
     /// The SLOPE_LOD sibling of textured blend program `point` and its

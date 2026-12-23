@@ -19,8 +19,8 @@
 # PSP depth + TEXEL_SNAP (its uTexSize the GE filter's, zw = the triangle's 1/16-texel offset), for draws on the texel
 # grid that the GE samples off the texel's centre and that have no depth test (vita/src/draw.rs; core texel_grid.rs);
 # only the frame-read ways God of War's 2D panels take (HUD, upgrade menu, title logo: normal blend, no depth test).
-# SKIP (no define: a mark for the scripts): also nativeres_x_pspgatherskip_f and _pspwideskip_f, the GE_GATHER and
-# GE_WIDE twins + SKIP_CLEAR: fragments whose texels are all transparent end at once (core shown_texels.rs, vita/src/draw.rs `SKIP_CLEAR`); only the two
+# SKIP (no define: a mark for the scripts): also nativeres_x_pspgatherskip_f, the GE_GATHER twin +
+# SKIP_CLEAR: fragments whose texels are all transparent end at once (core shown_texels.rs, vita/src/draw.rs `SKIP_CLEAR`); only the two
 # frame-read blends God of War's smoke and debris sprites take.
 nativeres_3d_v GE_LIGHT
 nativeres_raw_lit1_4444_v GE_LIGHT GE_DEPTH

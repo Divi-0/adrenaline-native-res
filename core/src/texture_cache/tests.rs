@@ -337,6 +337,23 @@ impl Host for FakeHost {
     }
 }
 
+/// The most texels the wide mode widens (`WIDE_MAX`, one for all threads) set
+/// to `texels` until the guard is dropped.
+struct WideMax(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+fn wide_max(texels: u32) -> WideMax {
+    static IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = IN_USE.lock().unwrap_or_else(|failed| failed.into_inner());
+    WIDE_MAX.store(texels, Ordering::Relaxed);
+    WideMax(guard)
+}
+
+impl Drop for WideMax {
+    fn drop(&mut self) {
+        WIDE_MAX.store(WIDE_MAX_TEXELS, Ordering::Relaxed);
+    }
+}
+
 /// The cache, its host and the display loop around them.
 struct Test {
     cache: Box<TextureCache>,
@@ -661,6 +678,7 @@ fn index_textures_are_the_same_texture_with_another_palette() {
 /// palette (so the palette is part of the key); others as before.
 #[test]
 fn wide_mode_widens_palette_and_8888_textures() {
+    let _most = wide_max(8192);
     let mut test = Test::new();
     test.host.arena_bytes = 6 * 1024 * 1024;
     test.wide = true;
@@ -687,13 +705,11 @@ fn wide_mode_widens_palette_and_8888_textures() {
     let mut levels = texture(RAM_START + 0x50000, 64, 64, format::CLUT8);
     levels.flags = 1 << crate::frame::texture_flags::LEVELS_SHIFT;
     assert!(!gpu::wide_texture(&levels));
-    // Bigger than WIDE_MAX_TEXELS: as before.
+    // Bigger than WIDE_MAX: as before.
     let Lookup::Ready(big) = test.use_texture(&texture(RAM_START + 0x60000, 256, 128, format::CLUT8)) else { panic!() };
     assert_eq!(test.host.live[&big.handle].format, GpuFormat::Palette8);
 }
 
-/// Wide textures only while the arena keeps WIDE_ARENA_RESERVE free; then
-/// the next ones stay palette textures, and without an arena none is wide.
 /// The GPU crash of 2026-11-26 ("GPU Driver detects GPU Crash", twice at the
 /// same scene of the lab test debug/lab/gather74, combination 12): the gather
 /// twin of the opaque textured program (nativeres_textured_pspgather_f)
@@ -724,8 +740,41 @@ fn gather_textures_are_whole_power_of_two_textures_without_levels() {
     assert!(!gpu::gather_texture(64, 64, 7, false, false));
 }
 
+/// By default no decoded texture is widened, however small: every one a game
+/// of the PSP-depth set can have in that mode is one a gather can read, but
+/// for sizes that are no powers of two and mip levels, which take the point
+/// samples of a program with the centre texels (vita draw.rs: the GE_WIDE
+/// ones, without them, draw copies of our targets only).
+#[test]
+fn no_decoded_texture_is_wide_by_default() {
+    let _most = wide_max(WIDE_MAX_TEXELS);
+    let mut test = Test::new();
+    test.host.arena_bytes = 6 * 1024 * 1024;
+    test.wide = true;
+    let formats = [
+        (format::CLUT4, GpuFormat::Palette8),
+        (format::CLUT8, GpuFormat::Palette8),
+        (format::ABGR8888, GpuFormat::Rgba8888),
+        (format::BGR5650, GpuFormat::Bgr565),
+        (format::ABGR5551, GpuFormat::Abgr1555),
+        (format::ABGR4444, GpuFormat::Abgr4444),
+    ];
+    for (i, (psp, gpu)) in formats.into_iter().enumerate() {
+        for (j, side) in [8u16, 32, 64, 128].into_iter().enumerate() {
+            let wanted = texture(RAM_START + (i * 4 + j) as u32 * 0x1_0000, side, side, psp);
+            let Lookup::Ready(made) = test.use_texture(&wanted) else { panic!() };
+            let shape = test.host.live[&made.handle];
+            assert_eq!(shape.format, gpu, "{side} texels of format {psp}");
+            assert!(gpu::gather_texture(shape.width as u32, shape.height as u32, shape.levels as u32, false, false));
+        }
+    }
+}
+
+/// Wide textures only while the arena keeps WIDE_ARENA_RESERVE free; then
+/// the next ones stay palette textures, and without an arena none is wide.
 #[test]
 fn wide_textures_leave_room_in_the_arena() {
+    let _most = wide_max(8192);
     let mut test = Test::new();
     // (Each with its picture of shown texels, a byte a texel.)
     test.host.arena_bytes = WIDE_ARENA_RESERVE + 3 * 64 * 128 * 9;
@@ -766,6 +815,7 @@ fn host_reservations_come_out_of_the_arena() {
 /// the arena has room again, at most WIDE_UPGRADES_PER_FRAME a frame.
 #[test]
 fn textures_kept_for_lack_of_room_are_widened_later() {
+    let _most = wide_max(8192);
     let mut test = Test::new();
     // Room for four wide ones beside the reserve and the palette textures.
     // (Each with its picture of shown texels, a byte a texel.)
@@ -804,6 +854,7 @@ fn textures_kept_for_lack_of_room_are_widened_later() {
 /// decoded, so draws choose the same programs as with the palette texture.
 #[test]
 fn wide_palette_textures_are_opaque_as_their_palette() {
+    let _most = wide_max(8192);
     let mut test = Test::new();
     test.host.arena_bytes = 6 * 1024 * 1024;
     test.wide = true;
@@ -869,6 +920,7 @@ fn a_palette_texture_is_opaque_when_no_texel_uses_a_transparent_entry() {
 
 #[test]
 fn switching_the_wide_mode_decodes_again() {
+    let _most = wide_max(8192);
     let mut test = Test::new();
     test.host.arena_bytes = 6 * 1024 * 1024;
     let tile = texture(RAM_START, 32, 32, format::CLUT8);
@@ -1998,7 +2050,7 @@ fn textures_with_many_transparent_texels_get_a_picture_of_the_shown_ones() {
     };
     let out = look_up(&mut test, true);
     let Lookup::Ready(made) = out[0] else { panic!() };
-    assert_eq!(test.cache.shown_texels(0), Some(64 * 64 * 8), "after the wide texels");
+    assert_eq!(test.cache.shown_texels(0), Some(64 * 64 * 4), "after the texels, which are not widened (`WIDE_MAX_TEXELS`)");
     let picture = &test.host.shown[&made.handle];
     for (at, &byte) in picture.iter().enumerate() {
         let near = (8..=10).contains(&(at % 64)) && (4..=6).contains(&(at / 64));
@@ -2009,7 +2061,7 @@ fn textures_with_many_transparent_texels_get_a_picture_of_the_shown_ones() {
     // Kept with the texture: no decode, the same answer.
     let decodes = test.host.decodes;
     look_up(&mut test, true);
-    assert_eq!((test.host.decodes, test.cache.shown_texels(0)), (decodes, Some(64 * 64 * 8)));
+    assert_eq!((test.host.decodes, test.cache.shown_texels(0)), (decodes, Some(64 * 64 * 4)));
     // Other games' textures have none, and no memory for one.
     let Lookup::Ready(plain) = look_up(&mut test, false)[0] else { panic!() };
     assert!(!test.host.live[&plain.handle].shown);

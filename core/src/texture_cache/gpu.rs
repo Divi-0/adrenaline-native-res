@@ -34,11 +34,13 @@ pub struct GpuTexture {
 /// The smooth filter needs RGBA: it changes individual texels (see
 /// `texture::bleed_transparent_texels`).
 ///
-/// `Wide16` (the cache's wide mode, `FrameStart::wide`): RGBA with 16 bits a
+/// `Wide16`: RGBA with 16 bits a
 /// channel, k x 257 (the same k / 255 when sampled), for the programs that
 /// filter as the GE from two LINEAR reads (GE_WIDE:
 /// the texture unit lerps 16-bit channels exactly enough, 8-bit
-/// ones it rounds). 8 bytes a texel.
+/// ones it rounds). 8 bytes a texel. The copies of our targets (vita
+/// wide_targets.rs); decoded textures in the cache's wide mode
+/// (`FrameStart::wide`) only up to `WIDE_MAX` texels, none by default.
 ///
 /// The numbers are what the C side's `NativeResCreateTexture` expects.
 #[repr(u32)]

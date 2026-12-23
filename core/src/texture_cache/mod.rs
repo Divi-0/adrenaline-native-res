@@ -121,12 +121,15 @@ pub static SAMPLE_PALETTE_TEXTURES: AtomicBool = AtomicBool::new(true);
 /// Re-check budget per frame.
 pub const VERIFY_BYTES_PER_FRAME: u32 = 128 * 1024;
 /// Wide textures (`FrameStart::wide`) take 8 bytes a texel (a palette
-/// texture 1): only textures up to this many texels are widened (64 KiB
-/// wide) ... God of War, GPU per frame by the limit:
-/// title none 266-273 ms, 4096 texels 253, 8192 246-248, 16384
-/// 247; gameplay none 278.5, 4096 276.3, 8192 273.8, 16384 306 (128x128
-/// wide textures thrash the texture cache: 8x a palette texture's bytes).
-pub const WIDE_MAX_TEXELS: u32 = 8192;
+/// texture 1): only textures up to this many texels are widened ... None:
+/// the GE_GATHER programs filter a decoded texture as it is at the speed of
+/// a wide one (God of War, one frozen frame: 137.2 ms GPU without wide ones,
+/// 138.7 with those up to 8192 texels, the same pixels; ~950 KiB of textures
+/// less), and the GE_WIDE programs have no centre texels, so they draw
+/// copies of our targets only (vita draw.rs, wide_targets.rs). Before the
+/// gather 8192 was the best limit; 128x128 wide textures thrash the texture
+/// cache (8x a palette texture's bytes).
+pub const WIDE_MAX_TEXELS: u32 = 0;
 /// The limit in use (debug "widemax"; `WIDE_MAX_TEXELS` by default).
 pub static WIDE_MAX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(WIDE_MAX_TEXELS);
 /// ... and only while the texture arena keeps this much free for the
@@ -376,9 +379,9 @@ pub struct FrameStart {
     pub render_count: u32,
     /// Menu option "NativeRes Texture Filter": 1 = smooth.
     pub smooth: bool,
-    /// Palette and 8888 textures as `GpuFormat::Wide16` (`gpu::wide_texture`):
-    /// the display side draws them with the GE_WIDE programs (God of War's
-    /// PSP-depth set).
+    /// Palette and 8888 textures of up to `WIDE_MAX` texels (none by
+    /// default) as `GpuFormat::Wide16` (`gpu::wide_texture`), while the
+    /// display side draws with the PSP-depth set (God of War).
     pub wide: bool,
     /// Log every lookup of the
     /// textures at this address. 0 = off, [`TRACE_VRAM`]: waits and decodes
@@ -1387,7 +1390,7 @@ impl TextureCache {
         !self.smooth && texture::is_vita_palette_format(texture.format) && !(self.wide && gpu::wide_texture(texture))
     }
 
-    /// True if `wanted` may be widened now (`WIDE_MAX_TEXELS`,
+    /// True if `wanted` may be widened now (`WIDE_MAX`,
     /// `WIDE_ARENA_RESERVE`; never without an arena).
     fn wide_fits(&self, wanted: &TextureDescriptor) -> bool {
         let texels = wanted.width as u32 * wanted.height as u32;
