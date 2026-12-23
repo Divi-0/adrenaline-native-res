@@ -1711,6 +1711,13 @@ fn wide_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool, exact_blends
         };
         return Some(fast.unwrap_or(ReadVariant::Generic));
     }
+    // A stencil value written where the test passes (God of War's sprites):
+    // programs in the PSP-depth set only.
+    if keep_target_alpha && crate::shaders::psp_depth() && WIDE_STENCIL_TEST.load(Ordering::Relaxed) != 0 && !separate_specular(frame, draw) {
+        if let Some(variant) = nativeres_core::frame::wide_stencil_mark_variant(draw.flags, draw.blend, frame.stencil_state_of(draw)) {
+            return Some(variant);
+        }
+    }
     let mut variant = nativeres_core::frame::wide_variant(draw.flags, draw.blend, keep_target_alpha)?;
     let fix_b = matches!(variant, ReadVariant::Fast { way: ReadWay::FixB, .. });
     if fix_b && FIX_B_PROGRAM.load(Ordering::Relaxed) == 0 {
@@ -3411,8 +3418,13 @@ impl Draws {
         if !program.stencil_test.is_null() {
             // The FIX B program's stencil test (all pass without a state),
             // or the value of a program that writes it (uStencilWrite).
-            let uniforms = blend::stencil_uniforms(stencil);
-            list.push(program.stencil_test, &uniforms[crate::programs::writes_stencil(variant) as usize]);
+            // Or both in one.
+            let uniform = if crate::programs::tests_and_writes_stencil(variant) {
+                blend::stencil_mark_uniform(stencil)
+            } else {
+                blend::stencil_uniforms(stencil)[crate::programs::writes_stencil(variant) as usize]
+            };
+            list.push(program.stencil_test, &uniform);
         }
         if generic {
             let cut = cut_uniforms(blend, enabled && !alpha_only, bits, !alpha_only, writes_alpha, dither_flag);

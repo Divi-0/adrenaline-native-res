@@ -571,6 +571,15 @@ embed_packed_twin!(nativeres_textured_read_normalwidestencilnofog_f, nativeres_t
 embed_packed!(nativeres_textured_read_normalwidestencilnofogtest_f);
 embed_packed_twin!(nativeres_textured_read_addwidestencilnofog_f, nativeres_textured_read_addwidestencilnofog_pspdepth_f);
 embed_packed!(nativeres_textured_read_addwidestencilnofogtest_f);
+// The stencil tested and written, used in the PSP-depth set only (programs.rs
+// `read_gxp`): in place of their normal programs, which stay out of the plugin,
+// the ones that write without a test.
+#[allow(non_upper_case_globals)]
+pub static nativeres_textured_read_normalwidemark_f: Twin<Packed> =
+    Twin { base: Packed(packed_place::nativeres_textured_read_normalwidestencil_f), depth: b"nativeres_textured_read_normalwidemark_pspdepth_f" };
+#[allow(non_upper_case_globals)]
+pub static nativeres_textured_read_addwidemarknofog_f: Twin<Packed> =
+    Twin { base: Packed(packed_place::nativeres_textured_read_addwidestencil_f), depth: b"nativeres_textured_read_addwidemarknofog_pspdepth_f" };
 // The 8-bit targets' normal blend with the stencil test, the stencil kept
 // (core frame.rs `wide_stencil_test_variant`; no PSP-depth twins).
 embed_packed!(nativeres_textured_read_normalwidestest_f);
