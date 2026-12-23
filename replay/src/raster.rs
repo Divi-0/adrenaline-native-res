@@ -1705,6 +1705,8 @@ fn draw_triangle(
                 continue;
             }
 
+            // Whether all its texels are transparent, all four fail the alpha test (`frag_stats::texels_seen`).
+            let mut seen = (false, false);
             let source = match texture {
                 Some(texture) => {
                     // Perspective: weights in proportion to 1 / w.
@@ -1773,6 +1775,19 @@ fn draw_triangle(
                         }
                     }
                     let (u, v) = (u + shift[0], v + shift[1]);
+                    if counting && !texture.pixels.is_empty() {
+                        // (The filter's four texels: from half a texel before.)
+                        let (x, y) = (u * texture.width as f32 - 0.5, v * texture.height as f32 - 0.5);
+                        let texel = |x: f32, y: f32| {
+                            let wrap = |at: f32, size: usize, clamp: u32| if draw.flags & clamp != 0 { (at as i64).clamp(0, size as i64 - 1) } else { (at as i64).rem_euclid(size as i64) } as usize;
+                            texture.pixels[wrap(y, texture.height, draw_flags::CLAMP_V) * texture.width + wrap(x, texture.width, draw_flags::CLAMP_U)]
+                        };
+                        let four = alpha_test
+                            && [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+                                .iter()
+                                .all(|(dx, dy)| !passes(alpha_function, (texel(x.floor() + dx, y.floor() + dy) >> 24) & alpha_mask, alpha_reference & alpha_mask));
+                        seen = (shows_nothing(texture, draw, u, v), four);
+                    }
                     // `total` is the pixel's 1/w, linear on the screen (the GE's q).
                     let texel = slope_sample(texture, draw, u, v, total, draw_filter())
                         .unwrap_or_else(|| sample(texture, draw, u, v, draw_filter()));
@@ -1804,11 +1819,13 @@ fn draw_triangle(
                     }
                     if counting {
                         frag_stats::alpha_killed();
+                        frag_stats::texels_seen((x as usize, y as usize), seen.0, seen.1, false);
                     }
                     continue;
                 }
             }
             if counting {
+                frag_stats::texels_seen((x as usize, y as usize), seen.0, seen.1, true);
                 frag_stats::written(x as usize, y as usize);
                 frag_stats::source([source.r, source.g, source.b, source.a].map(|value| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
             }
