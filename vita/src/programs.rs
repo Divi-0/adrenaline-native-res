@@ -1176,12 +1176,13 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             return null();
         }
         if !keep_alpha {
-            // The stencil value written (`writes_stencil`): textured, the
-            // normal set only (the PSP-depth set has no twins of them: its
-            // draws take the generic program).
+            // The stencil value written (`writes_stencil`): textured. The
+            // PSP-depth set has twins of the untested ones without fog only
+            // (God of War's second pass over a mesh, its flames); its other
+            // draws take the generic program.
             // `fogless`: for draws whose fog changes nothing (core
             // fog_proof.rs, draw.rs `fog_proven`).
-            return match (textured && !shaders::psp_depth(), way, fogless, tested) {
+            return match (textured && (!shaders::psp_depth() || (fogless && !tested)), way, fogless, tested) {
                 (true, Normal, false, false) => gxp(&nativeres_textured_read_normalwidestencil_f),
                 (true, Normal, false, true) => gxp(&nativeres_textured_read_normalwidestenciltest_f),
                 (true, Normal, true, false) => gxp(&nativeres_textured_read_normalwidestencilnofog_f),

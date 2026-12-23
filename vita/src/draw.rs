@@ -1702,7 +1702,10 @@ fn wide_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool, exact_blends
         && nativeres_core::frame::wide_stencil_write(draw.flags, draw.blend, frame.stencil_state_of(draw))
     {
         let fast = if WIDE_STENCIL_FAST.load(Ordering::Relaxed) != 0 {
-            nativeres_core::frame::wide_stencil_variant(draw.flags, draw.blend)
+            let fast = nativeres_core::frame::wide_stencil_variant(draw.flags, draw.blend);
+            // The PSP-depth set has them without the fog step only (`read_gxp`).
+            let fogless = crate::shaders::psp_depth() && draw.flags & draw_flags::FOG == 0;
+            fast.filter(|_| fogless).and_then(ReadVariant::fogless_twin).or(fast)
         } else {
             None
         };

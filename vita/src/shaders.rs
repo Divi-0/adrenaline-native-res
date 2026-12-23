@@ -567,9 +567,9 @@ embed_packed!(nativeres_textured_read_normalwidestenciltest_f);
 embed_packed!(nativeres_textured_read_addwidestencil_f);
 embed_packed!(nativeres_textured_read_addwidestenciltest_f);
 // ... and without the fog step (draws whose fog changes nothing, core fog_proof.rs).
-embed_packed!(nativeres_textured_read_normalwidestencilnofog_f);
+embed_packed_twin!(nativeres_textured_read_normalwidestencilnofog_f, nativeres_textured_read_normalwidestencilnofog_pspdepth_f);
 embed_packed!(nativeres_textured_read_normalwidestencilnofogtest_f);
-embed_packed!(nativeres_textured_read_addwidestencilnofog_f);
+embed_packed_twin!(nativeres_textured_read_addwidestencilnofog_f, nativeres_textured_read_addwidestencilnofog_pspdepth_f);
 embed_packed!(nativeres_textured_read_addwidestencilnofogtest_f);
 // The 8-bit targets' normal blend with the stencil test, the stencil kept
 // (core frame.rs `wide_stencil_test_variant`; no PSP-depth twins).

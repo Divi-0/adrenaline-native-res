@@ -287,7 +287,8 @@ done
 # 8-bit targets: the normal and additive blends that write the draw's stencil
 # value as the alpha (READ_STENCIL in place of READ_KEEP_ALPHA: stencil states
 # that write a value without a test, core frame.rs `wide_stencil_variant`;
-# Kenka Bancho's world), without and with the alpha test. No PSP-depth twins.
+# Kenka Bancho's world), without and with the alpha test. PSP-depth twins of the untested
+# ones without fog only (God of War).
 for way in normal add; do
   WAY=READ_$(echo $way | tr a-z A-Z)
   variant nativeres_textured_read_f "$WAY READ_WIDE READ_STENCIL" nativeres_textured_read_${way}widestencil_f
