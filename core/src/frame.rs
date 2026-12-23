@@ -2148,17 +2148,20 @@ impl Frame {
             if !runs && draw.flags & draw_flags::RAW_VERTICES == 0 {
                 continue; // the display copies the CPU path's indices with their vertices
             }
-            let corners: u32 =
-                if runs { stored.chunks_exact(3).map(|run| 3 * run_triangles(run[0], run[1])).sum() } else { draw.index_count };
-            if corners == 0 {
-                continue;
-            }
             let strip = if runs && draw.flags & draw_flags::RAW_VERTICES != 0 && STRIP_RUNS.load(core::sync::atomic::Ordering::Relaxed) {
                 stitched_strip_count(stored)
             } else {
                 None
             };
-            let Some((placed, out)) = ring.reserve(strip.unwrap_or(corners) * 2, 2) else {
+            let corners: u32 = match strip {
+                Some(count) => count,
+                None if runs => stored.chunks_exact(3).map(|run| 3 * run_triangles(run[0], run[1])).sum(),
+                None => draw.index_count,
+            };
+            if corners == 0 {
+                continue;
+            }
+            let Some((placed, out)) = ring.reserve(corners * 2, 2) else {
                 full += 1;
                 continue;
             };
@@ -3532,7 +3535,13 @@ pub fn run_indices(run: &[u16]) -> impl Iterator<Item = u16> {
 /// How many indices `stitched_strip` gives for `runs`; None unless every
 /// run is a triangle strip and one of them has a triangle.
 pub fn stitched_strip_count(runs: &[u16]) -> Option<u32> {
-    let mut count = 0u32;
+    stitched_strip_counts(runs).map(|(count, _)| count)
+}
+
+/// `stitched_strip_count`, and the corners of the runs' triangles as a list
+/// (3 x `run_triangles` of each), in one pass over the runs.
+pub fn stitched_strip_counts(runs: &[u16]) -> Option<(u32, u32)> {
+    let (mut count, mut triangles) = (0u32, 0u32);
     for run in runs.chunks_exact(3) {
         if run[0] as u32 != crate::command::primitive::TRIANGLE_STRIP {
             return None;
@@ -3545,8 +3554,9 @@ pub fn stitched_strip_count(runs: &[u16]) -> Option<u32> {
             count += count % 2;
         }
         count += run[1] as u32;
+        triangles += run[1] as u32 - 2;
     }
-    (count > 0).then_some(count)
+    (count > 0).then_some((count, 3 * triangles))
 }
 
 /// Triangle-strip runs as ONE triangle strip with the same triangles in the
@@ -4148,6 +4158,7 @@ mod tests {
             let stitched: Vec<u16> = stitched_strip(&runs).collect();
             assert_eq!(stitched_strip_count(&runs), (!stitched.is_empty()).then_some(stitched.len() as u32), "{runs:?}");
             assert_eq!(triangles(&stitched), expected, "{runs:?}");
+            assert_eq!(super::stitched_strip_counts(&runs), (!stitched.is_empty()).then_some((stitched.len() as u32, list.len() as u32)), "{runs:?}");
         }
         // Not only strips, or no triangle: none.
         assert_eq!(stitched_strip_count(&[strip, 4, 0, crate::command::primitive::TRIANGLES as u16, 3, 10]), None);

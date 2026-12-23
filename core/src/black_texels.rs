@@ -483,28 +483,138 @@ fn raw_box(frame: &Frame, draw: &Draw, in_place: Option<InPlace>) -> Option<[f32
     // (A vertex's last field is its position.)
     let at = layout.position_offset as usize;
     let mut vertices = Reader::new(bytes, burst, (end as usize - 1) * stride + at + 12);
-    let [centre_x, centre_y, scale_x, scale_y] = camera.viewport;
-    let mut edges = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    let mut corners = Corners::new(&matrices[..count], camera.viewport);
     for vertex in first as usize..end as usize {
         let vertex = vertices.get(vertex * stride, at + 12)?;
-        let float = |at: usize| vertex.get(at..at + 4).map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-        let position = [float(at)?, float(at + 4)?, float(at + 8)?];
+        // The weights come first in a vertex.
+        let weights = if skinned { vertex.get(..4 * count)? } else { &UNSKINNED };
+        corners.note(weights, vertex.get(at..at + 12)?);
+    }
+    corners.edges()
+}
+
+/// The weight of a vertex without any: 1.0 as it lies in memory.
+const UNSKINNED: [u8; 4] = 1.0f32.to_le_bytes();
+
+/// The box around the corners of `raw_box`: each through a matrix a bone
+/// (`Corners::new`: clip x, y and w, rows of 4), weighted, divided by w and
+/// placed by the viewport (centre x, y, scale x, y).
+#[cfg(not(target_arch = "arm"))]
+struct Corners<'a> {
+    matrices: &'a [[[f32; 4]; 3]],
+    viewport: [f32; 4],
+    edges: [f32; 4],
+    known: bool,
+}
+
+#[cfg(not(target_arch = "arm"))]
+impl<'a> Corners<'a> {
+    fn new(matrices: &'a [[[f32; 4]; 3]], viewport: [f32; 4]) -> Self {
+        Corners { matrices, viewport, edges: [f32::MAX, f32::MAX, f32::MIN, f32::MIN], known: true }
+    }
+
+    /// `weights`: a float a matrix, `position`: three floats, as they lie in memory.
+    fn note(&mut self, weights: &[u8], position: &[u8]) {
+        let float = |bytes: &[u8], k: usize| f32::from_le_bytes([bytes[4 * k], bytes[4 * k + 1], bytes[4 * k + 2], bytes[4 * k + 3]]);
+        let position = [0, 1, 2].map(|k| float(position, k));
         let mut clip = [0.0f32; 3];
-        for (k, matrix) in matrices[..count].iter().enumerate() {
-            // The weights come first in a vertex.
-            let weight = if skinned { float(4 * k)? } else { 1.0 };
+        for (k, matrix) in self.matrices.iter().enumerate() {
             for (sum, row) in clip.iter_mut().zip(matrix) {
-                *sum += weight * (row[0] * position[0] + row[1] * position[1] + row[2] * position[2] + row[3]);
+                *sum += float(weights, k) * (row[0] * position[0] + row[1] * position[1] + row[2] * position[2] + row[3]);
             }
         }
+        let [centre_x, centre_y, scale_x, scale_y] = self.viewport;
         let over_w = 1.0 / clip[2];
         let (x, y) = (centre_x + scale_x * clip[0] * over_w, centre_y + scale_y * clip[1] * over_w);
-        if !(clip[2] > 0.0 && x.is_finite() && y.is_finite()) {
-            return None;
-        }
-        edges = [edges[0].min(x), edges[1].min(y), edges[2].max(x), edges[3].max(y)];
+        self.known &= clip[2] > 0.0 && x.is_finite() && y.is_finite();
+        self.edges = [self.edges[0].min(x), self.edges[1].min(y), self.edges[2].max(x), self.edges[3].max(y)];
     }
-    Some(edges)
+
+    /// None: a corner behind the camera (w <= 0) or no number.
+    fn edges(&self) -> Option<[f32; 4]> {
+        self.known.then_some(self.edges)
+    }
+}
+
+/// The same with NEON, four numbers at a time and without a float compare
+/// (one takes the Cortex-A9 a transfer of the VFP's flags). 1 / w to ~22 bits:
+/// a corner lands within a few thousandths of a pixel of the division's, far
+/// inside the pixel `paint_area` leaves around the box.
+#[cfg(target_arch = "arm")]
+struct Corners {
+    /// Per bone its matrix's columns: (x, y, w, -) of x, y, z and 1.
+    columns: [[core::arch::arm::float32x4_t; 4]; crate::vertex::MAX_WEIGHTS],
+    bones: usize,
+    centre: core::arch::arm::float32x2_t,
+    scale: core::arch::arm::float32x2_t,
+    low: core::arch::arm::float32x2_t,
+    high: core::arch::arm::float32x2_t,
+    /// The smallest w (lane 0).
+    low_w: core::arch::arm::float32x2_t,
+}
+
+// Safe throughout: the Vita's Cortex-A9 has NEON (the target enables it), and
+// the loads read whole arrays or the bytes their slices were checked for.
+#[cfg(target_arch = "arm")]
+impl Corners {
+    #[inline(always)]
+    fn new(matrices: &[[[f32; 4]; 3]], viewport: [f32; 4]) -> Self {
+        use core::arch::arm::*;
+        unsafe {
+            let mut columns = [[vdupq_n_f32(0.0); 4]; crate::vertex::MAX_WEIGHTS];
+            for (columns, [x, y, w]) in columns.iter_mut().zip(matrices) {
+                for (k, column) in columns.iter_mut().enumerate() {
+                    *column = vld1q_f32([x[k], y[k], w[k], 0.0].as_ptr());
+                }
+            }
+            Corners {
+                columns,
+                bones: matrices.len(),
+                centre: vld1_f32(viewport.as_ptr()),
+                scale: vld1_f32(viewport.as_ptr().add(2)),
+                low: vdup_n_f32(f32::MAX),
+                high: vdup_n_f32(f32::MIN),
+                low_w: vdup_n_f32(f32::MAX),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn note(&mut self, weights: &[u8], position: &[u8]) {
+        use core::arch::arm::*;
+        assert!(position.len() >= 12 && weights.len() >= 4 * self.bones);
+        unsafe {
+            let float = |bytes: &[u8], k: usize| vdupq_n_f32((bytes.as_ptr() as *const f32).add(k).read_unaligned());
+            let (x, y, z) = (float(position, 0), float(position, 1), float(position, 2));
+            let mut clip = vdupq_n_f32(0.0);
+            for (k, columns) in self.columns[..self.bones].iter().enumerate() {
+                let at = vmlaq_f32(vmlaq_f32(vmlaq_f32(columns[3], columns[0], x), columns[1], y), columns[2], z);
+                clip = vmlaq_f32(clip, at, float(weights, k));
+            }
+            let w = vdup_lane_f32::<0>(vget_high_f32(clip));
+            let mut over_w = vrecpe_f32(w);
+            over_w = vmul_f32(over_w, vrecps_f32(over_w, w));
+            over_w = vmul_f32(over_w, vrecps_f32(over_w, w));
+            let at = vmla_f32(self.centre, vmul_f32(self.scale, vget_low_f32(clip)), over_w);
+            // (NEON's minimum and maximum of a NaN are NaN: `edges` sees it.)
+            self.low = vmin_f32(self.low, at);
+            self.high = vmax_f32(self.high, at);
+            self.low_w = vmin_f32(self.low_w, w);
+        }
+    }
+
+    #[inline(always)]
+    fn edges(&self) -> Option<[f32; 4]> {
+        use core::arch::arm::*;
+        let (mut edges, mut low_w) = ([0.0f32; 4], [0.0f32; 2]);
+        unsafe {
+            vst1q_f32(edges.as_mut_ptr(), vcombine_f32(self.low, self.high));
+            vst1_f32(low_w.as_mut_ptr(), self.low_w);
+        }
+        // (Positive: not NaN, not 0 and no sign.)
+        let positive = finite_bits(low_w[0].to_bits()) && (low_w[0].to_bits() as i32) > 0;
+        (positive && edges.iter().all(|edge| finite_bits(edge.to_bits()))).then_some(edges)
+    }
 }
 
 /// The part of its framebuffer `draw` may change: its vertices' box (one
