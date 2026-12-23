@@ -25,6 +25,8 @@
 
 use core::sync::atomic::AtomicBool;
 
+use crate::black_texels::Rect;
+
 /// Debug `glowtiles` (1, the default): the glow buffer's add in two
 /// programs, by tile. 0: the whole screen with the add's.
 pub static LIT_TILES: AtomicBool = AtomicBool::new(true);
@@ -75,6 +77,19 @@ impl Tiles {
             (to >= 0.0).then(|| (from as usize / TILE, (to as usize / TILE).min(count - 1))).filter(|(from, to)| from <= to)
         };
         if let (Some((left, right)), Some((top, bottom))) = (span(left, right, COLUMNS), span(top, bottom, ROWS)) {
+            let row = (Self::ROW >> (COLUMNS - 1 - right)) & (Self::ROW << left);
+            self.0[top..=bottom].iter_mut().for_each(|word| *word |= row);
+        }
+    }
+
+    /// Marks the tiles holding pixels of `pixels` (PSP pixels, on the screen).
+    pub fn add_pixels(&mut self, pixels: Rect) {
+        if pixels.is_empty() {
+            return;
+        }
+        let [left, top, right, bottom] = [pixels.left, pixels.top, pixels.right - 1, pixels.bottom - 1].map(|at| at.max(0) as usize / TILE);
+        let (right, bottom) = (right.min(COLUMNS - 1), bottom.min(ROWS - 1));
+        if left <= right && top <= bottom {
             let row = (Self::ROW >> (COLUMNS - 1 - right)) & (Self::ROW << left);
             self.0[top..=bottom].iter_mut().for_each(|word| *word |= row);
         }

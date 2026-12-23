@@ -404,18 +404,21 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     // REPLAY_BLACK_TEXELS=1: triangles reading only black texels of an
     // off-screen picture with a blend that keeps the target there are left
     // out (core black_texels, as the Vita's draw loop does); the picture must
-    // not change. Each off-screen picture starts black, and a draw from
+    // not change. A draw from
     // one off-screen picture into another paints only where the source's
-    // non-black texels land (core `black_texels::Source`).
+    // non-black texels land (core `black_texels::Source`). As on the Vita,
+    // nothing is known of a picture before the frame has filled it.
     let black_texels = std::env::var("REPLAY_BLACK_TEXELS").is_ok_and(|value| value == "1");
-    let mut contents: Vec<(u32, black_texels::TargetContents)> = offscreen
-        .iter()
-        .map(|(framebuffer, _, _)| {
-            let mut known = black_texels::TargetContents::UNKNOWN;
-            known.note_fill(black_texels::Rect::new(0, 0, (WIDTH / 2) as i32, (HEIGHT / 2) as i32));
-            (*framebuffer, known)
-        })
-        .collect();
+    // REPLAY_BLACK_PARTS=0: the black parts followed as before 2026-12-23
+    // (core `black_texels::CLOSE_PARTS`, the Vita's `blackparts 0`).
+    let close = std::env::var("REPLAY_BLACK_PARTS").map_or(true, |value| value != "0");
+    black_texels::CLOSE_PARTS.store(close, std::sync::atomic::Ordering::Relaxed);
+    let mut contents: Vec<(u32, black_texels::TargetContents)> =
+        offscreen.iter().map(|(framebuffer, _, _)| (*framebuffer, black_texels::TargetContents::UNKNOWN)).collect();
+    // Where a framebuffer lies: the off-screen picture it is a tile of and its x
+    // there (core `offscreen::placement`; God of War's seven shadow tiles
+    // are drawn, blurred as one strip and read one by one), or itself.
+    let place = |framebuffer: u32| offscreen::placement(frame.textures(), framebuffer);
     // REPLAY_STENCIL_TILES=0: windows tested against the stencil, its clears and
     // marks drawn whole, not by tile (core stencil_tiles): the same picture.
     let by_tile = frame.tests_stencil() && !asks_for_exact_blends && std::env::var("REPLAY_STENCIL_TILES").map_or(true, |value| value != "0");
@@ -510,8 +513,12 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 if screen_from_target && texture.address == frame.shown_framebuffer {
                     return Some(target_texture(texture, &screen));
                 }
-                let (_, picture, _) = offscreen.iter().find(|(framebuffer, _, _)| offscreen::reads_framebuffer(texture, *framebuffer))?;
-                Some(target_texture(texture, picture))
+                if let Some((_, picture, _)) = offscreen.iter().find(|(framebuffer, _, _)| offscreen::reads_framebuffer(texture, *framebuffer)) {
+                    return Some(target_texture(texture, picture));
+                }
+                let (base, x) = place(texture.address);
+                let (_, picture, _) = offscreen.iter().find(|(framebuffer, _, _)| x > 0 && offscreen::reads_framebuffer(texture, texture.address) && *framebuffer == base)?;
+                Some(target_texture(texture, &from_column(picture, 2 * x as usize, 0)))
             });
         if from_target.is_none() && draw.flags & draw_flags::TEXTURED != 0 {
             let read = |texture: &&TextureDescriptor| previous.is_none() || !other_framebuffer(texture, frame);
@@ -660,7 +667,7 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             None => &textures,
         };
         let colourless = hiding && draw.framebuffer == frame.shown_framebuffer && hidden_draws::colourless_depth_only(draw);
-        if frag_stats::on() && (draw.framebuffer == frame.shown_framebuffer || offscreen.iter().any(|(framebuffer, _, _)| *framebuffer == draw.framebuffer)) {
+        if frag_stats::on() && (draw.framebuffer == frame.shown_framebuffer || offscreen.iter().any(|(framebuffer, _, _)| *framebuffer == place(draw.framebuffer).0)) {
             let native = NATIVE_DRAW.load(std::sync::atomic::Ordering::Relaxed);
             frag_stats::begin_draw(index, frame, draw, native, hidden.is_depth_only(index) || colourless);
             if draw.flags & draw_flags::TEXTURED != 0 {
@@ -702,8 +709,12 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 .flatten()
                 .filter(|_| black_texels::zero_source_keeps_target(frame, draw))
                 .and_then(|texture| {
-                    let (_, known) = contents.iter().find(|(framebuffer, _)| offscreen::reads_framebuffer(texture, *framebuffer))?;
-                    let lit = known.lit_box(black_texels::Rect::new(0, 0, texture.width as i32, texture.height as i32))?;
+                    if !offscreen::reads_framebuffer(texture, texture.address) {
+                        return None;
+                    }
+                    let (base, x) = place(texture.address);
+                    let (_, known) = contents.iter().find(|(framebuffer, _)| *framebuffer == base)?;
+                    let lit = known.lit_box(black_texels::Rect::new(x as i32, 0, x as i32 + texture.width as i32, texture.height as i32))?;
                     Some(black_texels::BlackOutside {
                         lit,
                         width: texture.width as u32,
@@ -718,11 +729,19 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 black_kept += kept;
                 black_culled += culled;
             }
-        } else if let Some((_, picture, picture_depth)) = offscreen.iter_mut().find(|(framebuffer, _, _)| *framebuffer == draw.framebuffer) {
+        } else if let Some((_, picture, picture_depth)) = offscreen.iter_mut().find(|(framebuffer, _, _)| *framebuffer == place(draw.framebuffer).0) {
+            let x = place(draw.framebuffer).1;
             // An off-screen framebuffer with the screen's depth buffer
             // tests the depths the screen's draws left (core
             // `offscreen::shares_screen_depth`; it writes none).
-            if shared_depth.contains(&draw.framebuffer) {
+            if x > 0 {
+                // A tile: the picture from its first column on, put back after.
+                let column = 2 * x as usize;
+                let (mut tile, mut tile_depth) = (from_column(picture, column, 0), from_column(picture_depth, column, 1.0));
+                draw_one(&mut tile, &mut tile_depth, frame, draw_textures, draw);
+                put_back(picture, &tile, column);
+                put_back(picture_depth, &tile_depth, column);
+            } else if shared_depth.contains(&draw.framebuffer) {
                 // REPLAY_DEPTH_TILES=<depth>: the glow buffer's draws see
                 // that depth outside the tiles the Vita fills the screen's
                 // into (core `Feedback::depth_tiles`, region-clip blocks):
@@ -752,16 +771,22 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             } else {
                 draw_one(picture, picture_depth, frame, draw_textures, draw);
             }
-            // Its texture, if that reads another off-screen picture (480x272
-            // here, each from its own address), as the Vita's frame loop.
+            // Its texture, if that reads another off-screen picture (as big as
+            // the Vita's target of it: `sampled_size`), as the Vita's frame loop.
+            let into = place(draw.framebuffer).0;
             let read = (draw.flags & draw_flags::TEXTURED != 0)
                 .then(|| frame.textures().get(draw.texture as usize))
                 .flatten()
-                .and_then(|texture| contents.iter().find(|(framebuffer, _)| *framebuffer != draw.framebuffer && offscreen::reads_framebuffer(texture, *framebuffer)))
-                .map(|(_, known)| *known);
-            let source = read.as_ref().map(|contents| black_texels::Source { contents, x: 0, width: (WIDTH / 2) as i32, height: (HEIGHT / 2) as i32 });
-            if let Some((_, known)) = contents.iter_mut().find(|(framebuffer, _)| *framebuffer == draw.framebuffer) {
-                known.note_draw(frame, draw, 0, source, None);
+                .filter(|texture| offscreen::reads_framebuffer(texture, texture.address))
+                .map(|texture| place(texture.address))
+                .filter(|&(base, _)| base != into)
+                .and_then(|(base, x)| contents.iter().find(|(framebuffer, _)| *framebuffer == base).map(|(_, known)| (base, x, *known)));
+            let source = read.as_ref().map(|(base, x, contents)| {
+                let (width, height) = offscreen::sampled_size(frame.textures(), *base);
+                black_texels::Source { contents, x: *x as i32, width: width as i32, height: height as i32 }
+            });
+            if let Some((_, known)) = contents.iter_mut().find(|(framebuffer, _)| *framebuffer == into) {
+                known.note_draw(frame, draw, x as i32, source, None);
             }
         }
         if let (Some(at), Some(before)) = (watched, before) {
@@ -906,6 +931,23 @@ fn opaque_rows(texture: &Texture) -> u16 {
     match texture.pixels.chunks(texture.width.max(1)).position(|row| row.iter().any(|texel| texel >> 24 != 0xFF)) {
         Some(row) => row.min(u16::MAX as usize - 1) as u16,
         None => ALL_ROWS_OPAQUE,
+    }
+}
+
+/// `picture` (960x544) from column `column` on, `beyond` right of its end: a
+/// tile of an off-screen picture as a picture of its own.
+fn from_column<T: Copy>(picture: &[T], column: usize, beyond: T) -> Vec<T> {
+    let mut tile = vec![beyond; WIDTH * HEIGHT];
+    for (to, from) in tile.chunks_exact_mut(WIDTH).zip(picture.chunks_exact(WIDTH)) {
+        to[..WIDTH - column].copy_from_slice(&from[column..]);
+    }
+    tile
+}
+
+/// `from_column` undone: `tile` written to `picture` from column `column` on.
+fn put_back<T: Copy>(picture: &mut [T], tile: &[T], column: usize) {
+    for (to, from) in picture.chunks_exact_mut(WIDTH).zip(tile.chunks_exact(WIDTH)) {
+        to[column..].copy_from_slice(&from[..WIDTH - column]);
     }
 }
 
@@ -1057,6 +1099,18 @@ fn draw_one_black(
         let corner = corners.next()?;
         Some(placed.next().map_or(corner, |placed| FrameVertex { color: corner.color, ..placed }))
     });
+    // The triangles that stay, in the tiles alone in which they can sample
+    // non-black texels (core `BlackOutside::lit_tiles`, the Vita's
+    // `blacktiles`; REPLAY_BLACK_TILES=0: everywhere).
+    if let Some(black) = black.filter(|_| moves.is_empty() && std::env::var("REPLAY_BLACK_TILES").map_or(true, |value| value != "0")) {
+        let stay: Vec<FrameVertex> =
+            frame.screen_corners(draw).collect::<Vec<_>>().chunks_exact(3).filter(|t| black.keeps_triangle([&t[0], &t[1], &t[2]])).flatten().copied().collect();
+        let indices: Vec<u16> = (0..stay.len() as u16).collect();
+        if let Some(tiles) = black.lit_tiles(&stay, &indices).filter(|_| PART.with(|part| part.get().is_none())) {
+            println!("black tiles: draw {index} in {} tiles, {} rectangles", tiles.count(), tiles.rects().count());
+            PART.with(|part| part.set(Some(stencil_tiles::Part { as_is: tiles, ..Default::default() })));
+        }
+    }
     let mut triangle = 0;
     // The corners where the Vita draws them (core ge_math `GE_POSITIONS`,
     // `draw_positions`, `corner_position`, as vita draw.rs and its vertex

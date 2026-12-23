@@ -29,8 +29,11 @@
 //!   with clamped coordinates, can only sample black: dropped.
 //! - `lit_screen_box`: the box of pixels outside of which a draw's
 //!   triangles sample only black: where a copy of a target can paint
-//!   (`Source`). (As a scissor for the shadow passes themselves it gave
-//!   the GPU 1.1 ms and cost the display thread 2.7: not used so.)
+//!   (`Source`).
+//! - `lit_tiles`: the tiles of the GPU's region clip in which the triangles
+//!   that stay can sample non-black, for the few passes with large ones.
+//!   (One scissor box over all passes and their ~60 triangles each gave the
+//!   GPU 1.1 ms and cost the display thread 2.7.)
 //!
 //! Everything is in PSP pixels of the off-screen target (our off-screen
 //! targets are 1:1) and in texels of the texture, which reads a part of the
@@ -38,9 +41,12 @@
 //! `screen_view`). The pictures stay bit for bit the same: only triangles
 //! whose every fragment keeps the target's colour are left out.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::blend::{Equation, Factor, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use crate::frame::{draw_flags, test_flags, Draw, Frame, FrameVertex};
 use crate::ge_math::floor;
+use crate::lit_tiles::Tiles;
 use crate::plane_depth::{Burst, Reader};
 use crate::vertex::VertexFormat;
 
@@ -107,6 +113,11 @@ impl Rect {
             || (self.left <= other.left && self.top <= other.top && self.right >= other.right && self.bottom >= other.bottom)
     }
 
+    /// True if the two overlap or share an edge or a corner.
+    pub fn touches(&self, other: Rect) -> bool {
+        self.left <= other.right && other.left <= self.right && self.top <= other.bottom && other.top <= self.bottom
+    }
+
     pub fn offset(self, dx: i32, dy: i32) -> Rect {
         if self.is_empty() {
             return self;
@@ -122,6 +133,12 @@ impl Rect {
         }
     }
 }
+
+/// The black parts of the targets followed closely (debug `blackparts`, on):
+/// painted parts that touch are one (`TargetContents::note_paint`), and a copy
+/// from target to target counts the texels a bilinear read can take
+/// (`COPY_MARGIN`). Off: as before 2026-12-23, to compare; the pictures are the same.
+pub static CLOSE_PARTS: AtomicBool = AtomicBool::new(true);
 
 /// How many painted parts `TargetContents` keeps apart; more are merged.
 /// (God of War: nine blob draws into seven tiles a frame.)
@@ -208,27 +225,40 @@ impl TargetContents {
         if self.painted[..count].iter().any(|part| part.contains(area)) {
             return; // known already
         }
-        // The parts inside it are part of it now (a blurred blob over the blob).
-        let mut count = 0;
-        for k in 0..self.painted_count as usize {
-            let part = self.painted[k];
-            if !area.contains(part) {
-                self.painted[count] = part;
-                count += 1;
+        let mut area = area;
+        if CLOSE_PARTS.load(Ordering::Relaxed) {
+            // Parts it touches become one with it (a bigger part only means
+            // fewer texels known black): the ~25 draws of one character's
+            // blob are one part. Kept apart, the first character's filled
+            // `PAINTED_PARTS`, and the blobs of all other tiles then grew
+            // into parts as wide as the strip. A joined part may touch
+            // others again; every round takes one away.
+            while let Some(k) = self.painted[..self.painted_count as usize].iter().position(|part| part.touches(area)) {
+                area = area.union(self.take_part(k));
+            }
+        } else {
+            while let Some(k) = self.painted[..self.painted_count as usize].iter().position(|part| area.contains(*part)) {
+                self.take_part(k);
             }
         }
-        self.painted_count = count as u8;
-        if count < PAINTED_PARTS {
-            self.painted[count] = area;
-            self.painted_count += 1;
+        if self.painted_count as usize == PAINTED_PARTS {
+            // Full: grown into the part that grows least.
+            let growth = |part: &Rect| part.union(area).area() - part.area();
+            if let Some(part) = self.painted.iter_mut().min_by_key(|part| growth(part)) {
+                *part = part.union(area);
+            }
             return;
         }
-        // Full: grown into the part that grows least (a bigger part only
-        // means fewer texels known black).
-        let growth = |part: &Rect| part.union(area).area() - part.area();
-        if let Some(part) = self.painted.iter_mut().min_by_key(|part| growth(part)) {
-            *part = part.union(area);
-        }
+        self.painted[self.painted_count as usize] = area;
+        self.painted_count += 1;
+    }
+
+    /// Takes painted part `k` out (the last one takes its place).
+    fn take_part(&mut self, k: usize) -> Rect {
+        self.painted_count -= 1;
+        let part = self.painted[k];
+        self.painted[k] = self.painted[self.painted_count as usize];
+        part
     }
 
     /// For a texture reading `part` of this target 1:1: the texels (from
@@ -322,7 +352,8 @@ impl Source<'_> {
                 clamp_u: draw.flags & draw_flags::CLAMP_U != 0,
                 clamp_v: draw.flags & draw_flags::CLAMP_V != 0,
             };
-            let shown = black.lit_screen_box(vertices, indices)?.intersect(area);
+            let (margin, samples) = if CLOSE_PARTS.load(Ordering::Relaxed) { (COPY_MARGIN, SAMPLES_1X) } else { (MARGIN, SAMPLES_2X) };
+            let shown = black.lit_screen_box(vertices, indices, margin, samples)?.intersect(area);
             if !shown.is_empty() {
                 out[count] = shown;
                 count += 1;
@@ -656,6 +687,25 @@ pub struct BlackOutside {
 /// 1/16 steps.
 const MARGIN: f32 = 1.5;
 
+/// The same for a copy from one off-screen target to another
+/// (`Source::lit_areas`), whose pixels' centres `lit_screen_box` places
+/// itself: a bilinear sample at c reads column L only for c > L - 1/2 (at
+/// c = L - 1/2 with weight 0). 1/8 texel more covers the GE filter's 1/16
+/// steps and the rounding of a flat rectangle's coordinates (far below);
+/// corners up to 1/16 pixel off (the GE's grid) are in `CENTRE_SLACK`. A texel
+/// more here counts twice: down to the half-size target and back it
+/// becomes three texels on each side of a 64x64 tile's blob.
+const COPY_MARGIN: f32 = 0.625;
+
+/// Where in a PSP pixel (from its left or top edge) a target's samples lie,
+/// first and last: the 2x targets', and the off-screen ones' (PSP pixels 1:1).
+/// (The replay draws those at 2x too and reads each PSP pixel's first
+/// sample, a quarter of a pixel before the middle: at the blur's 2:1 and 1:2
+/// that reads no further texel, by the 1/2 pixel or texel steps it moves in.)
+type Samples = [f32; 2];
+const SAMPLES_2X: Samples = [0.25, 0.75];
+const SAMPLES_1X: Samples = [0.5, 0.5];
+
 /// `BlackOutside::side_code` bits: a vertex left of / right of / above /
 /// below the non-black texels by more than `MARGIN`.
 const LEFT: u8 = 1;
@@ -740,16 +790,16 @@ impl BlackOutside {
         written
     }
 
-    /// The four limits of `sides` as texture coordinates (0..1), in the
+    /// The four limits of `sides` (`margin` in place of `MARGIN`) as texture coordinates (0..1), in the
     /// order left, right, top, bottom; None for a side nothing is out on.
-    fn limits(&self) -> [Option<f32>; 4] {
+    fn limits(&self, margin: f32) -> [Option<f32>; 4] {
         let (lit, width, height) = (self.lit, self.width as i32, self.height as i32);
         let at = |texels: f32, size: u32| texels / size as f32;
         [
-            (self.clamp_u && lit.left >= 1).then(|| at(lit.left as f32 - MARGIN, self.width)),
-            (self.clamp_u && lit.right < width).then(|| at(lit.right as f32 + MARGIN, self.width)),
-            (self.clamp_v && lit.top >= 1).then(|| at(lit.top as f32 - MARGIN, self.height)),
-            (self.clamp_v && lit.bottom < height).then(|| at(lit.bottom as f32 + MARGIN, self.height)),
+            (self.clamp_u && lit.left >= 1).then(|| at(lit.left as f32 - margin, self.width)),
+            (self.clamp_u && lit.right < width).then(|| at(lit.right as f32 + margin, self.width)),
+            (self.clamp_v && lit.top >= 1).then(|| at(lit.top as f32 - margin, self.height)),
+            (self.clamp_v && lit.bottom < height).then(|| at(lit.bottom as f32 + margin, self.height)),
         ]
     }
 
@@ -768,19 +818,19 @@ impl BlackOutside {
     /// plane, and what is out on no side is the triangle cut by up to four
     /// of them, a convex polygon. The GPU takes a fragment's texture
     /// coordinate at its pixel's centre: half a pixel in on our 1:1
-    /// targets, a quarter or three quarters of a PSP pixel on the 2x ones,
-    /// so a PSP pixel p matters only if p + 1/4 .. p + 3/4 reaches the
-    /// polygon's box (`CENTRE_SLACK` more on both sides: the float rounding
-    /// of the cuts, far below it). A fragment outside the box is out on
-    /// some side by more than `MARGIN`, like every fragment of a culled
+    /// targets, a quarter or three quarters of a PSP pixel on the 2x ones
+    /// (`samples`), so a PSP pixel p matters only if p + 1/4 .. p + 3/4
+    /// reaches the polygon's box (`CENTRE_SLACK` more on both sides: the
+    /// float rounding of the cuts, far below it). A fragment outside the box
+    /// is out on some side by more than `margin`, like every fragment of a culled
     /// triangle; of `MARGIN`'s 1.5 texels one is spare for the GPU's own
     /// rounding (half a pixel and more here: the texels are magnified or
     /// at most halved).
-    pub fn lit_screen_box(&self, vertices: &[FrameVertex], indices: &[u16]) -> Option<Rect> {
+    fn lit_screen_box(&self, vertices: &[FrameVertex], indices: &[u16], margin: f32, samples: Samples) -> Option<Rect> {
         if self.lit.is_empty() {
             return Some(Rect::EMPTY);
         }
-        let limits = self.limits();
+        let limits = self.limits(margin);
         // The box as order keys (integer compares): left, top, right, bottom.
         let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
         let mut grow = |x: f32, y: f32| {
@@ -813,15 +863,61 @@ impl BlackOutside {
             return Some(Rect::EMPTY);
         }
         let [left, top, right, bottom] = bounds.map(from_order_key);
-        // The pixels with a centre (1/4 .. 3/4) in the box.
-        let first = |low: f32| ceil(low - (0.75 + CENTRE_SLACK)) as i32;
-        let end = |high: f32| floor(high - (0.25 - CENTRE_SLACK)) as i32 + 1;
+        // The pixels with a sample in the box.
+        let first = |low: f32| ceil(low - (samples[1] + CENTRE_SLACK)) as i32;
+        let end = |high: f32| floor(high - (samples[0] - CENTRE_SLACK)) as i32 + 1;
         Some(Rect::new(first(left), first(top), end(right), end(bottom)))
+    }
+
+    /// The screen's tiles (32x32 pixels of the 2x target, GXM's region
+    /// clip) outside of which the triangles of `indices` sample black texels
+    /// only: each one's `lit_screen_box`. Drawn under region clips to them the
+    /// draw leaves the same picture: the triangles are the same, so every
+    /// fragment that is drawn is the same bit for bit (triangles cut at the
+    /// box would be interpolated anew). None if that can't be told, or the
+    /// triangles are too small together to be worth the look at each
+    /// (`WORTH_TILES`).
+    pub fn lit_tiles(&self, vertices: &[FrameVertex], indices: &[u16]) -> Option<Tiles> {
+        // The most each can cover of the screen, half its box.
+        let mut covered = 0;
+        for triangle in indices.chunks_exact(3) {
+            let corner = |k: usize| vertices.get(triangle[k] as usize);
+            covered += box_on_screen([corner(0)?, corner(1)?, corner(2)?]) / 2;
+        }
+        if covered < WORTH_TILES {
+            return None;
+        }
+        let mut tiles = Tiles::NONE;
+        for triangle in indices.chunks_exact(3) {
+            let shown = self.lit_screen_box(vertices, triangle, MARGIN, SAMPLES_2X)?.intersect(SCREEN);
+            tiles.add_pixels(shown);
+        }
+        Some(tiles)
     }
 }
 
-/// How far (PSP pixels) outside a pixel's 1/4 .. 3/4 `lit_screen_box`
-/// still counts a point as its centre.
+/// The PSP's screen.
+const SCREEN: Rect = Rect::new(0, 0, 480, 272);
+
+/// The PSP pixels a draw's triangles must be able to cover for `lit_tiles`:
+/// ~8,000 of the 2x target's. God of War's shore fight has 3 to 6 such
+/// shadow passes of ~30 a frame, ~20 triangles each, with 80-90 % of all
+/// shadow fragments.
+const WORTH_TILES: i32 = 2048;
+
+/// The pixels of the screen in a triangle's box (whole ones, roughly; 0 for
+/// corners that aren't numbers).
+fn box_on_screen(corners: [&FrameVertex; 3]) -> i32 {
+    // (The casts saturate and take NaN for 0.)
+    let span = |values: [f32; 3], end: i32| {
+        let [a, b, c] = values.map(|value| (value as i32).clamp(0, end));
+        a.max(b).max(c) - a.min(b).min(c)
+    };
+    span(corners.map(|corner| corner.x), 480) * span(corners.map(|corner| corner.y), 272)
+}
+
+/// How far (PSP pixels) outside a pixel's `Samples` `lit_screen_box`
+/// still counts a point as one of them.
 const CENTRE_SLACK: f32 = 1.0 / 16.0;
 
 /// The corners a triangle can have after `lit_screen_box`'s cuts: one more
@@ -1245,11 +1341,11 @@ mod tests {
         let down = copy_frame(Rect::new(0, 0, 224, 32), Rect::new(0, 0, 448, 64), (512, 64), Rect::new(1, 1, 223, 31));
         let source = Source { contents: &strip, x: 0, width: 448, height: 64 };
         half.note_draw(&down, &down.draws[0], 0, Some(source), None);
-        // Each blob at half its place, 1.5 texels wider: texels 21.5 ..
-        // 42.5 are pixels 10.75 .. 21.25, the centres of pixels 10 .. 21.
+        // Each blob at half its place: pixel x reads texels 2x and 2x + 1, so
+        // texels 23 .. 40 land in pixels 11 .. 20.
         assert_eq!(half.painted_count, 3);
-        assert_eq!(half.painted[0], Rect::new(10, 15, 22, 28));
-        assert_eq!(half.lit_box(Rect::new(0, 0, 224, 32)), Some(Rect::new(10, 10, 215, 30)));
+        assert_eq!(half.painted[0], Rect::new(11, 16, 21, 27));
+        assert_eq!(half.lit_box(Rect::new(0, 0, 224, 32)), Some(Rect::new(11, 11, 214, 29)));
 
         // Up again: 224x32 texels of a 256x32 texture onto the strip.
         let up = copy_frame(Rect::new(0, 0, 448, 64), Rect::new(0, 0, 224, 32), (256, 32), Rect::new(1, 1, 447, 63));
@@ -1258,7 +1354,8 @@ mod tests {
         // The blurred blobs took the blobs' places in the list.
         assert_eq!(strip.painted_count, 3);
         let tile = |k: i32| Rect::new(64 * k, 0, 64 * k + 64, 64);
-        assert_eq!(strip.lit_box(tile(0)), Some(Rect::new(17, 27, 47, 59)));
+        // (Pixels 11 .. 20 are read by 21 .. 42: x / 2 - 1/4 and the next.)
+        assert_eq!(strip.lit_box(tile(0)), Some(Rect::new(21, 31, 43, 55)));
         assert_eq!(strip.lit_box(tile(2)), Some(Rect::EMPTY));
         assert!(strip.lit_box(tile(1)).is_some_and(|lit| lit.contains(Rect::new(11, 22, 47, 52)) && lit.area() < 64 * 64 * 2 / 3));
         assert!(strip.lit_box(tile(6)).is_some_and(|lit| lit.contains(Rect::new(20, 34, 43, 58)) && lit.left > 8));
@@ -1291,14 +1388,72 @@ mod tests {
         target.note_fill(Rect::new(0, 0, 448, 64));
         let up = copy_frame(Rect::new(0, 0, 448, 64), Rect::new(0, 0, 224, 32), (256, 32), Rect::new(0, 0, 448, 64));
         target.note_draw(&up, &up.draws[0], 0, Some(Source { contents: &source, x: 0, width: 224, height: 32 }), None);
-        // Texels from 200 - 1.5 on: pixels from 397.
-        assert_eq!(target.lit_box(Rect::new(0, 0, 448, 64)), Some(Rect::new(397, 0, 448, 64)));
+        // Texel 200 is read from pixel 399 on.
+        assert_eq!(target.lit_box(Rect::new(0, 0, 448, 64)), Some(Rect::new(399, 0, 448, 64)));
         // A tile of the source read from x 64 on: the same texels, 64 lower.
         let mut target = TargetContents::UNKNOWN;
         target.note_fill(Rect::new(0, 0, 448, 64));
         let up = copy_frame(Rect::new(0, 0, 320, 64), Rect::new(0, 0, 160, 32), (256, 32), Rect::new(0, 0, 448, 64));
         target.note_draw(&up, &up.draws[0], 0, Some(Source { contents: &source, x: 64, width: 224, height: 32 }), None);
-        assert_eq!(target.lit_box(Rect::new(0, 0, 448, 64)), Some(Rect::new(269, 0, 320, 64)));
+        assert_eq!(target.lit_box(Rect::new(0, 0, 448, 64)), Some(Rect::new(271, 0, 320, 64)));
+    }
+
+    /// Whatever box the source's lit texels are in, no pixel of the copy that
+    /// can read one of them is taken for black: at the blur's 2:1 and 1:2, at
+    /// 1:1 and at odd scales, with the corners up to 1/16 pixel off and the
+    /// coordinate taken down to the GE filter's 1/16 steps.
+    #[test]
+    fn a_copy_paints_every_pixel_that_reads_a_lit_texel() {
+        let mut checked = 0;
+        for (pixels, texels) in [(64, 128), (128, 64), (96, 96), (100, 64), (64, 100)] {
+            for left in 0..texels {
+                for width in [1, 2, 5] {
+                    let (right, all) = ((left + width).min(texels), Rect::new(0, 0, texels, 8));
+                    let mut source = TargetContents::UNKNOWN;
+                    source.note_fill(all);
+                    source.note_paint(Rect::new(left, 0, right, 8));
+                    let frame = copy_frame(Rect::new(0, 0, pixels, 8), all, (128, 8), Rect::new(0, 0, pixels, 8));
+                    let mut target = TargetContents::UNKNOWN;
+                    target.note_fill(Rect::new(0, 0, pixels, 8));
+                    target.note_draw(&frame, &frame.draws[0], 0, Some(Source { contents: &source, x: 0, width: texels, height: 8 }), None);
+                    let lit = target.lit_box(Rect::new(0, 0, pixels, 8)).unwrap();
+                    for x in 0..pixels {
+                        for off in [-0.0625, 0.0, 0.0625] {
+                            let at = (x as f32 + 0.5 + off) * texels as f32 / pixels as f32 - 0.5;
+                            for at in [at, floor(at * 16.0) / 16.0] {
+                                let first = floor(at) as i32;
+                                let reads = |texel: i32, weight: f32| weight > 0.0 && (left..right).contains(&texel.clamp(0, texels - 1));
+                                if reads(first, 1.0 - (at - first as f32)) || reads(first + 1, at - first as f32) {
+                                    checked += 1;
+                                    assert!(x >= lit.left && x < lit.right, "{pixels} pixels of {texels} texels, lit {left}..{right}: pixel {x} not in {lit:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 5_000, "{checked}");
+    }
+
+    /// God of War draws each character's blob in ~25 pieces: they are one
+    /// part, and the tiles' blobs stay apart. (As many parts of the first tile
+    /// took every place, and the others' grew together over the strip: their
+    /// tiles counted as painted from side to side.)
+    #[test]
+    fn a_blob_of_many_pieces_leaves_the_other_tiles_theirs() {
+        let mut strip = TargetContents::UNKNOWN;
+        strip.note_fill(Rect::new(0, 0, 448, 64));
+        for tile in 0..7 {
+            for piece in 0..26 {
+                let (x, y) = (64 * tile + 24 + piece % 5 * 3, 20 + piece / 5 * 4);
+                strip.note_paint(Rect::new(x, y, x + 4, y + 5));
+            }
+        }
+        assert_eq!(strip.painted_count, 7);
+        for tile in 0..7 {
+            assert_eq!(strip.lit_box(Rect::new(64 * tile, 0, 64 * tile + 64, 64)), Some(Rect::new(24, 20, 40, 45)));
+        }
     }
 
     #[test]
@@ -1327,32 +1482,51 @@ mod tests {
         // with their centres there.
         let black = texture(Rect::new(20, 20, 40, 40));
         let big = [corner(-1000.0, -1000.0, -100.0, -100.0, 1.0), corner(3000.0, -1000.0, 300.0, -100.0, 1.0), corner(-1000.0, 3000.0, -100.0, 300.0, 1.0)];
-        assert_eq!(black.lit_screen_box(&big, &[0, 1, 2]), Some(Rect::new(185, 185, 415, 415)));
+        assert_eq!(black.lit_screen_box(&big, &[0, 1, 2], MARGIN, SAMPLES_2X), Some(Rect::new(185, 185, 415, 415)));
         // A triangle inside the lit texels: its own box.
         let small = [corner(250.0, 250.0, 25.0, 25.0, 1.0), corner(300.5, 250.0, 30.05, 25.0, 1.0), corner(250.0, 290.0, 25.0, 29.0, 1.0)];
-        assert_eq!(black.lit_screen_box(&small, &[0, 1, 2]), Some(Rect::new(250, 250, 301, 290)));
+        assert_eq!(black.lit_screen_box(&small, &[0, 1, 2], MARGIN, SAMPLES_2X), Some(Rect::new(250, 250, 301, 290)));
         // Both: the union. One that only sees black adds nothing.
         let mut all = big.to_vec();
         all.extend(small);
         all.extend([corner(0.0, 0.0, 0.0, 0.0, 1.0), corner(100.0, 0.0, 10.0, 0.0, 1.0), corner(0.0, 100.0, 0.0, 10.0, 1.0)]);
-        assert_eq!(black.lit_screen_box(&all, &[0, 1, 2, 3, 4, 5, 6, 7, 8]), Some(Rect::new(185, 185, 415, 415)));
-        assert_eq!(black.lit_screen_box(&all, &[6, 7, 8]), Some(Rect::EMPTY));
+        assert_eq!(black.lit_screen_box(&all, &[0, 1, 2, 3, 4, 5, 6, 7, 8], MARGIN, SAMPLES_2X), Some(Rect::new(185, 185, 415, 415)));
+        assert_eq!(black.lit_screen_box(&all, &[6, 7, 8], MARGIN, SAMPLES_2X), Some(Rect::EMPTY));
         // Around the corner of the lit texels without touching them (no
         // side has all three corners out): nothing either.
         let around = [corner(0.0, 300.0, 0.0, 30.0, 1.0), corner(300.0, 0.0, 30.0, 0.0, 1.0), corner(0.0, 0.0, 0.0, 0.0, 1.0)];
         assert!(black.keeps_triangle([&around[0], &around[1], &around[2]]));
-        assert_eq!(black.lit_screen_box(&around, &[0, 1, 2]), Some(Rect::EMPTY));
+        assert_eq!(black.lit_screen_box(&around, &[0, 1, 2], MARGIN, SAMPLES_2X), Some(Rect::EMPTY));
         // Nothing lit: empty. Lit up to an edge: that side is not cut.
-        assert_eq!(texture(Rect::EMPTY).lit_screen_box(&big, &[0, 1, 2]), Some(Rect::EMPTY));
-        assert_eq!(texture(Rect::new(0, 20, 40, 40)).lit_screen_box(&big, &[0, 1, 2]), Some(Rect::new(-1000, 185, 415, 415)));
+        assert_eq!(texture(Rect::EMPTY).lit_screen_box(&big, &[0, 1, 2], MARGIN, SAMPLES_2X), Some(Rect::EMPTY));
+        assert_eq!(texture(Rect::new(0, 20, 40, 40)).lit_screen_box(&big, &[0, 1, 2], MARGIN, SAMPLES_2X), Some(Rect::new(-1000, 185, 415, 415)));
+    }
+
+    /// The tiles of the triangles together, only where they are large.
+    #[test]
+    fn the_lit_tiles_are_those_of_large_triangles() {
+        let black = texture(Rect::new(20, 20, 40, 40));
+        // Texture coordinates one texel a pixel: lit in pixels 18.5 .. 41.5.
+        let large = [corner(0.0, 0.0, 0.0, 0.0, 1.0), corner(200.0, 0.0, 200.0, 0.0, 1.0), corner(0.0, 200.0, 0.0, 200.0, 1.0)];
+        let tiles = black.lit_tiles(&large, &[0, 1, 2]).expect("large");
+        assert_eq!(tiles.rects().collect::<Vec<_>>(), [crate::lit_tiles::TileRect { x: 1, y: 1, width: 2, height: 2 }]);
+        // Nothing lit on the triangle: no tile.
+        let beside = large.map(|c| FrameVertex { u: c.u + 1.0, ..c });
+        assert_eq!(black.lit_tiles(&beside, &[0, 1, 2]), Some(Tiles::NONE));
+        // Too small to be worth it, off the screen, or not to be placed.
+        let small = large.map(|c| FrameVertex { x: c.x / 8.0, y: c.y / 8.0, ..c });
+        assert_eq!(black.lit_tiles(&small, &[0, 1, 2]), None);
+        assert_eq!(black.lit_tiles(&large.map(|c| FrameVertex { x: c.x - 300.0, ..c }), &[0, 1, 2]), None);
+        assert_eq!(black.lit_tiles(&large.map(|c| FrameVertex { w: -1.0, ..c }), &[0, 1, 2]), None);
+        assert_eq!(black.lit_tiles(&large, &[0, 1, 3]), None);
     }
 
     #[test]
     fn the_lit_screen_box_gives_up_on_corners_it_cannot_place() {
         let black = texture(Rect::new(20, 20, 40, 40));
         let good = [corner(0.0, 0.0, 0.0, 0.0, 1.0), corner(640.0, 0.0, 64.0, 0.0, 1.0), corner(0.0, 640.0, 0.0, 64.0, 1.0)];
-        assert!(black.lit_screen_box(&good, &[0, 1, 2]).is_some());
-        assert_eq!(black.lit_screen_box(&good, &[0, 1, 3]), None); // a corner that isn't there
+        assert!(black.lit_screen_box(&good, &[0, 1, 2], MARGIN, SAMPLES_2X).is_some());
+        assert_eq!(black.lit_screen_box(&good, &[0, 1, 3], MARGIN, SAMPLES_2X), None); // a corner that isn't there
         for bad in [
             corner(f32::NAN, 0.0, 0.0, 0.0, 1.0),
             corner(0.0, f32::INFINITY, 0.0, 0.0, 1.0),
@@ -1363,7 +1537,7 @@ mod tests {
             corner(0.0, 0.0, 30.0, 30.0, 1e-42),
         ] {
             let vertices = [good[0], good[1], bad];
-            assert_eq!(black.lit_screen_box(&vertices, &[0, 1, 2]), None, "{bad:?}");
+            assert_eq!(black.lit_screen_box(&vertices, &[0, 1, 2], MARGIN, SAMPLES_2X), None, "{bad:?}");
         }
     }
 
@@ -1377,7 +1551,7 @@ mod tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             low + (high - low) * ((seed >> 8) as f32 / 16777216.0)
         };
-        let (mut checked, mut empty) = (0u32, 0u32);
+        let (mut checked, mut empty, mut in_tiles) = (0u32, 0u32, 0u32);
         for round in 0..400 {
             let left = random(0.0, 50.0) as i32;
             let top = random(0.0, 50.0) as i32;
@@ -1385,9 +1559,10 @@ mod tests {
             let black = BlackOutside { lit, width: 64, height: 64, clamp_u: round % 5 != 0, clamp_v: round % 7 != 0 };
             let vertices: [FrameVertex; 3] =
                 core::array::from_fn(|_| corner(random(-80.0, 200.0), random(-80.0, 200.0), random(-150.0, 220.0), random(-150.0, 220.0), random(0.2, 6.0)));
-            let Some(found) = black.lit_screen_box(&vertices, &[0, 1, 2]) else { panic!("no box for {vertices:?}") };
+            let Some(found) = black.lit_screen_box(&vertices, &[0, 1, 2], MARGIN, SAMPLES_2X) else { panic!("no box for {vertices:?}") };
             empty += found.is_empty() as u32;
-            let limits = black.limits();
+            let tiles = black.lit_tiles(&vertices, &[0, 1, 2]);
+            let limits = black.limits(MARGIN);
             let [a, b, c] = vertices.map(|v| (v.x as f64, v.y as f64, v.u as f64, v.v as f64, v.w as f64));
             let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
             if area == 0.0 {
@@ -1415,10 +1590,14 @@ mod tests {
                     checked += 1;
                     let (x, y) = (px / 2, py / 2);
                     assert!(x >= found.left && x < found.right && y >= found.top && y < found.bottom, "round {round}: pixel {x},{y} not in {found:?}");
+                    if let Some(tiles) = &tiles {
+                        in_tiles += 1;
+                        assert!(tiles.contains(x as usize / 16, y as usize / 16), "round {round}: pixel {x},{y} not in {tiles:?}");
+                    }
                 }
             }
         }
         // (Enough of both kinds: boxes with fragments, and empty ones.)
-        assert!(checked > 20_000 && empty > 20, "{checked} {empty}");
+        assert!(checked > 20_000 && empty > 20 && in_tiles > 20_000, "{checked} {empty} {in_tiles}");
     }
 }
