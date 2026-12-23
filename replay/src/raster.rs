@@ -1293,14 +1293,14 @@ fn culls_zero_alpha(frame: &Frame, draw: &Draw) -> bool {
 }
 
 /// The Vita's texel test for `draw` (draw.rs `texel_test`): a draw that keeps
-/// the target at alpha 0, textured without mip levels, its texture with a
-/// mask, vertices whose texture coordinates the CPU knows (raw ones with
+/// the target at alpha 0 or whose alpha test fails it (`TESTED_TEXELS`),
+/// textured without mip levels, its texture with a mask, vertices whose texture coordinates the CPU knows (raw ones with
 /// their own: `zero_alpha::RawUv`; the frame's screen-space ones), at most
 /// the Vita's 4,096 indices; 4-bit indices transparent by the frame's palette.
 fn texel_test<'a>(frame: &Frame, draw: &Draw, texture: Option<&'a Texture>) -> Option<zero_alpha::TexelTest<'a>> {
     use nativeres_core::texture::{format, palette_rgba, TexelMask};
     let mask = texture?.mask.as_ref()?;
-    if draw.flags & draw_flags::MIPS != 0 || !zero_alpha::keeps_target(frame, draw) || draw.index_count > 4096 {
+    if draw.flags & draw_flags::MIPS != 0 || !(zero_alpha::keeps_target(frame, draw) || zero_alpha::rejects_zero(draw)) || draw.index_count > 4096 {
         return None;
     }
     if draw.flags & draw_flags::RAW_VERTICES != 0 {
