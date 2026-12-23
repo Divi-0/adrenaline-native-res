@@ -91,6 +91,10 @@ pub struct RenderStats {
     pub stencil_read_draws: u32,
     pub stencil_fast_draws: u32,
     pub stencil_missing_draws: u32,
+    /// Draws by the generic frame-read program, for whatever reason (238
+    /// instructions with the PSP depth): one of a game's every frame may lack
+    /// a fast program or a twin in the PSP-depth set.
+    pub generic_draws: u32,
     /// Windows tested against the stencil drawn by tile (`Draws::draw_part`),
     /// their tiles with the test and those without.
     pub stencil_tile_draws: u32,
@@ -487,6 +491,7 @@ impl RenderStats {
         stencil_read_draws: 0,
         stencil_fast_draws: 0,
         stencil_missing_draws: 0,
+        generic_draws: 0,
         stencil_tile_draws: 0,
         stencil_tested_tiles: 0,
         stencil_free_tiles: 0,
@@ -902,12 +907,13 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} stencil_tile_draws={} stencil_tiles={}/{} masked_alpha_tests={} mask_test_draws={} nospec_draws={} plain_program_draws={} magnified_draws={} magnified_missed={} magnified={}us unpacked={}/{}/{}/{}/{}us",
+        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} generic_draws={} stencil_tile_draws={} stencil_tiles={}/{} masked_alpha_tests={} mask_test_draws={} nospec_draws={} plain_program_draws={} magnified_draws={} magnified_missed={} magnified={}us unpacked={}/{}/{}/{}/{}us",
         s.stencil_fix_draws / frames,
         s.stencil_zero_draws / frames,
         s.stencil_read_draws / frames,
         s.stencil_fast_draws / frames,
         s.stencil_missing_draws / frames,
+        s.generic_draws / frames,
         s.stencil_tile_draws / frames,
         s.stencil_tested_tiles / frames,
         s.stencil_free_tiles / frames,

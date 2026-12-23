@@ -2412,6 +2412,8 @@ struct DrawKind {
     /// The program reads the texture's picture of shown texels (texture
     /// unit 1): each draw's own, as its texture.
     shown: bool,
+    /// The program is the generic frame-read one (renderstats `generic_draws`).
+    generic: bool,
     uniforms: KindUniforms,
 }
 
@@ -2454,6 +2456,7 @@ const NO_KIND: DrawKind = DrawKind {
     linear: false,
     dither: false,
     shown: false,
+    generic: false,
     uniforms: KindUniforms::AsksFog,
 };
 
@@ -3366,6 +3369,7 @@ impl Draws {
         ge_size: Option<[f32; 4]>,
     ) {
         let generic = variant == ReadVariant::Generic;
+        stats().generic_draws += generic as u32;
         let wide = is_wide(variant);
         let bits = match nativeres_core::frame::target_channel_bits(draw.flags) {
             Some(bits) => {
@@ -5265,7 +5269,7 @@ impl Draws {
                             hash = nativeres_core::kept::hash(words);
                         }
                         let dither = read && matches!(read_variant, ReadVariant::Fast { dither: true, .. });
-                        kinds.keep(hash, words, DrawKind { set, program, fragment: plain_fragment, linear, dither, shown: shown_texels.is_some(), uniforms });
+                        kinds.keep(hash, words, DrawKind { set, program, fragment: plain_fragment, linear, dither, shown: shown_texels.is_some(), generic: read && read_variant == ReadVariant::Generic, uniforms });
                     }
                 }
             }
@@ -5669,6 +5673,7 @@ impl Draws {
             }
         }
         stats().skip_clear_draws += kind.shown as u32;
+        stats().generic_draws += kind.generic as u32;
         stats().kind_draws += 1;
         if skip(1) {
             return;
