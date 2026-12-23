@@ -685,6 +685,17 @@ struct LineTiles {
 /// Debug `zerotexels`.
 pub static ZERO_TEXELS: AtomicI32 = AtomicI32::new(1);
 
+/// Alpha-tested draws whose test fails alpha 0 (core `zero_alpha::rejects_zero`)
+/// join that cull by their texels whatever they write: the GE writes no
+/// color, depth or stencil for a fragment that fails. God of War's shore
+/// layers of blend 0x0C0 ("alpha > 0x80", depth and stencil written) sample
+/// a 256x32 texture that is transparent but for a few spots: ~99 % of their
+/// fragments fail the test after the GE's filter, and 9 in 10 lie in
+/// triangles without a visible texel. Only with the PSP-depth set (God of
+/// War), where it was measured. 1 = on (default), 0 = drawn, the test killing
+/// every fragment. Debug `testedtexels`.
+pub static TESTED_TEXELS: AtomicI32 = AtomicI32::new(1);
+
 /// The texel test for textured `draw` (no mip levels, its texture from the
 /// cache with a `TexelMask`): the raw values that are transparent (4-bit
 /// indices: those whose entry in the frame's palette has alpha 0). None if
@@ -1702,11 +1713,21 @@ fn wide_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool, exact_blends
         && nativeres_core::frame::wide_stencil_write(draw.flags, draw.blend, frame.stencil_state_of(draw))
     {
         let fast = if WIDE_STENCIL_FAST.load(Ordering::Relaxed) != 0 {
-            nativeres_core::frame::wide_stencil_variant(draw.flags, draw.blend)
+            let fast = nativeres_core::frame::wide_stencil_variant(draw.flags, draw.blend);
+            // The PSP-depth set has them without the fog step only (`read_gxp`).
+            let fogless = crate::shaders::psp_depth() && draw.flags & draw_flags::FOG == 0;
+            fast.filter(|_| fogless).and_then(ReadVariant::fogless_twin).or(fast)
         } else {
             None
         };
         return Some(fast.unwrap_or(ReadVariant::Generic));
+    }
+    // A stencil value written where the test passes (God of War's sprites):
+    // programs in the PSP-depth set only.
+    if keep_target_alpha && crate::shaders::psp_depth() && WIDE_STENCIL_TEST.load(Ordering::Relaxed) != 0 && !separate_specular(frame, draw) {
+        if let Some(variant) = nativeres_core::frame::wide_stencil_mark_variant(draw.flags, draw.blend, frame.stencil_state_of(draw)) {
+            return Some(variant);
+        }
     }
     let mut variant = nativeres_core::frame::wide_variant(draw.flags, draw.blend, keep_target_alpha)?;
     let fix_b = matches!(variant, ReadVariant::Fast { way: ReadWay::FixB, .. });
@@ -2415,6 +2436,8 @@ struct DrawKind {
     /// The program reads the texture's picture of shown texels (texture
     /// unit 1): each draw's own, as its texture.
     shown: bool,
+    /// The program is the generic frame-read one (renderstats `generic_draws`).
+    generic: bool,
     uniforms: KindUniforms,
 }
 
@@ -2457,6 +2480,7 @@ const NO_KIND: DrawKind = DrawKind {
     linear: false,
     dither: false,
     shown: false,
+    generic: false,
     uniforms: KindUniforms::AsksFog,
 };
 
@@ -3369,6 +3393,7 @@ impl Draws {
         ge_size: Option<[f32; 4]>,
     ) {
         let generic = variant == ReadVariant::Generic;
+        stats().generic_draws += generic as u32;
         let wide = is_wide(variant);
         let bits = match nativeres_core::frame::target_channel_bits(draw.flags) {
             Some(bits) => {
@@ -3410,8 +3435,13 @@ impl Draws {
         if !program.stencil_test.is_null() {
             // The FIX B program's stencil test (all pass without a state),
             // or the value of a program that writes it (uStencilWrite).
-            let uniforms = blend::stencil_uniforms(stencil);
-            list.push(program.stencil_test, &uniforms[crate::programs::writes_stencil(variant) as usize]);
+            // Or both in one.
+            let uniform = if crate::programs::tests_and_writes_stencil(variant) {
+                blend::stencil_mark_uniform(stencil)
+            } else {
+                blend::stencil_uniforms(stencil)[crate::programs::writes_stencil(variant) as usize]
+            };
+            list.push(program.stencil_test, &uniform);
         }
         if generic {
             let cut = cut_uniforms(blend, enabled && !alpha_only, bits, !alpha_only, writes_alpha, dither_flag);
@@ -3814,7 +3844,8 @@ impl Draws {
     /// `draw_indices`, drawn as `self.index_primitive`) without the
     /// triangles whose three corners end up with alpha 0, built in the frame
     /// pool, where a fragment of alpha 0 leaves the target as it is (core
-    /// `zero_alpha::keeps_target`; or fails the alpha test, `FADED_LAYERS`):
+    /// `zero_alpha::keeps_target`; or fails the alpha test, `FADED_LAYERS`,
+    /// `TESTED_TEXELS`):
     /// the same picture. Raw vertices by their
     /// own alpha bytes, where the colour rules keep 0 at 0 (God of War's
     /// cloud layer, ~40 short strips), the frame's screen-space vertices as
@@ -3838,16 +3869,24 @@ impl Draws {
         // (Only layers the CPU looked at for their depth already: 3D games
         // draw hundreds of alpha-tested meshes that never fade out.)
         let faded = || FADED_LAYERS.load(Ordering::Relaxed) != 0 && self.plane.is_some() && draw.flags & draw_flags::RAW_VERTICES != 0 && zero_alpha::rejects_zero(draw);
-        if !keeps_target && !faded() {
+        let tested = !keeps_target
+            && draw.flags & draw_flags::TEXTURED != 0
+            && TESTED_TEXELS.load(Ordering::Relaxed) != 0
+            && crate::shaders::psp_depth()
+            && zero_alpha::rejects_zero(draw);
+        if !keeps_target && !tested && !faded() {
             return None;
         }
         let start = draw_clock();
-        let list = self.zero_alpha_list(frame, draw, source, indices, index_count, keeps_target);
+        let list = self.zero_alpha_list(frame, draw, source, indices, index_count, keeps_target || tested);
+        if tested && list.is_some() {
+            stats().tested0_draws += 1;
+        }
         stats().alpha0_us += draw_clock().wrapping_sub(start);
         list
     }
 
-    /// `cull_zero_alpha` for a draw that keeps the target where its alpha is 0
+    /// `cull_zero_alpha` for a draw that writes nothing where its alpha is 0
     /// (`by_texels`: the texels' too).
     /// Not inlined: its two index lists (16 KiB of stack) exist only while it runs.
     #[inline(never)]
@@ -5270,7 +5309,7 @@ impl Draws {
                             hash = nativeres_core::kept::hash(words);
                         }
                         let dither = read && matches!(read_variant, ReadVariant::Fast { dither: true, .. });
-                        kinds.keep(hash, words, DrawKind { set, program, fragment: plain_fragment, linear, dither, shown: shown_texels.is_some(), uniforms });
+                        kinds.keep(hash, words, DrawKind { set, program, fragment: plain_fragment, linear, dither, shown: shown_texels.is_some(), generic: read && read_variant == ReadVariant::Generic, uniforms });
                     }
                 }
             }
@@ -5674,6 +5713,7 @@ impl Draws {
             }
         }
         stats().skip_clear_draws += kind.shown as u32;
+        stats().generic_draws += kind.generic as u32;
         stats().kind_draws += 1;
         if skip(1) {
             return;

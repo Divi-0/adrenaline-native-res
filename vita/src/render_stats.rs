@@ -91,6 +91,10 @@ pub struct RenderStats {
     pub stencil_read_draws: u32,
     pub stencil_fast_draws: u32,
     pub stencil_missing_draws: u32,
+    /// Draws by the generic frame-read program, for whatever reason (238
+    /// instructions with the PSP depth): one of a game's every frame may lack
+    /// a fast program or a twin in the PSP-depth set.
+    pub generic_draws: u32,
     /// Windows tested against the stencil drawn by tile (`Draws::draw_part`),
     /// their tiles with the test and those without.
     pub stencil_tile_draws: u32,
@@ -342,6 +346,9 @@ pub struct RenderStats {
     /// it left out (counted in `alpha0_culled` too).
     pub texel0_draws: u32,
     pub texel0_culled: u32,
+    /// Draws that lost triangles so because their alpha test fails alpha 0
+    /// (`draw::TESTED_TEXELS`; counted in `alpha0_draws` too).
+    pub tested0_draws: u32,
     /// Strip draws whose cull came out as a triangle list (the kept
     /// triangles scattered: the strip would have been longer).
     pub alpha0_as_list: u32,
@@ -492,6 +499,7 @@ impl RenderStats {
         stencil_read_draws: 0,
         stencil_fast_draws: 0,
         stencil_missing_draws: 0,
+        generic_draws: 0,
         stencil_tile_draws: 0,
         stencil_tested_tiles: 0,
         stencil_free_tiles: 0,
@@ -598,6 +606,7 @@ impl RenderStats {
         alpha0_fill_bytes: 0,
         texel0_draws: 0,
         texel0_culled: 0,
+        tested0_draws: 0,
         alpha0_as_list: 0,
         strip_draws: 0,
         strip_indices: 0,
@@ -725,7 +734,7 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        "begin={}us loop={}us convert={}us indices={}us pool_kb={} pool_waits={} alpha_tested={} alpha_test_skipped={} ring_draws={} plain_draws={} lit_variant_draws={} flat_light_draws={} point_light_draws={} fixed_color_draws={} fix_b_draws={} cut_draws={} cut_fast_draws={} cut_off_draws={} wide_draws={} opaque_draws={} opaque_untested_draws={} opaque_rows_draws={} opaque_checked_draws={} opaque_memo_hits={} opaque_memo_reads={} opaque_memo_low={} opaque_memo_flushes={} opaque_memo_stale={} opaque_memo_outside={} opaque_memo_wide={} opaque_memo_mismatches={} opaque_memo_snapshots={} opaque_memo_capture_spans={} lowest_untested_draws={} hidden_draws={} depth_only_draws={} hidden={}us flat_draws={} const_draws={} add_white_draws={} white_draws={} nodepth_draws={} skip_clear_draws={} slope_draws={} slope_missed={} ge_filter_draws={} texel_grid_draws={} texel_snap_draws={} texel_snap_parts={} texel_snap_missed={} uv_centre_draws={} uv_centre_generic={} short_snap_draws={} pixel_edge_draws={} uv_shift_missed={} line_tile_draws={} color_run_draws={} color_run_parts={} cutout_draws={} unread_color_draws={} clear_color_draws={} rejected_color_draws={} plain_color_draws={} flat_source_draws={} flat_source_parts={} raw_colored_draws={} texel_grid_memo_hits={} texel_grid_turned_down={} quick_turns={} quick_turns_asked={} quick_triangles={} quick_triangles_asked={} scissor_clips={} scissor_clip_missed={} ge_wide_draws={} ge_wide_missed={} ge_wide_inexact={} ge_gather_draws={} ge_gather_missed={} wide_target_textures={} wide_copies={} wide_copy_scenes={} black_draws={} black_culled={} black_kept={} black_skipped={} black_tile_draws={} black_tiles={} alpha0_draws={} alpha0_culled={} alpha0_kept={} alpha0_skipped={} alpha0_read={} alpha0={}us alpha0_fills={} alpha0_fill_bytes={} texel0_draws={} texel0_culled={} alpha0_as_list={} strip_draws={} strip_indices={} strip_corners={} list_strip_draws={} list_strip_indices={} list_strip_lists={} mid_flushes={} split_scenes={} fade_tiles={} depth_carry_frames={} depth_carry_cdram={} screen_cdram_frames={} depth_fills={} depth_fill_tiles={} runs_ahead={} runs_joined={} tile_runs_joined={} split_missed={} early_frames={} early_draws={} early_abandons={} early_refused={}/{}/{}/{}/{}/{}/{}/{} early_splits={} early_held={} early_closed={} prefetch_decodes={} prefetch_cached={} prefetch_skipped={} prefetch={}us opaque={}us ",
+        "begin={}us loop={}us convert={}us indices={}us pool_kb={} pool_waits={} alpha_tested={} alpha_test_skipped={} ring_draws={} plain_draws={} lit_variant_draws={} flat_light_draws={} point_light_draws={} fixed_color_draws={} fix_b_draws={} cut_draws={} cut_fast_draws={} cut_off_draws={} wide_draws={} opaque_draws={} opaque_untested_draws={} opaque_rows_draws={} opaque_checked_draws={} opaque_memo_hits={} opaque_memo_reads={} opaque_memo_low={} opaque_memo_flushes={} opaque_memo_stale={} opaque_memo_outside={} opaque_memo_wide={} opaque_memo_mismatches={} opaque_memo_snapshots={} opaque_memo_capture_spans={} lowest_untested_draws={} hidden_draws={} depth_only_draws={} hidden={}us flat_draws={} const_draws={} add_white_draws={} white_draws={} nodepth_draws={} skip_clear_draws={} slope_draws={} slope_missed={} ge_filter_draws={} texel_grid_draws={} texel_snap_draws={} texel_snap_parts={} texel_snap_missed={} uv_centre_draws={} uv_centre_generic={} short_snap_draws={} pixel_edge_draws={} uv_shift_missed={} line_tile_draws={} color_run_draws={} color_run_parts={} cutout_draws={} unread_color_draws={} clear_color_draws={} rejected_color_draws={} plain_color_draws={} flat_source_draws={} flat_source_parts={} raw_colored_draws={} texel_grid_memo_hits={} texel_grid_turned_down={} quick_turns={} quick_turns_asked={} quick_triangles={} quick_triangles_asked={} scissor_clips={} scissor_clip_missed={} ge_wide_draws={} ge_wide_missed={} ge_wide_inexact={} ge_gather_draws={} ge_gather_missed={} wide_target_textures={} wide_copies={} wide_copy_scenes={} black_draws={} black_culled={} black_kept={} black_skipped={} black_tile_draws={} black_tiles={} alpha0_draws={} alpha0_culled={} alpha0_kept={} alpha0_skipped={} alpha0_read={} alpha0={}us alpha0_fills={} alpha0_fill_bytes={} texel0_draws={} texel0_culled={} tested0_draws={} alpha0_as_list={} strip_draws={} strip_indices={} strip_corners={} list_strip_draws={} list_strip_indices={} list_strip_lists={} mid_flushes={} split_scenes={} fade_tiles={} depth_carry_frames={} depth_carry_cdram={} screen_cdram_frames={} depth_fills={} depth_fill_tiles={} runs_ahead={} runs_joined={} tile_runs_joined={} split_missed={} early_frames={} early_draws={} early_abandons={} early_refused={}/{}/{}/{}/{}/{}/{}/{} early_splits={} early_held={} early_closed={} prefetch_decodes={} prefetch_cached={} prefetch_skipped={} prefetch={}us opaque={}us ",
         per_frame(s.begin_us),
         per_frame(s.loop_us),
         per_frame(s.convert_us),
@@ -824,6 +833,7 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.alpha0_fill_bytes / frames,
         s.texel0_draws / frames,
         s.texel0_culled / frames,
+        s.tested0_draws / frames,
         s.alpha0_as_list / frames,
         s.strip_draws / frames,
         s.strip_indices / frames,
@@ -911,12 +921,13 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} stencil_tile_draws={} stencil_tiles={}/{} masked_alpha_tests={} mask_test_draws={} nospec_draws={} plain_program_draws={} magnified_draws={} magnified_missed={} magnified={}us unpacked={}/{}/{}/{}/{}us",
+        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} generic_draws={} stencil_tile_draws={} stencil_tiles={}/{} masked_alpha_tests={} mask_test_draws={} nospec_draws={} plain_program_draws={} magnified_draws={} magnified_missed={} magnified={}us unpacked={}/{}/{}/{}/{}us",
         s.stencil_fix_draws / frames,
         s.stencil_zero_draws / frames,
         s.stencil_read_draws / frames,
         s.stencil_fast_draws / frames,
         s.stencil_missing_draws / frames,
+        s.generic_draws / frames,
         s.stencil_tile_draws / frames,
         s.stencil_tested_tiles / frames,
         s.stencil_free_tiles / frames,

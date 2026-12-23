@@ -71,6 +71,8 @@
 #   nativeres_color_read_normalflatwidekeep_f.cg
 #                                   UNTEXTURED READ_NORMAL READ_FLAT READ_WIDE READ_KEEP_ALPHA (8-bit targets, triangles
 #                                   of one color each: the source's term comes as the vertex color)
+#   nativeres_textured_read_{normalwidemark,addwidemarknofog}_f.cg
+#                                   8-bit targets, READ_STENCIL READ_STENCIL_TEST: the stencil tested and written
 #   nativeres_textured_read_{normal,add}widestencil[nofog][test]_f.cg
 #                                   8-bit targets, READ_STENCIL: the normal / additive blend that
 #                                   writes the draw's stencil value as the alpha
@@ -287,7 +289,8 @@ done
 # 8-bit targets: the normal and additive blends that write the draw's stencil
 # value as the alpha (READ_STENCIL in place of READ_KEEP_ALPHA: stencil states
 # that write a value without a test, core frame.rs `wide_stencil_variant`;
-# Kenka Bancho's world), without and with the alpha test. No PSP-depth twins.
+# Kenka Bancho's world), without and with the alpha test. PSP-depth twins of the untested
+# ones without fog only (God of War).
 for way in normal add; do
   WAY=READ_$(echo $way | tr a-z A-Z)
   variant nativeres_textured_read_f "$WAY READ_WIDE READ_STENCIL" nativeres_textured_read_${way}widestencil_f
@@ -305,6 +308,11 @@ variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_KEEP_ALPHA READ_ST
 variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_KEEP_ALPHA READ_STENCIL_TEST READ_TEST" nativeres_textured_read_normalwidestesttest_f
 variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_KEEP_ALPHA READ_STENCIL_TEST NO_FOG" nativeres_textured_read_normalwidestestnofog_f
 variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_KEEP_ALPHA READ_STENCIL_TEST NO_FOG READ_TEST" nativeres_textured_read_normalwidestestnofogtest_f
+# 8-bit targets: the draws whose stencil state tests and writes a value (READ_STENCIL_TEST
+# with READ_STENCIL, core frame.rs `wide_stencil_mark_variant`): the two ways God of War's
+# sprites take. Used in the PSP-depth set only (their twins).
+variant nativeres_textured_read_f "READ_NORMAL READ_WIDE READ_STENCIL READ_STENCIL_TEST" nativeres_textured_read_normalwidemark_f
+variant nativeres_textured_read_f "READ_ADD READ_WIDE READ_STENCIL READ_STENCIL_TEST NO_FOG" nativeres_textured_read_addwidemarknofog_f
 # FIX B onto 8-bit targets with the stencil test (READ_FIXB, core frame.rs
 # `ReadWay::FixB`): God of War's full-screen stencil pass and bloom downsampling.
 variant nativeres_textured_read_f "READ_FIXB READ_WIDE READ_KEEP_ALPHA" nativeres_textured_read_fixbwidekeep_f

@@ -907,14 +907,21 @@ const WIDE_WAYS: usize = 3;
 /// x fogless or not with the alpha kept, never dithered; then the normal
 /// and the add way that write the stencil value, `writes_stencil`, each
 /// fogless or not; then the normal way with the stencil test,
-/// `ReadVariant::Fast::stencil_test`, fogless or not).
-const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2 + 4 + 2;
+/// `ReadVariant::Fast::stencil_test`, fogless or not; then the normal and
+/// the add way that test and write, `tests_and_writes_stencil`).
+const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2 + 4 + 2 + 2;
 
 /// Whether `variant` is one of the 8-bit targets' programs that write the
 /// draw's stencil value as the alpha (core `wide_stencil_variant`,
 /// uStencilWrite).
 pub fn writes_stencil(variant: ReadVariant) -> bool {
     matches!(variant, ReadVariant::Fast { wide: true, keep_alpha: false, .. })
+}
+
+/// Whether `variant` also tests the stencil (core `wide_stencil_mark_variant`):
+/// one uniform for both, uStencilTest (core `blend::stencil_mark_uniform`).
+pub fn tests_and_writes_stencil(variant: ReadVariant) -> bool {
+    matches!(variant, ReadVariant::Fast { wide: true, keep_alpha: false, stencil_test: true, .. })
 }
 
 /// The place of an 8-bit target's way among `WIDE_WAYS`.
@@ -981,7 +988,10 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
     // 5551: 0..READ_WAYS * 4; 565 after them (never keeping the alpha);
     // then the 8-bit ones (never dithered).
     let fast = |way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool, stencil_test: bool| {
-        if stencil_test {
+        if stencil_test && wide && !keep_alpha {
+            // `tests_and_writes_stencil`: a program per way.
+            READ_WAYS * 8 + 2 * WIDE_WAYS + 6 + (wide_way(way) & 1)
+        } else if stencil_test {
             // The normal way with the stencil test, fogless or not.
             READ_WAYS * 8 + 2 * WIDE_WAYS + 4 + fogless as usize
         } else if wide && !keep_alpha {
@@ -1150,6 +1160,14 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
     // The 8-bit targets' normal way with the stencil test (core
     // `wide_stencil_test_variant`): textured, the normal set only (the
     // PSP-depth set's draws take the generic program).
+    if stencil_test && !keep_alpha {
+        // The PSP-depth set only; the normal way's has the fog step, the add way's not.
+        return match (textured && shaders::psp_depth() && wide && !tested, way, fogless) {
+            (true, Normal, _) => gxp(&nativeres_textured_read_normalwidemark_f),
+            (true, Add, true) => gxp(&nativeres_textured_read_addwidemarknofog_f),
+            _ => null(),
+        };
+    }
     if stencil_test {
         if !textured || shaders::psp_depth() || !wide || !keep_alpha || way != Normal || dither || green6 {
             return null();
@@ -1176,12 +1194,13 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             return null();
         }
         if !keep_alpha {
-            // The stencil value written (`writes_stencil`): textured, the
-            // normal set only (the PSP-depth set has no twins of them: its
-            // draws take the generic program).
+            // The stencil value written (`writes_stencil`): textured. The
+            // PSP-depth set has twins of the untested ones without fog only
+            // (God of War's second pass over a mesh, its flames); its other
+            // draws take the generic program.
             // `fogless`: for draws whose fog changes nothing (core
             // fog_proof.rs, draw.rs `fog_proven`).
-            return match (textured && !shaders::psp_depth(), way, fogless, tested) {
+            return match (textured && (!shaders::psp_depth() || (fogless && !tested)), way, fogless, tested) {
                 (true, Normal, false, false) => gxp(&nativeres_textured_read_normalwidestencil_f),
                 (true, Normal, false, true) => gxp(&nativeres_textured_read_normalwidestenciltest_f),
                 (true, Normal, true, false) => gxp(&nativeres_textured_read_normalwidestencilnofog_f),
@@ -1424,7 +1443,7 @@ impl ReadProgram {
                 self.stencil_test = parameter(fragment_gxp, b"uStencilTest\0");
                 missing |= self.stencil_test.is_null();
             }
-            if writes_stencil(variant) {
+            if writes_stencil(variant) && !stencil_tested {
                 self.stencil_test = parameter(fragment_gxp, b"uStencilWrite\0");
                 missing |= self.stencil_test.is_null();
             }

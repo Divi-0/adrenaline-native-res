@@ -88,8 +88,11 @@ fn zero_alpha_triangles_change_nothing_on_god_of_wars_title() {
 const LEAST_GAME: u32 = 900; // 970 of 5,789
 const LEAST_TITLE: u32 = 450; // 507 of 1,471
 /// 2026-11-26: by their texels as well (lab count: 426 and 60, frame drawn twice).
-const LEAST_GAME_TEXELS: u32 = 300;
-const LEAST_TITLE_TEXELS: u32 = 40;
+/// 2026-12-23: 926 and 126 with the alpha-tested draws whose test fails alpha
+/// 0, whatever they write (Vita `TESTED_TEXELS`): the shore's two layers that
+/// write depth and stencil, 99 % of whose fragments fail.
+const LEAST_GAME_TEXELS: u32 = 800;
+const LEAST_TITLE_TEXELS: u32 = 100;
 
 /// Phantasy Star Portable's faded-out layers: "alpha > 0" into 5551, dithered
 /// and with depth written, which only the alpha test keeps from the target

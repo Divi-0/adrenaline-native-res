@@ -24,6 +24,14 @@
 //!   out of the target's;
 //! - `issue`: the indices issued for the draw (index runs: their triangles'
 //!   corners, or one stitched strip where all runs of a raw draw are strips);
+//! - `stencil`: the draw's stencil state, test (function, reference, mask)
+//!   and value written (core `StencilState`), `-` without one;
+//! - `clear`: fragments that pass depth and stencil whose texels are all
+//!   transparent (the texture's core `shown_texels` picture is 0 there),
+//!   `four`: whose four filtered texels all have an alpha that fails the
+//!   alpha test by itself, `clear_written` / `four_written`: of them, written
+//!   all the same;
+//! - `repeats`: written fragments on a pixel the same draw had written already;
 //! - `scale`: replay pixels per pixel of the Vita's target (4 for draws
 //!   shaded at the PSP's resolution, REPLAY_NATIVE): divide every count
 //!   but `tiles` by it.
@@ -41,6 +49,13 @@
 //! triangles of one, or mixed), the texture's format, whether every texel has
 //! alpha 0 or 255 (`cutout`) or 255 (`opaque`), and whether the texture is
 //! filtered (`linear`: not where the draw takes the nearest texel on the grid).
+//!
+//! "frag again: draw n = draw k": draw n (3D) has the corners of draw k, the
+//! last one before it with them, in the same places of the screen.
+//!
+//! "frag open: draw n": of an alpha-tested draw, the triangles and the screen
+//! tiles with a fragment that is not `four`, and all fragments in those: what
+//! is left if the others are not drawn.
 //!
 //! "frag hides: draw n over k count": fragments of draw k that waited to be
 //! shaded and never are, because opaque fragments of draw n took their
@@ -75,7 +90,12 @@ struct Counts {
     depth_fails: u32,
     stencil_fails: u32,
     alpha_kills: u32,
+    clear: u32,
+    four: u32,
+    clear_written: u32,
+    four_written: u32,
     written: u32,
+    repeats: u32,
     opaque: u32,
     see_through: u32,
     black: u32,
@@ -116,6 +136,11 @@ struct State {
     /// Per draw the source alphas written, and what it samples.
     alphas: BTreeMap<usize, BTreeMap<u8, u32>>,
     samplings: BTreeMap<usize, String>,
+    /// Per draw: the triangle whose fragments follow, and by triangle and by
+    /// tile the fragments that pass depth and stencil and those not `four`.
+    triangle: usize,
+    open_triangles: BTreeMap<(usize, usize), (u32, u32)>,
+    open_tiles: BTreeMap<(usize, usize), (u32, u32)>,
     current: usize,
     class: u8,
     /// Replay pixels along one side of a tile (32, or 64 at the PSP's resolution).
@@ -123,6 +148,8 @@ struct State {
     /// Per pixel the draw (+ 1) whose fragment waits to be shaded; 0 none.
     tags: Vec<u32>,
     tags_pixel: Vec<u32>,
+    /// Per pixel the draw (+ 1) that wrote it last.
+    writers: Vec<u32>,
     /// Per tile (64 columns a row): touched in the scene; the draw (+ 1)
     /// that touched it last.
     scene_tiles: Vec<bool>,
@@ -137,11 +164,15 @@ thread_local! {
         scenes: Vec::new(),
         alphas: BTreeMap::new(),
         samplings: BTreeMap::new(),
+        triangle: 0,
+        open_triangles: BTreeMap::new(),
+        open_tiles: BTreeMap::new(),
         current: 0,
         class: 0,
         tile: TILE,
         tags: vec![0; WIDTH * HEIGHT],
         tags_pixel: vec![0; WIDTH * HEIGHT],
+        writers: vec![0; WIDTH * HEIGHT],
         scene_tiles: vec![false; 64 * 64],
         draw_tiles: vec![0; 64 * 64],
     });
@@ -311,6 +342,26 @@ pub fn covered(x: usize, y: usize, at_start: bool, depth_fails: bool, stencil_fa
     });
 }
 
+/// The fragment last `covered` samples only transparent texels (`clear`),
+/// only texels whose alpha fails the alpha test (`four`), and is written.
+pub fn texels_seen(at: (usize, usize), clear: bool, four: bool, written: bool) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let state = &mut *state;
+        let index = state.current;
+        let counts = state.draws.entry(index).or_default();
+        counts.clear += clear as u32;
+        counts.four += four as u32;
+        counts.clear_written += (clear && written) as u32;
+        counts.four_written += (four && written) as u32;
+        let (triangle, tile) = (state.triangle, state.tile_of(at.0, at.1));
+        for entry in [state.open_triangles.entry((index, triangle)).or_default(), state.open_tiles.entry((index, tile)).or_default()] {
+            entry.0 += 1;
+            entry.1 += !four as u32;
+        }
+    });
+}
+
 /// The fragment last `covered` was dropped by the alpha test.
 pub fn alpha_killed() {
     STATE.with(|state| {
@@ -354,7 +405,10 @@ pub fn written(x: usize, y: usize) {
         let mut state = state.borrow_mut();
         let state = &mut *state;
         let (index, at) = (state.current, y * WIDTH + x);
-        state.draws.entry(index).or_default().written += 1;
+        let again = std::mem::replace(&mut state.writers[at], index as u32 + 1) == index as u32 + 1;
+        let counts = state.draws.entry(index).or_default();
+        counts.written += 1;
+        counts.repeats += again as u32;
         if state.class & NO_PROGRAM != 0 {
             return;
         }
@@ -372,6 +426,7 @@ pub fn written(x: usize, y: usize) {
 pub fn corners_fog(fogs: [f32; 3]) {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
+        state.triangle += 1;
         let current = state.current;
         let counts = state.draws.entry(current).or_default();
         let least = fogs[0].min(fogs[1]).min(fogs[2]) + 1.0;
@@ -393,12 +448,22 @@ pub fn print(frame: &Frame) {
             let address = texture.map_or(0, |texture| texture.address);
             let texels = texture.filter(|_| draw.flags & draw_flags::TEXTURED != 0).map_or(0, |texture| texture.width as u32 * texture.height as u32);
             println!(
-                "frag stats: draw {index} fragments {} at_start_depth {} depth_fail {} stencil_fail {} fb {:08x} tex {address:08x} blend {:08x} tests {:x} flags {:x} verts {} idx {} alpha_kill {} written {} opaque {} see_through {} black {} zero_term {} unchanged {} spread {} shaded {} shaded_px {} tiles {} new_tiles {} issue {} texels {texels} scale {} class {} fogmin {:.4} fogon {}",
+                "frag stats: draw {index} fragments {} at_start_depth {} depth_fail {} stencil_fail {} fb {:08x} tex {address:08x} blend {:08x} tests {:x} flags {:x} verts {} idx {} alpha_kill {} written {} opaque {} see_through {} black {} zero_term {} unchanged {} spread {} shaded {} shaded_px {} tiles {} new_tiles {} issue {} texels {texels} scale {} class {} fogmin {:.4} fogon {} stencil {} repeats {} clear {} four {} clear_written {} four_written {}",
                 counts.fragments, counts.at_start, counts.depth_fails, counts.stencil_fails,
                 draw.framebuffer, draw.blend, draw.tests, draw.flags, draw.vertex_count, draw.index_count,
                 counts.alpha_kills, counts.written, counts.opaque, counts.see_through, counts.black, counts.zero_term, counts.unchanged, (0..4).map(|k| counts.highest[k] - counts.lowest[k]).max().unwrap_or(0), counts.shaded, counts.shaded_pixel, counts.tiles, counts.new_tiles, issued_indices(frame, draw), counts.scale, counts.class,
-                counts.fog_min_plus_one - 1.0, (draw.flags & draw_flags::FOG != 0) as u8
+                counts.fog_min_plus_one - 1.0, (draw.flags & draw_flags::FOG != 0) as u8,
+                frame.stencil_state_of(draw).map_or("-".to_string(), |state| format!("{:?}>{:?}", state.test(), state.write()).replace(' ', "")),
+                counts.repeats, counts.clear, counts.four, counts.clear_written, counts.four_written
             );
+            if counts.four > 0 {
+                let open = |of: &BTreeMap<(usize, usize), (u32, u32)>| {
+                    let own: Vec<_> = of.range((*index, 0)..(*index + 1, 0)).map(|(_, entry)| *entry).collect();
+                    let left: Vec<_> = own.iter().filter(|entry| entry.1 > 0).collect();
+                    format!("{} of {} with {} fragments", left.len(), own.len(), left.iter().map(|entry| entry.0).sum::<u32>())
+                };
+                println!("frag open: draw {index} not all four failing: triangles {}; tiles {}", open(&state.open_triangles), open(&state.open_tiles));
+            }
             let mut alphas: Vec<(u32, u8)> = state.alphas.get(index).into_iter().flatten().map(|(&alpha, &count)| (count, alpha)).collect();
             alphas.sort_unstable_by(|a, b| b.cmp(a));
             let list: Vec<String> = alphas.iter().take(8).map(|(count, alpha)| format!("{alpha}:{count}")).collect();
@@ -414,6 +479,19 @@ pub fn print(frame: &Frame) {
             );
             if std::env::var_os("REPLAY_FOG_PROOF").is_some() {
                 fog_proof(frame, *index, draw);
+            }
+        }
+        let mut meshes: HashMap<Vec<[u32; 3]>, usize> = HashMap::new();
+        for (index, draw) in frame.draws().iter().enumerate() {
+            if draw.transform == 0 && draw.flags & draw_flags::RAW_VERTICES == 0 {
+                continue;
+            }
+            let places: Vec<_> = frame.screen_corners(draw).map(|corner| [corner.x.to_bits(), corner.y.to_bits(), corner.z.to_bits()]).collect();
+            if places.is_empty() {
+                continue;
+            }
+            if let Some(before) = meshes.insert(places, index) {
+                println!("frag again: draw {index} = draw {before}");
             }
         }
         for ((by, hidden), count) in state.hides.iter() {
