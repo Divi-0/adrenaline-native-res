@@ -258,6 +258,9 @@ __regformat unsigned char4 main(
 	float4 vPosition : WPOS,
 #endif
 	uniform sampler2D tex,
+#ifdef STENCIL_VALUE
+	uniform float4 uBlendFix,
+#endif
 #if defined(GE_FILTER) && !defined(GE_SHORT)
 	uniform float4 uTexSize,
 #endif
@@ -322,6 +325,14 @@ __regformat unsigned char4 main(
 	// / 256 half a level down, at least 1/512 from a tie, goes through the
 	// conversion to bytes as its floor, saturated at 255 (the colour
 	// doubling's clamp): no floor, no min, no c / 255 for GXM to convert.
+#ifdef STENCIL_VALUE
+	// STENCIL_VALUE (nativeres_textured_fix_nodepthgather_f.cg): the draw
+	// writes a stencil value: its alpha is that value (uBlendFix.x x 255, as in
+	// the BLEND_FIX program of nativeres_textured_f.cg, which such a draw takes
+	// where it has fog or specular). Uniforms in that program's order.
+	return (unsigned char4)float4(p1.rgb * t.rgb * (uFogAndScale.a * (1.0f / 256.0f)) - (127.5f / 256.0f), uBlendFix.x * 255.0f);
+#else
 	return (unsigned char4)(p1 * t * (float4(uFogAndScale.aaa, 1.0f) * (1.0f / 256.0f)) - (127.5f / 256.0f));
+#endif
 #endif
 }

@@ -26,6 +26,7 @@ use nativeres_core::lit_tiles::{Lit, Tiles, LIT_TILES};
 use nativeres_core::frame::{draw_flags, test_flags, texture_flags, Draw, Frame, TextureDescriptor, MAX_TEXTURES};
 use nativeres_core::covered_tiles::{self, Cover, COVERED_TILES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
+use nativeres_core::sky_order;
 use nativeres_core::offscreen::{self, DepthFrom, DepthLink};
 use nativeres_core::stencil_tiles::{self, STENCIL_TILES};
 use nativeres_core::opaque_source::{palette_texture_cutout, palette_texture_lowest_alpha, palette_texture_opaque};
@@ -164,6 +165,12 @@ const MID_FLUSH_MIN_DRAWS: u32 = 64;
 /// 1 = on (default), 2 = depth-only draws drawn in full, 0 = every draw
 /// drawn.
 pub static HIDE_DRAWS: AtomicI32 = AtomicI32::new(1);
+/// PSP-depth set: the sky's draws before the clear of every depth, whose own
+/// depth tests all pass (core `sky_order`), are drawn without depth test and
+/// by their programs without the PSP depth output: the same pixels. God of
+/// War's dome and cloud layer. 1 = on (default), 0 = as any other draw.
+/// Debug `skyorder`.
+pub static SKY_ORDER: AtomicI32 = AtomicI32::new(1);
 
 /// Our targets' alpha holds the PSP's stencil values only while draws keep
 /// it (colour mask RGB, `blend::BLEND_WRITES_ALPHA`), which costs the GPU
@@ -383,6 +390,10 @@ pub struct FrameLoop {
     /// The draw that covers part of the screen: those before it are kept out
     /// (core `covered_tiles`; in any frame).
     cover: Option<Cover>,
+    /// This frame's sky, drawn without depth (`SKY_ORDER`), and what is
+    /// known of its triangles.
+    sky: sky_order::Run,
+    sky_memo: sky_order::Memo,
     /// The tiles whose stencil a test of this frame reads, where its windows
     /// are drawn by tile (core `stencil_tiles`).
     stencil_tiles: Option<Tiles>,
@@ -488,6 +499,8 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     hiding: false,
     depth_only: false,
     cover: None,
+    sky: sky_order::Run { first: 0, end: 0 },
+    sky_memo: sky_order::Memo::new(),
     stencil_tiles: None,
     after_quit: AfterQuit::new(),
     screen_from_target: false,
@@ -854,6 +867,7 @@ impl FrameLoop {
         // Right after `waits_for_textures`, which brought the draws into the
         // cache (read cold, they cost MHF's intro ~0.25 ms here).
         self.find_hidden(frame);
+        self.find_sky(frame);
         // Textures the game rewrote after the GE drew this frame (MTX's
         // menus load the next screen's pictures while the old screen's last
         // frame is on its way; decoded now they showed as noise or wrong
@@ -1259,6 +1273,23 @@ impl FrameLoop {
         self.find_hidden_in(frame, false);
     }
 
+    /// The frame's sky that needs no depth (`SKY_ORDER`).
+    fn find_sky(&mut self, frame: &Frame) {
+        self.sky = sky_order::Run::default();
+        if SKY_ORDER.load(Ordering::Relaxed) == 0 || !crate::shaders::psp_depth() {
+            return;
+        }
+        let start = draw::draw_clock();
+        // Safe: the arena's bytes from the draw's window on, cached memory;
+        // the frame's own runs in it stay as they are while it is drawn.
+        let bytes = |draw: &Draw| draw::raw_window(frame, draw).map(|(from, end)| unsafe { core::slice::from_raw_parts(from as *const u8, end - from) });
+        let proofs = self.sky_memo.proofs;
+        self.sky = sky_order::find(frame, &bytes, &mut self.sky_memo);
+        let stats = stats();
+        stats.sky_proofs += self.sky_memo.proofs.wrapping_sub(proofs);
+        stats.sky_us += draw::draw_clock().wrapping_sub(start);
+    }
+
     /// `find_hidden`; `in_runs`: within the runs of the shown framebuffer.
     fn find_hidden_in(&mut self, frame: &Frame, in_runs: bool) {
         let hide = HIDE_DRAWS.load(Ordering::Relaxed);
@@ -1539,6 +1570,15 @@ impl FrameLoop {
             // A destination alpha that is one constant (core target_alpha).
             let constant_alpha = nativeres_core::target_alpha::resolved(draw, self.constant_alpha);
             let draw = constant_alpha.as_ref().unwrap_or(draw);
+            // The sky before a clear of every depth (that is drawn): no depth
+            // test, no write, no PSP depth output (core sky_order).
+            let without_depth;
+            let mut draw = draw;
+            if self.sky.frees(i) && cover.is_none() && !(self.hiding && self.hidden.is_hidden(self.sky.end as usize)) {
+                without_depth = Draw { tests: draw.tests & !test_flags::DEPTH_TEST, ..*draw };
+                draw = &without_depth;
+                stats().sky_draws += 1;
+            }
             // The target's alpha read: by the blend, or by a stencil test
             // (core `blend::stencil`; God of War's depth-of-field blur).
             if (draw.blend & BLEND_ENABLED != 0 && blend::reads_destination_alpha(draw.blend))

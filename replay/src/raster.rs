@@ -412,6 +412,20 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             println!("depth-only draws: {}: {list:?}", hidden.depth_only_count());
         }
     }
+    // The sky before the clear of every depth, drawn without depth (core
+    // sky_order), as on the Vita. REPLAY_SKY_ORDER=0: with it; the same picture.
+    let sky = if std::env::var("REPLAY_SKY_ORDER").map_or(true, |value| value != "0") {
+        let mut memo = nativeres_core::sky_order::Memo::new();
+        let bytes = |draw: &Draw| frame.raw_bytes().get(draw.first_vertex as usize..);
+        // (A mesh is looked at once it stayed the same for some frames.)
+        let sky = (0..8).map(|_| nativeres_core::sky_order::find(frame, &bytes, &mut memo)).last().unwrap_or_default();
+        if sky.first < sky.end {
+            println!("sky without depth: draws {}..{} {:?}", sky.first, sky.end, memo.facts());
+        }
+        sky
+    } else {
+        Default::default()
+    };
     // REPLAY_BLACK_TEXELS=1: triangles reading only black texels of an
     // off-screen picture with a blend that keeps the target there are left
     // out (core black_texels, as the Vita's draw loop does); the picture must
@@ -439,6 +453,8 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     for (index, draw) in frame.draws().iter().enumerate().take(max_draws) {
         let resolved = nativeres_core::target_alpha::resolved(draw, constant_alpha);
         let draw = resolved.as_ref().unwrap_or(draw);
+        let without_depth = Draw { tests: draw.tests & !test_flags::DEPTH_TEST, ..*draw };
+        let draw = if sky.frees(index) { &without_depth } else { draw };
         // Debugging: REPLAY_STENCIL_LIST=1 lists the draws with an exact
         // stencil state and the way the Vita does it (core `stencil_way`).
         if std::env::var_os("REPLAY_STENCIL_LIST").is_some() {

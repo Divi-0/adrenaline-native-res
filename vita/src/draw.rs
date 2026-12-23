@@ -5016,7 +5016,11 @@ impl Draws {
         // PSP writes depth only with the test on; `use_depth` sets ALWAYS
         // without depth writes), so its sibling without that output draws
         // the same pixels (`NO_DEPTH_TWINS`).
-        if draw.tests & test_flags::DEPTH_TEST == 0 && NO_DEPTH_TWINS.load(Ordering::Relaxed) != 0 && crate::shaders::psp_depth() {
+        // The BLEND_FIX program's one is only for a stencil value without fog
+        // and specular (STENCIL_VALUE, nativeres_textured_flat_f.cg).
+        let fix_program = !read && draw.blend & BLEND_ENABLED != 0 && draw.blend & BLEND_FIX_B_ALPHA != 0 || stencil_value.is_some();
+        let sibling_fits = !fix_program || (stencil_value.is_some() && draw.blend & BLEND_ENABLED == 0 && flat_shading(frame, draw));
+        if draw.tests & test_flags::DEPTH_TEST == 0 && sibling_fits && NO_DEPTH_TWINS.load(Ordering::Relaxed) != 0 && crate::shaders::psp_depth() {
             if let Some(program) = self.programs.nodepth_program(fragment) {
                 fragment = program;
                 stats().nodepth_draws += 1;

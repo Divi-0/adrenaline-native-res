@@ -336,9 +336,9 @@ pub fn skip_twin(program: *const crate::gxm::Program) -> Option<*const crate::gx
 
 /// The twin WITHOUT the PSP depth of the pack's program `program` (a
 /// nativeres_x_pspdepth_f, _pspwide_f or _pspgather_f whose stem is marked
-/// NO_DEPTH in psp_depth_twins.txt): nativeres_x_nodepth_f, _nodepthwide_f,
-/// _nodepthgather_f, the same program without the depth output, for draws
-/// without depth test. None for any other
+/// NO_DEPTH, or NO_DEPTH_GATHER for the last, in psp_depth_twins.txt):
+/// nativeres_x_nodepth_f, _nodepthwide_f, _nodepthgather_f, the same program
+/// without the depth output, for draws without depth test. None for any other
 /// program.
 pub fn nodepth_twin(program: *const crate::gxm::Program) -> Option<*const crate::gxm::Program> {
     const FORMS: [(&[u8], &[u8]); 3] =
