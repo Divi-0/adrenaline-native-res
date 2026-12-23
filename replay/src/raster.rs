@@ -598,6 +598,17 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             );
         }
         POINT_DRAW.store(grid.is_some(), std::sync::atomic::Ordering::Relaxed);
+        // The games whose bilinear textures filter as the GE (core ge_grid
+        // `GE_TEXTURES`, `--ge-textures`): the draws the Vita has it for
+        // (draw.rs `use_ge_grid`; a view of our targets, mip levels: not).
+        let filtered = frame.textures().get(draw.texture as usize).filter(|_| draw.flags & draw_flags::TEXTURED != 0).is_some_and(|texture| {
+            let gathers = nativeres_core::texture_cache::gpu::gather_texture(texture.width as u32, texture.height as u32, 1, false, from_target.is_some());
+            nativeres_core::ge_grid::filters(draw.flags & draw_flags::LINEAR_FILTER != 0, grid.is_some(), gathers && draw.flags & draw_flags::MIPS == 0)
+        });
+        if filtered {
+            GE_FILTER_DRAW.store(true, std::sync::atomic::Ordering::Relaxed);
+            ALPHA_LOSS.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         // The texel rules as the Vita takes them (core ge_grid `applies`;
         // the mip levels in `draw_one_black`).
         RULES_APPLY.store(nativeres_core::ge_grid::applies(grid.is_some(), from_target.is_some(), 1), std::sync::atomic::Ordering::Relaxed);

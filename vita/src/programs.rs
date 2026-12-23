@@ -116,6 +116,10 @@ struct WideSibling {
     /// output (`Programs::nodepth_program`; null: not made).
     nodepth: [*mut gxm::FragmentProgram; 3],
     nodepth_tried: [bool; 3],
+    /// In the normal set: the same with the GE's bilinear filter, without and
+    /// with the centre texels (`Programs::getexel_program`; null: not made).
+    getexel: [*mut gxm::FragmentProgram; 2],
+    getexel_tried: [bool; 2],
     fragment_gxp: *const gxm::Program,
     vertex_gxp: *const gxm::Program,
     info: Option<gxm::BlendInfo>,
@@ -129,6 +133,8 @@ const NO_WIDE_SIBLING: WideSibling = WideSibling {
     gather_tried: false,
     nodepth: [null_mut(); 3],
     nodepth_tried: [false; 3],
+    getexel: [null_mut(); 2],
+    getexel_tried: [false; 2],
     fragment_gxp: null(),
     vertex_gxp: null(),
     info: None,
@@ -1489,6 +1495,8 @@ pub struct Programs {
     /// The programs `magnified_program` found last, by their address (a
     /// frame's draws take turns with a few of them, and the list is long).
     magnified_last: [(*mut gxm::FragmentProgram, *mut gxm::FragmentProgram); MAGNIFIED_LAST],
+    /// The same for `getexel_program`, per form.
+    getexel_last: [[(*mut gxm::FragmentProgram, *mut gxm::FragmentProgram); MAGNIFIED_LAST]; 2],
     /// The same for `gather_program`.
     gather_last: (*mut gxm::FragmentProgram, *mut gxm::FragmentProgram),
     /// The last `nodepth_program` answer (program, its sibling or null).
@@ -1877,6 +1885,7 @@ impl Programs {
             wide_count: 0,
             wide_last: (null_mut(), null_mut()),
             magnified_last: [(null_mut(), null_mut()); MAGNIFIED_LAST],
+            getexel_last: [[(null_mut(), null_mut()); MAGNIFIED_LAST]; 2],
             gather_last: (null_mut(), null_mut()),
             nodepth_last: (null_mut(), null_mut()),
             slope: [NO_SLOPE_SIBLING; MAX_SLOPE_SIBLINGS],
@@ -1931,6 +1940,7 @@ impl Programs {
         addr_of_mut!((*place).wide_count).write(0);
         addr_of_mut!((*place).wide_last).write((null_mut(), null_mut()));
         addr_of_mut!((*place).magnified_last).write([(null_mut(), null_mut()); MAGNIFIED_LAST]);
+        addr_of_mut!((*place).getexel_last).write([[(null_mut(), null_mut()); MAGNIFIED_LAST]; 2]);
         addr_of_mut!((*place).gather_last).write((null_mut(), null_mut()));
         addr_of_mut!((*place).nodepth_last).write((null_mut(), null_mut()));
         let slope = addr_of_mut!((*place).slope) as *mut SlopeSibling;
@@ -2024,6 +2034,42 @@ impl Programs {
         }
         self.magnified_last[last] = (point, sibling.wide);
         (!sibling.wide.is_null()).then_some(sibling.wide)
+    }
+
+    /// The sibling of the normal set's fragment program `point` with the GE's
+    /// bilinear filter (core ge_grid `GE_TEXTURES`), `magnified`: with the centre
+    /// texels too; made on first use: the same uniforms and `uGeTexel` in the
+    /// centre texels' buffer. None as `magnified_program`.
+    pub fn getexel_program(&mut self, point: *mut gxm::FragmentProgram, magnified: bool) -> Option<*mut gxm::FragmentProgram> {
+        let form = magnified as usize;
+        let last = (point as usize >> 5 ^ point as usize >> 9) & (MAGNIFIED_LAST - 1);
+        if self.getexel_last[form][last].0 == point && !point.is_null() {
+            return (!self.getexel_last[form][last].1.is_null()).then_some(self.getexel_last[form][last].1);
+        }
+        if shaders::psp_depth() {
+            return None;
+        }
+        let index = (0..self.wide_count).find(|&i| self.wide[i].point == point)?;
+        let sibling = &mut self.wide[index];
+        if !sibling.getexel_tried[form] {
+            sibling.getexel_tried[form] = true;
+            let twin_gxp = shaders::getexel_twin(sibling.fragment_gxp, magnified).unwrap_or(null());
+            let fits = !twin_gxp.is_null() && extends_uniforms(sibling.fragment_gxp, twin_gxp, b"uGeTexel\0");
+            if fits {
+                if let Some(id) = register(twin_gxp) {
+                    let info = sibling.info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
+                    sibling.getexel[form] = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
+                }
+            }
+            render_log::line(format_args!(
+                "getexel program {} (magnified {}): {}\n",
+                index,
+                magnified,
+                if twin_gxp.is_null() { "none" } else if !fits { "other uniforms (not used)" } else if sibling.getexel[form].is_null() { "failed" } else { "ready" }
+            ));
+        }
+        self.getexel_last[form][last] = (point, sibling.getexel[form]);
+        (!sibling.getexel[form].is_null()).then_some(sibling.getexel[form])
     }
 
     /// The gather sibling of fragment program `point` (for GE-filtered draws

@@ -11,6 +11,9 @@ so most are carried deflated and unpacked when first asked for.
   vita/shaders/magnified_twins.txt), with their plain program as the
   dictionary behind one of the twins (what the centre texels add is much the
   same in all).
+- The twins with the GE's bilinear filter (GE_SHORT, getexel_twins.txt): those
+  without the centre texels likewise, then those with them, each behind its
+  own one without.
 
 Writes vita/shaders/programs.pak (the raw deflate streams one after the
 other) and vita/shaders/programs_pack.rs (the table). Run by the build
@@ -54,14 +57,15 @@ def parameters(program):
     return found
 
 
-def check_uniforms(name, plain, twin):
+def check_uniforms(name, plain, twin, added="uGeGrid"):
     """The plugin takes a twin only with its plain program's parameters where
-    they were, uGeGrid, and the unnamed one of uGeGrid's buffer
+    they were, `added`, and the unnamed one of its buffer
     (programs.rs `extends_uniforms`): else every draw would keep its plain
     program."""
     plain, twin = parameters(plain), parameters(twin)
-    assert set(twin) == set(plain) | {"uGeGrid", ""}, f"{name}: parameters {sorted(twin)}"
-    assert all(twin[key] == value for key, value in plain.items()), f"{name}: a parameter moved"
+    assert set(twin) == set(plain) | {added, ""}, f"{name}: parameters {sorted(twin)}"
+    # (Not the semantic: a sampler that is gathered from has another there.)
+    assert all((twin[key][0], twin[key][2:]) == (value[0], value[2:]) for key, value in plain.items()), f"{name}: a parameter moved"
 
 
 def main():
@@ -96,6 +100,26 @@ def main():
         pack += data
         rows.append((f"{name[:-2]}_magnified_f", None if i == reference else len(packed) + reference, name, len(pack), len(twin)))
 
+    filter_start = len(rows)
+    filtered = [line.strip() for line in (shaders / "getexel_twins.txt").read_text().splitlines()]
+    filtered = [name for name in filtered if name and not name.startswith("#")]
+    without, with_centre = ([program(f"{name[:-2]}_{kind}_f") for name in filtered] for kind in ("getexel", "getexelmagnified"))
+    for name, *pair in zip(filtered, without, with_centre):
+        for twin in pair:
+            check_uniforms(name, images[name], twin, "uGeTexel")
+
+    def filter_streams(reference):
+        return [deflated(twin, (b"" if i == reference else without[reference]) + images[filtered[i]]) for i, twin in enumerate(without)]
+
+    choices = [filter_streams(reference) for reference in range(len(filtered))]
+    reference = min(range(len(filtered)), key=lambda i: sum(map(len, choices[i])))
+    for i, (name, twin, data) in enumerate(zip(filtered, without, choices[reference])):
+        pack += data
+        rows.append((f"{name[:-2]}_getexel_f", None if i == reference else filter_start + reference, name, len(pack), len(twin)))
+    for i, (name, twin) in enumerate(zip(filtered, with_centre)):
+        pack += deflated(twin, without[i] + images[name])
+        rows.append((f"{name[:-2]}_getexelmagnified_f", filter_start + i, name, len(pack), len(twin)))
+
     # A dictionary's number: a packed program's place in the table, or behind
     # those an embedded one's in EMBEDDED_WORDS.
     used = sorted({words for *_, words, _, _ in rows if words in embedded})
@@ -107,6 +131,9 @@ def main():
         f"const PACKED_COUNT: usize = {len(rows)};",
         "/// Where the twins start.",
         f"const MAGNIFIED_START: usize = {len(packed)};",
+        "/// Where those with the GE's filter start (getexel_twins.txt's lines, then",
+        "/// the same with the centre texels).",
+        f"const GETEXEL_START: usize = {filter_start};",
         "static PACKED_PROGRAMS: [PackedProgram; PACKED_COUNT] = [",
     ]
     for label, first, words, end, size in rows:
@@ -129,7 +156,7 @@ def main():
     write(shaders / "programs_pack.rs", "\n".join(lines).encode())
     total = sum(size for *_, size in rows)
     plain = sum(len(images[name]) for name in embedded)
-    print(f"pack-programs: {len(packed)} programs and {len(names)} twins, {total} bytes, {len(pack)} packed; {len(embedded)} programs embedded plainly, {plain} bytes")
+    print(f"pack-programs: {len(packed)} programs, {len(names)} + 2 x {len(filtered)} twins, {total} bytes, {len(pack)} packed; {len(embedded)} programs embedded plainly, {plain} bytes")
 
 
 main()

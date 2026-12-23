@@ -297,7 +297,9 @@ pub struct RenderStats {
     pub ge_wide_inexact: u32,
     /// GE-filtered draws through the GE_GATHER twin of their program
     /// (draw.rs `GE_GATHER`), and ones whose
-    /// program has no usable twin (four point samples: the same pixels).
+    /// program has no usable twin (four point samples: the same pixels). In
+    /// the normal set: draws through the GE_SHORT twins (core ge_grid
+    /// `GE_TEXTURES`), and ones without (the texture unit's filter).
     pub ge_gather_draws: u32,
     pub ge_gather_missed: u32,
     /// Textures from off-screen targets drawn wide (wide_targets.rs):

@@ -46,8 +46,8 @@ pub const MODES: [Mode; 2] = [
 ///   VRAM screen holds pieces of the next frame's HUD.
 /// - Persona 2: 8-bit blends as the GE's in every frame (core game_quirks.rs
 ///   `EXACT_BLEND_GAMES`): `--exact-blends`.
-/// - The GE's positions and centre texels (`ge_positions`) and the texel
-///   cut's mean (`texel_shift`) by core game_quirks' own lists, for the title
+/// - The GE's positions and centre texels (`ge_positions`), the texel cut's
+///   mean (`texel_shift`) and the GE's bilinear filter (`ge_textures`) by core game_quirks' own lists, for the title
 ///   ID in the scene's name: as the Vita draws the game.
 pub fn scene_flags(name: &str) -> Vec<&'static str> {
     let game = name.split('/').next().unwrap_or(name);
@@ -58,6 +58,9 @@ pub fn scene_flags(name: &str) -> Vec<&'static str> {
     }
     if nativeres_core::game_quirks::texel_shift(title_id) {
         flags.push("--texel-shift");
+    }
+    if nativeres_core::game_quirks::ge_textures(title_id) {
+        flags.push("--ge-textures");
     }
     flags
 }

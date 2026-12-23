@@ -508,6 +508,11 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
     if std::env::var_os("REPLAY_CENTRE_NEAREST").is_some() {
         nativeres_core::ge_grid::CENTRE_LINEAR.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--ge-textures`: the GE's bilinear filter as the Vita has it in the games
+    // of core game_quirks `ge_textures` (debug `getextures`).
+    if std::env::args().any(|arg| arg == "--ge-textures") {
+        nativeres_core::ge_grid::GE_TEXTURES.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--texel-shift`, `--no-texel-shift`: the cut as a constant offset of
     // the texture coordinates (core ge_grid `TEXEL_SHIFT`, debug `texelshift`).
     for (flag, on) in [("--texel-shift", true), ("--no-texel-shift", false)] {
