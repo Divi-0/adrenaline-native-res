@@ -930,6 +930,7 @@ impl FrameLoop {
             return Some(Outcome::NotYet);
         }
         self.find_hidden(frame);
+        self.sky = Default::default(); // (its first draws are drawn already)
         let moved_on = textures::moved_on(frame);
         if moved_on != 0 && self.moved_on_held < super::MAX_MOVED_ON_HELD {
             self.moved_on_held += 1;

@@ -91,6 +91,15 @@ const LEAST_TITLE: u32 = 450; // 507 of 1,471
 const LEAST_GAME_TEXELS: u32 = 300;
 const LEAST_TITLE_TEXELS: u32 = 40;
 
+/// The shore's opaque draws under an alpha test (">= 128") of a texture that
+/// is transparent but for four columns: the test fails between those.
+#[test]
+fn triangles_that_fail_the_alpha_test_change_nothing_on_god_of_wars_shore() {
+    same_picture_with_fewer_triangles("gow_UCES00842/fight", "2", 900, 300);
+    same_picture_with_fewer_triangles("gow_UCES00842/game", "2", LEAST_GAME + LEAST_GAME_TEXELS, LEAST_GAME_TEXELS);
+    same_picture_with_fewer_triangles("gow_UCES00842/title", "2", LEAST_TITLE + LEAST_TITLE_TEXELS, LEAST_TITLE_TEXELS);
+}
+
 /// Phantasy Star Portable's faded-out layers: "alpha > 0" into 5551, dithered
 /// and with depth written, which only the alpha test keeps from the target
 /// (`zero_alpha::rejects_zero`).

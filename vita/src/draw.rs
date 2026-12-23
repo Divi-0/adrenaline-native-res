@@ -681,9 +681,12 @@ struct LineTiles {
 
 /// Triangles that sample only texels of alpha 0 join the zero-alpha cull
 /// (core `zero_alpha::TexelTest`, the textures' `texture::TexelMask`s): God
-/// of War's light streaks. 1 = on (default), 0 = only the vertices' alphas.
-/// Debug `zerotexels`.
-pub static ZERO_TEXELS: AtomicI32 = AtomicI32::new(1);
+/// of War's light streaks. 1 = on, 0 = only the vertices' alphas; 2 (default):
+/// in the PSP-depth set also of draws whose alpha test fails alpha 0 (core
+/// `zero_alpha::rejects_zero`: the GE writes nothing there, whatever the draw
+/// writes elsewhere). Two of God of War's opaque draws show 0.7 % of their
+/// fragments. Debug `zerotexels`.
+pub static ZERO_TEXELS: AtomicI32 = AtomicI32::new(2);
 
 /// The texel test for textured `draw` (no mip levels, its texture from the
 /// cache with a `TexelMask`): the raw values that are transparent (4-bit
@@ -3832,11 +3835,13 @@ impl Draws {
         // (Only layers the CPU looked at for their depth already: 3D games
         // draw hundreds of alpha-tested meshes that never fade out.)
         let faded = || FADED_LAYERS.load(Ordering::Relaxed) != 0 && self.plane.is_some() && draw.flags & draw_flags::RAW_VERTICES != 0 && zero_alpha::rejects_zero(draw);
-        if !keeps_target && !faded() {
+        let texels_fail = || ZERO_TEXELS.load(Ordering::Relaxed) >= 2 && crate::shaders::psp_depth() && draw.flags & draw_flags::RAW_VERTICES != 0 && zero_alpha::rejects_zero(draw);
+        let by_texels = keeps_target || texels_fail();
+        if !by_texels && !faded() {
             return None;
         }
         let start = draw_clock();
-        let list = self.zero_alpha_list(frame, draw, source, indices, index_count, keeps_target);
+        let list = self.zero_alpha_list(frame, draw, source, indices, index_count, by_texels);
         stats().alpha0_us += draw_clock().wrapping_sub(start);
         list
     }
@@ -4969,7 +4974,11 @@ impl Draws {
         // PSP writes depth only with the test on; `use_depth` sets ALWAYS
         // without depth writes), so its sibling without that output draws
         // the same pixels (`NO_DEPTH_TWINS`).
-        if draw.tests & test_flags::DEPTH_TEST == 0 && NO_DEPTH_TWINS.load(Ordering::Relaxed) != 0 && crate::shaders::psp_depth() {
+        // The BLEND_FIX program's one is only for a stencil value without fog
+        // and specular (STENCIL_VALUE, nativeres_textured_flat_f.cg).
+        let fix_program = !read && draw.blend & BLEND_ENABLED != 0 && draw.blend & BLEND_FIX_B_ALPHA != 0 || stencil_value.is_some();
+        let sibling_fits = !fix_program || (stencil_value.is_some() && draw.blend & BLEND_ENABLED == 0 && flat_shading(frame, draw));
+        if draw.tests & test_flags::DEPTH_TEST == 0 && sibling_fits && NO_DEPTH_TWINS.load(Ordering::Relaxed) != 0 && crate::shaders::psp_depth() {
             if let Some(program) = self.programs.nodepth_program(fragment) {
                 fragment = program;
                 stats().nodepth_draws += 1;

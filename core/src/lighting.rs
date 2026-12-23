@@ -152,7 +152,7 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// 1 / sqrt(x) for x > 0: a first guess from the float's bits, then three
 /// Newton steps (core has no square root).
-fn inverse_sqrt(x: f32) -> f32 {
+pub(crate) fn inverse_sqrt(x: f32) -> f32 {
     let mut y = f32::from_bits(0x5F37_59DF - (x.to_bits() >> 1));
     for _ in 0..3 {
         y *= 1.5 - 0.5 * x * y * y;

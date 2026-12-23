@@ -45,6 +45,9 @@ def twin_names():
             names.append(f"{head}_nodepth_{kind}")
             names.append(f"{head}_nodepthwide_{kind}")
             names.append(f"{head}_nodepthgather_{kind}")
+        # Of those three only the gather one.
+        if "NO_DEPTH_GATHER" in defines:
+            names.append(f"{head}_nodepthgather_{kind}")
         # TEXEL_SNAP without the PSP depth, for draws on the texel grid without depth test.
         if "SNAP" in defines:
             names.append(f"{head}_nodepthsnap_{kind}")

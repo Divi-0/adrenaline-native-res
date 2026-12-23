@@ -67,7 +67,8 @@ thread_local! {
     // REPLAY_ZERO_TEXELS=1 (with REPLAY_ZERO_ALPHA=1): also the triangles that
     // sample only texels of alpha 0 (core zero_alpha::TexelTest, the texture's
     // TexelMask), as draw.rs `texel_test`; counted in `ZERO_TEXEL_COUNT`.
-    static ZERO_TEXELS: bool = std::env::var("REPLAY_ZERO_TEXELS").is_ok_and(|value| value == "1");
+    // 2: of draws whose alpha test fails alpha 0, too (the Vita's PSP-depth set).
+    static ZERO_TEXELS: u32 = std::env::var("REPLAY_ZERO_TEXELS").ok().and_then(|value| value.parse().ok()).unwrap_or(0);
     static ZERO_TEXEL_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     // REPLAY_SKIP_CLEAR=1: fragments whose texels are all transparent end before
     // the texture is sampled, in draws that keep the target there (core
@@ -412,6 +413,20 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             println!("depth-only draws: {}: {list:?}", hidden.depth_only_count());
         }
     }
+    // The sky before the clear of every depth, drawn without depth (core
+    // sky_order), as on the Vita. REPLAY_SKY_ORDER=0: with it; the same picture.
+    let sky = if std::env::var("REPLAY_SKY_ORDER").map_or(true, |value| value != "0") {
+        let mut memo = nativeres_core::sky_order::Memo::new();
+        let bytes = |draw: &Draw| frame.raw_bytes().get(draw.first_vertex as usize..);
+        // (A mesh is looked at once it stayed the same for some frames.)
+        let sky = (0..8).map(|_| nativeres_core::sky_order::find(frame, &bytes, &mut memo)).last().unwrap_or_default();
+        if sky.first < sky.end {
+            println!("sky without depth: draws {}..{} {:?}", sky.first, sky.end, memo.facts());
+        }
+        sky
+    } else {
+        Default::default()
+    };
     // REPLAY_BLACK_TEXELS=1: triangles reading only black texels of an
     // off-screen picture with a blend that keeps the target there are left
     // out (core black_texels, as the Vita's draw loop does); the picture must
@@ -439,6 +454,8 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     for (index, draw) in frame.draws().iter().enumerate().take(max_draws) {
         let resolved = nativeres_core::target_alpha::resolved(draw, constant_alpha);
         let draw = resolved.as_ref().unwrap_or(draw);
+        let without_depth = Draw { tests: draw.tests & !test_flags::DEPTH_TEST, ..*draw };
+        let draw = if sky.frees(index) { &without_depth } else { draw };
         // Debugging: REPLAY_STENCIL_LIST=1 lists the draws with an exact
         // stencil state and the way the Vita does it (core `stencil_way`).
         if std::env::var_os("REPLAY_STENCIL_LIST").is_some() {
@@ -1065,7 +1082,7 @@ fn draw_one_black(
     let zero_alpha = ZERO_ALPHA.with(|on| *on) && culls_zero_alpha(frame, draw);
     let skips = SKIP_CLEAR.with(|on| *on) && texture.is_some_and(|texture| texture.shown.is_some()) && zero_alpha::keeps_target(frame, draw);
     SKIPS_CLEAR.with(|cell| cell.set(skips));
-    let texels = if ZERO_ALPHA.with(|on| *on) && ZERO_TEXELS.with(|on| *on) { texel_test(frame, draw, texture) } else { None };
+    let texels = if ZERO_ALPHA.with(|on| *on) && ZERO_TEXELS.with(|on| *on) != 0 { texel_test(frame, draw, texture) } else { None };
     // A separate specular colour: the corners' primary colour, and the
     // specular as a second corner stream (the same corners, cut alike).
     let separate = SEPARATE_SPECULAR.load(std::sync::atomic::Ordering::Relaxed) && frame.separate_specular(draw);
@@ -1300,7 +1317,8 @@ fn culls_zero_alpha(frame: &Frame, draw: &Draw) -> bool {
 fn texel_test<'a>(frame: &Frame, draw: &Draw, texture: Option<&'a Texture>) -> Option<zero_alpha::TexelTest<'a>> {
     use nativeres_core::texture::{format, palette_rgba, TexelMask};
     let mask = texture?.mask.as_ref()?;
-    if draw.flags & draw_flags::MIPS != 0 || !zero_alpha::keeps_target(frame, draw) || draw.index_count > 4096 {
+    let fails = ZERO_TEXELS.with(|on| *on) >= 2 && draw.flags & draw_flags::RAW_VERTICES != 0 && zero_alpha::rejects_zero(draw);
+    if draw.flags & draw_flags::MIPS != 0 || !(zero_alpha::keeps_target(frame, draw) || fails) || draw.index_count > 4096 {
         return None;
     }
     if draw.flags & draw_flags::RAW_VERTICES != 0 {

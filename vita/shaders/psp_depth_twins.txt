@@ -15,6 +15,10 @@
 # do not use the depth their program writes (vita/src/draw.rs `NO_DEPTH_TWINS`); only
 # the frame-read programs God of War's draws without depth test take (its depth-of-field pass, bright pass and HUD),
 # and the masked alpha test (the bright pass, without frame read).
+# NO_DEPTH_GATHER (no define: a mark for the scripts): of those three only nativeres_x_nodepthgather_f, for the opaque
+# and the blended draw programs of God of War's sky (core sky_order.rs: draws whose depth never matters). The opaque one
+# (nativeres_textured_fix_f) writes a stencil value, without fog and specular: its twin comes from the flat program
+# (+ STENCIL_VALUE), and only such draws take it (vita/src/draw.rs).
 # SNAP (no define: a mark for the scripts): also nativeres_x_nodepthsnap_f, the GE_FILTER program WITHOUT the
 # PSP depth + TEXEL_SNAP (its uTexSize the GE filter's, zw = the triangle's 1/16-texel offset), for draws on the texel
 # grid that the GE samples off the texel's centre and that have no depth test (vita/src/draw.rs; core texel_grid.rs);
@@ -65,7 +69,7 @@ nativeres_raw_sprite_v
 nativeres_raw_v GE_LIGHT GE_DEPTH
 nativeres_textured_const_f GE_FILTER
 nativeres_textured_f GE_FILTER
-nativeres_textured_fix_f GE_FILTER
+nativeres_textured_fix_f GE_FILTER NO_DEPTH_GATHER
 nativeres_textured_flat_f GE_FILTER
 nativeres_textured_nospec_f GE_FILTER
 nativeres_textured_read_add565_f GE_FILTER
@@ -107,7 +111,7 @@ nativeres_textured_read_normalkeeptestdither_f
 nativeres_textured_read_normaltest_f GE_FILTER
 nativeres_textured_read_normaltestdither_f
 nativeres_textured_read_normalwidekeep_f GE_FILTER NO_DEPTH SNAP SKIP
-nativeres_textured_read_normalwidekeepnofog_f GE_FILTER
+nativeres_textured_read_normalwidekeepnofog_f GE_FILTER NO_DEPTH_GATHER
 nativeres_textured_read_normalwidekeepnofogtest_f GE_FILTER
 nativeres_textured_read_normalwidekeeptest_f GE_FILTER
 nativeres_textured_read_off565_f GE_FILTER

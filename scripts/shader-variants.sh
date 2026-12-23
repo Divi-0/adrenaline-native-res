@@ -198,7 +198,7 @@ done
 # the texture as it is (tex2D_gather4).
 # A stem marked NO_DEPTH also as nativeres_x_nodepth_f, _nodepthwide_f and
 # _nodepthgather_f: those three without PSP_DEPTH, for draws without depth
-# test. A stem marked SNAP also as
+# test; marked NO_DEPTH_GATHER only as _nodepthgather_f. A stem marked SNAP also as
 # nativeres_x_nodepthsnap_f: without PSP_DEPTH, + TEXEL_SNAP (draws on the
 # texel grid without depth test; the GE filter's uTexSize carries the offset).
 # A stem marked SKIP also as nativeres_x_pspgatherskip_f: the GE_GATHER one +
@@ -233,6 +233,11 @@ twins() {
     case " $defines " in
       *" NO_DEPTH "*) nodepth=1; defines=$(echo " $defines " | sed 's/ NO_DEPTH / /; s/^ *//; s/ *$//') ;;
     esac
+    # NO_DEPTH_GATHER is a mark too: of those only the GE_GATHER one (below).
+    nodepthgather=0
+    case " $defines " in
+      *" NO_DEPTH_GATHER "*) nodepthgather=1; defines=$(echo " $defines " | sed 's/ NO_DEPTH_GATHER / /; s/^ *//; s/ *$//') ;;
+    esac
     # SNAP is a mark too: the GE_FILTER program without PSP_DEPTH + TEXEL_SNAP (below).
     snap=0
     case " $defines " in
@@ -262,6 +267,13 @@ twins() {
       variant "$stem" "$defines" "${stem%_?}_nodepth_${stem##*_}"
       variant "$stem" "$snapped GE_WIDE" "${stem%_?}_nodepthwide_${stem##*_}"
       variant "$stem" "$defines GE_GATHER" "${stem%_?}_nodepthgather_${stem##*_}"
+    fi
+    if [ $nodepthgather = 1 ]; then
+      # (The BLEND_FIX one is for stencil values without fog and specular.)
+      case $stem in
+        nativeres_textured_fix_f) variant nativeres_textured_flat_f "$defines GE_GATHER STENCIL_VALUE" nativeres_textured_fix_nodepthgather_f ;;
+        *) variant "$stem" "$defines GE_GATHER" "${stem%_?}_nodepthgather_${stem##*_}" ;;
+      esac
     fi
     if [ $snap = 1 ]; then
       variant "$stem" "$snapped TEXEL_SNAP" "${stem%_?}_nodepthsnap_${stem##*_}"

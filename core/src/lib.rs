@@ -22,7 +22,7 @@
 
 // The NEON intrinsics are still unstable on 32-bit ARM (the Vita build
 // uses nightly anyway, for build-std); see transform::RowTransform::clip.
-#![cfg_attr(target_arch = "arm", feature(stdarch_arm_neon_intrinsics))]
+#![cfg_attr(target_arch = "arm", feature(stdarch_arm_neon_intrinsics, optimize_attribute))]
 #![cfg_attr(not(test), no_std)]
 
 pub mod ahead_job;
@@ -100,6 +100,7 @@ pub mod recorder;
 pub mod report;
 pub mod scissor;
 pub mod shown_texels;
+pub mod sky_order;
 pub mod snapshot;
 pub mod span;
 pub mod stats;
