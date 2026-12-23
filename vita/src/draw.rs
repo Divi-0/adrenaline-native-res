@@ -493,6 +493,12 @@ fn flat_shading(frame: &Frame, draw: &Draw) -> bool {
 /// what asking first and `VertexWindow::wanted` save.
 pub static ZERO_ALPHA: AtomicI32 = AtomicI32::new(1);
 
+/// Debug "blacktiles 0|1": where the triangles `cull_black_triangles` keeps
+/// are large, they are drawn only in the tiles of GXM's region clip in which they
+/// can sample non-black texels (1, the default; core
+/// `BlackOutside::lit_tiles`), or everywhere (0). The same picture either way.
+pub static BLACK_TILES: AtomicBool = AtomicBool::new(true);
+
 /// The longest index list `cull_zero_alpha` looks at (its room; God of
 /// War's cloud layer is one strip of ~1,800 indices). Longer draws are
 /// drawn whole.
@@ -4263,6 +4269,8 @@ impl Draws {
         };
         let snap = snap.filter(|grid| index_count == 3 * grid.triangles as u32 && self.index_primitive == gxm::PRIMITIVE_TRIANGLES);
         let (mut indices, mut index_count) = (indices, index_count);
+        // The only tiles it changes, if found (`BLACK_TILES`).
+        let mut black_tiles = None;
         if skip(8) {
             return;
         }
@@ -5102,7 +5110,8 @@ impl Draws {
                 if let Some(black) = black.filter(|_| transform.is_none()) {
                     let first = draw.first_vertex as usize;
                     if let Some(vertex_source) = frame.vertices.get(first..first + vertices.len()) {
-                        (indices, index_count) = cull_black_triangles(draw, vertex_source, source, indices, index_count, &black);
+                        let in_tiles = BLACK_TILES.load(Ordering::Relaxed) && self.whole_target_open();
+                        (indices, index_count, black_tiles) = cull_black_triangles(draw, vertex_source, source, indices, index_count, &black, in_tiles);
                     }
                 }
                 if smooth_textures() && draw.flags & draw_flags::RECTANGLES != 0 {
@@ -5272,7 +5281,13 @@ impl Draws {
             }
             let in_tiles = match lit_tiles {
                 Some(lit) if read && !tested && near.is_none() => self.draw_by_tile(&lit, draw, read_variant, primitive, indices, index_count),
-                _ => false,
+                _ => match &black_tiles {
+                    Some(tiles) if near.is_none() => {
+                        self.draw_in_tiles(tiles, primitive, indices, index_count);
+                        true
+                    }
+                    _ => false,
+                },
             };
             if index_count != 0 && !in_tiles {
                 issue_draw(primitive, indices, index_count, draw, out as *const c_void);
@@ -5541,6 +5556,30 @@ impl Draws {
         (count != 0).then_some((list, list_count, count))
     }
 
+    /// True if the scissor set leaves all of the screen's 2x target open.
+    fn whole_target_open(&self) -> bool {
+        self.state.clip_slot == Some(0) && self.state.scissor == Some([0, 0, TARGET_WIDTH - 1, TARGET_HEIGHT - 1])
+    }
+
+    /// A draw onto the screen in `tiles` only: its `count` indices once per
+    /// rectangle of them, under GXM's region clip. No tile is drawn twice, and
+    /// the triangles are the draw's own in each, so every fragment is the
+    /// one the whole draw has there.
+    ///
+    /// # Safety
+    /// As the sceGxmDraw it stands for: inside the scene, the draw's programs,
+    /// state and vertex streams set, `count` indices at `indices`.
+    unsafe fn draw_in_tiles(&mut self, tiles: &Tiles, primitive: u32, indices: *const u16, count: u32) {
+        const TILE: u32 = nativeres_core::scissor::TILE;
+        for rect in tiles.rects() {
+            let (left, top) = (rect.x as u32 * TILE, rect.y as u32 * TILE);
+            let (right, bottom) = (left + rect.width as u32 * TILE - 1, top + rect.height as u32 * TILE - 1);
+            gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_OUTSIDE, left, top, right, bottom);
+            note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, count));
+        }
+        self.state.scissor = None; // the next draw sets its own
+    }
+
     /// The add of a glow buffer (its state set) over the screen: where the
     /// buffer may hold light (`lit`) as it is. Elsewhere it adds black (core
     /// `lit_tiles`): nothing, and nothing is drawn there, or with dithering
@@ -5553,14 +5592,12 @@ impl Draws {
     /// streams set, `count` indices at `indices`.
     #[inline(never)]
     unsafe fn draw_by_tile(&mut self, lit: &Tiles, draw: &Draw, variant: ReadVariant, primitive: u32, indices: *const u16, count: u32) -> bool {
-        const TILE: u32 = nativeres_core::scissor::TILE;
         let ReadVariant::Fast { way: ReadWay::Add, dither: dithered, green6: true, wide: false, .. } = variant else {
             return false;
         };
         let writes_depth = draw.tests & test_flags::DEPTH_TEST != 0 && draw.tests & test_flags::DEPTH_WRITE_DISABLED == 0;
-        let whole = self.state.clip_slot == Some(0) && self.state.scissor == Some([0, 0, TARGET_WIDTH - 1, TARGET_HEIGHT - 1]);
         let dark = lit.others();
-        if (!dithered && writes_depth) || !whole || dark.count() < (COLUMNS * ROWS / 4) as u32 {
+        if (!dithered && writes_depth) || !self.whole_target_open() || dark.count() < (COLUMNS * ROWS / 4) as u32 {
             return false;
         }
         let dither = ReadVariant::Fast { way: ReadWay::Invisible, keep_alpha: false, dither: true, green6: true, fogless: false, wide: false, stencil_test: false };
@@ -5574,14 +5611,8 @@ impl Draws {
         };
         for (tiles, program) in [(*lit, self.state.fragment_program)].into_iter().chain(on_dark) {
             self.use_programs(self.state.vertex_program, null(), null(), program);
-            for rect in tiles.rects() {
-                let (left, top) = (rect.x as u32 * TILE, rect.y as u32 * TILE);
-                let (right, bottom) = (left + rect.width as u32 * TILE - 1, top + rect.height as u32 * TILE - 1);
-                gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_OUTSIDE, left, top, right, bottom);
-                note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, count));
-            }
+            self.draw_in_tiles(&tiles, primitive, indices, count);
         }
-        self.state.scissor = None; // the next draw sets its own
         stats().glow_tile_draws += 1;
         stats().glow_tiles += lit.count();
         true
@@ -6610,7 +6641,8 @@ fn run_corners(runs: &[u16]) -> u32 {
 /// (frame_loop.rs `black_outside`), so the others change nothing. With none
 /// left, one triangle of three equal corners (draws nothing; the draw's
 /// uniforms are already reserved, so it is drawn anyway). All of them if
-/// the pool is full.
+/// the pool is full. Third, `in_tiles`: the only tiles in which the kept ones
+/// can sample others, where they are large (core `BlackOutside::lit_tiles`).
 fn cull_black_triangles(
     draw: &Draw,
     vertices: &[FrameVertex],
@@ -6618,10 +6650,11 @@ fn cull_black_triangles(
     indices: *const u16,
     index_count: u32,
     black: &BlackOutside,
-) -> (*const u16, u32) {
+    in_tiles: bool,
+) -> (*const u16, u32, Option<Tiles>) {
     let out = frame_pool_alloc(index_count.max(3) * 2, 2) as *mut u16;
     if out.is_null() {
-        return (indices, index_count);
+        return (indices, index_count, None);
     }
     // Plain index lists are the frame's own (draw_indices copied them as
     // they are, and the index ring holds only runs and raw draws' lists);
@@ -6644,7 +6677,9 @@ fn cull_black_triangles(
         out[kept..kept + count].copy_from_slice(&chunk[..count]);
         kept += count;
     }
-    let kept = kept as u32;
+    // (Few enough to be in the last chunk: read there, not from the pool.)
+    let tiles = if in_tiles && list.len() <= chunk.len() { black.lit_tiles(vertices, &chunk[..kept]) } else { None };
+    let kept = if tiles == Some(Tiles::NONE) { 0 } else { kept as u32 };
     let stats = stats();
     stats.black_draws += 1;
     stats.black_kept += kept / 3;
@@ -6653,9 +6688,13 @@ fn cull_black_triangles(
         stats.black_skipped += 1;
         // Safe: the pool gave at least 3 u16s.
         unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr(), 3) }.fill(0);
-        return (out.as_ptr(), 3);
+        return (out.as_ptr(), 3, None);
     }
-    (out.as_ptr(), kept)
+    if let Some(tiles) = &tiles {
+        stats.black_tile_draws += 1;
+        stats.black_tiles += tiles.count();
+    }
+    (out.as_ptr(), kept, tiles)
 }
 
 /// Writes index runs (type, count, first vertex) out as triangle lists, in

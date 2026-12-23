@@ -15,13 +15,16 @@ use std::process::Command;
 mod common;
 use common::{in_parallel, scene_flags, tests_dir};
 
-/// Replays the dump into `picture` with REPLAY_BLACK_TEXELS=`on`; returns the output.
-fn replay(dump: &Path, picture: &Path, on: &str) -> String {
+/// Replays the dump into `picture` with REPLAY_BLACK_TEXELS=`on`,
+/// REPLAY_BLACK_PARTS=`parts` and REPLAY_BLACK_TILES=`tiles`; returns the output.
+fn replay(dump: &Path, picture: &Path, on: &str, parts: &str, tiles: &str) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_replay"))
         .arg(dump)
         .arg(picture)
         .args(["--raw", "--twice", "--ge-filter", "--ge-light", "--ge-depth"])
         .env("REPLAY_BLACK_TEXELS", on)
+        .env("REPLAY_BLACK_PARTS", parts)
+        .env("REPLAY_BLACK_TILES", tiles)
         .output()
         .expect("can't run replay");
     assert!(output.status.success(), "replay failed: {}", String::from_utf8_lossy(&output.stderr));
@@ -30,25 +33,43 @@ fn replay(dump: &Path, picture: &Path, on: &str) -> String {
 
 #[test]
 fn black_texel_triangles_change_nothing_in_god_of_wars_shadows() {
-    let dump = tests_dir().join("dumps/gow_UCES00842/game.bin");
-    if !dump.exists() {
-        eprintln!("skipped: no {}", dump.display());
-        return;
+    for scene in ["game", "fight"] {
+        let dump = tests_dir().join(format!("dumps/gow_UCES00842/{scene}.bin"));
+        if dump.exists() {
+            check_shadows(scene, &dump);
+        } else {
+            eprintln!("skipped: no {}", dump.display());
+        }
     }
+}
+
+/// `dump` without the cull, with it as before 2026-12-23, with the black parts
+/// followed closely and with the large triangles drawn by tile: one picture.
+fn check_shadows(scene: &str, dump: &Path) {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/regression");
     std::fs::create_dir_all(&out).unwrap();
-    let (all, culled) = (out.join("gow-black-all.png"), out.join("gow-black-culled.png"));
-    replay(&dump, &all, "0");
-    let text = replay(&dump, &culled, "1");
     // "black texels: <kept> triangles kept, <culled> culled"
-    let left_out: u32 = text
-        .lines()
-        .find_map(|line| line.strip_prefix("black texels: ")?.split_once(" triangles kept, ")?.1.strip_suffix(" culled")?.parse().ok())
-        .expect("no black texels summary");
-    // 2026-11-24: 256 of 836 triangles in the dump's three shadow passes and the bloom add;
-    // 2026-11-26, with the blur followed: 417.
-    assert!(left_out > 300, "only {left_out} triangles left out: the blur's copies paint whole tiles again?");
-    assert!(std::fs::read(&all).unwrap() == std::fs::read(&culled).unwrap(), "the pictures differ");
+    let left_out = |text: &str| -> u32 {
+        text.lines()
+            .find_map(|line| line.strip_prefix("black texels: ")?.split_once(" triangles kept, ")?.1.strip_suffix(" culled")?.parse().ok())
+            .expect("no black texels summary")
+    };
+    let passes = |text: &str| text.lines().filter(|line| line.starts_with("black texels: draw ")).count();
+    let in_tiles = |text: &str| text.lines().filter(|line| line.starts_with("black tiles: draw ")).count();
+    let picture = |name: &str| out.join(format!("gow-black-{scene}-{name}.png"));
+    let same = |name: &str| std::fs::read(picture("all")).unwrap() == std::fs::read(picture(name)).unwrap();
+    replay(dump, &picture("all"), "0", "1", "1");
+    let loose = replay(dump, &picture("loose"), "1", "0", "0");
+    let close = replay(dump, &picture("close"), "1", "1", "0");
+    let tiles = replay(dump, &picture("tiles"), "1", "1", "1");
+    println!("{scene}: {} passes: {} triangles left out, {} with the parts followed closely, {} passes by tile", passes(&close), left_out(&loose), left_out(&close), in_tiles(&tiles));
+    // Every tile of the strip is followed, not its first alone (3 passes, 2026-12-23).
+    assert!(passes(&close) >= 30, "only {} passes know their black texels", passes(&close));
+    assert!(left_out(&close) > left_out(&loose) + 700, "{} against {}: the blobs' parts grow together again?", left_out(&close), left_out(&loose));
+    assert!(in_tiles(&tiles) >= 3 && in_tiles(&close) == 0, "{} passes by tile", in_tiles(&tiles));
+    for name in ["loose", "close", "tiles"] {
+        assert!(same(name), "{scene}: the pictures differ: {name}");
+    }
 }
 
 /// The blobs of the shadow tiles are raw draws, skinned by the GPU: what each
