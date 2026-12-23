@@ -49,6 +49,14 @@ use nativeres_core::lit_tiles::Tiles;
 /// (`game_quirks::narrow_targets`). Debug `target565`.
 pub static NARROW_TARGETS: AtomicBool = AtomicBool::new(false);
 
+/// One of the two screen targets lies in the CDRAM kept for movies
+/// (movie_memory.rs) while no movie starts: scenes that load and store the
+/// screen and draws that read it then leave main memory alone. The bloom,
+/// the presenting pass and the screen's scenes of a paused God of War frame:
+/// 146.3 -> 141.4 ms of GPU, every other frame live. Only in the games
+/// listed (`game_quirks::screen_in_cdram`). Debug `screencdram`.
+pub static SCREEN_CDRAM: AtomicBool = AtomicBool::new(false);
+
 /// Double buffering. Was 3 ("plus one for games that use more"); 2 since
 /// 2026-11-05 to save 2 MiB of main memory. A game that draws into more
 /// framebuffers makes us reuse a target it used just before: counted in
@@ -428,12 +436,26 @@ impl Target {
     }
 }
 
+/// The screen target `Targets::place_screen` moved.
+struct ScreenCdram {
+    /// Which of `Targets::targets`.
+    index: usize,
+    /// The movies' CDRAM it lies in.
+    block: GpuBlock,
+    /// Its own main memory, kept for the way back.
+    main: *mut u32,
+}
+
 pub struct Targets {
     pub targets: [Target; TARGET_COUNT],
     /// Off-screen framebuffers' targets (see the module's head).
     pub offscreen: [Target; OFFSCREEN_COUNT],
     /// What `NativeResPresentFrame` shows.
     pub shown: Option<usize>,
+    /// The one in the movies' CDRAM (`SCREEN_CDRAM`).
+    screen_cdram: Option<ScreenCdram>,
+    /// Frames until it is tried again.
+    screen_cdram_wait: u32,
     /// Log lines left: targets reused too early, failed scenes.
     eviction_logs: u32,
     begin_logs: u32,
@@ -489,6 +511,8 @@ static TARGETS: SingleThreaded<Targets> =
         targets: [UNUSED_TARGET; TARGET_COUNT],
         offscreen: [UNUSED_TARGET; OFFSCREEN_COUNT],
         shown: None,
+        screen_cdram: None,
+        screen_cdram_wait: 0,
         eviction_logs: 10,
         begin_logs: 5,
     });
@@ -633,7 +657,7 @@ fn split_depth(borrow: bool) -> Option<&'static [gxm::DepthStencilSurface; 3]> {
         if borrow && block.is_none() {
             if split.borrow_wait == 0 {
                 split.borrow_wait = BORROW_RETRY;
-                block = movie_memory::borrow_cdram(NAME, TARGET_BYTES);
+                block = movie_memory::borrow_cdram(NAME, TARGET_BYTES, movie_memory::ALWAYS_FREE);
                 borrowed = block.is_some();
             } else {
                 split.borrow_wait -= 1;
@@ -934,7 +958,12 @@ impl Targets {
             // Made again at the larger of both sizes (its picture is lost).
             let (width, height) = (width.max(target.width), height.max(target.height));
             target.destroy();
-            if !target.create(width, height, true) && !(release_split_depth() && target.create(width, height, true)) {
+            let mut made = target.create(width, height, true);
+            if !made && (release_split_depth() || self.release_screen_cdram()) {
+                made = self.offscreen[index].create(width, height, true);
+            }
+            let target = &mut self.offscreen[index];
+            if !made {
                 target.psp_address = 0;
                 if self.begin_logs > 0 {
                     self.begin_logs -= 1;
@@ -949,9 +978,109 @@ impl Targets {
                 return None;
             }
         }
+        let target = &mut self.offscreen[index];
         target.psp_address = psp_address;
         target.needs_clear = true;
         Some(index)
+    }
+
+    /// Before a frame shown from `framebuffer` is drawn, no scene open and no
+    /// view of a target made yet: its target moves to the movies' CDRAM if
+    /// that is free and the game wants it (`SCREEN_CDRAM`).
+    pub fn place_screen(&mut self, framebuffer: u32) {
+        let wanted = SCREEN_CDRAM.load(Ordering::Relaxed);
+        if let Some(lent) = &self.screen_cdram {
+            if !wanted {
+                self.release_screen_cdram();
+            } else {
+                stats().screen_cdram_frames += (self.targets[lent.index].psp_address == framebuffer) as u32;
+            }
+            return;
+        }
+        if !wanted {
+            self.screen_cdram_wait = 0;
+            return;
+        }
+        if self.screen_cdram_wait > 0 {
+            self.screen_cdram_wait -= 1;
+            return;
+        }
+        let Some(index) = self.find(framebuffer).filter(|&index| !self.targets[index].narrow) else {
+            return;
+        };
+        self.screen_cdram_wait = BORROW_RETRY;
+        // Nothing stays free: God of War's off-screen targets leave exactly
+        // the reserve.
+        let Some(block) = movie_memory::borrow_cdram(b"NativeResScreenCdram\0", TARGET_BYTES, 0) else {
+            return;
+        };
+        let main = self.targets[index].pixels;
+        let moved = self.move_pixels(index, block.base as *mut u32);
+        self.screen_cdram = Some(ScreenCdram { index, block, main });
+        if moved {
+            render_log::line(format_args!("target {:08x}: in the movies' CDRAM\n", framebuffer));
+        } else {
+            self.release_screen_cdram();
+        }
+    }
+
+    /// The screen target in the movies' CDRAM goes back to its main memory,
+    /// its picture too, and the CDRAM to the reserve. False if none was
+    /// there. No scene of ours open; the GPU is drained.
+    pub fn release_screen_cdram(&mut self) -> bool {
+        let Some(ScreenCdram { index, block, main }) = self.screen_cdram.take() else {
+            return false;
+        };
+        if self.targets[index].pixels != main && !self.move_pixels(index, main) {
+            // Its picture is lost: drawn anew.
+            let target = &mut self.targets[index];
+            target.pixels = main;
+            target.describe();
+            target.needs_clear = true;
+        }
+        // Safe: the display thread's context; nothing uses the block once the
+        // GPU has made the copy above.
+        unsafe {
+            gxm::finish(drain::TARGET_DESTROY);
+            gxm::sceGxmUnmapMemory(block.base as *mut _);
+            sys::free_block(block.uid);
+        }
+        movie_memory::give_back();
+        self.screen_cdram_wait = BORROW_RETRY;
+        render_log::line(format_args!("target {:08x}: back in main memory\n", self.targets[index].psp_address));
+        true
+    }
+
+    /// Target `index` lies at `pixels` (960x544 of 32 bits, mapped) from now
+    /// on, what it holds copied there by the GPU, alpha included, after all
+    /// scenes submitted so far. False, and nothing changed, if it can't be.
+    fn move_pixels(&mut self, index: usize, pixels: *mut u32) -> bool {
+        let (copy_program, depth) = (draw::copy_program(), shared_depth());
+        let target = &mut self.targets[index];
+        let (source, old) = (target.texture.gxm, target.pixels);
+        target.pixels = pixels;
+        let mut moved = target.describe();
+        // (One in no use holds nothing.)
+        if moved && target.psp_address != 0 && !target.needs_clear {
+            // Safe: the display thread's context, no scene open; the target exists.
+            moved = !copy_program.is_null()
+                && !depth.is_null()
+                && unsafe {
+                    let context = gxm::context();
+                    gxm::sceGxmBeginScene(context, 0, target.render_target, null(), null_mut(), null_mut(), &target.surface, depth) >= 0 && {
+                        let drawn = draw_full_quad(&source, copy_program);
+                        gxm::sceGxmEndScene(context, null(), null());
+                        drawn
+                    }
+                };
+            draw::forget_gxm_state();
+        }
+        if !moved {
+            target.pixels = old;
+            target.describe();
+        }
+        target.generation = next_generation();
+        moved
     }
 
     /// The off-screen targets of `a` and `b` (either may have none) trade
