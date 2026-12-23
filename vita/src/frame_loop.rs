@@ -538,8 +538,9 @@ pub fn render_frame() -> bool {
 /// frame begun early has its scene open: the next pass, then.
 pub fn return_movie_memory() {
     // Safe: the display thread, as `render_frame`.
-    if unsafe { FRAME_LOOP.get() }.early.is_none() {
-        movie_memory::display_pass();
+    let (state, targets) = unsafe { (FRAME_LOOP.get(), targets::targets()) };
+    if state.early.is_none() {
+        movie_memory::display_pass(targets);
     }
 }
 
@@ -550,7 +551,7 @@ pub fn leave_game() {
     // Safe: the display thread, as `render_frame`.
     let (state, targets) = unsafe { (FRAME_LOOP.get(), targets::targets()) };
     targets.forget();
-    movie_memory::leave_game();
+    movie_memory::leave_game(targets);
     state.frame_pending = false;
     // The frame waiting in the handover is the quit game's too (published
     // while the HOME menu was open): taken now, so only the next game's
@@ -762,6 +763,10 @@ impl FrameLoop {
         crate::capture::note_drawn_hash(frame);
         crate::capture::note_parts_before_draw(frame);
 
+        // Before any view of the targets is made.
+        if self.early.is_none() {
+            targets.place_screen(frame.shown_framebuffer);
+        }
         self.prepare_sampled_targets(targets, frame);
         // A framebuffer the game copies to RAM (core copy_back): a new
         // frame's copy run goes into the copy's target, last frame's picture

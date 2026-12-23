@@ -98,6 +98,24 @@ pub fn narrow_targets(title_id: &[u8]) -> bool {
     NARROW_TARGET_GAMES.contains(&&title_id[..length])
 }
 
+/// Games one of whose screen targets lies in the CDRAM kept for movies while
+/// none starts (renderer `targets::SCREEN_CDRAM`): those that draw the
+/// screen in several scenes a frame and read it in between, and leave the
+/// reserve alone otherwise (Need for Speed's race has its depth there).
+/// All 2 MiB of the reserve go to it: only for games tried with that.
+///
+/// None yet. God of War: Chains of Olympus draws the screen in three scenes
+/// and makes its bloom from it (-4 ms on a paused frame, every other frame
+/// live), but then no CDRAM is free during play, and Adrenaline's menu, the
+/// PS button and suspend have not been tried that way.
+const SCREEN_CDRAM_GAMES: &[&[u8]] = &[];
+
+/// Whether the game `title_id` (NUL-terminated or not) is one of them.
+pub fn screen_in_cdram(title_id: &[u8]) -> bool {
+    let length = title_id.iter().position(|&byte| byte == 0).unwrap_or(title_id.len());
+    SCREEN_CDRAM_GAMES.contains(&&title_id[..length])
+}
+
 /// Games that call the same lists several times a frame, only their world
 /// matrix changed: the later calls are taken from the first (`list_memo`).
 /// Of the games tested only Need for Speed Underground Rivals (more than
@@ -240,6 +258,13 @@ mod tests {
         assert!(exact_blends(b"ULJM06081\0") && exact_blends(b"ULJM06081"));
         for other in [&b"ULES00318\0"[..], b"ULES00581", b"ULES00986", b"UCES00842", b"ULUS10442", b"ULES00025", b"\0", b""] {
             assert!(!exact_blends(other), "{:?}", other);
+        }
+    }
+
+    #[test]
+    fn no_game_keeps_a_screen_in_the_movies_cdram_by_default() {
+        for game in [&b"UCES00842\0"[..], b"UCES00842", b"ULES00318\0", b"ULES00025", b"\0", b""] {
+            assert!(!screen_in_cdram(game), "{:?}", game);
         }
     }
 

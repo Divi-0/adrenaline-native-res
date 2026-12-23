@@ -92,7 +92,7 @@ pub fn vram_probe(out: *mut u32) {
 /// positions and centre texels (`ge_math::GE_POSITIONS`,
 /// `ge_grid::CENTRE_TEXELS`), the texel cut's mean (`ge_grid::TEXEL_SHIFT`),
 /// the GE's bilinear filter (`ge_grid::GE_TEXTURES`). A debug `vramdirect`,
-/// `nearcut 2`, `target565`, `blend8888`, `gepositions`, `centretexels`,
+/// `nearcut 2`, `target565`, `screencdram`, `blend8888`, `gepositions`, `centretexels`,
 /// `texelshift` or `getextures` holds until the next game.
 fn apply_game_quirks(title_words: [u32; 2]) {
     let Some(title) = event_ring::unpack_title_id(title_words) else {
@@ -101,6 +101,7 @@ fn apply_game_quirks(title_words: [u32; 2]) {
     nativeres_core::raw_arena::VRAM_DIRECT.store(nativeres_core::game_quirks::vram_direct(&title), Ordering::Relaxed);
     nativeres_core::near_cut::RAW_DRAWS.store(nativeres_core::game_quirks::near_cut(&title), Ordering::Relaxed);
     crate::targets::NARROW_TARGETS.store(nativeres_core::game_quirks::narrow_targets(&title), Ordering::Relaxed);
+    crate::targets::SCREEN_CDRAM.store(nativeres_core::game_quirks::screen_in_cdram(&title), Ordering::Relaxed);
     nativeres_core::list_memo::WANTED.store(nativeres_core::game_quirks::repeated_lists(&title), Ordering::Relaxed);
     crate::draw::BLEND_8888.store(if nativeres_core::game_quirks::exact_blends(&title) { 2 } else { 1 }, Ordering::Relaxed);
     let ge_positions = nativeres_core::game_quirks::ge_positions(&title);
