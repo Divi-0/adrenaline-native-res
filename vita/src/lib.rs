@@ -100,6 +100,7 @@ pub mod targets;
 pub mod texture_leftovers;
 pub mod textures;
 pub mod threads;
+pub mod raw_uniforms;
 pub mod uniforms;
 pub mod unswizzle;
 pub mod user_log;

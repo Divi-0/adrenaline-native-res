@@ -66,11 +66,12 @@ fn row_sum(terms: &[Option<Term>]) -> f32 {
     let Some(top) = terms.iter().flatten().map(|term| term.lsb).max() else {
         return 0.0;
     };
-    let mut sum: i64 = 0;
+    // (Mantissas stay below 2^18, so a few of them below 2^31.)
+    let mut sum: i32 = 0;
     for term in terms.iter().flatten() {
         let shift = top - term.lsb;
         if shift < 32 {
-            let m = term.mantissa as i64;
+            let m = term.mantissa;
             sum += if m < 0 { -((-m) >> shift) } else { m >> shift };
         }
     }
@@ -512,6 +513,27 @@ pub fn combined(world: &[[f32; 4]; 3], view: &[[f32; 4]; 3], projection: &[[f32;
         }
     }
     combine(&combine(&affine(world), &affine(view)), &proj)
+}
+
+/// The clip z and w columns of `combined` (entries k, 2 and k, 3; rows x, y,
+/// z, translation), without the sums that no depth needs: 20 of its 32.
+pub fn combined_depth(world: &[[f32; 4]; 3], view: &[[f32; 4]; 3], projection: &[[f32; 4]; 4]) -> [[f32; 4]; 2] {
+    // World x view: row k of the product, its last column (0, 0, 0, 1) as it is.
+    let world_view: [[f32; 3]; 4] = core::array::from_fn(|k| {
+        core::array::from_fn(|c| {
+            let by = &view[c];
+            let translation = if k == 3 { product(1.0, by[3]) } else { None };
+            row_sum(&[product(world[0][k], by[0]), product(world[1][k], by[1]), product(world[2][k], by[2]), translation])
+        })
+    });
+    [2, 3].map(|c| {
+        let by = &projection[c];
+        core::array::from_fn(|k| {
+            let [x, y, z] = world_view[k];
+            let translation = if k == 3 { product(1.0, by[3]) } else { None };
+            row_sum(&[product(x, by[0]), product(y, by[1]), product(z, by[2]), translation])
+        })
+    })
 }
 
 /// The GE's screen depth in 32-bit integer steps only, as a vertex program
@@ -1136,6 +1158,33 @@ pub mod float_steps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bit for bit, over matrices with full mantissas, zeros and terms far apart.
+    #[test]
+    fn the_depth_columns_are_the_combined_matrixs() {
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for round in 0..20_000 {
+            let range = [2, 8, 20][round % 3];
+            let mut value = |_| match next() % 5 {
+                0 => 0.0,
+                1 => [1.0, -1.0][(next() & 1) as usize],
+                _ => f32::from_bits((next() & 0x807F_FFFF) | (127 - range + next() % (2 * range)) << 23),
+            };
+            let mut row = |_| [0, 1, 2, 3].map(&mut value);
+            let (world, view, projection) = ([0, 1, 2].map(&mut row), [0, 1, 2].map(&mut row), [0, 1, 2, 3].map(&mut row));
+            let whole = combined(&world, &view, &projection);
+            let depth = combined_depth(&world, &view, &projection);
+            for k in 0..4 {
+                assert_eq!([depth[0][k].to_bits(), depth[1][k].to_bits()], [whole[4 * k + 2].to_bits(), whole[4 * k + 3].to_bits()], "round {round}, row {k}");
+            }
+        }
+    }
 
     #[test]
     fn the_reciprocal_of_powers_of_two_is_exact() {

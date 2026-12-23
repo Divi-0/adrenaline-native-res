@@ -74,6 +74,62 @@ pub fn set(buffer: *mut c_void, parameter: *const ProgramParameter, count: u32, 
     unsafe { gxm::sceGxmSetUniformDataF(buffer, parameter, 0, count, data) };
 }
 
+/// A program's default uniform buffer that is written directly.
+#[derive(Clone, Copy)]
+pub struct Direct(*mut f32);
+
+/// `buffer` for direct writes (`Slot::put`), if they are on and there is one.
+#[inline]
+pub fn direct(buffer: *mut c_void) -> Option<Direct> {
+    (UNIFORM_DIRECT.load(Ordering::Relaxed) != 0 && !buffer.is_null()).then_some(Direct(buffer as *mut f32))
+}
+
+/// Where a uniform lies in its program's default buffer, looked up once
+/// (`set` reads the parameter's entry again for every write).
+#[derive(Clone, Copy)]
+pub struct Slot {
+    first: u16,
+    /// Its floats (0: a uniform the program doesn't have, never written).
+    count: u16,
+}
+
+impl Slot {
+    pub const NONE: Slot = Slot { first: 0, count: 0 };
+
+    /// The slot of `parameter` (null: `NONE`). None: one `set` leaves to the
+    /// library.
+    pub fn of(parameter: *const ProgramParameter) -> Option<Slot> {
+        if parameter.is_null() {
+            return Some(Slot::NONE);
+        }
+        place(parameter).map(|(first, count)| Slot { first: first as u16, count: count as u16 })
+    }
+
+    /// The uniform is `data` in `buffer`, one of the program the slot is of.
+    #[inline(always)]
+    pub fn put<const N: usize>(self, buffer: Direct, data: &[f32; N]) {
+        debug_assert!(self.count == 0 || N <= self.count as usize);
+        if self.count != 0 {
+            // Safe: as in `set`.
+            unsafe { (buffer.0.add(self.first as usize) as *mut [f32; N]).write(*data) };
+        }
+    }
+
+    /// The uniform is `data` in `buffer`, then zeros up to `floats`.
+    #[inline]
+    pub fn put_padded(self, buffer: Direct, data: &[f32], floats: usize) {
+        debug_assert!(data.len() <= floats && floats <= self.count as usize);
+        if self.count != 0 {
+            // Safe: as in `set`.
+            unsafe {
+                let to = buffer.0.add(self.first as usize);
+                core::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+                core::ptr::write_bytes(to.add(data.len()), 0, floats - data.len());
+            }
+        }
+    }
+}
+
 /// A word no check pattern has (a large normal float).
 const SENTINEL: u32 = 0x7E7E_7E7E;
 

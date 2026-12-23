@@ -35,6 +35,7 @@ use nativeres_core::vertex::VertexFormat;
 
 use crate::gxm::{self, PatcherId, ProgramParameter, VertexAttribute, VertexStream};
 use crate::basic_programs::{self, gxp, parameter, register, resource};
+use crate::raw_uniforms::RawSlots;
 use crate::{render_log, shaders};
 
 /// The PSP's blend words' FIX B value and premultiply bits: uniforms of the
@@ -686,6 +687,8 @@ pub struct RawSet {
     pub scale: *const ProgramParameter,
     /// uTexgenV (`RawVariant::NormalTexgen` only, else null).
     pub texgen_v: *const ProgramParameter,
+    /// Where all of these lie, for direct writes (None: through the library).
+    pub slots: Option<RawSlots>,
     formats: [u32; RAW_PROGRAMS],
     programs: [*mut gxm::VertexProgram; RAW_PROGRAMS],
     count: usize,
@@ -1536,6 +1539,7 @@ impl RawSet {
             bones: null(),
             scale: null(),
             texgen_v: null(),
+            slots: None,
             formats: [0; RAW_PROGRAMS],
             programs: [null_mut(); RAW_PROGRAMS],
             count: 0,
@@ -1596,6 +1600,7 @@ impl RawSet {
             render_log::line(format_args!("raw program{}: parameters missing\n", self.label()));
             return false;
         }
+        self.slots = RawSlots::of(self);
         self.ready = true;
         render_log::line(format_args!("raw program{} ready\n", self.label()));
         true

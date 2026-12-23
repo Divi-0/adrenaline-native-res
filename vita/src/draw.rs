@@ -30,7 +30,7 @@ use nativeres_core::texel_grid::{GridSampling, KeptCorners};
 use nativeres_core::flat_color;
 use nativeres_core::frame::{
     draw_flags, read_variant, test_flags, Draw, Frame, DIRECTIONAL_LIGHT_FLOATS, FrameVertex, GpuLights, GpuTransform, RawCamera, RawColors, RawTransform, ReadVariant,
-    ReadWay, NO_RING_INDICES, RING_MEMO, RING_STRIP, STRIP_RUNS, stitched_strip, stitched_strip_count, LIST_STRIPS, strip_list_triangles,
+    ReadWay, NO_RING_INDICES, RING_MEMO, RING_STRIP, STRIP_RUNS, stitched_strip, stitched_strip_counts, LIST_STRIPS, strip_list_triangles,
     write_strip_list,
 };
 use nativeres_core::texture;
@@ -52,6 +52,7 @@ use crate::programs::{AlphaOut, Kind, Programs, RawColor, RawUniforms, RawVarian
 use crate::render_stats::stats;
 use crate::draw_ahead::{self, Ahead};
 use nativeres_core::kept::Kept;
+use crate::raw_uniforms::{self, GeDepth, RawValues};
 use crate::near_pieces::{self, NearPieces};
 use crate::{basic_programs, render_log, sys, SingleThreaded};
 
@@ -160,6 +161,14 @@ pub mod memos {
     /// The triangles next to the camera of an earlier draw of the scene with
     /// the same triangles and object (`NEAR_FOUND`).
     pub const NEAR_AGAIN: u32 = 32;
+    /// `KINDS` in the PSP-depth set too, for draws whose fog is asked and for
+    /// draws under a scissor with clip distances.
+    pub const MORE_KINDS: u32 = 64;
+    /// The places of the raw programs' uniforms (raw_uniforms.rs), and the
+    /// depth columns of the last object by its number.
+    pub const UNIFORMS: u32 = 128;
+    /// The raw program of an earlier draw of the scene (`RAW_CHOICES`).
+    pub const PROGRAMS: u32 = 256;
 }
 
 pub(crate) fn draw_memo(bit: u32) -> bool {
@@ -1964,7 +1973,8 @@ struct GxmState {
     /// The scissor clip slot bound as the vertex programs' uniform buffer 1
     /// (`bind_clip_slot`; None: not known).
     clip_slot: Option<usize>,
-    /// The last raw draw's program (`memos::PROGRAM`).
+    /// The last raw draw's program (`memos::PROGRAM`; the others of the
+    /// scene: `RAW_CHOICES`).
     raw_choice: Option<RawChoice>,
     /// The textured programs' `uGeGrid` as bound (`bind_ge_grid`, as bits;
     /// None: not known).
@@ -2118,6 +2128,14 @@ pub struct Draws {
     raw_matrix: (f32, [f32; 16]),
     /// The bones of the raw program's uniform (24 rows of 4).
     bones: [f32; 24 * 4],
+    /// The last raw object's depth columns (raw_uniforms.rs).
+    ge_depth: GeDepth,
+    /// The buffer `textured_fragment_uniforms` filled last with a texture's
+    /// size, by its number (`FRAGMENT_IN_USE`), if it is in the frame pool.
+    kept_sized: Option<(u32, *const c_void)>,
+    /// The white texture of untextured raw draws in this scene
+    /// (`draw_raw_colored`).
+    white: Option<gxm::Texture>,
     /// The mip/index test block (`test_block`); null until made.
     test_block: *mut u8,
     test_block_tried: bool,
@@ -2174,6 +2192,9 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     native_matrix: None,
     raw_matrix: (0.0, [0.0; 16]),
     bones: [0.0; 24 * 4],
+    ge_depth: GeDepth::NONE,
+    kept_sized: None,
+    white: None,
     test_block: null_mut(),
     test_block_tried: false,
     target_size: (TARGET_WIDTH, TARGET_HEIGHT),
@@ -2341,32 +2362,68 @@ struct NearFound {
 /// Display thread only.
 static NEAR_FOUND: SingleThreaded<Kept<5, 64, NearFound>> = SingleThreaded::new(Kept::new(NearFound { stored: &[], pieces: None }));
 
+/// The scene's raw programs (`Draws::raw_program`), by the vertex format, the
+/// colour rules, the light set and whether the draw is clipped to a scissor.
+/// Display thread only.
+static RAW_CHOICES: SingleThreaded<Kept<3, 64, RawChoice>> = SingleThreaded::new(Kept::new(RawChoice {
+    format: 0,
+    raw_colors: 0,
+    light_set: 0,
+    clips: false,
+    variant: RawVariant::Full,
+    color: RawColor::Any,
+    program: null_mut(),
+}));
+
 /// How draws of one kind are drawn (`Draws::kind_of`).
 #[derive(Clone, Copy)]
 struct DrawKind {
     set: RawSetChoice,
     program: *mut c_void,
     fragment: *const c_void,
+    /// The texture is filtered by the texture unit (its GE_WIDE and GE_GATHER
+    /// programs' too).
+    linear: bool,
+    /// The program reads the draw's dither matrix (texture unit 1).
+    dither: bool,
     uniforms: KindUniforms,
+}
+
+/// The words a kind is known by (`Draws::kind_of`).
+type KindWords = [u32; 9];
+
+/// The bits of `KindWords` 7 that say what `fog_proven` answered, once that
+/// is known to matter (`KindUniforms::AsksFog`).
+fn fog_answer_bits(proven: bool) -> u32 {
+    1 << 9 | (proven as u32) << 10
 }
 
 /// The fragment uniforms of a `DrawKind`.
 #[derive(Clone, Copy)]
 enum KindUniforms {
-    /// A frame-read program's, in buffer `reserve` (`KeptReadUniforms`).
+    /// In buffer `reserve` of the frame pool: a frame-read program's
+    /// (`KeptReadUniforms`) or one's with the texture's size (`kept_sized`).
     Kept { reserve: u32, buffer: *const c_void },
+    /// None yet: the draw's fog decides (`fog_proven`), and the kind has two
+    /// entries, one per answer (`fog_answer_bits`).
+    AsksFog,
     /// What `textured_fragment_uniforms` is asked with.
     Textured { tested: bool, mask: bool, flat: bool, alpha_range: [f32; 4], stencil_value: Option<u8> },
 }
 
-/// The scene's kinds of raw draws (`Draws::kind_of`; a race frame of Need for
-/// Speed has 26). Display thread only.
-static KINDS: SingleThreaded<Kept<8, 64, DrawKind>> = SingleThreaded::new(Kept::new(DrawKind {
+const NO_KIND: DrawKind = DrawKind {
     set: RawSetChoice::Sprites,
     program: null_mut(),
     fragment: null(),
-    uniforms: KindUniforms::Kept { reserve: 0, buffer: null() },
-}));
+    linear: false,
+    dither: false,
+    uniforms: KindUniforms::AsksFog,
+};
+
+/// The scene's kinds of raw draws (`Draws::kind_of`; a race frame of Need for
+/// Speed has 26, one of God of War's fights more: the texture's size counts
+/// there). Display thread only.
+static KINDS: SingleThreaded<Kept<9, 128, DrawKind>> = SingleThreaded::new(Kept::new(NO_KIND));
 
 /// The program's colour scale and fog colour: rgb the fog colour as the
 /// GE's 8-bit values (0..255, as `GeShade` computes with them), a colour
@@ -2428,10 +2485,13 @@ impl Draws {
     fn forget_state(&mut self) {
         self.state = FORGOTTEN;
         self.near_view.forget();
+        self.ge_depth.forget();
+        self.white = None;
         // Safe: display thread only.
         unsafe {
             KINDS.get().forget();
             NEAR_FOUND.get().forget();
+            RAW_CHOICES.get().forget();
         }
     }
 
@@ -3155,7 +3215,10 @@ impl Draws {
             } else {
                 (textured.fog_and_scale, null(), null(), textured.tex_size)
             };
-            let buffer = reserve_fragment_uniforms();
+            let kinds = memos::KINDS | memos::MORE_KINDS;
+            let pooled = if DRAW_MEMO.load(Ordering::Relaxed) & kinds == kinds { pooled_fragment_uniforms(self.state.fragment_program) } else { null_mut() };
+            self.kept_sized = (!pooled.is_null()).then(|| (FRAGMENT_IN_USE.load(Ordering::Relaxed), pooled as *const c_void));
+            let buffer = if pooled.is_null() { reserve_fragment_uniforms() } else { pooled };
             set_uniform(buffer, parameters.0, 4, fog_and_scale.as_ptr());
             set_uniform(buffer, parameters.1, 4, alpha_range.as_ptr());
             set_uniform(buffer, parameters.2, 4, fix.as_ptr());
@@ -3493,19 +3556,38 @@ impl Draws {
             // Texgen draws gone raw: their own (`RawColors::texgen`).
             let raw_uv = nativeres_core::raw_blocks::raw_uv_of(camera, format, colors);
             let (raw_uv, texgen_v) = nativeres_core::ge_grid::shifted_raw_uv(raw_uv, colors.texgen_v, colors.texgen_from_normal(), self.uv_shift);
-            set_raw_uniforms(buffer, &uniforms, matrix, (transform, camera), uv_scale, &format_uniform, &raw_uv, colors);
-            if let Some(skinning) = skinning {
-                set_uniform(buffer, skinning.scale, 4, floats(&colors.scale));
-                set_uniform(buffer, skinning.texgen_v, 4, texgen_v.as_ptr());
-                if skinning.variant.lights() {
-                    if let Some(lights) = raw_light_set(frame, transform) {
-                        // The point-light programs read the whole set, the others
-                        // their uLights[22].
-                        let count = if skinning.variant.point_lights() { LIGHT_FLOATS } else { DIRECTIONAL_LIGHT_FLOATS };
-                        set_uniform(buffer, skinning.lights, count, floats(lights));
+            let slots = match set {
+                RawSetChoice::Raw(variant, color) if draw_memo(memos::UNIFORMS) => self.programs.raw_set(variant, color).slots,
+                _ => None,
+            };
+            if let Some((slots, to)) = slots.zip(crate::uniforms::direct(buffer)) {
+                let mut ge_depth = [[0.0; 4]; 3];
+                if slots.has_ge_depth {
+                    ge_depth = self.ge_depth.of(transform, camera);
+                    if GE_DEPTH_ON.load(Ordering::Relaxed) == 0 {
+                        ge_depth[1] = [0.0; 4]; // w 0: the programs' float depth (debug `gedepth 0`)
                     }
+                    bind_ge_recip_table();
                 }
-                self.set_raw_bones(frame, draw, buffer, &skinning);
+                let bones = if (draw.vertex_format >> 9) & 3 != 0 { frame.bones_of(draw) } else { &[] };
+                let values = RawValues {
+                    // Safe: `raw_matrix` points at its 16 floats, untouched since.
+                    matrix: unsafe { &*(matrix as *const [f32; 16]) },
+                    transform,
+                    camera,
+                    colors,
+                    uv_scale,
+                    format: format_uniform,
+                    raw_uv,
+                    texgen_v,
+                    lights: skinning.as_ref().filter(|skinning| skinning.variant.lights()).and_then(|_| raw_light_set(frame, transform)),
+                    ge_depth,
+                    bones: &bones[..bones.len().min(slots.bone_floats())],
+                    weight_scale: WEIGHT_SCALES[((draw.vertex_format >> 9) & 3) as usize],
+                };
+                raw_uniforms::write(to, &slots, &values);
+            } else {
+                self.set_raw_uniforms_one_by_one(buffer, frame, draw, (&uniforms, skinning), matrix, (transform, camera), colors, uv_scale, &format_uniform, &raw_uv, &texgen_v);
             }
             self.state.raw_transform = transform;
             self.state.raw_colors = colors;
@@ -3517,6 +3599,39 @@ impl Draws {
             self.state.uv_shift = self.uv_shift;
         }
         self.use_raw_viewport(camera, spread);
+    }
+
+    /// `use_raw_transform`'s uniforms through their parameters: the sprite
+    /// programs', and every raw program's without `memos::UNIFORMS`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn set_raw_uniforms_one_by_one(
+        &mut self,
+        buffer: *mut c_void,
+        frame: &Frame,
+        draw: &Draw,
+        (uniforms, skinning): (&RawUniforms, Option<RawSkinning>),
+        matrix: *const f32,
+        (transform, camera): (&RawTransform, &RawCamera),
+        colors: &RawColors,
+        uv_scale: [f32; 2],
+        format: &[f32; 4],
+        raw_uv: &[f32; 4],
+        texgen_v: &[f32; 4],
+    ) {
+        set_raw_uniforms(buffer, uniforms, matrix, (transform, camera), uv_scale, format, raw_uv, colors);
+        let Some(skinning) = skinning else { return };
+        set_uniform(buffer, skinning.scale, 4, floats(&colors.scale));
+        set_uniform(buffer, skinning.texgen_v, 4, texgen_v.as_ptr());
+        if skinning.variant.lights() {
+            if let Some(lights) = raw_light_set(frame, transform) {
+                // The point-light programs read the whole set, the others
+                // their uLights[22].
+                let count = if skinning.variant.point_lights() { LIGHT_FLOATS } else { DIRECTIONAL_LIGHT_FLOATS };
+                set_uniform(buffer, skinning.lights, count, floats(lights));
+            }
+        }
+        self.set_raw_bones(frame, draw, buffer, &skinning);
     }
 
     /// The smallest raw program that takes `draw`'s weights and lights, and its
@@ -3532,6 +3647,16 @@ impl Draws {
         if let Some(known) = known.filter(|_| draw_memo(memos::PROGRAM)) {
             stats().fixed_color_draws += (known.color != RawColor::Any) as u32;
             return (known.variant, known.color, known.program);
+        }
+        let words = [draw.vertex_format, draw.raw_colors, light_set as u32 | (clips as u32) << 16];
+        let hash = nativeres_core::kept::hash(words);
+        if draw_memo(memos::PROGRAMS) {
+            // Safe: display thread only.
+            if let Some(known) = unsafe { RAW_CHOICES.get() }.find(hash, &words).copied() {
+                stats().fixed_color_draws += (known.color != RawColor::Any) as u32;
+                self.state.raw_choice = Some(known);
+                return (known.variant, known.color, known.program);
+            }
         }
         let weights = if (draw.vertex_format >> 9) & 3 != 0 { ((draw.vertex_format >> 14) & 7) + 1 } else { 0 };
         let lit_with_lights = !colors.is_some_and(|colors| colors.rules[0] < 2.5);
@@ -3580,6 +3705,10 @@ impl Draws {
         let program = self.programs.raw_set(variant, color).program_for(draw.vertex_format) as *mut c_void;
         // (Not a missing one: the next draw asks again.)
         self.state.raw_choice = (!program.is_null()).then_some(RawChoice { format: draw.vertex_format, raw_colors: draw.raw_colors, light_set, clips, variant, color, program });
+        if let Some(choice) = self.state.raw_choice {
+            // Safe: display thread only.
+            unsafe { RAW_CHOICES.get() }.keep(hash, words, choice);
+        }
         (variant, color, program)
     }
 
@@ -3589,7 +3718,6 @@ impl Draws {
     /// and add uSkin.z to the weight, so formats without weights get weight 1
     /// and the identity.
     fn set_raw_bones(&mut self, frame: &Frame, draw: &Draw, buffer: *mut c_void, skinning: &RawSkinning) {
-        const WEIGHT_SCALES: [f32; 4] = [1.0, 1.0 / 128.0, 1.0 / 32768.0, 1.0];
         const IDENTITY_ROWS: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
         let weight_type = (draw.vertex_format >> 9) & 3;
         let program_bones = skinning.variant.bones();
@@ -3841,15 +3969,20 @@ impl Draws {
         }
         let stats = stats();
         let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
-        let corners = if runs { run_corners(stored) } else { draw.index_count };
         // Raw draws of strips only: one GPU triangle strip (core
         // `stitched_strip`, `STRIP_RUNS`), only where the caller draws with
         // `index_primitive`.
         let strip = if strips && runs && draw.flags & draw_flags::RAW_VERTICES != 0 && STRIP_RUNS.load(Ordering::Relaxed) {
-            stitched_strip_count(stored)
+            stitched_strip_counts(stored)
         } else {
             None
         };
+        let corners = match strip {
+            Some((_, corners)) => corners,
+            None if runs => run_corners(stored),
+            None => draw.index_count,
+        };
+        let strip = strip.map(|(count, _)| count);
         self.index_primitive = if strip.is_some() { gxm::PRIMITIVE_TRIANGLE_STRIP } else { gxm::PRIMITIVE_TRIANGLES };
         let count = strip.unwrap_or(corners);
         if strip.is_some() {
@@ -4173,6 +4306,9 @@ impl Draws {
         let grid = match ahead {
             Ahead::Entry(entry) => entry.grid,
             Ahead::Nothing => None,
+            // (Asked once for the draws that can't be on it, most of a 3D
+            // scene: both calls below ask again.)
+            Ahead::Unknown if !nativeres_core::texel_grid::may_be_on_grid(frame, draw) => None,
             Ahead::Unknown => {
                 use nativeres_core::texel_grid::{copy_in_place, grid_sampling_memo};
                 copy_in_place(frame, draw, &mut self.vertex_room, &mut |offset, bytes, room| read_raw(raw_window(frame, draw), offset, bytes, room));
@@ -4258,10 +4394,21 @@ impl Draws {
         }
         // A draw in the state of an earlier one: drawn as that was.
         let plain = near.is_none() && grid.is_none() && black.is_none() && lit_tiles.is_none() && !from_target && uv_scale == [1.0, 1.0];
-        let kind = if plain { self.kind_of(frame, draw, opaque_rows, lowest_alpha) } else { None };
-        if let Some((hash, words)) = &kind {
+        let mut kind = if plain { self.kind_of(frame, draw, texture, opaque_rows, lowest_alpha) } else { None };
+        // What `fog_proven` says of the draw, once it was asked.
+        let mut fog_answer = None;
+        if let Some((hash, words)) = &mut kind {
             // Safe: display thread only.
-            if let Some(known) = unsafe { KINDS.get() }.find(*hash, words).copied() {
+            let kinds = unsafe { KINDS.get() };
+            let mut known = kinds.find(*hash, words).copied();
+            if known.is_some_and(|known| matches!(known.uniforms, KindUniforms::AsksFog)) {
+                let proven = fog_proven(frame, draw, source);
+                fog_answer = Some(proven);
+                words[7] |= fog_answer_bits(proven);
+                *hash = nativeres_core::kept::hash(*words);
+                known = kinds.find(*hash, words).copied();
+            }
+            if let Some(known) = known {
                 self.draw_known_kind(frame, draw, &known, texture, palette, indices, index_count, magnified);
                 return;
             }
@@ -4269,6 +4416,8 @@ impl Draws {
         // What follows asked the draw's own vertices or object: the answer is
         // no other draw's.
         let mut by_vertices = false;
+        // `fog_answer` was found on the way here: the kind gets both entries.
+        let mut fog_asked_first = false;
         let alpha_in_vertices = !matches!(VertexFormat(draw.vertex_format).color_format_bits(), 0..=4);
         // The alpha test in the fragment program where the draw has one.
         let programs_ready = self.programs.textured_ready();
@@ -4460,9 +4609,15 @@ impl Draws {
         // pixels.
         if let Some(twin) = choice.and_then(ReadVariant::fogless_twin) {
             if draw.flags & (draw_flags::FOG | draw_flags::TEXTURED) == draw_flags::FOG | draw_flags::TEXTURED {
-                by_vertices = true;
-                if fog_proven(frame, draw, source) {
+                let proven = fog_answer.unwrap_or_else(|| fog_proven(frame, draw, source));
+                if proven {
                     choice = Some(twin);
+                }
+                if !draw_memo(memos::MORE_KINDS) {
+                    by_vertices = true;
+                } else if fog_answer.is_none() {
+                    fog_answer = Some(proven);
+                    fog_asked_first = true;
                 }
             }
         }
@@ -4893,6 +5048,17 @@ impl Draws {
         } else {
             None
         };
+        // GE_FILTER programs filter themselves from point samples; their
+        // GE_WIDE siblings from the texture unit's 16-bit lerps, their
+        // GE_GATHER siblings from the four texels of its footprint, as
+        // the normal set's TEXEL_SNAP twins (`snap_gather`).
+        let snap_linear = snap.is_some() && snap_gather && SNAP_GATHER.load(Ordering::Relaxed) != 0;
+        // (A PSP-depth twin reads point samples: a draw at the centre
+        // keeps LINEAR_FILTER, so not from it.)
+        let linear = wide_filter
+            || gather_filter
+            || snap_linear
+            || ((draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) && ge_size.is_none() && !(psp_snap && snap.is_some()));
         let out: *const c_void;
         let mut sprites = false;
         // What the GPU may read stream 0 from: the
@@ -4992,8 +5158,12 @@ impl Draws {
                     }
                     self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
                 }
-                if let Some((hash, words)) = kind.filter(|_| !by_vertices && !sprites && ge_size.is_none() && const_tint.is_none() && !slope_levels) {
-                    let uniforms = if !read {
+                let sized = ge_size.is_some();
+                let kept_kind = !by_vertices && !sprites && const_tint.is_none() && !slope_levels && (!sized || (draw_memo(memos::MORE_KINDS) && !ge_target_read));
+                if let Some((mut hash, mut words)) = kind.filter(|_| kept_kind) {
+                    let uniforms = if !read && sized {
+                        self.kept_sized.map(|(reserve, buffer)| KindUniforms::Kept { reserve, buffer })
+                    } else if !read {
                         Some(KindUniforms::Textured { tested, mask: mask_program, flat, alpha_range, stencil_value })
                     } else {
                         let in_use = FRAGMENT_IN_USE.load(Ordering::Relaxed);
@@ -5002,7 +5172,14 @@ impl Draws {
                     };
                     if let Some(uniforms) = uniforms {
                         // Safe: display thread only.
-                        unsafe { KINDS.get() }.keep(hash, words, DrawKind { set, program, fragment: plain_fragment, uniforms });
+                        let kinds = unsafe { KINDS.get() };
+                        if let Some(proven) = fog_answer.filter(|_| fog_asked_first) {
+                            kinds.keep(hash, words, NO_KIND);
+                            words[7] |= fog_answer_bits(proven);
+                            hash = nativeres_core::kept::hash(words);
+                        }
+                        let dither = read && matches!(read_variant, ReadVariant::Fast { dither: true, .. });
+                        kinds.keep(hash, words, DrawKind { set, program, fragment: plain_fragment, linear, dither, uniforms });
                     }
                 }
             }
@@ -5091,17 +5268,6 @@ impl Draws {
 
         // Filter and wrap mode are per draw on the PSP, so set them on a copy.
         if !skip(4) {
-            // GE_FILTER programs filter themselves from point samples; their
-            // GE_WIDE siblings from the texture unit's 16-bit lerps, their
-            // GE_GATHER siblings from the four texels of its footprint, as
-            // the normal set's TEXEL_SNAP twins (`snap_gather`).
-            let snap_linear = snap.is_some() && snap_gather && SNAP_GATHER.load(Ordering::Relaxed) != 0;
-            // (A PSP-depth twin reads point samples: a draw at the centre
-            // keeps LINEAR_FILTER, so not from it.)
-            let linear = wide_filter
-                || gather_filter
-                || snap_linear
-                || ((draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) && ge_size.is_none() && !(psp_snap && snap.is_some()));
             if wide_texture && !wide_filter && linear {
                 stats().ge_wide_inexact += 1;
             }
@@ -5300,10 +5466,10 @@ impl Draws {
     /// What decides how a raw draw on its own vertices is drawn, apart from its
     /// object, texture and triangles (`KINDS`): all that `draw_textured` asks
     /// from the alpha test to the fragment uniforms, where it asks no vertices.
-    /// None: it asks more for this one (a separate program for its region clip,
-    /// the texture's size or level), or something is measured.
+    /// None: it asks more for this one (the texture's level), or something is
+    /// measured.
     #[inline(always)]
-    fn kind_of(&self, frame: &Frame, draw: &Draw, opaque_rows: u16, lowest_alpha: u8) -> Option<(u32, [u32; 8])> {
+    fn kind_of(&self, frame: &Frame, draw: &Draw, texture: &TextureObject, opaque_rows: u16, lowest_alpha: u8) -> Option<(u32, KindWords)> {
         // What only the indices, the culling and the texture's words depend on.
         const FREE: u32 = draw_flags::INDEX_RUNS
             | draw_flags::CULL
@@ -5315,16 +5481,38 @@ impl Draws {
             | draw_flags::MIP_LINEAR
             | draw_flags::MIP_BIAS_MASK;
         let flags = draw.flags;
+        // (Under a scissor inside a tile the vertex program is another one,
+        // `raw_program`; the slot itself is bound for each draw.)
+        let clips = self.state.clip_slot != Some(0);
         if !draw_memo(memos::KINDS)
             || flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES | draw_flags::MIP_SLOPE) != draw_flags::RAW_VERTICES
-            || self.state.clip_slot != Some(0)
-            || crate::shaders::psp_depth()
+            || ((clips || crate::shaders::psp_depth()) && !draw_memo(memos::MORE_KINDS))
             || REDRAW_SKIP.load(Ordering::Relaxed) & 2 != 0
             || (DRAW_CHECKS.load(Ordering::Relaxed) | DRAW_REPEAT.load(Ordering::Relaxed)) != 0
         {
             return None;
         }
         let light_set = frame.raw_transform(draw.transform)?.light_set;
+        // The PSP-depth set's programs get the texture's size, and which of
+        // them (GE_WIDE, GE_GATHER) the texture's form decides. (Not a view
+        // of one of our targets: those draws aren't asked for here.)
+        let (form, size) = if crate::shaders::psp_depth() {
+            // Safe: a texture description of ours.
+            let (format, kind, levels, width, height) = unsafe {
+                (
+                    gxm::sceGxmTextureGetFormat(&texture.gxm),
+                    gxm::sceGxmTextureGetType(&texture.gxm),
+                    gxm::sceGxmTextureGetMipmapCount(&texture.gxm),
+                    gxm::sceGxmTextureGetWidth(&texture.gxm),
+                    gxm::sceGxmTextureGetHeight(&texture.gxm),
+                )
+            };
+            let wide = format == gxm::TEXTURE_FORMAT_U16U16U16U16_ABGR;
+            let gathers = nativeres_core::texture_cache::gpu::gather_texture(width, height, levels, kind == gxm::TEXTURE_TYPE_LINEAR_STRIDED, false);
+            ((wide as u32) << 11 | (gathers as u32) << 12, width | height << 16)
+        } else {
+            (0, 0)
+        };
         let words = [
             flags & !FREE,
             draw.blend,
@@ -5333,7 +5521,8 @@ impl Draws {
             draw.vertex_format,
             draw.raw_colors,
             light_set as u32 | (opaque_rows as u32) << 16,
-            lowest_alpha as u32 | ((draw.framebuffer == shown_framebuffer_of(frame)) as u32) << 8,
+            lowest_alpha as u32 | ((draw.framebuffer == shown_framebuffer_of(frame)) as u32) << 8 | form | (clips as u32) << 13,
+            size,
         ];
         Some((nativeres_core::kept::hash(words), words))
     }
@@ -5358,7 +5547,11 @@ impl Draws {
         };
         let fragment = self.sampled_fragment(kind.fragment as *mut gxm::FragmentProgram, magnified);
         self.use_raw_transform(frame, draw, kind.set, kind.program, blocks, colors, [1.0, 1.0], fragment);
+        if kind.dither {
+            self.use_dither_texture(frame.dither_matrix_of(draw));
+        }
         match kind.uniforms {
+            KindUniforms::AsksFog => {} // can't happen (`draw_textured` asks it first)
             KindUniforms::Kept { reserve, buffer } => {
                 if FRAGMENT_IN_USE.load(Ordering::Relaxed) != reserve {
                     // Safe: in the frame pool, filled for this program.
@@ -5372,7 +5565,7 @@ impl Draws {
             }
         }
         if !skip(4) {
-            self.use_draw_texture(draw, texture, palette, draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures(), false);
+            self.use_draw_texture(draw, texture, palette, kind.linear, false);
         }
         stats().kind_draws += 1;
         if skip(1) {
@@ -6440,11 +6633,18 @@ fn set_raw_uniforms(
         set_uniform(buffer, uniforms.ge_z, 4, ge[0].as_ptr());
         set_uniform(buffer, uniforms.ge_w, 4, ge[1].as_ptr());
         set_uniform(buffer, uniforms.ge_depth, 4, ge[2].as_ptr());
-        // The GE's reciprocal segments (uRecip, uniform buffer 0).
-        // Safe: a plain call; the table lives as long as the basic programs.
-        unsafe { gxm::sceGxmSetVertexUniformBuffer(context(), 0, basic_programs::ge_recip_table()) };
+        bind_ge_recip_table();
     }
 }
+
+/// The GE's reciprocal segments (uRecip, uniform buffer 0) for a GE_DEPTH program.
+fn bind_ge_recip_table() {
+    // Safe: a plain call; the table lives as long as the basic programs.
+    unsafe { gxm::sceGxmSetVertexUniformBuffer(context(), 0, basic_programs::ge_recip_table()) };
+}
+
+/// What makes a weight of each type (VERTEX_TYPE bits 9-10) 0..1.
+const WEIGHT_SCALES: [f32; 4] = [1.0, 1.0 / 128.0, 1.0 / 32768.0, 1.0];
 
 /// Debug `gedepth 0|1`: 0 gives the GE_DEPTH programs w 0, so they take
 /// their float depth (1, default: the GE's depth).
@@ -6782,26 +6982,35 @@ pub fn draw_textured(
     draws().draw_textured(frame, draw, indices, texture, palette, uv_scale, opaque_rows, lowest_alpha, cutout, from_target, black);
 }
 
+/// One white texel, its texture in the frame pool. None: no room.
+fn white_texture() -> Option<gxm::Texture> {
+    let texels = frame_pool_alloc(32, 64) as *mut [u32; 8];
+    if texels.is_null() {
+        return None;
+    }
+    let mut texture = gxm::Texture { control_words: [0; 4] };
+    // Safe: 32 bytes of the frame pool, ours this frame, GPU-readable.
+    unsafe {
+        texels.write([!0; 8]);
+        gxm::sceGxmTextureInitLinear(&mut texture, texels as *const c_void, gxm::TEXTURE_FORMAT_U8U8U8U8_ABGR, 1, 1, 0);
+    }
+    Some(texture)
+}
+
 /// Raw untextured `draw` (core `recorder::RAW_UNTEXTURED`): drawn as a
 /// textured raw draw of a white texture, so with the raw programs (the
 /// textured ones' alpha test, fog, frame-read blends) and the textured raw
 /// draws' own depth arithmetic. The GE's untextured colour is the vertex
 /// colour; modulated by white (1.0, exact in the precise programs) it stays
 /// that. The texture index lies past the frame's textures (no texture of the
-/// frame is asked); the texels are 8 white ones in the frame pool.
+/// frame is asked); the texels are 8 white ones in the frame pool, the same
+/// for the whole scene.
 pub fn draw_raw_colored(frame: &Frame, draw: &Draw, indices: DrawIndices) {
-    let texels = frame_pool_alloc(32, 64) as *mut u32;
-    if texels.is_null() {
+    let known = draws().white;
+    let Some(gxm_texture) = known.or_else(white_texture) else {
         return; // the frame pool is full
-    }
-    let mut gxm_texture = gxm::Texture { control_words: [0; 4] };
-    // Safe: 32 bytes of the frame pool, ours this frame, GPU-readable.
-    unsafe {
-        for i in 0..8 {
-            texels.add(i).write(!0);
-        }
-        gxm::sceGxmTextureInitLinear(&mut gxm_texture, texels as *const c_void, gxm::TEXTURE_FORMAT_U8U8U8U8_ABGR, 1, 1, 0);
-    }
+    };
+    draws().white = Some(gxm_texture);
     let white = TextureObject::view(gxm_texture);
     let textured = Draw { flags: draw.flags | draw_flags::TEXTURED, texture: u32::MAX, ..*draw };
     stats().raw_colored_draws += 1;
