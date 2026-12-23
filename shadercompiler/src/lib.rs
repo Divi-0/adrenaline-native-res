@@ -329,7 +329,9 @@ const STDLIB_PATH_PATCH: [u16; 3] = [0x4619, 0xF000, 0xB8B0];
 ///
 /// `tex2D_gather4` (the sample instruction's raw sample data: the four
 /// texels of the bilinear footprint, unfiltered; the last form also the
-/// filter's weights) and `tex2D_info` (the texture unit's own numbers for a
+/// filter's weights; the float4 one also with the coordinate's gradients along
+/// x and y given, so nothing it is made from has to run for a quad's undrawn
+/// pixels) and `tex2D_info` (the texture unit's own numbers for a
 /// coordinate: u fraction, v fraction, trilinear fraction, level of detail)
 /// are declared for lab programs; no program of the renderer uses them yet.
 static INTRINSICS: &[u8] = b"\
@@ -365,6 +367,7 @@ unsigned char4 tex2D_info(usampler2D smp, float2 uv) { return __tex2D_sinf(__get
 void tex2D_gather4(sampler2D, float2, out float[4]) __attribute__((Intrinsic, OpcodeName(\"TEX2D_RSD\")));
 void tex2D_gather4(sampler2D, float2, out float2[4]) __attribute__((Intrinsic, OpcodeName(\"TEX2D_RSD\")));
 void tex2D_gather4(sampler2D, float2, out float4[4]) __attribute__((Intrinsic, OpcodeName(\"TEX2D_RSD\")));
+void tex2D_gather4(sampler2D, float2, float2, float2, out float4[4]) __attribute__((Intrinsic, OpcodeName(\"TEX2D_RSD\")));
 void tex2D_gather4(sampler2D, float2, out half[4]) __attribute__((Intrinsic, OpcodeName(\"TEX2D_RSD\")));
 void tex2D_gather4(sampler2D, float2, out half2[4]) __attribute__((Intrinsic, OpcodeName(\"TEX2D_RSD\")));
 void tex2D_gather4(sampler2D, float2, out half4[4]) __attribute__((Intrinsic, OpcodeName(\"TEX2D_RSD\")));

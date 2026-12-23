@@ -56,7 +56,9 @@
 // sample: at least as far from where the footprint would change, more than
 // the unit rounds a coordinate, so it picks GeTexel's four texels. The first
 // lerps take weights x 255. Proof over all texels, fractions and roundings:
-// core ge_steps.rs. The texels arrive as point samples do (k / 255 in fp32; palette
+// core ge_steps.rs. The gradients are given (0: level 0, the texture has no
+// others), or the compiler runs all that the coordinates come from for a
+// quad's undrawn pixels too. The texels arrive as point samples do (k / 255 in fp32; palette
 // texels through the palette, 16-bit ones as the unit widens them), then the
 // same lerps. Any texture format and no copy of the texture; power-of-two
 // sizes (the grouped size x 16 is the four point samples' product only then).
@@ -69,7 +71,7 @@ float4 GeTexel(sampler2D tex, float2 steps, float4 size)
 	float2 whole = FLOOR(steps);
 	float2 fraction = frac(whole * (size.w * (1.0f / 16.0f)) + size.z * (1.0f / 16.0f)); // f / 16, exact; 0 for the GE's nearest texel
 	float4 t[4];
-	tex2D_gather4(tex, whole * toTexture + (8.5f - size.z) * toTexture, t);
+	tex2D_gather4(tex, whole * toTexture + (8.5f - size.z) * toTexture, float2(0.0f, 0.0f), float2(0.0f, 0.0f), t);
 	float2 weights = fraction.x * float2(-255.0f, 255.0f) + float2(255.0f, 0.0f);
 	float4 top = FLOOR(t[1] * weights.y + (t[0] * weights.x + (1.0f / 32.0f)));
 	float4 bottom = FLOOR(t[3] * weights.y + (t[2] * weights.x + (1.0f / 32.0f)));
@@ -180,7 +182,7 @@ float4 ShortTexel(sampler2D tex, float2 uv)
 	float2 fraction = frac(p * (1.0f / 16.0f) + 0.5f);
 	float4 weights = float4(1.0f - fraction, fraction) * float4(255.0f, 1.0f, 255.0f, 1.0f);
 	float4 t[4];
-	tex2D_gather4(tex, p * uGeTexel[1].xy + 0.5f * uGeTexel[1].xy, t);
+	tex2D_gather4(tex, p * uGeTexel[1].xy + 0.5f * uGeTexel[1].xy, float2(0.0f, 0.0f), float2(0.0f, 0.0f), t);
 	float4 top = t[1] * weights.z + (t[0] * weights.x + (1.0f / 32.0f));
 	float4 bottom = t[3] * weights.z + (t[2] * weights.x + (1.0f / 32.0f));
 	top = 0.0f - (abs(top) - frac(abs(top)));

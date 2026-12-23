@@ -370,7 +370,7 @@ float4 GeTexel(sampler2D tex, float2 steps, float4 size)
 	float2 whole = FLOOR(steps);
 	float2 fraction = frac(whole * (size.w * (1.0f / 16.0f)) + size.z * (1.0f / 16.0f)); // f / 16, exact; 0 for the GE's nearest texel
 	float4 t[4];
-	tex2D_gather4(tex, whole * toTexture + (8.5f - size.z) * toTexture, t);
+	tex2D_gather4(tex, whole * toTexture + (8.5f - size.z) * toTexture, float2(0.0f, 0.0f), float2(0.0f, 0.0f), t);
 	float2 weights = fraction.x * float2(-255.0f, 255.0f) + float2(255.0f, 0.0f);
 	float4 top = FLOOR(t[1] * weights.y + (t[0] * weights.x + (1.0f / 32.0f)));
 	float4 bottom = FLOOR(t[3] * weights.y + (t[2] * weights.x + (1.0f / 32.0f)));
@@ -479,7 +479,7 @@ float4 SnapTexel(sampler2D tex, float2 uv, float4 size, float2 position)
 #endif
 	float4 weights = float4(1.0f - fraction, fraction) * float4(255.0f, 1.0f, 255.0f, 1.0f);
 	float4 t[4];
-	tex2D_gather4(tex, at, t);
+	tex2D_gather4(tex, at, float2(0.0f, 0.0f), float2(0.0f, 0.0f), t);
 	float4 top = t[1] * weights.z + (t[0] * weights.x + (1.0f / 32.0f));
 	float4 bottom = t[3] * weights.z + (t[2] * weights.x + (1.0f / 32.0f));
 	top = 0.0f - (abs(top) - frac(abs(top)));
@@ -498,7 +498,7 @@ float4 SnapTexel(sampler2D tex, float2 uv, float4 size, float2 position)
 	float2 m = p * (1.0f / 16.0f);
 	float2 fraction = frac(m); // f / 16, exact
 	float4 t[4];
-	tex2D_gather4(tex, (m - fraction) * texelStep + texelStep, t);
+	tex2D_gather4(tex, (m - fraction) * texelStep + texelStep, float2(0.0f, 0.0f), float2(0.0f, 0.0f), t);
 	float4 top = FLOOR((t[0] + (t[1] - t[0]) * fraction.x) * 255.0f + (1.0f / 32.0f));
 	float4 bottom = FLOOR((t[2] + (t[3] - t[2]) * fraction.x) * 255.0f + (1.0f / 32.0f));
 	return FLOOR(top + (bottom - top) * fraction.y);
@@ -548,7 +548,7 @@ float4 ShortTexel(sampler2D tex, float2 uv)
 	float2 fraction = frac(p * (1.0f / 16.0f) + 0.5f);
 	float4 weights = float4(1.0f - fraction, fraction) * float4(255.0f, 1.0f, 255.0f, 1.0f);
 	float4 t[4];
-	tex2D_gather4(tex, p * uGeTexel[1].xy + 0.5f * uGeTexel[1].xy, t);
+	tex2D_gather4(tex, p * uGeTexel[1].xy + 0.5f * uGeTexel[1].xy, float2(0.0f, 0.0f), float2(0.0f, 0.0f), t);
 	float4 top = t[1] * weights.z + (t[0] * weights.x + (1.0f / 32.0f));
 	float4 bottom = t[3] * weights.z + (t[2] * weights.x + (1.0f / 32.0f));
 	top = 0.0f - (abs(top) - frac(abs(top)));
