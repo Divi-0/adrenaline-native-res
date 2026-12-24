@@ -140,6 +140,26 @@ pub fn gather_texture(width: u32, height: u32, levels: u32, strided: bool, from_
     !strided && !from_target && width.is_power_of_two() && height.is_power_of_two() && levels <= 1
 }
 
+/// True if a draw that reads one of our targets with the GE's filter may take
+/// the four texels from one gather, as `setting` says (the Vita's draw.rs
+/// `TARGET_GATHER`: 0 never, 1 off-screen targets, 2 the 960x544 ones too).
+/// Only a target sampled whole (`strided`: a part of one, `gather_texture`).
+///
+/// Any size: GE_FILTER's (uv x size) x 16 and GE_SHORT's uv x (size x 16) are
+/// one rounding of the same number, x 16 moves only the exponent. 1 / (size x
+/// 16) is rounded where the size is no power of two: by less than 1/1000 texel
+/// up to 960, where the gather has 1/32 texel to either side (ge_grid tests
+/// `the_short_filter_of_our_targets`).
+pub fn gather_target(width: u32, height: u32, levels: u32, strided: bool, setting: u32) -> bool {
+    const OFFSCREEN: u32 = 512;
+    let size = match setting {
+        0 => 0,
+        1 => OFFSCREEN,
+        _ => 1024,
+    };
+    !strided && levels <= 1 && width <= size && height <= size
+}
+
 /// What a GPU texture is made as. Retired textures are only reused for a
 /// texture of exactly the same shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

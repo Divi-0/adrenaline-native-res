@@ -266,6 +266,8 @@ embed_gxp!(nativeres_textured_double_f);
 embed_gxp!(nativeres_textured_const_f);
 // The same with the PSP's alpha test (discard).
 embed_gxp!(nativeres_textured_test_f);
+// With the GE's alpha-test mask.
+embed_packed!(nativeres_textured_testmask_f);
 // Grey FIX B blending through the alpha, without and with the alpha test.
 embed_gxp!(nativeres_textured_fix_f);
 embed_gxp!(nativeres_textured_test_fix_f);
