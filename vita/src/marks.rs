@@ -4,8 +4,9 @@
 //! What the two targets of the screen can hold is followed over the frames
 //! (`Tracker`). A mark of an earlier frame counts until the GPU itself found
 //! none left: the tiles only old marks can be in are drawn with GXM's
-//! visibility test, which counts the fragments that passed; a count of zero,
-//! read once the GPU has finished that frame, clears them. (God of War's sky
+//! visibility test, which counts the fragments that passed, in parts (core
+//! `parts`); a part's count of zero, read once the GPU has finished that
+//! frame, clears its tiles. (God of War's sky
 //! and world paint over the old ones, so the count was zero wherever it was
 //! read in its shore fight; that can't be told from their vertices for less
 //! than this costs.)
@@ -15,7 +16,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use nativeres_core::frame::{Draw, Frame};
 use nativeres_core::lit_tiles::Tiles;
-use nativeres_core::marked_tiles::{asks_for, covered_box, wanted_in, Marks};
+use nativeres_core::marked_tiles::{asks_for, covered_box, parts, wanted_in, Marks, PARTS};
 
 use crate::render_stats::stats;
 use crate::targets::{Target, TARGET_COUNT};
@@ -28,10 +29,12 @@ use crate::{draw, frame_pool, gpu_memory, gxm, sys};
 pub static MARK_TILES: AtomicU32 = AtomicU32::new(1);
 const CHECKED: u32 = 2;
 
-/// The GPU's counters for each of its four cores: one a target for the old
-/// marks, then one a target for the check.
+/// The GPU's counters for each of its four cores: for each target one a part
+/// of the old marks' tiles, then one for the check.
 const CORES: usize = 4;
-const STRIDE: usize = 64;
+const STRIDE: usize = 256;
+const COUNTERS: usize = PARTS + 1;
+const _: () = assert!(4 * COUNTERS * TARGET_COUNT <= STRIDE);
 const BUFFER_BYTES: u32 = sys::pages(CORES * STRIDE);
 #[no_mangle]
 #[used]
@@ -45,17 +48,25 @@ struct Held {
     generation: u32,
     /// Where marks can be.
     tiles: Tiles,
-    /// Where they can be if the GPU counts none in frame `asked`.
-    hoped: Tiles,
-    asked: Option<u32>,
+    /// The count still to be read.
+    asked: Option<Asked>,
+    /// Where draws can have marked since it was asked for, its frame's too.
+    since: Tiles,
     /// The frame whose check (`CHECKED`) is still to be read.
     checked: Option<u32>,
+}
+
+/// The old marks' tiles the GPU counts in, by their `parts`.
+#[derive(Clone, Copy)]
+struct Asked {
+    frame: u32,
+    tiles: Tiles,
 }
 
 impl Held {
     /// Anything can be marked. (A count still to come tells nothing new.)
     fn forget(&mut self) {
-        (self.tiles, self.hoped) = (Tiles::ALL, Tiles::ALL);
+        (self.tiles, self.since) = (Tiles::ALL, Tiles::ALL);
     }
 }
 
@@ -77,9 +88,9 @@ pub struct Tracker {
 pub struct Pass {
     pub fresh: Tiles,
     pub old: Tiles,
-    /// Those it covers whole: a count of zero clears them.
+    /// Those of `old` it covers whole: a count of zero clears them.
     pub covered: Tiles,
-    /// The target's counter; None: not counted.
+    /// The first of the target's counters, one a part of `covered`; None: not counted.
     pub counter: Option<u32>,
     /// The check's counter, for the tiles that are neither; None: not drawn there.
     pub check: Option<u32>,
@@ -90,7 +101,7 @@ impl Tracker {
         bit: 0,
         active: false,
         target: 0,
-        held: [Held { generation: 0, tiles: Tiles::ALL, hoped: Tiles::ALL, asked: None, checked: None }; TARGET_COUNT],
+        held: [Held { generation: 0, tiles: Tiles::ALL, asked: None, since: Tiles::ALL, checked: None }; TARGET_COUNT],
         fresh: Marks { bit: 0, tiles: Tiles::NONE },
         counts: null_mut(),
         tried: false,
@@ -114,17 +125,22 @@ impl Tracker {
         let finished = |asked: u32| frame_pool::newest_finished_frame().is_some_and(|done| done.wrapping_sub(asked) as i32 >= 0);
         if held.checked.is_some_and(finished) {
             held.checked = None;
-            stats().mark_missed += self.counts_of(TARGET_COUNT + index);
+            stats().mark_missed += self.count_of(COUNTERS * index + PARTS);
             stats().mark_checks += 1;
         }
-        if self.held[index].asked.is_some_and(finished) {
-            self.held[index].asked = None;
-            let count = self.counts_of(index);
-            let held = &mut self.held[index];
-            if count == 0 {
-                held.tiles = held.hoped;
+        if let Some(asked) = self.held[index].asked.filter(|asked| finished(asked.frame)) {
+            let mut clear = Tiles::NONE;
+            for (k, part) in parts(&asked.tiles).iter().enumerate() {
+                let count = self.count_of(COUNTERS * index + k);
+                if count == 0 {
+                    clear.add(part);
+                }
+                stats().mark_left += count;
             }
-            stats().mark_left += count;
+            let held = &mut self.held[index];
+            held.asked = None;
+            held.tiles = held.tiles.without(&clear);
+            held.tiles.add(&held.since);
             stats().mark_reads += 1;
         }
         self.fresh = Marks { bit: self.bit, tiles: Tiles::NONE };
@@ -133,7 +149,7 @@ impl Tracker {
     }
 
     /// The fragments the GPU counted in counter `index`, which is cleared.
-    fn counts_of(&mut self, index: usize) -> u32 {
+    fn count_of(&mut self, index: usize) -> u32 {
         // Safe: inside the counters' block; the GPU is done with them.
         (0..CORES).fold(0u32, |sum, core| unsafe {
             let at = self.counts.add(core * STRIDE / 4 + index);
@@ -163,19 +179,20 @@ impl Tracker {
             return None;
         }
         let held = &self.held[self.target];
+        let (fresh, old) = (self.fresh.tiles, held.tiles.without(&self.fresh.tiles));
         // The tiles whose every pixel the pass draws.
         let mut covered = Tiles::NONE;
-        if let Some(area) = covered_box(frame, draw) {
+        if let Some(area) = covered_box(frame, draw).filter(|_| old != Tiles::NONE) {
             covered.add_inside(area);
         }
-        let (fresh, old) = (self.fresh.tiles, held.tiles.without(&self.fresh.tiles));
-        let counter = (covered != Tiles::NONE && held.asked.is_none() && old != Tiles::NONE && !self.counts.is_null()).then_some(self.target as u32);
+        let covered = old.without(&covered.others());
+        let counter = (covered != Tiles::NONE && held.asked.is_none() && !self.counts.is_null()).then_some((COUNTERS * self.target) as u32);
         // Nothing known and nothing to learn (other games' tests of a mark):
         // whole, in one draw.
         let mut either = fresh;
         either.add(&old);
         let checks = MARK_TILES.load(Ordering::Relaxed) == CHECKED && held.checked.is_none() && !self.counts.is_null();
-        let check = checks.then_some((TARGET_COUNT + self.target) as u32);
+        let check = checks.then_some((COUNTERS * self.target + PARTS) as u32);
         (counter.is_some() || either != Tiles::ALL).then_some(Pass { fresh, old, covered, counter, check })
     }
 
@@ -183,8 +200,8 @@ impl Tracker {
     pub fn drawn(&mut self, pass: &Pass, render_count: u32) {
         let held = &mut self.held[self.target];
         if pass.counter.is_some() {
-            held.asked = Some(render_count);
-            held.hoped = held.tiles.without(&pass.covered);
+            held.asked = Some(Asked { frame: render_count, tiles: pass.covered });
+            held.since = Tiles::NONE; // `end` adds this frame's
         }
         if pass.check.is_some() {
             held.checked = Some(render_count);
@@ -201,7 +218,7 @@ impl Tracker {
         }
         let held = &mut self.held[self.target];
         held.tiles.add(&self.fresh.tiles);
-        held.hoped.add(&self.fresh.tiles);
+        held.since.add(&self.fresh.tiles);
         held.generation = if drawn { target.generation } else { 0 };
     }
 

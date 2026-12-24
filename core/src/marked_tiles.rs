@@ -22,7 +22,7 @@
 use crate::black_texels::{paint_area, InPlace, Rect};
 use crate::blend::{StencilState, BLEND_WRITES_ALPHA};
 use crate::frame::{draw_flags, test_flags, Draw, Frame};
-use crate::lit_tiles::Tiles;
+use crate::lit_tiles::{Tiles, COLUMNS, ROWS};
 
 /// The bit the test of `state` asks for: it passes the stored values that have
 /// it and no others ("equal", the bit its mask and reference). None: any other
@@ -72,6 +72,36 @@ impl Marks {
         let area = paint_area(frame, draw, in_place);
         self.tiles.add_pixels(area.intersect(Rect::new(0, 0, 480, 272)));
     }
+}
+
+/// The most parts `parts` makes: the GPU counts the marks in each by itself.
+pub const PARTS: usize = 16;
+
+/// `tiles` cut by a grid of squares into at most `PARTS` parts (the rest
+/// empty), each tile in one of them; the squares as small as that allows. A
+/// mark left over keeps only its own part, which is cut finer the next time:
+/// after a few frames it keeps its own tile.
+pub fn parts(tiles: &Tiles) -> [Tiles; PARTS] {
+    // (6: 5 x 3 squares, always few enough.)
+    [1, 2, 3, 6].into_iter().find_map(|side| cut(tiles, side)).unwrap_or_default()
+}
+
+/// `parts` with squares of `side` tiles; None: too many.
+fn cut(tiles: &Tiles, side: usize) -> Option<[Tiles; PARTS]> {
+    let mut parts = [Tiles::NONE; PARTS];
+    let mut used = 0;
+    for top in (0..ROWS).step_by(side) {
+        for left in (0..COLUMNS).step_by(side) {
+            let columns = ((1u32 << side) - 1) << left;
+            let mut part = Tiles::NONE;
+            (top..(top + side).min(ROWS)).for_each(|y| part.set_row(y, tiles.row(y) & columns));
+            if part != Tiles::NONE {
+                *parts.get_mut(used)? = part;
+                used += 1;
+            }
+        }
+    }
+    Some(parts)
 }
 
 /// The box (PSP pixels) of which a pass draws every pixel, and drops them by the
@@ -211,6 +241,43 @@ mod tests {
         let (state, draw) = writes(BIT);
         assert_eq!(marked(state, Draw { transform: 1, ..draw }), Tiles::ALL);
         assert_eq!(marked(state, Draw { flags: draw_flags::RAW_VERTICES, ..draw }), Tiles::ALL);
+    }
+
+    #[test]
+    fn the_parts_are_the_tiles_and_as_small_as_may_be() {
+        let pixel_box = |x: i32, y: i32, tiles: i32| {
+            let mut marked = Tiles::NONE;
+            marked.add_pixels(Rect::new(16 * x, 16 * y, 16 * (x + tiles), 16 * (y + tiles)));
+            marked
+        };
+        let mut two = pixel_box(3, 2, 1);
+        two.add(&pixel_box(29, 16, 1));
+        for (tiles, largest) in [(Tiles::NONE, 0), (Tiles::ALL, 36), (pixel_box(7, 5, 4), 1), (pixel_box(7, 5, 5), 4), (two, 1), (two.others(), 36)] {
+            let (mut all, mut count) = (Tiles::NONE, 0);
+            for part in parts(&tiles) {
+                all.add(&part);
+                count += part.count();
+                assert!(part.count() <= largest);
+            }
+            assert_eq!((all, count), (tiles, tiles.count())); // each tile in one part
+        }
+    }
+
+    /// A mark in one tile, the GPU counting none in the others' parts: soon
+    /// that tile is the only one left.
+    #[test]
+    fn a_mark_left_over_keeps_its_own_tile() {
+        for (x, y) in [(0, 0), (17, 9), (29, 16)] {
+            let mut held = Tiles::ALL;
+            for _ in 0..4 {
+                for part in parts(&held) {
+                    if !part.contains(x, y) {
+                        held = held.without(&part);
+                    }
+                }
+            }
+            assert!(held.contains(x, y) && held.count() == 1, "{x} {y}: {}", held.count());
+        }
     }
 
     /// Any draws, marks and others: at every place looked at the bit is set

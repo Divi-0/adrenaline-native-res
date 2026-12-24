@@ -5420,7 +5420,17 @@ impl Draws {
             return;
         };
         self.draw_in_tiles(&pass.fresh, primitive, indices, count);
-        self.draw_counted(&pass.old, pass.counter, primitive, indices, count);
+        match pass.counter {
+            Some(first) => {
+                for (counter, part) in (first..).zip(&nativeres_core::marked_tiles::parts(&pass.covered)) {
+                    if *part != Tiles::NONE {
+                        self.draw_counted(part, Some(counter), primitive, indices, count);
+                    }
+                }
+                self.draw_in_tiles(&pass.old.without(&pass.covered), primitive, indices, count);
+            }
+            None => self.draw_in_tiles(&pass.old, primitive, indices, count),
+        }
         if pass.check.is_some() {
             let mut either = pass.fresh;
             either.add(&pass.old);
