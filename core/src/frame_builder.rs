@@ -1108,7 +1108,7 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         let plain = crate::raw_arena::zero_copy_taken(address, bytes, format);
         let memory = &mut *self.memory;
         in_phase(crate::phase::DIRECT_COPY, || {
-            zero_copy_place(memory, address, bytes, plain, crate::raw_arena::zero_copy_upload_wanted)
+            zero_copy_place(memory, address, bytes, format, plain, crate::raw_arena::zero_copy_upload_wanted)
                 .or_else(|| vram_copy_place(memory, address, bytes))
         })
     }
@@ -1633,19 +1633,26 @@ fn min_max<T: Copy + Ord + Into<u32>>(values: &[T]) -> (u32, u32) {
     (lowest.into(), highest.into())
 }
 
-/// Where the GPU reads the `bytes` bytes at `address` straight from PSP RAM
+/// Where the GPU reads the `bytes` bytes (vertices of `format`) at `address` straight from PSP RAM
 /// (zero copy), or None if they are copied: at `address` itself where
 /// `plain` (`raw_arena::zero_copy_wanted`) and a copier could read them now
 /// (`PspMemory::defer`: as for jobs, not while a dump records them); else,
 /// where a GE block transfer from main RAM uploaded them this frame
 /// (`PspMemory::redirect_source`), at the transfer's source if `upload`
 /// wants it (`raw_arena::zero_copy_upload_wanted`).
-fn zero_copy_place<M: PspMemory>(memory: &mut M, address: u32, bytes: u32, plain: bool, upload: impl Fn(u32, u32) -> bool) -> Option<u32> {
+fn zero_copy_place<M: PspMemory>(
+    memory: &mut M,
+    address: u32,
+    bytes: u32,
+    format: VertexFormat,
+    plain: bool,
+    upload: impl Fn(u32, u32) -> bool,
+) -> Option<u32> {
     let deferrable = |memory: &mut M, address: u32| memory.defer(address & !3, (bytes + (address & 3)).next_multiple_of(4));
     if plain && deferrable(memory, address) {
         return Some(address);
     }
-    let source = memory.redirect_source(address, bytes)?;
+    let source = memory.redirect_source(address, bytes, format)?;
     (upload(source, bytes) && deferrable(memory, source)).then_some(source)
 }
 
@@ -1693,19 +1700,19 @@ mod tests {
         // Uploaded the frame before too (a steady source: `ge_writes`).
         let mut memory = crate::ge_writes::Overlaid { writes: &mut writes, inner: &mut inner };
         assert!(memory.redirect_write(area, source, 2048));
-        assert_eq!(zero_copy_place(&mut memory, area + 0x100, 150, false, |_, _| true), None, "first upload: not known steady");
+        assert_eq!(zero_copy_place(&mut memory, area + 0x100, 150, VertexFormat(0x1B9), false, |_, _| true), None, "first upload: not known steady");
         memory.writes.clear();
         let mut memory = crate::ge_writes::Overlaid { writes: &mut writes, inner: &mut inner };
         assert!(memory.redirect_write(area, source, 2048));
         let upload = |source: u32, _bytes: u32| (0x0800_0000..0x0A00_0000).contains(&source);
         let never = |_: u32, _: u32| false;
-        assert_eq!(zero_copy_place(&mut memory, area + 0x100, 150, false, upload), Some(source + 0x100));
-        assert_eq!(zero_copy_place(&mut memory, area + 0x100, 150, false, never), None, "switched off");
-        assert_eq!(zero_copy_place(&mut memory, area + 2000, 150, false, upload), None, "past the upload's end");
-        assert_eq!(zero_copy_place(&mut memory, 0x0419_0000, 150, false, upload), None, "VRAM nobody uploaded");
+        assert_eq!(zero_copy_place(&mut memory, area + 0x100, 150, VertexFormat(0x1B9), false, upload), Some(source + 0x100));
+        assert_eq!(zero_copy_place(&mut memory, area + 0x100, 150, VertexFormat(0x1B9), false, never), None, "switched off");
+        assert_eq!(zero_copy_place(&mut memory, area + 2000, 150, VertexFormat(0x1B9), false, upload), None, "past the upload's end");
+        assert_eq!(zero_copy_place(&mut memory, 0x0419_0000, 150, VertexFormat(0x1B9), false, upload), None, "VRAM nobody uploaded");
         // Plain main RAM as before (where `plain` says so).
-        assert_eq!(zero_copy_place(&mut memory, 0x0890_0000, 4096, true, never), Some(0x0890_0000));
-        assert_eq!(zero_copy_place(&mut memory, 0x0890_0000, 4096, false, never), None);
+        assert_eq!(zero_copy_place(&mut memory, 0x0890_0000, 4096, VertexFormat(0x1B9), true, never), Some(0x0890_0000));
+        assert_eq!(zero_copy_place(&mut memory, 0x0890_0000, 4096, VertexFormat(0x1B9), false, never), None);
     }
 
     /// The typed (vectorized) bounds give what one index at a time gives:

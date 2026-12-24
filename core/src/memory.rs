@@ -118,8 +118,10 @@ pub trait PspMemory {
     /// Where the `bytes` bytes at `address` came from if a GE block transfer
     /// from main RAM wrote them this frame, all of them from one source
     /// (`ge_writes::Overlaid`, its redirects): reading the source gives the
-    /// same bytes. Default: none.
-    fn redirect_source(&mut self, _address: u32, _bytes: u32) -> Option<u32> {
+    /// same bytes. `format`: what they are, vertices from `address` on (which
+    /// words tell whether the game rewrites them: `VertexFormat::field_samples`).
+    /// Default: none.
+    fn redirect_source(&mut self, _address: u32, _bytes: u32, _format: crate::vertex::VertexFormat) -> Option<u32> {
         None
     }
 
