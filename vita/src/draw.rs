@@ -79,8 +79,15 @@ pub static REDRAW_SKIP: AtomicU32 = AtomicU32::new(0);
 /// Raw draws' clip coordinates x and y divided by this power of two, their
 /// viewport's x and y scale multiplied by it (`use_raw_viewport`,
 /// `raw_matrix`): the same pixels, but the GPU's clip band reaches this
-/// many times farther across the screen. 1 = as before 2026-12-21. Debug
+/// many times farther across the screen. 1: the GPU's own band. Debug
 /// `clipspread`.
+///
+/// 1 since 2026-12-24 (4 for three days): with 4 the GPU rasterizes ground
+/// triangles in perspective whose corners lie far outside the screen, and
+/// loses them in tile-shaped pieces. In Mototrax's races the flat ground
+/// colour under the dirt showed there, in jagged patches (5,905 and 6,915
+/// pixels of two frozen frames; 1 and 2: none). The layers that needed a
+/// wider band, below, face the screen and have `FACING_CLIP_SPREAD`.
 ///
 /// The GPU clips a triangle that reaches past a band around the screen
 /// (measured: the band is in clip space, a smaller viewport left it where
@@ -101,7 +108,7 @@ pub static REDRAW_SKIP: AtomicU32 = AtomicU32::new(0);
 /// Bit for bit before the clip: x / w times the scale, both changed by a
 /// power of two. Kept within `MAX_VIEWPORT_HALF` (`raw_clip_spread`).
 /// Draws that face the screen take `FACING_CLIP_SPREAD` instead.
-pub static RAW_CLIP_SPREAD: AtomicU32 = AtomicU32::new(4);
+pub static RAW_CLIP_SPREAD: AtomicU32 = AtomicU32::new(1);
 
 /// The clip spread of unskinned raw draws whose layers face the screen
 /// (core `facing::faces_screen`: one depth and one w per model plane), in
