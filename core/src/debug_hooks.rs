@@ -38,6 +38,7 @@
 //! | `DrawIssue` | display thread, a textured frame draw about to be issued (`draw.rs`, before its `sceGxmDraw`) | address of six words: the index address, the index count, the primitive type, `Draw::first_index`, the vertex stream (stream 0, set), `Draw::vertex_format` | 0 | 0, or not 0 if the tool issued the draw itself (the renderer then doesn't) |
 //! | `GpuLab` | display thread, a frame's draws done, its target scene still open (`draw::draw_tests`): a tool may draw test geometry with GXM itself (then `draw::forget_gxm_state`) | the target's width | its height | - |
 //! | `PoolBlock` | display thread, the frame pool's memory block is about to be made (`frame_pool`; again every `BLOCK_RETRY_SEGMENTS` until it is) | its bytes | 0 | 0, or not 0: this try fails |
+//! | `DrawStep` | display thread, a step of drawing a frame begins and the one before it ends ([`step`]) | the step, a [`steps`] value | for `steps::DRAW` the draw's index, else 0 | - |
 //!
 //! Times are the process time in us (low 32 bits). A hook on `PartStart` /
 //! `PartEnd` takes over the `cycles` parts that are measured
@@ -73,9 +74,68 @@ pub enum Point {
     DrawIssue,
     GpuLab,
     PoolBlock,
+    DrawStep,
 }
 
-pub const POINTS: usize = 26;
+pub const POINTS: usize = 27;
+
+/// The steps of drawing a frame, `a` of [`Point::DrawStep`]: each lasts until
+/// the next one begins, on the display thread.
+pub mod steps {
+    /// Outside `frame_loop::render_frame`.
+    pub const OUTSIDE: u32 = 0;
+    /// Waiting for a frame to be recorded, or for the GPU.
+    pub const WAIT: u32 = 1;
+    /// A frame begins: its textures, targets, palettes.
+    pub const FRAME: u32 = 2;
+    /// Between the scenes' draws: scenes begun and ended.
+    pub const SCENE: u32 = 3;
+    /// A draw begins (`b`: its index in the frame): what the loop asks of it.
+    pub const DRAW: u32 = 4;
+    /// Its scissor, depth test and culling.
+    pub const STATE: u32 = 5;
+    /// The black texels of an off-screen target it reads.
+    pub const BLACK: u32 = 6;
+    /// Whether it is on the texel grid.
+    pub const GRID: u32 = 7;
+    /// The centre texels and the GE's filter.
+    pub const FILTER: u32 = 8;
+    pub const INDICES: u32 = 9;
+    /// Triangles next to the camera.
+    pub const NEAR: u32 = 10;
+    /// Triangles of alpha 0.
+    pub const ZERO_ALPHA: u32 = 11;
+    /// Its kind looked up.
+    pub const KIND: u32 = 12;
+    /// Everything decided anew: a draw of no known kind.
+    pub const DECIDE: u32 = 13;
+    pub const PROGRAMS: u32 = 14;
+    /// GXM's room for the vertex uniforms.
+    pub const RESERVE: u32 = 15;
+    pub const VERTEX_UNIFORMS: u32 = 16;
+    pub const FRAGMENT_UNIFORMS: u32 = 17;
+    pub const TEXTURE: u32 = 18;
+    /// The vertex stream and sceGxmDraw.
+    pub const ISSUE: u32 = 19;
+    /// What it leaves in its target.
+    pub const CONTENTS: u32 = 20;
+    /// An untextured draw, whole.
+    pub const COLORED: u32 = 21;
+    pub const NAMES: [&str; 22] = [
+        "outside", "wait", "frame", "scene", "draw", "state", "black", "grid", "filter", "indices", "near", "zero_alpha", "kind", "decide",
+        "programs", "reserve", "vertex_uniforms", "fragment_uniforms", "texture", "issue", "contents", "colored",
+    ];
+}
+
+/// Step `step` ([`steps`]) of drawing a frame begins. There are ~12 a draw, so
+/// without a hook this is one load.
+#[inline(always)]
+pub fn step(step: u32, draw: u32) {
+    if hooked(Point::DrawStep) {
+        call(Point::DrawStep, step, draw);
+    }
+}
+
 /// The callers of `sceGxmFinish`, `a` of [`Point::GpuDrain`].
 pub mod drain {
     /// Debug `scenefinish 1`: after every scene of our frames.

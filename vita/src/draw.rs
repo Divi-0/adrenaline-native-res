@@ -23,6 +23,7 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use nativeres_core::black_texels::BlackOutside;
+use nativeres_core::debug_hooks::{step, steps};
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use nativeres_core::lit_tiles::{TileRect, Tiles, COLUMNS, ROWS};
 use nativeres_core::stencil_tiles::{self, Part};
@@ -3480,6 +3481,7 @@ impl Draws {
         uv_scale: [f32; 2],
         fragment: *const c_void,
     ) {
+        step(steps::PROGRAMS, 0);
         let (uniforms, skinning) = match set {
             RawSetChoice::Raw(variant, color) => {
                 let raw = self.programs.raw_set(variant, color);
@@ -3505,7 +3507,9 @@ impl Draws {
             || self.positions != self.state.positions
             || self.uv_shift != self.state.uv_shift
         {
+            step(steps::RESERVE, 0);
             let buffer = reserve_vertex_uniforms();
+            step(steps::VERTEX_UNIFORMS, 0);
             let format = VertexFormat(draw.vertex_format);
             // z, w: the corners' positions (nativeres_raw_v.cg GePosition).
             let format_uniform = [format.position_scale(), ((draw.vertex_format >> 2) & 7) as f32, self.positions.0 as u32 as f32, self.positions.1 as u32 as f32];
@@ -3545,6 +3549,7 @@ impl Draws {
             self.state.positions = self.positions;
             self.state.uv_shift = self.uv_shift;
         }
+        step(steps::FRAGMENT_UNIFORMS, 0);
         self.use_raw_viewport(camera, spread);
     }
 
@@ -4254,6 +4259,7 @@ impl Draws {
         from_target: bool,
         black: Option<BlackOutside>,
     ) {
+        step(steps::GRID, 0);
         let convert_start = draw_clock();
         let lit_tiles = self.lit_tiles.take();
         // One texel per PSP pixel at the texel centres: the nearest texel,
@@ -4309,7 +4315,9 @@ impl Draws {
             }
             draw
         };
+        step(steps::FILTER, 0);
         let magnified = self.use_ge_grid(frame, draw, texture, grid.is_some(), from_target);
+        step(steps::INDICES, 0);
         // Triangles the GE samples off the texel's centre (core
         // `GridSampling`): the TEXEL_SNAP program, drawn per run of triangles
         // with the same offset (below), from a triangle list in the core's
@@ -4336,6 +4344,7 @@ impl Draws {
         }
         // Triangles next to the camera, as the GE cuts them or throws them
         // away (core near_cut): the draw without them, then their pieces.
+        step(steps::NEAR, 0);
         let near = if snap.is_none() && made.is_none() && !matches!(ahead, Ahead::Nothing) { self.near_pieces(frame, draw, source, uv_scale, ahead.entry()) } else { None };
         if let Some(near) = &near {
             if near.count == 0 && near.corner_count == 0 {
@@ -4347,6 +4356,7 @@ impl Draws {
         // Triangles whose corners all have alpha 0 in a blend that then
         // keeps the target: left out (core zero_alpha). (Not next to the
         // black-texel cull below, which reads the draw's own index list.)
+        step(steps::ZERO_ALPHA, 0);
         if made.is_none() && black.is_none() && snap.is_none() && turns.is_none() && near.is_none() {
             if let Some((list, count)) = self.cull_zero_alpha(frame, draw, source, indices, index_count) {
                 if count == 0 {
@@ -4366,6 +4376,7 @@ impl Draws {
             }
         }
         // A draw in the state of an earlier one: drawn as that was.
+        step(steps::KIND, 0);
         let plain = near.is_none() && grid.is_none() && black.is_none() && lit_tiles.is_none() && !from_target && uv_scale == [1.0, 1.0];
         let mut kind = if plain { self.kind_of(frame, draw, opaque_rows, lowest_alpha) } else { None };
         // What `fog_proven` says of the draw, once it was asked.
@@ -4386,6 +4397,7 @@ impl Draws {
                 return;
             }
         }
+        step(steps::DECIDE, 0);
         // What follows asked the draw's own vertices or object: the answer is
         // no other draw's.
         let mut by_vertices = false;
@@ -5135,8 +5147,10 @@ impl Draws {
 
         // Filter and wrap mode are per draw on the PSP, so set them on a copy.
         if !skip(4) {
+            step(steps::TEXTURE, 0);
             self.use_draw_texture(draw, texture, palette, linear, slope_levels);
         }
+        step(steps::ISSUE, 0);
 
         if checks && !check_region.is_null() && check_stride != 0 {
             // Safe: `indices` holds `index_count` indices (draw_indices).
@@ -5417,8 +5431,10 @@ impl Draws {
             }
         }
         if !skip(4) {
+            step(steps::TEXTURE, 0);
             self.use_draw_texture(draw, texture, palette, kind.linear, false);
         }
+        step(steps::ISSUE, 0);
         stats().generic_draws += kind.generic as u32;
         stats().kind_draws += 1;
         if skip(1) {
