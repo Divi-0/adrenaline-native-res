@@ -300,6 +300,10 @@ pub const DEPTH_FUNC_ALWAYS: u32 = 0x01C0_0000;
 /// SceGxmDepthWriteMode.
 pub const DEPTH_WRITE_ENABLED: u32 = 0x0000_0000;
 pub const DEPTH_WRITE_DISABLED: u32 = 0x0010_0000;
+/// SceGxmVisibilityTestMode; the counters add up (SceGxmVisibilityTestOp).
+pub const VISIBILITY_TEST_DISABLED: u32 = 0;
+pub const VISIBILITY_TEST_ENABLED: u32 = 0x4000;
+pub const VISIBILITY_TEST_INCREMENT: u32 = 0;
 /// SceGxmFragmentProgramMode.
 pub const FRAGMENT_PROGRAM_ENABLED: u32 = 0x0000_0000;
 pub const FRAGMENT_PROGRAM_DISABLED: u32 = 0x0020_0000;
@@ -366,6 +370,12 @@ extern "C" {
     /// Draws only inside (REGION_CLIP_OUTSIDE: outside is clipped) the
     /// rectangle, in pixels, edges included; NONE: everywhere.
     pub fn sceGxmSetRegionClip(context: *mut Context, mode: u32, x_min: u32, y_min: u32, x_max: u32, y_max: u32);
+    /// Where the GPU writes its visibility counters, `stride` bytes a core;
+    /// outside a scene.
+    pub fn sceGxmSetVisibilityBuffer(context: *mut Context, base: *mut c_void, stride: u32) -> i32;
+    pub fn sceGxmSetFrontVisibilityTestIndex(context: *mut Context, index: u32);
+    pub fn sceGxmSetFrontVisibilityTestOp(context: *mut Context, op: u32);
+    pub fn sceGxmSetFrontVisibilityTestEnable(context: *mut Context, mode: u32);
     pub fn sceGxmProgramCheck(program: *const Program) -> i32;
     pub fn sceGxmProgramFindParameterByName(program: *const Program, name: *const u8) -> *const ProgramParameter;
     pub fn sceGxmProgramParameterGetResourceIndex(parameter: *const ProgramParameter) -> u32;

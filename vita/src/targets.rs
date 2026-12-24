@@ -1347,6 +1347,7 @@ impl Targets {
         draw::forget_gxm_state();
         let frame_number = self.targets[from].frame_number;
         let target = &mut self.targets[to];
+        target.generation = next_generation();
         target.frame_number = frame_number;
         target.needs_clear = false;
         true
@@ -1392,6 +1393,7 @@ impl Targets {
                 core::ptr::copy_nonoverlapping(row.as_ptr(), target.pixels.add((2 * y + 1) * words), words);
             }
         }
+        target.generation = next_generation();
         target.needs_clear = false;
         target.frame_number = frame_number;
         stats().seeded_targets += 1;

@@ -100,6 +100,18 @@ pub struct RenderStats {
     pub stencil_tile_draws: u32,
     pub stencil_tested_tiles: u32,
     pub stencil_free_tiles: u32,
+    /// Passes tested against a mark drawn by tile (marks.rs), the tiles this
+    /// frame's draws can have marked, those with old marks at most, and the
+    /// fragments the GPU counted there.
+    pub mark_passes: u32,
+    pub mark_tiles: u32,
+    pub mark_old_tiles: u32,
+    pub mark_left: u32,
+    pub mark_reads: u32,
+    /// Fragments that passed in a tile thought to hold no mark, and how often
+    /// that was counted (`marktiles 2`): not 0, a mark was missed.
+    pub mark_missed: u32,
+    pub mark_checks: u32,
     /// Textured draws whose alpha test has a mask other than 0xFF (done by
     /// the generic frame-read program, draw.rs `masked_alpha_test_uniform`).
     pub masked_alpha_tests: u32,
@@ -470,6 +482,13 @@ impl RenderStats {
         stencil_tile_draws: 0,
         stencil_tested_tiles: 0,
         stencil_free_tiles: 0,
+        mark_passes: 0,
+        mark_tiles: 0,
+        mark_old_tiles: 0,
+        mark_left: 0,
+        mark_reads: 0,
+        mark_missed: 0,
+        mark_checks: 0,
         masked_alpha_tests: 0,
         plain_program_draws: 0,
         magnified_draws: 0,
@@ -868,7 +887,7 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} generic_draws={} stencil_tile_draws={} stencil_tiles={}/{} masked_alpha_tests={} plain_program_draws={} magnified_draws={} magnified_missed={} magnified={}us unpacked={}/{}/{}/{}/{}us",
+        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} generic_draws={} stencil_tile_draws={} stencil_tiles={}/{} mark_passes={} mark_tiles={}/{} mark_left={}/{} mark_missed={}/{} masked_alpha_tests={} plain_program_draws={} magnified_draws={} magnified_missed={} magnified={}us unpacked={}/{}/{}/{}/{}us",
         s.stencil_fix_draws / frames,
         s.stencil_zero_draws / frames,
         s.stencil_read_draws / frames,
@@ -878,6 +897,13 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
         s.stencil_tile_draws / frames,
         s.stencil_tested_tiles / frames,
         s.stencil_free_tiles / frames,
+        s.mark_passes,
+        s.mark_tiles / frames,
+        s.mark_old_tiles / frames,
+        s.mark_left,
+        s.mark_reads,
+        s.mark_missed,
+        s.mark_checks,
         s.masked_alpha_tests / frames,
         s.plain_program_draws / frames,
         s.magnified_draws / frames,

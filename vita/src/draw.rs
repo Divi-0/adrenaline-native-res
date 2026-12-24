@@ -26,6 +26,7 @@ use nativeres_core::black_texels::BlackOutside;
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use nativeres_core::lit_tiles::{TileRect, Tiles, COLUMNS, ROWS};
 use nativeres_core::stencil_tiles::{self, Part};
+use crate::marks::Pass;
 use nativeres_core::texel_grid::{GridSampling, KeptCorners};
 use nativeres_core::flat_color;
 use nativeres_core::frame::{
@@ -2123,6 +2124,8 @@ pub struct Draws {
     /// The tiles where the next textured draw, the add of a glow buffer, may
     /// find light (`glow_tiles`, taken by it).
     lit_tiles: Option<Tiles>,
+    /// The only tiles the next textured draw can show in (`draw_marked`).
+    marked: Option<Pass>,
 }
 
 static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
@@ -2156,6 +2159,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     vertex_room: nativeres_core::vertex_room::VertexRoom::new(),
     near_view: near_pieces::View::NONE,
     lit_tiles: None,
+    marked: None,
 });
 
 /// The 960x544 targets' size (targets.rs `TARGET_WIDTH` / `TARGET_HEIGHT`).
@@ -5033,6 +5037,10 @@ impl Draws {
             }
             let in_tiles = match lit_tiles {
                 Some(lit) if read && !tested && near.is_none() => self.draw_by_tile(&lit, draw, read_variant, primitive, indices, index_count),
+                None if self.marked.is_some() && read && near.is_none() && black_tiles.is_none() && self.whole_target_open() => {
+                    self.draw_in_marked(primitive, indices, index_count);
+                    true
+                }
                 _ => match &black_tiles {
                     Some(tiles) if near.is_none() => {
                         self.draw_in_tiles(tiles, primitive, indices, index_count);
@@ -5336,6 +5344,42 @@ impl Draws {
             note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, count));
         }
         self.state.scissor = None; // the next draw sets its own
+    }
+
+    /// The pass in `marked` (its state set), in its tiles; those old marks can
+    /// be in under the visibility test (marks.rs). Takes `marked`: drawn.
+    ///
+    /// # Safety
+    /// As `draw_in_tiles`.
+    #[inline(never)]
+    unsafe fn draw_in_marked(&mut self, primitive: u32, indices: *const u16, count: u32) {
+        let Some(pass) = self.marked.take() else {
+            return;
+        };
+        self.draw_in_tiles(&pass.fresh, primitive, indices, count);
+        self.draw_counted(&pass.old, pass.counter, primitive, indices, count);
+        if pass.check.is_some() {
+            let mut either = pass.fresh;
+            either.add(&pass.old);
+            self.draw_counted(&either.others(), pass.check, primitive, indices, count);
+        }
+    }
+
+    /// `draw_in_tiles`, the fragments that pass counted in visibility counter
+    /// `counter` (None: not counted).
+    ///
+    /// # Safety
+    /// As `draw_in_tiles`.
+    unsafe fn draw_counted(&mut self, tiles: &Tiles, counter: Option<u32>, primitive: u32, indices: *const u16, count: u32) {
+        if let Some(counter) = counter {
+            gxm::sceGxmSetFrontVisibilityTestIndex(context(), counter);
+            gxm::sceGxmSetFrontVisibilityTestOp(context(), gxm::VISIBILITY_TEST_INCREMENT);
+            gxm::sceGxmSetFrontVisibilityTestEnable(context(), gxm::VISIBILITY_TEST_ENABLED);
+        }
+        self.draw_in_tiles(tiles, primitive, indices, count);
+        if counter.is_some() {
+            gxm::sceGxmSetFrontVisibilityTestEnable(context(), gxm::VISIBILITY_TEST_DISABLED);
+        }
     }
 
     /// The add of a glow buffer (its state set) over the screen: where the
@@ -6597,6 +6641,17 @@ pub fn draw_raw_colored(frame: &Frame, draw: &Draw, indices: DrawIndices) {
 /// light in the tiles `lit` only.
 pub fn glow_tiles(lit: Tiles) {
     draws().lit_tiles = Some(lit);
+}
+
+/// The next `draw_textured` (`draw`) is a pass that shows in the tiles of
+/// `pass` only. `drawn_marked` after it: whether it was drawn so.
+pub fn draw_marked(pass: Pass) {
+    draws().marked = Some(pass);
+}
+
+/// True if the pass handed to `draw_marked` was drawn by its tiles.
+pub fn drawn_marked() -> bool {
+    draws().marked.take().is_none()
 }
 
 /// Untextured draw `draw` of `frame` (its indices: `indices`), in `part`'s

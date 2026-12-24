@@ -24,7 +24,7 @@ use nativeres_core::zero_alpha;
 use nativeres_core::covered_tiles;
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
-use nativeres_core::stencil_tiles;
+use nativeres_core::{marked_tiles, stencil_tiles};
 use nativeres_core::texture::{data_size, decode_texture, format, ALL_ROWS_OPAQUE};
 
 use crate::dump_file::{DumpMemory, OriginalPicture};
@@ -423,6 +423,15 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     // marks drawn whole, not by tile (core stencil_tiles): the same picture.
     let by_tile = frame.tests_stencil() && !asks_for_exact_blends && std::env::var("REPLAY_STENCIL_TILES").map_or(true, |value| value != "0");
     let stencil_needed = by_tile.then(|| stencil_tiles::needed(frame)).flatten();
+    // REPLAY_MARK_TILES=1: a pass tested against a stencil mark drawn only in the
+    // tiles that can hold the mark (core marked_tiles): the same picture as
+    // whole, with 0; with 2 in none (another picture). All without the marks of before the frame, whose tiles
+    // only the Vita knows.
+    let by_mark = std::env::var("REPLAY_MARK_TILES").ok();
+    let mut marks = marked_tiles::wanted_in(frame).filter(|_| by_mark.is_some()).map(|bit| {
+        screen.iter_mut().for_each(|pixel| *pixel &= !((bit as u32) << 24));
+        marked_tiles::Marks { bit, tiles: nativeres_core::lit_tiles::Tiles::NONE }
+    });
     let (mut black_kept, mut black_culled) = (0u32, 0u32);
     let mut blend_ways = [0u32; 6];
     for (index, draw) in frame.draws().iter().enumerate().take(max_draws) {
@@ -638,6 +647,20 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
         let part = stencil_needed.as_ref().and_then(|needed| stencil_tiles::part(frame, index, needed));
         if let Some(part) = &part {
             println!("stencil tiles: draw {index} as it is in {}, untested in {}", part.as_is.count(), part.untested.count());
+        }
+        let mut part = part;
+        if let Some(marks) = marks.as_mut().filter(|_| draw.framebuffer == frame.shown_framebuffer) {
+            if marked_tiles::asks_for(frame, draw, marks.bit) {
+                let shown = (0..WIDTH * HEIGHT).filter(|at| (screen[*at] >> 24) as u8 & marks.bit != 0).count();
+                println!("mark tiles: draw {index} in {}, {shown} marked, covers {:?}", marks.tiles.count(), marked_tiles::covered_box(frame, draw));
+                let as_is = match by_mark.as_deref() {
+                    Some("0") => None,
+                    Some("2") => Some(nativeres_core::lit_tiles::Tiles::NONE),
+                    _ => Some(marks.tiles),
+                };
+                part = as_is.map(|as_is| stencil_tiles::Part { as_is, ..Default::default() });
+            }
+            marks.note(frame, draw, || None);
         }
         PART.with(|cell| cell.set(part));
         HOLE.with(|cell| cell.set(cover.filter(|cover| draw.framebuffer == frame.shown_framebuffer && cover.covers(index)).map(|cover| hole_pixels(&cover))));
