@@ -91,6 +91,38 @@ pub fn copy_time_us(point: CopyPoint, render_end_us: u32) -> u32 {
     }
 }
 
+/// Past this many refreshes without an LCD sync the loop was paused.
+pub const LONG_PASS_STEPS: u64 = 60;
+
+/// What a pass that missed its refresh does until the next one, by the time
+/// since the last LCD sync (`after_sync`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterSync {
+    /// Draws a frame as soon as it is published, and goes to its pass at
+    /// once for a newer one.
+    Late,
+    /// Sleeps toward the next refresh; a published frame waits for it.
+    Long,
+    /// The loop was paused: Sony's sync waits.
+    Paused,
+}
+
+/// `late_steps`: up to how many refreshes after the sync a pass is `Late`.
+///
+/// Only when a frame is drawn depends on it, not which one is shown: a frame
+/// drawn early is shown by the next pass, and its flip waits for the display
+/// queue's vblank (no tear).
+pub fn after_sync(since_sync_us: u64, late_steps: u32) -> AfterSync {
+    let within = |steps: u64| since_sync_us < steps * PSP_FRAME_US as u64;
+    if within((late_steps as u64).min(LONG_PASS_STEPS)) {
+        AfterSync::Late
+    } else if within(LONG_PASS_STEPS) {
+        AfterSync::Long
+    } else {
+        AfterSync::Paused
+    }
+}
+
 /// What Adrenaline's shared words say about the PSP screen, read every pass
 /// of the display loop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -299,6 +331,37 @@ mod sony_hand_back_tests {
         let mut hand_back = SonyHandBack::new();
         for _ in 0..5 {
             assert!(!hand_back.poll(0, true));
+        }
+    }
+}
+
+#[cfg(test)]
+mod after_sync_tests {
+    use super::*;
+
+    /// A render of 54 ms after a pass without a sync of its own (17 ms).
+    const FIGHT_US: u64 = 71_000;
+
+    #[test]
+    fn a_long_render_kept_the_next_frame_waiting_at_four_refreshes() {
+        assert_eq!(after_sync(FIGHT_US, 4), AfterSync::Long);
+        assert_eq!(after_sync(FIGHT_US, 60), AfterSync::Late);
+    }
+
+    #[test]
+    fn passes_within_four_refreshes_are_late_with_both_bounds() {
+        for us in (0..4 * PSP_FRAME_US as u64).step_by(97) {
+            assert_eq!(after_sync(us, 4), AfterSync::Late);
+            assert_eq!(after_sync(us, 60), AfterSync::Late);
+        }
+    }
+
+    #[test]
+    fn after_a_pause_sonys_sync_waits_whatever_the_bound() {
+        let pause = LONG_PASS_STEPS * PSP_FRAME_US as u64;
+        for steps in [1, 4, 60, 1000] {
+            assert_eq!(after_sync(pause, steps), AfterSync::Paused);
+            assert_ne!(after_sync(pause - 1, steps), AfterSync::Paused);
         }
     }
 }

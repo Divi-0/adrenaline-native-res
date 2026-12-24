@@ -42,7 +42,7 @@ use core::ffi::c_void;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
-use nativeres_core::display_loop;
+use nativeres_core::display_loop::{self, AfterSync};
 use nativeres_core::game_fps::{self, DrawStats, STATS_HEIGHT, STATS_WIDTH};
 
 use crate::basic_programs::TextureVertex;
@@ -463,14 +463,24 @@ const PSP_LCD_PERIOD_US: u64 = 16_683;
 /// the polling took 6.7-13.2 % of a core, 3.6-7.2 % at 1500; 500 missed
 /// refreshes.
 pub static LCD_SYNC_MARGIN_US: AtomicU32 = AtomicU32::new(1_500);
-/// How many refreshes after the last sync a late pass still steps to the
-/// next one (`RENDER_AT_PUBLISH`); later (a pause), the stock sync waits.
-const LATE_PASS_STEPS: u64 = 4;
-/// A pass later than `LATE_PASS_STEPS` but within this many refreshes of
-/// the last sync (a long render: God of War's title, ~190 ms) sleeps
-/// toward the next refresh too, without drawing early (its frames are
-/// shown as before); later (a pause) the stock sync waits.
-const LONG_PASS_STEPS: u64 = 60;
+/// How many refreshes after the last sync a late pass still draws a
+/// published frame at once (`display_loop::after_sync`; debug `latesteps
+/// 1-60`).
+///
+/// A render of ~54 ms (God of War's fight) can end past them; that pass then
+/// sleeps, or lets the stock sync poll, up to a whole refresh with the next
+/// frame published. More steps won no measured time and what they do to the
+/// frames' order and age is not measured yet: 4 until it is.
+pub static LATE_PASS_STEPS: AtomicU32 = AtomicU32::new(4);
+/// A pass past `LATE_PASS_STEPS` but within this many refreshes of the last
+/// sync sleeps toward the next refresh too, without drawing early; later (a
+/// pause) the stock sync waits.
+const LONG_PASS_STEPS: u64 = display_loop::LONG_PASS_STEPS;
+
+/// `display_loop::after_sync` with the bound set now.
+fn after_sync(since_sync_us: u64) -> AfterSync {
+    display_loop::after_sync(since_sync_us, LATE_PASS_STEPS.load(Relaxed))
+}
 /// Sleep before the stock sync after a long pass (default) instead of
 /// letting it poll (false, before 2026-12-01; debug `longsleep 0|1`).
 pub static SLEEP_AFTER_LONG_PASS: AtomicBool = AtomicBool::new(true);
@@ -570,12 +580,12 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
     let mut due = if fit && refresh != 0 { (refresh + PSP_LCD_PERIOD_THIRDS) / 3 } else { last + PSP_LCD_PERIOD_US };
     let at_publish = RENDER_AT_PUBLISH.load(Relaxed);
     let margin = LCD_SYNC_MARGIN_US.load(Relaxed) as u64;
-    let late_pass = at_publish && last != 0 && due <= before && before - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US;
-    let long_pass = !late_pass
-        && last != 0
-        && due <= before
-        && before - last < LONG_PASS_STEPS * PSP_LCD_PERIOD_US
-        && SLEEP_AFTER_LONG_PASS.load(Relaxed);
+    let past = if last != 0 && due <= before { after_sync(before - last) } else { AfterSync::Paused };
+    let late_pass = at_publish && past == AfterSync::Late;
+    if late_pass && before - last >= 4 * PSP_LCD_PERIOD_US {
+        crate::render_stats::stats().late_step_passes += 1;
+    }
+    let long_pass = !late_pass && past != AfterSync::Paused && SLEEP_AFTER_LONG_PASS.load(Relaxed);
     if late_pass || long_pass {
         // A late pass (a new frame's takes longer than one refresh): the
         // sync returns at the next refresh still ahead, which the stock
@@ -617,7 +627,7 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
         if fit {
             guard = guard.min(RETURN_LATE_US.load(Relaxed) as u64 + GUARD_PAD_US);
         }
-        let late = at_publish && now > due + guard && now - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US;
+        let late = at_publish && now > due + guard && after_sync(now - last) == AfterSync::Late;
         if late && SLEEP_AFTER_LATE_RENDER.load(Relaxed) {
             let next_due = due + ((now - due) / PSP_LCD_PERIOD_US + 1) * PSP_LCD_PERIOD_US;
             wake = next_due - margin;
