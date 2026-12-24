@@ -713,9 +713,11 @@ pub static ZERO_TEXELS: AtomicI32 = AtomicI32::new(1);
 /// a 256x32 texture that is transparent but for a few spots: ~99 % of their
 /// fragments fail the test after the GE's filter, and 9 in 10 lie in
 /// triangles without a visible texel. Only draws whose texture has a mask
-/// (`TexelMask`) read their vertices for it. 1 = on (default), 0 = drawn, the
-/// test killing every fragment. Debug `testedtexels`.
-pub static TESTED_TEXELS: AtomicI32 = AtomicI32::new(1);
+/// (`TexelMask`) read their vertices for it. 1 = on, 0 = drawn, the
+/// test killing every fragment (the default: no GPU time saved in a queued shore
+/// frame, and Mototrax's race pays 1.2 ms of display thread for 0.2 ms of GPU).
+/// Debug `testedtexels`.
+pub static TESTED_TEXELS: AtomicI32 = AtomicI32::new(0);
 
 /// What `Draws::zero_alpha_list` takes for a triangle without a visible fragment.
 #[derive(Clone, Copy, PartialEq, Eq)]

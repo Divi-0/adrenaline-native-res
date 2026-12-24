@@ -314,6 +314,16 @@ fn main() -> ExitCode {
     if std::env::var("NATIVERES_LIGHTS").is_ok_and(|value| value == "0") {
         nativeres_core::lighting::LIGHTS_ON.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // NATIVERES_THROUGH_CORNERS=0: a through-mode vertex made for every
+    // triangle again (`recorder::THROUGH_CORNERS`, same frames).
+    if std::env::var("NATIVERES_THROUGH_CORNERS").is_ok_and(|value| value == "0") {
+        nativeres_core::recorder::THROUGH_CORNERS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    // NATIVERES_TEXGEN_CALLS=0: a job's texgen draws one by one, as before
+    // (`recorder::TEXGEN_CALLS`, same frames).
+    if std::env::var("NATIVERES_TEXGEN_CALLS").is_ok_and(|value| value == "0") {
+        nativeres_core::recorder::TEXGEN_CALLS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_TEXGEN_RUNS=0: texgen draws vertex by vertex as before, 2:
     // both ways and compared (`recorder::TEXGEN_RUNS`; --bench prints the
     // counts); the frames must be the same.

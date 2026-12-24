@@ -2270,8 +2270,10 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
     // thread (room in the draw stream, end of the frame), and the recorder
     // thread recording. Which half holds the other up, live.
     let (stream_waited_us, stream_busy_us) = recorder_thread::take_times();
-    let mut line = [0u8; 1024];
-    let mut text = TextBuffer::new(&mut line[..1023]);
+    // Room for debug `rawhash`'s fields too (~400 bytes) after a full line's
+    // ~950 (God of War): what doesn't fit is cut off.
+    let mut line = [0u8; 1536];
+    let mut text = TextBuffer::new(&mut line[..1535]);
     let frame_time = flip.psp_time_us.wrapping_sub(timing.last_flip_psp_time);
     let run_us = crate::threads::run_us();
     let table = vram_table();

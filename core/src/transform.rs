@@ -2162,6 +2162,11 @@ impl Texgen {
         self.raw_form(format).is_some() || self.raw_rows(format, lit_with_lights).is_some()
     }
 
+    /// Whether the source is the position.
+    pub(crate) fn from_position(&self) -> bool {
+        self.source == 0
+    }
+
     /// Whether the source is the normal (lit draws decode it; others don't).
     pub fn needs_normal(&self) -> bool {
         self.source >= 2

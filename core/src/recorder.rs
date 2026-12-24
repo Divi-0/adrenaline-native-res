@@ -1707,6 +1707,12 @@ fn run_job_now(
     }
     let format = VertexFormat(job.format);
     let layout = format.layout();
+    if let Some(transform) = transform.as_mut() {
+        let state = (&job.prepared, job.material_color);
+        if record_texgen_calls(geometry, stats, memory, (format, &layout), transform, state, calls, cache.as_deref_mut()) {
+            return;
+        }
+    }
     match (job.kind, transform.as_mut()) {
         (JobKind::Batch, Some(transform)) => record_batch_vertices(
             geometry,
@@ -2357,6 +2363,7 @@ fn record_on_cpu(
     });
     let mut corners = VertexReader::new(format, layout, memory, call.vertex_address, call.index_address);
     let mut screen_corners = CornerCache::new();
+    let mut through_corners = ThroughCorners::new();
     // A curve tile (`record_curve`, its vertices served at `patch::VERTEX_BASE`)
     // is an indexed triangle list over a grid: a vertex is a corner of up to
     // six triangles, more than `CornerCache`'s last three remember. Its
@@ -2424,11 +2431,14 @@ fn record_on_cpu(
             };
             match transform.as_ref() {
                 None => {
-                    let [Some(a), Some(b), Some(c)] = indices.map(|index| corners.get(index)) else {
+                    let made = indices.map(|index| {
+                        through_corners.get(index, || corners.get(index).map(|vertex| to_frame(&vertex, color_of(&vertex), 1.0, 1.0)))
+                    });
+                    let [Some(a), Some(b), Some(c)] = made else {
                         return Err(Failure::Unreadable);
                     };
                     for vertex in [a, b, c] {
-                        geometry.add_corner(first_vertex, to_frame(&vertex, color_of(&vertex), 1.0, 1.0)).ok_or(Failure::FrameFull)?;
+                        geometry.add_corner(first_vertex, vertex).ok_or(Failure::FrameFull)?;
                     }
                 }
                 Some(transform) => {
@@ -3026,6 +3036,154 @@ fn record_texgen_run<M: PspMemory>(
         chunk += n;
     }
     Some(Ok(()))
+}
+
+/// A job's PRIMs of unlit texgen from the position that the CPU records go
+/// through `record_texgen_calls`, what is the same for all of them worked out
+/// once (true, default), or one by one through `record_vertices` (false, as
+/// before 2026-12-24). The same frames either way. Debug `texgencalls`,
+/// replay NATIVERES_TEXGEN_CALLS.
+pub static TEXGEN_CALLS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// All of a job's `calls` where they are such draws (`TEXGEN_CALLS`) with a
+/// `VertexFormat::float_layout`: God of War's fight draws ~1,150 strips of
+/// about six vertices a frame this way, ~20 to a job. Per PRIM only its
+/// vertices, its triangles and `Geometry::finish_draw` are left, all as
+/// `record_on_cpu` makes them. PRIMs that aren't whole in front of the near
+/// plane and on the GE's screen range, too long for one chunk or without room
+/// or readable words go through `record_vertices`. False: nothing recorded,
+/// not such a job.
+#[allow(clippy::too_many_arguments)]
+fn record_texgen_calls<M: PspMemory>(
+    geometry: &mut Geometry,
+    stats: &mut FrameStats,
+    memory: &mut M,
+    (format, layout): (VertexFormat, &VertexLayout),
+    job_transform: &mut JobTransform,
+    (prepared, material_color): (&Prepared, u32),
+    calls: &[PrimCall],
+    mut cache: Option<&mut VertexCache>,
+) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let Some(texgen) = prepared.texgen.as_ref().filter(|texgen| texgen.from_position()) else {
+        return false;
+    };
+    let Some(fields) = format.float_layout(layout).filter(|_| format.index_format() == IndexFormat::None && format.morph_count() == 1) else {
+        return false;
+    };
+    let lit = job_transform.inputs.lighting().is_some();
+    if lit || !TEXGEN_CALLS.load(Relaxed) || TEXGEN_RUNS.load(Relaxed) != 1 || !calls.iter().any(|call| takes_texgen_call(call, layout)) {
+        return false;
+    }
+    // (None of these goes raw: `Texgen::goes_raw` knows no texgen from the
+    // position.)
+    let raw = cache.as_deref().and_then(|cache| cache.raw.as_ref());
+    let reason = fallback_reason(prepared, Some(job_transform.inputs), format, primitive::TRIANGLES, raw, job_transform.refused);
+    let transform = job_transform.built();
+    let Some(kernel) = transform.texgen_kernel(texgen) else {
+        return false;
+    };
+    let mut state = prepared.draw;
+    let linear = draw_flags::TEXTURED | draw_flags::LINEAR_FILTER;
+    if state.flags & linear == linear {
+        state.set_screen_centre(transform.viewport_origin());
+    }
+    let mut finish = TexgenFinish {
+        prepared,
+        material_color,
+        lit: None,
+        texgen: *texgen,
+        last_color: None,
+        last_finished: prepared.frame_color(prepared.base_color(None, material_color)),
+    };
+    for &call in calls {
+        let decoding = crate::phase::recorder::enter(crate::phase::recorder::CPU_DECODE);
+        let recorded = takes_texgen_call(&call, layout) && record_texgen_call(geometry, memory, &kernel, layout, &fields, &mut finish, &state, call);
+        crate::phase::recorder::leave(decoding);
+        if recorded {
+            count_fallback(stats, reason, 1, call.count);
+        } else {
+            let cache = cache.as_deref_mut();
+            record_vertices(geometry, stats, memory, format, layout, Some(&mut *job_transform), prepared, material_color, call, cache);
+        }
+    }
+    true
+}
+
+/// Whether `record_texgen_call` can take `call`: a list, strip or fan with
+/// triangles, one chunk at most, at an address that is a multiple of 4.
+fn takes_texgen_call(call: &PrimCall, layout: &VertexLayout) -> bool {
+    (primitive::TRIANGLES..=primitive::TRIANGLE_FAN).contains(&call.primitive_type)
+        && (3..=TEXGEN_CHUNK).contains(&call.count)
+        && (call.vertex_address | layout.size) % 4 == 0
+}
+
+/// One PRIM of `record_texgen_calls` as `record_texgen_run` records it when
+/// all its vertices are on the screen: into the frame as they are, numbered
+/// in order. False: nothing recorded (a vertex behind the near plane or off
+/// the screen range, no room, unreadable words).
+#[allow(clippy::too_many_arguments)]
+fn record_texgen_call<M: PspMemory>(
+    geometry: &mut Geometry,
+    memory: &mut M,
+    kernel: &crate::texgen_run::TexgenKernel,
+    layout: &VertexLayout,
+    fields: &crate::vertex::FloatLayout,
+    finish: &mut TexgenFinish,
+    state: &Draw,
+    call: PrimCall,
+) -> bool {
+    // (A list's incomplete last triangle: none of its vertices.)
+    let list = call.primitive_type == primitive::TRIANGLES;
+    let n = if list { call.count / 3 * 3 } else { call.count };
+    let stride = layout.size as usize;
+    let Some(words) = memory.borrow_words(call.vertex_address, n as usize * stride / 4) else {
+        return false;
+    };
+    let draw = Draw { first_vertex: geometry.vertex_count(), first_index: geometry.index_count(), ..*state };
+    let Some(out) = geometry.spare_vertices(draw.first_vertex, n) else {
+        return false;
+    };
+    let start = words.as_ptr() as *const u8;
+    let to = out.as_ptr();
+    let behind = texgen_pass(kernel, n, out, |k, count| {
+        // Safe: `words` holds the PRIM's `n` whole vertices, position and
+        // colour at multiples of 4 (`FloatLayout`, `takes_texgen_call`).
+        let first = unsafe { start.add(stride * k as usize) };
+        // Both sides are cold (as in `texgen_pass_direct`); the PRIMs' vertices
+        // follow one another in both.
+        crate::texture::prefetch_line(first.wrapping_add(8 * stride));
+        crate::texture::prefetch_line(first.wrapping_add(10 * stride));
+        for ahead in 8..12 {
+            crate::texture::prefetch_line(to.wrapping_add(k as usize + ahead) as *const u8);
+        }
+        let positions = unsafe { crate::texgen_run::Fields4::gather_positions(first, stride, count as usize, fields.position_offset as usize) };
+        let colors = [0usize, 1, 2, 3].map(|lane| {
+            let color = unsafe { first.add(lane.min(count as usize - 1) * stride + fields.color_offset as usize).cast::<u32>().read() };
+            finish.finish_unlit(Some(color))
+        });
+        Some((positions, colors, crate::texgen_run::Normals4::unused()))
+    });
+    if behind != Some(0) {
+        return false;
+    }
+    let triangles = if list { n / 3 } else { n - 2 };
+    let Some(indices) = geometry.reserve_indices(3 * triangles as usize) else {
+        return false;
+    };
+    for (three, t) in indices.chunks_exact_mut(3).zip(0..triangles) {
+        let corners = match call.primitive_type {
+            primitive::TRIANGLES => [3 * t, 3 * t + 1, 3 * t + 2],
+            primitive::TRIANGLE_STRIP => crate::frame::strip_triangle(t),
+            _ => [0, t + 1, t + 2], // TRIANGLE_FAN
+        };
+        for (index, corner) in three.iter_mut().zip(corners) {
+            *index = corner as u16;
+        }
+    }
+    geometry.commit_vertices(n);
+    geometry.finish_draw(draw);
+    true
 }
 
 /// Pass 1 of `record_texgen_run` for one chunk: `n` vertices into `out`,
@@ -4947,6 +5105,40 @@ impl CornerCache {
             }
         }
         slot.1
+    }
+}
+
+/// Through-mode corners are made once per vertex of a strip or fan (true,
+/// default) or for every triangle again (false, as before 2026-12-24): the
+/// same vertices either way. Debug `throughcorners`, replay
+/// NATIVERES_THROUGH_CORNERS.
+pub static THROUGH_CORNERS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The last corners made of a through-mode PRIM's triangles, by vertex. Every
+/// triangle still gets vertices of its own in the frame (the display's 2D
+/// rules look at them three by three); only reading and converting a vertex
+/// that the triangle before had is saved. God of War's fight: 329 strips of
+/// ~10 vertices a frame, nearly every vertex in three triangles.
+struct ThroughCorners {
+    recent: [(u32, FrameVertex); 3],
+    shared: bool,
+}
+
+impl ThroughCorners {
+    fn new() -> Self {
+        let shared = THROUGH_CORNERS.load(core::sync::atomic::Ordering::Relaxed);
+        ThroughCorners { recent: [(u32::MAX, FrameVertex::default()); 3], shared }
+    }
+
+    /// Vertex `index` as made by `make` (`None`: unreadable, asked again
+    /// next time).
+    #[inline]
+    fn get(&mut self, index: u32, make: impl FnOnce() -> Option<FrameVertex>) -> Option<FrameVertex> {
+        let slot = &mut self.recent[index as usize % 3];
+        if slot.0 != index || !self.shared {
+            *slot = (index, make()?);
+        }
+        Some(slot.1)
     }
 }
 
@@ -7525,6 +7717,102 @@ mod tests {
                     assert!(old.len() > 300, "{case}: {} corners", old.len());
                     assert!(old == new, "{case}: other triangles");
                     assert_eq!((old_runs, new_runs), (0, !behind as u32), "{case}: long runs");
+                }
+            }
+        }
+    }
+
+    /// Through-mode corners made once per vertex (`THROUGH_CORNERS`) give the
+    /// frame of making them for every triangle: strips, fans and lists, and
+    /// where the readable memory ends in the middle of a PRIM.
+    #[test]
+    fn through_corners_made_once_give_the_same_frame() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let format = VertexFormat(0x80_011E); // through: u16 uv, 8888, s16 position
+        assert_eq!(format.layout().size, 16);
+        for primitive_type in [primitive::TRIANGLES, primitive::TRIANGLE_STRIP, primitive::TRIANGLE_FAN] {
+            for readable in [64, 20] {
+                let mut ge = ge_for_3d();
+                ge.set_register(cmd(op::VERTEX_TYPE, format.0));
+                ge.vertex_address = VERTICES;
+                let words: Vec<u32> = (0..readable)
+                    .flat_map(|i: u32| [i * 3 << 16 | i, 0x8000_0000 | i.wrapping_mul(0x0004_3457), (i * 7 % 200) << 16 | i * 5 % 400, i * 9])
+                    .collect();
+                let prims: Vec<Command> = [4u32, 3, 7, 30, 2, 5].iter().map(|count| cmd(op::PRIM, primitive_type << 16 | count)).collect();
+                let record = |once: bool| {
+                    THROUGH_CORNERS.store(once, Relaxed);
+                    let mut memory = Lending { base: VERTICES, words: words.clone() };
+                    let (mut frame, mut stats) = (new_boxed_frame(), FrameStats::new());
+                    record_now(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, &prims);
+                    THROUGH_CORNERS.store(true, Relaxed);
+                    let bits = |v: &FrameVertex| [v.x, v.y, v.z, v.w, v.u, v.v, f32::from_bits(v.color), v.fog].map(f32::to_bits);
+                    let vertices: Vec<[u32; 8]> = frame.vertices().iter().map(bits).collect();
+                    (frame.draws().to_vec(), vertices, frame.indices[..frame.index_count as usize].to_vec())
+                };
+                let (each, once) = (record(false), record(true));
+                let case = format!("primitive {primitive_type}, {readable} readable");
+                assert!(each.1.len() > 10, "{case}: {} vertices", each.1.len());
+                assert!(each == once, "{case}: recorded otherwise");
+            }
+        }
+    }
+
+    /// A job's PRIMs of texgen from the position at once (`TEXGEN_CALLS`): the
+    /// draws, vertices and indices of recording them one by one, bit by bit,
+    /// for strips, lists and fans, projective or not, with PRIMs behind the
+    /// near plane, too short or too long among them.
+    #[test]
+    fn a_jobs_texgen_prims_are_recorded_as_one_by_one() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let float24 = |value: f32| value.to_bits() >> 8;
+        // God of War's format: u16 texture coordinates, 8888, s8 normals, float positions.
+        let format = VertexFormat(0x1BE);
+        let projective = [0.3, -0.7, 0.01, 0.2, 0.6, -0.02, -0.4, 0.1, 0.3, 0.5, 0.25, 1.5];
+        let affine = [0.3, -0.7, 0.0, 0.2, 0.6, 0.0, -0.4, 0.1, 0.0, 0.5, 0.25, 1.0];
+        let counts = [6u32, 5, 61, 2, 9, 60, 3, 7, 8, 4];
+        for matrix in [projective, affine] {
+            for primitive_type in [primitive::TRIANGLES, primitive::TRIANGLE_STRIP, primitive::TRIANGLE_FAN] {
+                for behind in [false, true] {
+                    let mut ge = ge_for_3d();
+                    ge.set_register(cmd(op::VERTEX_TYPE, format.0));
+                    ge.set_register(cmd(op::TEXTURE_MAP_ENABLE, 1));
+                    ge.set_register(cmd(op::TEXTURE_SIZE_0, 4 | 4 << 8));
+                    ge.set_register(cmd(op::TEXTURE_ADDRESS_0, 0x95_0000));
+                    ge.set_register(cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x08_0010));
+                    ge.set_register(cmd(op::TEXTURE_MAP_MODE, 1));
+                    ge.set_register(cmd(op::TEXGEN_MATRIX_NUMBER, 0));
+                    for value in matrix {
+                        ge.set_register(cmd(op::TEXGEN_MATRIX_DATA, float24(value)));
+                    }
+                    ge.vertex_address = VERTICES;
+                    let words: Vec<u32> = (0..counts.iter().sum::<u32>())
+                        .flat_map(|i| {
+                            let turn = i as f32 * 0.37;
+                            let z = if behind && i % 40 == 30 { -3.0 } else { 0.4 * (turn * 1.7).sin() };
+                            let (x, y) = (3.0 * turn.cos(), 2.0 * turn.sin() + i as f32 * 0.013);
+                            [i, 0x8000_0000 | (i / 3).wrapping_mul(0x0012_3457), 0x0040_2010, x.to_bits(), y.to_bits(), z.to_bits()]
+                        })
+                        .collect();
+                    assert_eq!(format.layout().size, 24);
+                    let prims: Vec<Command> = counts.iter().map(|count| cmd(op::PRIM, primitive_type << 16 | count)).collect();
+                    let record = |at_once: bool| {
+                        TEXGEN_CALLS.store(at_once, Relaxed);
+                        let mut memory = Lending { base: VERTICES, words: words.clone() };
+                        let (mut frame, mut stats) = (new_boxed_frame(), FrameStats::new());
+                        record_now(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, &prims);
+                        TEXGEN_CALLS.store(true, Relaxed);
+                        let vertices: Vec<[u32; 8]> = frame
+                            .vertices()
+                            .iter()
+                            .map(|v| [v.x, v.y, v.z, v.w, v.u, v.v, f32::from_bits(v.color), v.fog].map(f32::to_bits))
+                            .collect();
+                        let draws = frame.draws().to_vec();
+                        (draws, vertices, frame.indices[..frame.index_count as usize].to_vec(), stats.fallback_prims, stats.fallback_vertices)
+                    };
+                    let (each, at_once) = (record(false), record(true));
+                    let case = format!("primitive {primitive_type}, behind {behind}, projective {}", matrix[2] != 0.0);
+                    assert!(each.1.len() > 100, "{case}: {} vertices", each.1.len());
+                    assert!(each == at_once, "{case}: recorded otherwise");
                 }
             }
         }

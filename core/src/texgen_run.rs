@@ -93,6 +93,21 @@ impl Fields4 {
     }
 }
 
+impl Fields4 {
+    /// Float positions at `position_offset` of the vertices at `first + lane
+    /// x stride` (lanes as `gather`'s), for texgen from the position: the
+    /// texture coordinates aren't read (0).
+    ///
+    /// # Safety
+    /// The `count` vertices' positions must be readable, at addresses that
+    /// are multiples of 4.
+    #[inline(always)]
+    pub unsafe fn gather_positions(first: *const u8, stride: usize, count: usize, position_offset: usize) -> Fields4 {
+        let [x, y, z] = F4::gather_xyz([0, 1, 2, 3].map(|lane: usize| first.add(lane.min(count - 1) * stride + position_offset).cast::<f32>()));
+        Fields4 { x, y, z, u: F4::splat(0.0), v: F4::splat(0.0) }
+    }
+}
+
 /// Four vertices' texgen sources where they come from the normals
 /// (`Texgen::normal_source`), lane by lane.
 #[derive(Clone, Copy)]
@@ -239,6 +254,19 @@ impl F4 {
         let v = vld1_lane_s16::<2>(at[2], v);
         let v = vld1_lane_s16::<3>(at[3], v);
         F4(vcvtq_f32_s32(vmovl_s16(v)))
+    }
+
+    /// The three floats at each of `at` (4-byte aligned): the first of each,
+    /// the second, the third.
+    #[inline(always)]
+    unsafe fn gather_xyz(at: [*const f32; 4]) -> [F4; 3] {
+        use core::arch::arm::{float32x4x3_t, vdupq_n_f32, vld3q_lane_f32};
+        let zero = vdupq_n_f32(0.0);
+        let v = vld3q_lane_f32::<0>(at[0], float32x4x3_t(zero, zero, zero));
+        let v = vld3q_lane_f32::<1>(at[1], v);
+        let v = vld3q_lane_f32::<2>(at[2], v);
+        let v = vld3q_lane_f32::<3>(at[3], v);
+        [F4(v.0), F4(v.1), F4(v.2)]
     }
 
     /// The u16s at `at` (2-byte aligned), each `as f32`.
@@ -440,6 +468,11 @@ impl F4 {
     #[inline(always)]
     pub(crate) unsafe fn gather_i16(at: [*const i16; 4]) -> F4 {
         F4(at.map(|at| at.read_unaligned() as f32))
+    }
+
+    #[inline(always)]
+    unsafe fn gather_xyz(at: [*const f32; 4]) -> [F4; 3] {
+        [0, 1, 2].map(|row| F4(at.map(|at| at.add(row).read_unaligned())))
     }
 
     #[inline(always)]
