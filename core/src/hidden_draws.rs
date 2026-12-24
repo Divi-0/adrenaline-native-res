@@ -562,7 +562,10 @@ pub fn find_with_backdrops(frame: &Frame, texture_rows: &dyn Fn(usize) -> u16, p
         // occluder, their depths unknown here.
         let screen_space = draw.flags & (draw_flags::RAW_VERTICES | draw_flags::CACHED_VERTICES) == 0 && draw.transform == 0;
         if !screen_space {
-            if index < backdrops && draw.flags & draw_flags::RAW_VERTICES != 0 && may_occlude(frame, draw, true) {
+            // (Skinned or not facing the screen: no backdrop, known before its
+            // index words are read for their number.)
+            let faces = || frame.raw_transform_of(draw).is_some_and(|(transform, camera)| crate::facing::faces_screen(transform, camera));
+            if index < backdrops && draw.flags & draw_flags::RAW_VERTICES != 0 && draw.bones == 0 && replaces_colors(draw) && faces() && may_occlude(frame, draw, true) {
                 if let Some(count) = facing_corners(frame, draw, psp_ram, &mut corners) {
                     if let Some(overwrites_depth) = occluder(frame, draw, &corners[..count], &depths, texture_rows) {
                         settle_before(frame, settled, index, overwrites_depth, texture_rows, out);
