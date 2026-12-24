@@ -8,11 +8,12 @@
 //! (`black_texels`: 2,360 of 2,655 there), only the corners of the others
 //! are needed: `place_used`.
 //!
-//! The same bits as the scalar functions: the same single-precision
+//! The same numbers as the scalar functions: the same single-precision
 //! operations in the same order. NEON takes a denormal for 0, which gives
 //! the same position (a position is only converted, compared and, on a sample
-//! line, added to; else its own bits stay; times `scale` a denormal is 0); a texture coordinate that comes
-//! out denormal (below 1.2e-38) is 0.
+//! line, added to; else its own bits stay; times `scale` a denormal is 0); a
+//! texture coordinate that comes out denormal (below 1.2e-38) is 0. A NaN
+//! stays one, with other bits.
 
 use crate::frame::FrameVertex;
 use crate::texgen_run::F4;
@@ -272,8 +273,12 @@ mod tests {
 
     #[test]
     fn a_colored_run_gives_the_bits_of_the_scalar_corners() {
-        // (NEON takes a denormal for 0.)
-        let flushed = |value: f32| if value.abs() < f32::MIN_POSITIVE { 0.0f32.copysign(value) } else { value }.to_bits();
+        // (NEON takes a denormal for 0 and writes one NaN for all of them.)
+        let flushed = |value: f32| match value {
+            _ if value.is_nan() => f32::NAN.to_bits(),
+            _ if value.abs() < f32::MIN_POSITIVE => 0.0f32.copysign(value).to_bits(),
+            _ => value.to_bits(),
+        };
         let corners = corners();
         for placing in placings() {
             for part in [&corners[..], &corners[..3], &corners[..1], &corners[..0]] {
@@ -281,8 +286,8 @@ mod tests {
                 place_colored(part, &mut out, &placing, 2.0);
                 for (out, corner) in out.iter().zip(part) {
                     let placed = placing.corner(corner);
-                    let expected = [flushed(placed.x * 2.0), flushed(placed.y * 2.0), ((1.0 - corner.z) * 0.5).to_bits(), corner.color];
-                    let out = [flushed(f32::from_bits(out[0])), flushed(f32::from_bits(out[1])), out[2], out[3]];
+                    let expected = [flushed(placed.x * 2.0), flushed(placed.y * 2.0), flushed((1.0 - corner.z) * 0.5), corner.color];
+                    let out = [flushed(f32::from_bits(out[0])), flushed(f32::from_bits(out[1])), flushed(f32::from_bits(out[2])), out[3]];
                     assert_eq!(out, expected, "{placing:?} {corner:?}");
                 }
             }
