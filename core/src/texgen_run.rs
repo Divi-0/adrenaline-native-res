@@ -226,6 +226,65 @@ impl F4 {
         }
     }
 
+    /// The four floats at `at` (4-byte aligned).
+    #[inline(always)]
+    pub(crate) unsafe fn load(at: *const f32) -> F4 {
+        F4(core::arch::arm::vld1q_f32(at))
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn store_at(self, at: *mut f32) {
+        core::arch::arm::vst1q_f32(at, self.0)
+    }
+
+    /// Lanes 0, 1 of self, then 0, 1 of `other`.
+    #[inline(always)]
+    pub(crate) fn low_with_low(self, other: F4) -> F4 {
+        use core::arch::arm::{vcombine_f32, vget_low_f32};
+        unsafe { F4(vcombine_f32(vget_low_f32(self.0), vget_low_f32(other.0))) }
+    }
+
+    /// Lanes 0, 1 of self, then 2, 3 of `other`.
+    #[inline(always)]
+    pub(crate) fn low_with_high(self, other: F4) -> F4 {
+        use core::arch::arm::{vcombine_f32, vget_high_f32, vget_low_f32};
+        unsafe { F4(vcombine_f32(vget_low_f32(self.0), vget_high_f32(other.0))) }
+    }
+
+    /// Lanes 2, 3 of self, then 2, 3 of `other`.
+    #[inline(always)]
+    pub(crate) fn high_with_high(self, other: F4) -> F4 {
+        use core::arch::arm::{vcombine_f32, vget_high_f32};
+        unsafe { F4(vcombine_f32(vget_high_f32(self.0), vget_high_f32(other.0))) }
+    }
+
+    /// Lane 0 of self, of `other`, lane 2 of self, of `other`.
+    #[inline(always)]
+    pub(crate) fn evens_with_evens(self, other: F4) -> F4 {
+        unsafe { F4(core::arch::arm::vtrnq_f32(self.0, other.0).0) }
+    }
+
+    /// `(self as i32).wrapping_add(plus) as f32` per lane.
+    #[inline(always)]
+    pub(crate) fn whole_plus(self, plus: [i32; 4]) -> F4 {
+        use core::arch::arm::{vaddq_s32, vcvtq_f32_s32, vcvtq_s32_f32, vld1q_s32};
+        unsafe { F4(vcvtq_f32_s32(vaddq_s32(vcvtq_s32_f32(self.0), vld1q_s32(plus.as_ptr())))) }
+    }
+
+    /// `above` in the lanes where self > `than`, else `not`.
+    #[inline(always)]
+    pub(crate) fn where_above(self, than: F4, above: F4, not: F4) -> F4 {
+        use core::arch::arm::{vbslq_f32, vcgtq_f32};
+        unsafe { F4(vbslq_f32(vcgtq_f32(self.0, than.0), above.0, not.0)) }
+    }
+
+    /// `equal` in the lanes where self is `value`, else `not`.
+    #[inline(always)]
+    pub(crate) fn where_equal(self, value: f32, equal: F4, not: F4) -> F4 {
+        use core::arch::arm::{vbslq_f32, vceqq_f32, vdupq_n_f32};
+        unsafe { F4(vbslq_f32(vceqq_f32(self.0, vdupq_n_f32(value)), equal.0, not.0)) }
+    }
+
     /// The bits as lanes (ARM registers into NEON).
     #[inline(always)]
     fn from_bits(lanes: [u32; 4]) -> F4 {
@@ -297,7 +356,7 @@ impl F4 {
     }
 
     #[inline(always)]
-    fn mul(self, other: F4) -> F4 {
+    pub(crate) fn mul(self, other: F4) -> F4 {
         unsafe { F4(core::arch::arm::vmulq_f32(self.0, other.0)) }
     }
 
@@ -308,7 +367,7 @@ impl F4 {
     }
 
     #[inline(always)]
-    fn sub(self, other: F4) -> F4 {
+    pub(crate) fn sub(self, other: F4) -> F4 {
         unsafe { F4(core::arch::arm::vsubq_f32(self.0, other.0)) }
     }
 
@@ -456,6 +515,51 @@ impl F4 {
     }
 
     #[inline(always)]
+    pub(crate) unsafe fn load(at: *const f32) -> F4 {
+        F4((at as *const [f32; 4]).read_unaligned())
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn store_at(self, at: *mut f32) {
+        (at as *mut [f32; 4]).write_unaligned(self.0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn low_with_low(self, other: F4) -> F4 {
+        F4([self.0[0], self.0[1], other.0[0], other.0[1]])
+    }
+
+    #[inline(always)]
+    pub(crate) fn low_with_high(self, other: F4) -> F4 {
+        F4([self.0[0], self.0[1], other.0[2], other.0[3]])
+    }
+
+    #[inline(always)]
+    pub(crate) fn high_with_high(self, other: F4) -> F4 {
+        F4([self.0[2], self.0[3], other.0[2], other.0[3]])
+    }
+
+    #[inline(always)]
+    pub(crate) fn evens_with_evens(self, other: F4) -> F4 {
+        F4([self.0[0], other.0[0], self.0[2], other.0[2]])
+    }
+
+    #[inline(always)]
+    pub(crate) fn whole_plus(self, plus: [i32; 4]) -> F4 {
+        F4(core::array::from_fn(|lane| (self.0[lane] as i32).wrapping_add(plus[lane]) as f32))
+    }
+
+    #[inline(always)]
+    pub(crate) fn where_above(self, than: F4, above: F4, not: F4) -> F4 {
+        F4(core::array::from_fn(|lane| if self.0[lane] > than.0[lane] { above.0[lane] } else { not.0[lane] }))
+    }
+
+    #[inline(always)]
+    pub(crate) fn where_equal(self, value: f32, equal: F4, not: F4) -> F4 {
+        F4(core::array::from_fn(|lane| if self.0[lane] == value { equal.0[lane] } else { not.0[lane] }))
+    }
+
+    #[inline(always)]
     fn from_bits(lanes: [u32; 4]) -> F4 {
         F4(lanes.map(f32::from_bits))
     }
@@ -501,7 +605,7 @@ impl F4 {
     }
 
     #[inline(always)]
-    fn mul(self, other: F4) -> F4 {
+    pub(crate) fn mul(self, other: F4) -> F4 {
         self.zip(other, |a, b| a * b)
     }
 
@@ -511,7 +615,7 @@ impl F4 {
     }
 
     #[inline(always)]
-    fn sub(self, other: F4) -> F4 {
+    pub(crate) fn sub(self, other: F4) -> F4 {
         self.zip(other, |a, b| a - b)
     }
 

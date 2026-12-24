@@ -23,6 +23,7 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use nativeres_core::black_texels::BlackOutside;
+use nativeres_core::corner_run::{self, Placing};
 use nativeres_core::debug_hooks::{step, steps};
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use nativeres_core::lit_tiles::{TileRect, Tiles, COLUMNS, ROWS};
@@ -184,6 +185,13 @@ pub(crate) fn draw_memo(bit: u32) -> bool {
 /// GPU reads the same values either way. 0: a fresh buffer every time, as
 /// before.
 pub static UNIFORM_REUSE: AtomicU8 = AtomicU8::new(1);
+
+/// Debug `cornerruns 0-3` (3, default): how draws' own corners go into
+/// the frame pool (core `corner_run`, the same bits). Bit 0: placed two
+/// at a time in NEON; bit 1: only those of the triangles the black-texel cull
+/// left. 0: one after another on the VFP, all of them, as before.
+/// (renderstats `corners_placed`, `corners_left`.)
+pub static CORNER_RUNS: AtomicU8 = AtomicU8::new(3);
 
 /// Fragment default uniform buffers reserved so far (display thread;
 /// wraps): a read draw's kept buffer must still be the one in use.
@@ -4042,8 +4050,16 @@ impl Draws {
     /// sure). The texture coordinates moved by `uv_shift` (core ge_grid
     /// `shift`). Screen-space corners where the GE puts them with `positions`
     /// (the viewport centre and `Draws::positions`, core ge_math
-    /// `corner_position`). None if the pool is full.
-    fn textured_vertices(frame: &Frame, draw: &Draw, uv_scale: [f32; 2], uv_shift: [f32; 2], positions: Option<(Option<(f32, f32)>, (bool, bool))>) -> Option<&'static mut [FrameVertex]> {
+    /// `corner_position`). `used`: the only indices drawn, if not all; the
+    /// other corners' places may stay unwritten. None if the pool is full.
+    fn textured_vertices(
+        frame: &Frame,
+        draw: &Draw,
+        uv_scale: [f32; 2],
+        uv_shift: [f32; 2],
+        positions: Option<(Option<(f32, f32)>, (bool, bool))>,
+        used: Option<&[u16]>,
+    ) -> Option<&'static mut [FrameVertex]> {
         let first = draw.first_vertex as usize;
         let vertices = frame.vertices.get(first..first.checked_add(draw.vertex_count as usize)?)?;
         let out = frame_pool_alloc(draw.vertex_count * core::mem::size_of::<FrameVertex>() as u32, 16) as *mut FrameVertex;
@@ -4052,6 +4068,19 @@ impl Draws {
         }
         // Safe: the pool gave room for `vertex_count` vertices.
         let out = unsafe { core::slice::from_raw_parts_mut(out, vertices.len()) };
+        if CORNER_RUNS.load(Ordering::Relaxed) != 0 {
+            let (centre, ways) = positions.unwrap_or((None, (false, false)));
+            let placing = Placing { centre, ways, uv_scale, uv_shift };
+            match used {
+                Some(used) if used.len() < vertices.len() => {
+                    corner_run::place_used(vertices, used, out, &placing);
+                    stats().corners_left += (vertices.len() - used.len()) as u32;
+                }
+                _ => corner_run::place_all(vertices, out, &placing),
+            }
+            stats().corners_placed += vertices.len() as u32;
+            return Some(out);
+        }
         out.copy_from_slice(vertices);
         if uv_scale != [1.0, 1.0] {
             for vertex in out.iter_mut() {
@@ -5077,22 +5106,29 @@ impl Draws {
                 let made = made.filter(|made| (made.uv_scale, made.uv_shift, made.positions) == (uv_scale, self.uv_shift, self.positions));
                 let made = made.map(|made| unsafe { core::slice::from_raw_parts_mut(made.vertices, draw.vertex_count as usize) });
                 let first_time = made.is_none();
-                let Some(vertices) = made.or_else(|| Self::textured_vertices(frame, draw, if transform.is_some() { [1.0, 1.0] } else { uv_scale }, self.uv_shift, positions))
+                let keep_inside = smooth_textures() && draw.flags & draw_flags::RECTANGLES != 0;
+                let mut used = None;
+                // Triangles sampling black texels only (frame_loop.rs
+                // `black_outside`; screen-space vertices of its own), read
+                // from the frame's vertices, before they are copied: only
+                // the corners of the others are.
+                if let Some(black) = black.filter(|_| transform.is_none()) {
+                    let first = draw.first_vertex as usize;
+                    if let Some(vertex_source) = frame.vertices.get(first..first + draw.vertex_count as usize) {
+                        let in_tiles = BLACK_TILES.load(Ordering::Relaxed) && self.whole_target_open();
+                        (indices, index_count, black_tiles) = cull_black_triangles(draw, vertex_source, source, indices, index_count, &black, in_tiles);
+                        if !keep_inside && CORNER_RUNS.load(Ordering::Relaxed) & 2 != 0 {
+                            // Safe: that many indices.
+                            used = Some(unsafe { core::slice::from_raw_parts(indices, index_count as usize) });
+                        }
+                    }
+                }
+                let Some(vertices) =
+                    made.or_else(|| Self::textured_vertices(frame, draw, if transform.is_some() { [1.0, 1.0] } else { uv_scale }, self.uv_shift, positions, used))
                 else {
                     return; // the frame pool is full
                 };
-                // Triangles sampling black texels only (frame_loop.rs
-                // `black_outside`; screen-space vertices of its own), read
-                // from the frame's vertices: the same as the copy, and just
-                // read by it.
-                if let Some(black) = black.filter(|_| transform.is_none()) {
-                    let first = draw.first_vertex as usize;
-                    if let Some(vertex_source) = frame.vertices.get(first..first + vertices.len()) {
-                        let in_tiles = BLACK_TILES.load(Ordering::Relaxed) && self.whole_target_open();
-                        (indices, index_count, black_tiles) = cull_black_triangles(draw, vertex_source, source, indices, index_count, &black, in_tiles);
-                    }
-                }
-                if smooth_textures() && draw.flags & draw_flags::RECTANGLES != 0 {
+                if keep_inside {
                     keep_filter_inside_sprites(vertices, &texture.gxm);
                 } else if first_time && transform.is_none() && grid.is_none() && near.is_none() {
                     self.made_shades.keep(draw, MadeShade {
@@ -5740,9 +5776,17 @@ impl Draws {
         }
         // Safe: the pool gave room for them.
         let out_slice = unsafe { core::slice::from_raw_parts_mut(out, vertices.len()) };
-        for (out, vertex) in out_slice.iter_mut().zip(vertices) {
-            let (x, y) = nativeres_core::ge_math::corner_position(vertex.x, vertex.y, centre, self.positions);
-            *out = basic_programs::ColorVertex { x: x * SCALE, y: y * SCALE, z: gpu_depth(vertex.z), color: vertex.color };
+        if CORNER_RUNS.load(Ordering::Relaxed) != 0 {
+            let placing = Placing { centre, ways: self.positions, uv_scale: [1.0, 1.0], uv_shift: [0.0; 2] };
+            // Safe: the same room as words (four a vertex, repr(C)).
+            let words = unsafe { core::slice::from_raw_parts_mut(out as *mut [u32; 4], vertices.len()) };
+            corner_run::place_colored(vertices, words, &placing, SCALE);
+            stats().corners_placed += vertices.len() as u32;
+        } else {
+            for (out, vertex) in out_slice.iter_mut().zip(vertices) {
+                let (x, y) = nativeres_core::ge_math::corner_position(vertex.x, vertex.y, centre, self.positions);
+                *out = basic_programs::ColorVertex { x: x * SCALE, y: y * SCALE, z: gpu_depth(vertex.z), color: vertex.color };
+            }
         }
         if let Some((runs, _)) = &runs {
             // The source's term in place of the color (neighbors mostly share it).
