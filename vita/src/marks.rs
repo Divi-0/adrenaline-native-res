@@ -159,8 +159,14 @@ impl Tracker {
         })
     }
 
-    /// `draw` was drawn into the screen.
+    /// Whether this frame's marks are followed: else `pass` and `note` have
+    /// nothing to do.
     #[inline(always)]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// `draw` was drawn into the screen.
     pub fn note(&mut self, frame: &Frame, draw: &Draw) {
         if self.active {
             self.fresh.note(frame, draw, || draw::in_place(frame, draw));

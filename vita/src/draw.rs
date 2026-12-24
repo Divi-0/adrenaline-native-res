@@ -23,6 +23,7 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use nativeres_core::black_texels::BlackOutside;
+use nativeres_core::debug_hooks::{step, steps};
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use nativeres_core::lit_tiles::{TileRect, Tiles, COLUMNS, ROWS};
 use nativeres_core::stencil_tiles::{self, Part};
@@ -35,6 +36,7 @@ use nativeres_core::frame::{
     write_strip_list,
 };
 use nativeres_core::texture;
+use nativeres_core::light_kind::{self, LightKinds};
 use nativeres_core::opaque_source::{
     alpha_test_is_one_sided, alpha_test_lets_255_pass, for_opaque_source, lowest_vertex_alpha, raw_vertex_span, samples_only_rows, used_alphas_reach, used_alphas_reach_batched,
 
@@ -176,6 +178,15 @@ pub mod memos {
     pub const UNIFORMS: u32 = 128;
     /// The raw program of an earlier draw of the scene (`RAW_CHOICES`).
     pub const PROGRAMS: u32 = 256;
+    /// How an object lies on the screen (core `facing::Look`), for all its
+    /// draws, asked before a draw's vertices are looked up.
+    pub const LOOK: u32 = 512;
+    /// No texture asked for its size where no setting needs it (core
+    /// `ge_grid::asks_textures`).
+    pub const NO_FILTER: u32 = 1024;
+    /// A draw's kind by what is asked of its light set and texture (core
+    /// `light_kind`), not by which they are.
+    pub const FEWER_KINDS: u32 = 2048;
 }
 
 pub(crate) fn draw_memo(bit: u32) -> bool {
@@ -343,7 +354,7 @@ pub static RAW_PLAIN: AtomicI32 = AtomicI32::new(1);
 /// the plain and the full program, as before. 1 = on (default).
 pub static RAW_VARIANTS: AtomicI32 = AtomicI32::new(1);
 
-/// Lit one- and four-bone draws whose light set is flat (`flat_lights`) get
+/// Lit one- and four-bone draws whose light set is flat (core `light_kind::is_flat`) get
 /// the flat programs (`RawVariant::Lit1Flat` / `Lit4Flat`: no pow, three
 /// lights; the same picture). 1 = on (default), 0 = the general ones.
 pub static RAW_FLAT_LIGHTS: AtomicI32 = AtomicI32::new(1);
@@ -1803,7 +1814,7 @@ fn separate_specular(frame: &Frame, draw: &Draw) -> bool {
     } else {
         None
     };
-    lights.is_some_and(|lights| lights.material_specular[3] > 0.5)
+    lights.is_some_and(light_kind::separates_specular)
 }
 
 /// Whether `draw`'s fragments can get a specular part (vSpecular other than
@@ -1822,7 +1833,7 @@ fn specular_part(frame: &Frame, draw: &Draw) -> bool {
     } else {
         None
     };
-    lights.is_some_and(|lights| lights.material_specular[3] > 0.5 && lights.specular.iter().any(|light| light[3] > 0.5))
+    lights.is_some_and(light_kind::has_specular_part)
 }
 
 /// Measuring only (0 = off): our scene draws only
@@ -1975,6 +1986,9 @@ struct GxmState {
     uv_scale: [f32; 2],
     /// The object (with its camera) the raw programs' uniforms were set for.
     raw_transform: *const RawTransform,
+    /// The object last asked how it lies on the screen, and the answer
+    /// (`Draws::look`).
+    look: (*const RawTransform, nativeres_core::facing::Look),
     /// The colour rules the raw programs' uniforms were set for.
     raw_colors: *const RawColors,
     /// The bones the raw program's uniforms were set for (`Draw::bones`; 0:
@@ -2066,6 +2080,7 @@ const FORGOTTEN: GxmState = GxmState {
     transform: null(),
     uv_scale: [0.0; 2],
     raw_transform: null(),
+    look: (null(), nativeres_core::facing::Look { faces: false, constant_w: false }),
     raw_colors: null(),
     bones: 0,
     raw_viewport: None,
@@ -2112,14 +2127,18 @@ impl MadeShades {
         [draw.first_vertex, draw.first_index, draw.vertex_count, draw.index_count]
     }
 
-    fn find(&self, draw: &Draw) -> Option<MadeShade> {
+    /// (By reference: nearly every draw asks, for nothing. What `keep` wrote
+    /// it leaves alone until the next frame's `Pass::Shade`, so `find`'s
+    /// answer, which only `Pass::Behind` gets, may outlive the borrow.)
+    fn find(&self, draw: &Draw) -> Option<&'static MadeShade> {
         if self.pass != Pass::Behind || draw.flags & draw_flags::RAW_VERTICES != 0 {
             return None;
         }
         let words = Self::words(draw);
         let index = self.draws[..self.count].iter().position(|kept| *kept == words)?;
-        // Safe: written by `keep`, which counted it.
-        Some(unsafe { self.made[index].assume_init() })
+        // Safe: written by `keep`, which counted it; in the static `Draws`,
+        // not written while the draw it is found for is drawn.
+        Some(unsafe { &*self.made[index].as_ptr() })
     }
 
     fn keep(&mut self, draw: &Draw, made: MadeShade) {
@@ -2491,6 +2510,9 @@ const NO_KIND: DrawKind = DrawKind {
 /// Speed has 26). Display thread only.
 static KINDS: SingleThreaded<Kept<8, 128, DrawKind>> = SingleThreaded::new(Kept::new(NO_KIND));
 
+/// The kinds of the scene's light sets, for `KINDS`. Display thread only.
+static LIGHT_KINDS: SingleThreaded<LightKinds> = SingleThreaded::new(LightKinds::new());
+
 /// The program's colour scale and fog colour: rgb the fog colour as the
 /// GE's 8-bit values (0..255, as `GeShade` computes with them), a colour
 /// scale 2 with colour doubling (the shader clamps the result, like the PSP).
@@ -2550,6 +2572,7 @@ impl Draws {
             KINDS.get().forget();
             NEAR_FOUND.get().forget();
             RAW_CHOICES.get().forget();
+            LIGHT_KINDS.get().forget();
         }
     }
 
@@ -2773,6 +2796,10 @@ impl Draws {
     /// size for it, magnified or not).
     fn use_ge_grid(&mut self, frame: &Frame, draw: &Draw, texture: &TextureObject, on_grid: bool, from_target: bool) -> bool {
         use nativeres_core::ge_grid;
+        if !ge_grid::asks_textures() && draw_memo(memos::NO_FILTER) {
+            (self.ge_filtered, self.uv_shift) = (false, [0.0; 2]);
+            return false;
+        }
         // Safe: a texture description of ours.
         let (width, height, levels) =
             unsafe { (gxm::sceGxmTextureGetWidth(&texture.gxm), gxm::sceGxmTextureGetHeight(&texture.gxm), gxm::sceGxmTextureGetMipmapCount(&texture.gxm)) };
@@ -3463,6 +3490,24 @@ impl Draws {
         self.state.raw_viewport = None;
     }
 
+    /// How raw `draw` lies on the screen; None: not a raw one, or
+    /// `memos::LOOK` off. Kept for the object it belongs to, whose matrices
+    /// stay as they are while the scene is drawn (as for
+    /// `GxmState::raw_transform`; forgotten with it).
+    #[inline]
+    fn look(&mut self, frame: &Frame, draw: &Draw) -> Option<nativeres_core::facing::Look> {
+        if draw.flags & draw_flags::RAW_VERTICES == 0 || !draw_memo(memos::LOOK) {
+            return None;
+        }
+        let transform: *const RawTransform = frame.raw_transform(draw.transform)?;
+        if transform != self.state.look.0 {
+            let (transform, camera) = frame.raw_transform_of(draw)?;
+            self.state.look = (transform, nativeres_core::facing::Look::of(transform, camera));
+            stats().looks += 1;
+        }
+        Some(self.state.look.1)
+    }
+
     /// The raw (or sprite) program for `draw` with its object and camera
     /// (`RawTransform`, `RawCamera`), colour rules and `fragment`. Uniforms
     /// only when one of them, the program (the format), the bones or the
@@ -3480,21 +3525,20 @@ impl Draws {
         uv_scale: [f32; 2],
         fragment: *const c_void,
     ) {
-        let (uniforms, skinning) = match set {
-            RawSetChoice::Raw(variant, color) => {
-                let raw = self.programs.raw_set(variant, color);
-                (raw.uniforms, Some(raw_skinning(raw)))
-            }
-            RawSetChoice::Sprites => (self.programs.sprites.uniforms, None),
-            RawSetChoice::FactorSprites => (self.programs.factor_sprites.uniforms, None),
+        step(steps::PROGRAMS, 0);
+        // (The other uniforms' places only where they are written, below.)
+        let wvp = match set {
+            RawSetChoice::Raw(variant, color) => self.programs.raw_set(variant, color).uniforms.wvp,
+            RawSetChoice::Sprites => self.programs.sprites.uniforms.wvp,
+            RawSetChoice::FactorSprites => self.programs.factor_sprites.uniforms.wvp,
         };
         let switched = program as *const c_void != self.state.vertex_program;
-        let facing = draw.bones == 0 && nativeres_core::facing::faces_screen(transform, camera);
+        let facing = draw.bones == 0 && self.look(frame, draw).map_or_else(|| nativeres_core::facing::faces_screen(transform, camera), |look| look.faces);
         let wanted = if facing { &FACING_CLIP_SPREAD } else { &RAW_CLIP_SPREAD };
         let spread = raw_clip_spread(wanted.load(Ordering::Relaxed), self.target_size.0 as f32 / 2.0, self.target_size.1 as f32 / 2.0);
         let matrix = self.raw_matrix(spread);
         // A switch reserves below (`switched`).
-        self.set_programs(program, uniforms.wvp, matrix, fragment, false);
+        self.set_programs(program, wvp, matrix, fragment, false);
         let bones_changed = !set.is_sprites() && draw.bones != self.state.bones;
         if switched
             || spread != self.state.raw_spread
@@ -3505,16 +3549,21 @@ impl Draws {
             || self.positions != self.state.positions
             || self.uv_shift != self.state.uv_shift
         {
+            step(steps::RESERVE, 0);
             let buffer = reserve_vertex_uniforms();
+            step(steps::VERTEX_UNIFORMS, 0);
             let format = VertexFormat(draw.vertex_format);
             // z, w: the corners' positions (nativeres_raw_v.cg GePosition).
             let format_uniform = [format.position_scale(), ((draw.vertex_format >> 2) & 7) as f32, self.positions.0 as u32 as f32, self.positions.1 as u32 as f32];
             // Texgen draws gone raw: their own (`RawColors::texgen`).
             let raw_uv = nativeres_core::raw_blocks::raw_uv_of(camera, format, colors);
             let (raw_uv, texgen_v) = nativeres_core::ge_grid::shifted_raw_uv(raw_uv, colors.texgen_v, colors.texgen_from_normal(), self.uv_shift);
-            let slots = match set {
-                RawSetChoice::Raw(variant, color) if draw_memo(memos::UNIFORMS) => self.programs.raw_set(variant, color).slots,
-                _ => None,
+            let (slots, lights) = match set {
+                RawSetChoice::Raw(variant, color) if draw_memo(memos::UNIFORMS) => {
+                    let raw = self.programs.raw_set(variant, color);
+                    (raw.slots, raw.variant.lights())
+                }
+                _ => (None, false),
             };
             if let Some((slots, to)) = slots.zip(crate::uniforms::direct(buffer)) {
                 let bones = if (draw.vertex_format >> 9) & 3 != 0 { frame.bones_of(draw) } else { &[] };
@@ -3528,12 +3577,20 @@ impl Draws {
                     format: format_uniform,
                     raw_uv,
                     texgen_v,
-                    lights: skinning.as_ref().filter(|skinning| skinning.variant.lights()).and_then(|_| raw_light_set(frame, transform)),
+                    lights: if lights { raw_light_set(frame, transform) } else { None },
                     bones: &bones[..bones.len().min(slots.bone_floats())],
                     weight_scale: WEIGHT_SCALES[((draw.vertex_format >> 9) & 3) as usize],
                 };
                 raw_uniforms::write(to, &slots, &values);
             } else {
+                let (uniforms, skinning) = match set {
+                    RawSetChoice::Raw(variant, color) => {
+                        let raw = self.programs.raw_set(variant, color);
+                        (raw.uniforms, Some(raw_skinning(raw)))
+                    }
+                    RawSetChoice::Sprites => (self.programs.sprites.uniforms, None),
+                    RawSetChoice::FactorSprites => (self.programs.factor_sprites.uniforms, None),
+                };
                 self.set_raw_uniforms_one_by_one(buffer, frame, draw, (&uniforms, skinning), matrix, (transform, camera), colors, uv_scale, &format_uniform, &raw_uv, &texgen_v);
             }
             self.state.raw_transform = transform;
@@ -3545,6 +3602,7 @@ impl Draws {
             self.state.positions = self.positions;
             self.state.uv_shift = self.uv_shift;
         }
+        step(steps::FRAGMENT_UNIFORMS, 0);
         self.use_raw_viewport(camera, spread);
     }
 
@@ -3617,11 +3675,11 @@ impl Draws {
         // `LightingRegisters::raw_ready`: at most four bones; recorded
         // so only while they exist, `make_arenas`).
         let point = lit_with_lights
-            && frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(has_point_lights);
+            && frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(light_kind::has_point_lights);
         if point {
             variant = variant.point();
         } else if variant != variant.flat() && RAW_FLAT_LIGHTS.load(Ordering::Relaxed) != 0 {
-            let flat = frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(flat_lights);
+            let flat = frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(light_kind::is_flat);
             if flat && self.programs.raw_set(variant.flat(), RawColor::Any).ready() {
                 variant = variant.flat();
             }
@@ -4254,8 +4312,11 @@ impl Draws {
         from_target: bool,
         black: Option<BlackOutside>,
     ) {
+        step(steps::GRID, 0);
         let convert_start = draw_clock();
-        let lit_tiles = self.lit_tiles.take();
+        // (Not `take` at once: nearly always none, and that moves the room of
+        // the tiles twice.)
+        let lit_tiles = if self.lit_tiles.is_some() { self.lit_tiles.take() } else { None };
         // One texel per PSP pixel at the texel centres: the nearest texel,
         // the PSP's own picture at 2x (core texel_grid).
         let on_grid;
@@ -4269,13 +4330,14 @@ impl Draws {
         if made.is_some_and(|made| made.nothing) {
             return;
         }
+        let off_grid = |draws: &mut Self| draws.look(frame, draw).is_some_and(|look| nativeres_core::texel_grid::is_off_grid(draw, look));
         let grid = match ahead {
             _ if made.is_some() => None,
             Ahead::Entry(entry) => entry.grid,
             Ahead::Nothing => None,
             // (Asked once for the draws that can't be on it, most of a 3D
             // scene: both calls below ask again.)
-            Ahead::Unknown if !nativeres_core::texel_grid::may_be_on_grid(frame, draw) => None,
+            Ahead::Unknown if off_grid(self) || !nativeres_core::texel_grid::may_be_on_grid(frame, draw) => None,
             Ahead::Unknown => {
                 use nativeres_core::texel_grid::{copy_in_place, grid_sampling_memo};
                 copy_in_place(frame, draw, &mut self.vertex_room, &mut |offset, bytes, room| read_raw(raw_window(frame, draw), offset, bytes, room));
@@ -4309,7 +4371,9 @@ impl Draws {
             }
             draw
         };
+        step(steps::FILTER, 0);
         let magnified = self.use_ge_grid(frame, draw, texture, grid.is_some(), from_target);
+        step(steps::INDICES, 0);
         // Triangles the GE samples off the texel's centre (core
         // `GridSampling`): the TEXEL_SNAP program, drawn per run of triangles
         // with the same offset (below), from a triangle list in the core's
@@ -4330,12 +4394,16 @@ impl Draws {
         let snap = snap.filter(|grid| index_count == 3 * grid.triangles as u32 && self.index_primitive == gxm::PRIMITIVE_TRIANGLES);
         let (mut indices, mut index_count) = (indices, index_count);
         // The only tiles it changes, if found (`BLACK_TILES`).
-        let mut black_tiles = made.and_then(|made| made.tiles);
+        let mut black_tiles = None;
+        if let Some(made) = made {
+            black_tiles = made.tiles;
+        }
         if skip(8) {
             return;
         }
         // Triangles next to the camera, as the GE cuts them or throws them
         // away (core near_cut): the draw without them, then their pieces.
+        step(steps::NEAR, 0);
         let near = if snap.is_none() && made.is_none() && !matches!(ahead, Ahead::Nothing) { self.near_pieces(frame, draw, source, uv_scale, ahead.entry()) } else { None };
         if let Some(near) = &near {
             if near.count == 0 && near.corner_count == 0 {
@@ -4347,6 +4415,7 @@ impl Draws {
         // Triangles whose corners all have alpha 0 in a blend that then
         // keeps the target: left out (core zero_alpha). (Not next to the
         // black-texel cull below, which reads the draw's own index list.)
+        step(steps::ZERO_ALPHA, 0);
         if made.is_none() && black.is_none() && snap.is_none() && turns.is_none() && near.is_none() {
             if let Some((list, count)) = self.cull_zero_alpha(frame, draw, source, indices, index_count) {
                 if count == 0 {
@@ -4366,6 +4435,7 @@ impl Draws {
             }
         }
         // A draw in the state of an earlier one: drawn as that was.
+        step(steps::KIND, 0);
         let plain = near.is_none() && grid.is_none() && black.is_none() && lit_tiles.is_none() && !from_target && uv_scale == [1.0, 1.0];
         let mut kind = if plain { self.kind_of(frame, draw, opaque_rows, lowest_alpha) } else { None };
         // What `fog_proven` says of the draw, once it was asked.
@@ -4375,17 +4445,20 @@ impl Draws {
             let kinds = unsafe { KINDS.get() };
             let mut known = kinds.find(*hash, words).copied();
             if known.is_some_and(|known| matches!(known.uniforms, KindUniforms::AsksFog)) {
+                step(steps::FOG, 0);
                 let proven = fog_proven(frame, draw, source);
                 fog_answer = Some(proven);
                 words[7] |= fog_answer_bits(proven);
                 *hash = nativeres_core::kept::hash(*words);
                 known = kinds.find(*hash, words).copied();
             }
+            step(steps::KIND, 0);
             if let Some(known) = known {
                 self.draw_known_kind(frame, draw, &known, texture, palette, indices, index_count, magnified);
                 return;
             }
         }
+        step(steps::DECIDE, 0);
         // What follows asked the draw's own vertices or object: the answer is
         // no other draw's.
         let mut by_vertices = false;
@@ -4479,6 +4552,7 @@ impl Draws {
             && choice.is_some_and(|variant| for_opaque_source(variant) != variant || wide_normal(variant))
             && OPAQUE_SOURCES.load(Ordering::Relaxed) != 0;
         let untest = tested && !masked && alpha_test_lets_255_pass(alpha_range) && OPAQUE_UNTESTED.load(Ordering::Relaxed) != 0;
+        step(steps::OPAQUE, 0);
         if opaque_rows != 0 && (unblend || untest) {
             by_vertices |= alpha_in_vertices;
             let start = draw_clock();
@@ -4534,6 +4608,7 @@ impl Draws {
             }
             stats().opaque_us += draw_clock().wrapping_sub(start);
         }
+        step(steps::CHOOSE, 0);
         // The fast frame-read programs test one side only (alpha from lo
         // up); other tests (less, equal, not equal) take the generic one.
         // (8-bit targets: GXM's blending then, as before; a stencil value
@@ -4585,7 +4660,9 @@ impl Draws {
         // pixels.
         if let Some(twin) = choice.and_then(ReadVariant::fogless_twin) {
             if draw.flags & (draw_flags::FOG | draw_flags::TEXTURED) == draw_flags::FOG | draw_flags::TEXTURED {
+                step(steps::FOG, 0);
                 let proven = fog_answer.unwrap_or_else(|| fog_proven(frame, draw, source));
+                step(steps::CHOOSE, 0);
                 if proven {
                     choice = Some(twin);
                 }
@@ -5058,6 +5135,7 @@ impl Draws {
                 check_stride = core::mem::size_of::<FrameVertex>() as u32;
                 check_tail = check_stride;
             } else {
+                step(steps::VERTICES, 0);
                 // The 3D program scales texture coordinates itself (uUvScale).
                 // (Screen-space corners only: the 3D program places its own.)
                 let positions = transform.is_none().then_some((ge_centre, self.positions));
@@ -5103,6 +5181,7 @@ impl Draws {
                 check_tail = check_stride;
             }
             stats().convert_us += draw_clock().wrapping_sub(convert_start);
+            step(steps::PROGRAMS, 0);
             self.use_draw_viewport();
             if !skip(2) {
                 match transform {
@@ -5135,8 +5214,10 @@ impl Draws {
 
         // Filter and wrap mode are per draw on the PSP, so set them on a copy.
         if !skip(4) {
+            step(steps::TEXTURE, 0);
             self.use_draw_texture(draw, texture, palette, linear, slope_levels);
         }
+        step(steps::ISSUE, 0);
 
         if checks && !check_region.is_null() && check_stride != 0 {
             // Safe: `indices` holds `index_count` indices (draw_indices).
@@ -5366,6 +5447,16 @@ impl Draws {
             return None;
         }
         let light_set = frame.raw_transform(draw.transform)?.light_set;
+        let (lights, opaque_rows, lowest_alpha) = if draw_memo(memos::FEWER_KINDS) {
+            // Safe: display thread only.
+            let lights = unsafe { LIGHT_KINDS.get() }.of(light_set, || light_set_number(frame, light_set as u32));
+            // (Of a raw draw only textures opaque in every row count,
+            // `samples_opaque_rows`; the lowest alpha is an alpha test's.)
+            let all_opaque = if opaque_rows == ALL_ROWS_OPAQUE { ALL_ROWS_OPAQUE } else { 0 };
+            (lights as u32, all_opaque, if draw.tests & test_flags::ALPHA_TEST != 0 { lowest_alpha } else { 0 })
+        } else {
+            (light_set as u32, opaque_rows, lowest_alpha)
+        };
         let words = [
             flags & !FREE,
             draw.blend,
@@ -5373,7 +5464,7 @@ impl Draws {
             if flags & draw_flags::FOG != 0 { draw.fog_color } else { 0 },
             draw.vertex_format,
             draw.raw_colors,
-            light_set as u32 | (opaque_rows as u32) << 16,
+            lights | (opaque_rows as u32) << 16,
             lowest_alpha as u32 | ((draw.framebuffer == shown_framebuffer_of(frame)) as u32) << 8 | (clips as u32) << 13,
         ];
         Some((nativeres_core::kept::hash(words), words))
@@ -5417,8 +5508,10 @@ impl Draws {
             }
         }
         if !skip(4) {
+            step(steps::TEXTURE, 0);
             self.use_draw_texture(draw, texture, palette, kind.linear, false);
         }
+        step(steps::ISSUE, 0);
         stats().generic_draws += kind.generic as u32;
         stats().kind_draws += 1;
         if skip(1) {
@@ -6433,23 +6526,6 @@ fn raw_variant(weights: u32, lit_with_lights: bool, plain: bool, variants: bool)
     }
 }
 
-/// Whether the flat programs (`RawVariant::Lit1Flat` / `Lit4Flat`,
-/// nativeres_raw_v.cg RAW_FLAT_LIGHTS) light with `lights` exactly as the
-/// general ones: the specular coefficient is 0 or less (the GE's pow is 1
-/// for every light) and the fourth light is all zeros (direction, colours,
-/// flags: it adds exactly 0; unused lights are zeros, `Lights::gpu`).
-fn flat_lights(lights: &GpuLights) -> bool {
-    let coefficient = lights.emissive[3];
-    let zeros = |values: &[f32; 4]| values.iter().all(|value| value.to_bits() == 0);
-    coefficient <= 0.0 && zeros(&lights.to_light[3]) && zeros(&lights.diffuse[3]) && zeros(&lights.specular[3])
-}
-
-/// Whether a light set has point lights (`GpuLights::to_light` w 1): only
-/// the point-light programs light with it.
-fn has_point_lights(lights: &GpuLights) -> bool {
-    lights.to_light.iter().any(|light| light[3] > 0.5)
-}
-
 /// The raw programs' uniforms beyond the ones the sprite program shares
 /// (the plain program has no lights).
 #[derive(Clone, Copy)]
@@ -6799,11 +6875,24 @@ pub fn psp_ram_for_gpu(address: u32) -> Option<&'static [u8]> {
 /// viewport. A draw of a frame still being recorded gets
 /// the answer it has in the finished one (`raw_window`, `indices`): one drawn
 /// with its float depth would not tie with the later ones at its depth.
+#[inline]
 pub fn draw_plane(frame: &Frame, draw: &Draw, indices: DrawIndices) {
-    use nativeres_core::plane_depth::{depths, Burst, Depths, Vertices};
     if draw.tests & test_flags::DEPTH_TEST == 0 {
         return; // (`draw_state` said none)
     }
+    // (core `depths` says `Several` to these: nothing to note, and their
+    // vertices needn't be looked up for it.)
+    if draws().look(frame, draw).is_some_and(|look| nativeres_core::plane_depth::is_several(draw, look.faces)) {
+        return;
+    }
+    find_plane(frame, draw, indices);
+}
+
+/// `draw_plane` of a draw that may have one.
+#[inline(never)]
+fn find_plane(frame: &Frame, draw: &Draw, indices: DrawIndices) {
+    use nativeres_core::plane_depth::{depths, Burst, Depths, Vertices};
+    let draws = draws();
     let vertices = if draw.flags & draw_flags::RAW_VERTICES != 0 {
         let burst: Option<Burst> = if draw.flags & draw_flags::RAW_PSP_RAM != 0 { Some(crate::platform::psp_copy) } else { None };
         // Safe: from the draw's first vertex to the end of the block the GPU
@@ -6820,7 +6909,6 @@ pub fn draw_plane(frame: &Frame, draw: &Draw, indices: DrawIndices) {
     let (Some(stored), Some(vertices)) = (indices.stored, vertices) else {
         return;
     };
-    let draws = draws();
     match depths(frame, draw, stored, vertices) {
         Depths::One(depth) => draws.plane = Some(depth),
         Depths::Facing => draws.layered = true,

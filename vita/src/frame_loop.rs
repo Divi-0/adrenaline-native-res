@@ -17,7 +17,7 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use nativeres_core::black_texels::{self, BlackOutside, TargetContents};
-use nativeres_core::debug_hooks::drain;
+use nativeres_core::debug_hooks::{drain, step, steps};
 use nativeres_core::blend::{self, BLEND_ENABLED};
 use nativeres_core::display_loop::AfterQuit;
 use nativeres_core::copy_back;
@@ -525,10 +525,12 @@ pub fn render_frame() -> bool {
     // Safe: the display thread's entry point; both references are passed
     // down, never taken again below.
     let (state, targets) = unsafe { (FRAME_LOOP.get(), targets::targets()) };
+    step(steps::WAIT, 0);
     let shown = state.render_frame(targets);
     // A frame begun early that this pass didn't finish (not drawn after
     // all): its scene ends before the display's own.
     state.abandon_early(targets, early::Abandon::NotDrawn);
+    step(steps::OUTSIDE, 0);
     shown
 }
 
@@ -746,6 +748,7 @@ impl FrameLoop {
 
     /// `draw_frame` from its start.
     fn draw_frame_full(&mut self, targets: &mut Targets, frame: &Frame) -> Outcome {
+        step(steps::FRAME, 0);
         self.render_count = self.render_count.wrapping_add(1);
         let render_count = self.render_count;
         // Until the GPU has finished this display frame, the recorded
@@ -1488,6 +1491,7 @@ impl FrameLoop {
         let mut marks = Pass::Plain;
         let draws = frame.with_missed_draws();
         for (i, pass) in late_sky::steps(range.start..range.end.min(draws.len()), late) {
+            step(steps::DRAW, i as u32);
             let draw = &draws[i];
             if pass != marks {
                 marks = pass;
@@ -1584,8 +1588,10 @@ impl FrameLoop {
                 stats().late_sky_draws += (i < late_sky.clear as usize) as u32;
                 stats().late_sky_again += (i > late_sky.clear as usize) as u32;
             }
+            step(steps::STATE, 0);
             let indices = draw::DrawIndices::of_frame(frame, draw, i);
             draw::draw_state(frame.vertices(), draw, indices); // scissor, depth, cull
+            step(steps::PLANE, 0);
             draw::draw_plane(frame, draw, indices);
             if skip & 16 != 0 {
                 continue;
@@ -1607,6 +1613,7 @@ impl FrameLoop {
                     let (texture, uv_scale) = if screen.is_null() { (self.textures[t], self.uv_scales[t]) } else { (screen, [1.0, 1.0]) };
                     // Triangles reading only black texels of that part
                     // that keep the target there: left out (core black_texels).
+                    step(steps::BLACK, 0);
                     let black = if screen.is_null() { None } else { self.black_outside(frame, draw, t) };
                     // Safe: textures from the cache or targets, alive this frame.
                     if let Some(texture) = unsafe { texture.as_ref() } {
@@ -1615,7 +1622,7 @@ impl FrameLoop {
                         }
                         // A pass over what a stencil mark covers: in the tiles
                         // that can hold one.
-                        let marked = if framebuffer == frame.shown_framebuffer { self.marks.pass(frame, draw) } else { None };
+                        let marked = if framebuffer == frame.shown_framebuffer && self.marks.is_active() { self.marks.pass(frame, draw) } else { None };
                         if let Some(pass) = marked {
                             draw::draw_marked(pass);
                         }
@@ -1627,8 +1634,10 @@ impl FrameLoop {
                 }
             } else if draw.flags & draw_flags::RAW_VERTICES != 0 {
                 // Raw untextured: as textured raw draws, of a white texture.
+                step(steps::COLORED, 0);
                 draw::draw_raw_colored(frame, draw, draw::DrawIndices::of_frame(frame, draw, i));
             } else {
+                step(steps::COLORED, 0);
                 // The glow buffer's fade, by its light (as of before it).
                 if i == frame.feedback.fade as usize && framebuffer == frame.feedback.framebuffer && LIT_TILES.load(Ordering::Relaxed) {
                     draw::glow_tiles(self.lit.tiles());
@@ -1641,11 +1650,16 @@ impl FrameLoop {
                 self.coats_fit = false; // its corners may lie elsewhere
                 stats().late_sky_misfits += 1;
             }
-            self.note_contents(frame, draw, false);
-            if framebuffer == frame.shown_framebuffer {
+            step(steps::CONTENTS, 0);
+            // (Asked here: the calls save every register to find nothing to do.)
+            if self.scene_offscreen.is_some() {
+                self.note_contents(frame, draw, false);
+            }
+            if framebuffer == frame.shown_framebuffer && self.marks.is_active() {
                 self.marks.note(frame, draw);
             }
         }
+        step(steps::SCENE, 0);
         if marks != Pass::Plain {
             draw::set_marks(Pass::Plain);
         }

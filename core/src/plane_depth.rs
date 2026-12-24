@@ -149,6 +149,12 @@ impl<'a> Vertices<'a> {
     }
 }
 
+/// Whether `depths` says `Several` to raw `draw` whatever its vertices:
+/// skinned, or not facing the screen (`faces`: core `facing::faces_screen`).
+pub fn is_several(draw: &Draw, faces: bool) -> bool {
+    draw.bones != 0 || !faces
+}
+
 /// What `draw`'s corners on the screen say about its depth, if it tests
 /// depth (`PLANE_DEPTH` on): CPU-made corners as they are, a transform's
 /// corners transformed, raw draws facing the screen (`facing::faces_screen`,
@@ -164,7 +170,7 @@ pub fn depths(frame: &Frame, draw: &Draw, stored: &[u16], vertices: Vertices) ->
             let Some((transform, camera)) = frame.raw_transform_of(draw) else {
                 return Depths::Several;
             };
-            if draw.bones != 0 || !crate::facing::faces_screen(transform, camera) {
+            if is_several(draw, crate::facing::faces_screen(transform, camera)) {
                 return Depths::Several;
             }
             let quick = if POSITIONS_ONLY.load(Ordering::Relaxed) { raw_walk(draw, stored, (transform, camera), bytes, burst) } else { None };
