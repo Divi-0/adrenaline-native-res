@@ -683,6 +683,29 @@ struct LineTiles {
 /// Debug `zerotexels`.
 pub static ZERO_TEXELS: AtomicI32 = AtomicI32::new(1);
 
+/// Alpha-tested draws whose test fails alpha 0 (core `zero_alpha::rejects_zero`)
+/// join that cull by their texels whatever they write: the GE writes no
+/// color, depth or stencil for a fragment that fails. God of War's shore
+/// layers of blend 0x0C0 ("alpha > 0x80", depth and stencil written) sample
+/// a 256x32 texture that is transparent but for a few spots: ~99 % of their
+/// fragments fail the test after the GE's filter, and 9 in 10 lie in
+/// triangles without a visible texel. Only draws whose texture has a mask
+/// (`TexelMask`) read their vertices for it. 1 = on (default), 0 = drawn, the
+/// test killing every fragment. Debug `testedtexels`.
+pub static TESTED_TEXELS: AtomicI32 = AtomicI32::new(1);
+
+/// What `Draws::zero_alpha_list` takes for a triangle without a visible fragment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TexelCull {
+    /// Three corners of alpha 0.
+    Off,
+    /// Those, and triangles that sample only transparent texels.
+    Too,
+    /// The same, but the draw is only worth reading if its texture has a mask:
+    /// an alpha-tested mesh, whose corners seldom fade out (`TESTED_TEXELS`).
+    Only,
+}
+
 /// The texel test for textured `draw` (no mip levels, its texture from the
 /// cache with a `TexelMask`): the raw values that are transparent (4-bit
 /// indices: those whose entry in the frame's palette has alpha 0). None if
@@ -3546,7 +3569,8 @@ impl Draws {
     /// `draw_indices`, drawn as `self.index_primitive`) without the
     /// triangles whose three corners end up with alpha 0, built in the frame
     /// pool, where a fragment of alpha 0 leaves the target as it is (core
-    /// `zero_alpha::keeps_target`; or fails the alpha test, `FADED_LAYERS`):
+    /// `zero_alpha::keeps_target`; or fails the alpha test, `FADED_LAYERS`,
+    /// `TESTED_TEXELS`):
     /// the same picture. Raw vertices by their
     /// own alpha bytes, where the colour rules keep 0 at 0 (God of War's
     /// cloud layer, ~40 short strips), the frame's screen-space vertices as
@@ -3570,20 +3594,30 @@ impl Draws {
         // (Only layers the CPU looked at for their depth already: 3D games
         // draw hundreds of alpha-tested meshes that never fade out.)
         let faded = || FADED_LAYERS.load(Ordering::Relaxed) != 0 && self.plane.is_some() && draw.flags & draw_flags::RAW_VERTICES != 0 && zero_alpha::rejects_zero(draw);
-        if !keeps_target && !faded() {
+        let tested = !keeps_target && draw.flags & draw_flags::TEXTURED != 0 && TESTED_TEXELS.load(Ordering::Relaxed) != 0 && zero_alpha::rejects_zero(draw);
+        let faded = !keeps_target && faded();
+        if !keeps_target && !tested && !faded {
             return None;
         }
         let start = draw_clock();
-        let list = self.zero_alpha_list(frame, draw, source, indices, index_count, keeps_target);
+        let texels = match (keeps_target, tested, faded) {
+            (false, false, _) => TexelCull::Off,
+            (false, true, false) => TexelCull::Only,
+            _ => TexelCull::Too,
+        };
+        let list = self.zero_alpha_list(frame, draw, source, indices, index_count, texels);
+        if tested && list.is_some() {
+            stats().tested0_draws += 1;
+        }
         stats().alpha0_us += draw_clock().wrapping_sub(start);
         list
     }
 
     /// `cull_zero_alpha` for a draw that writes nothing where its alpha is 0
-    /// (`by_texels`: the texels' too).
+    /// (`texel_cull`: whether that of its texels counts).
     /// Not inlined: its two index lists (16 KiB of stack) exist only while it runs.
     #[inline(never)]
-    fn zero_alpha_list(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, indices: *const u16, index_count: u32, by_texels: bool) -> Option<(*const u16, u32)> {
+    fn zero_alpha_list(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, indices: *const u16, index_count: u32, texel_cull: TexelCull) -> Option<(*const u16, u32)> {
         let stored = source.stored?;
         let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
         let strip = self.index_primitive == gxm::PRIMITIVE_TRIANGLE_STRIP;
@@ -3610,7 +3644,10 @@ impl Draws {
         if mode != 3 && remembered && !self.zero_alpha_memo.due(key, draw.index_count) {
             return None;
         }
-        let texels = if by_texels { texel_test(frame, draw) } else { None };
+        let texels = if texel_cull != TexelCull::Off { texel_test(frame, draw) } else { None };
+        if texels.is_none() && texel_cull == TexelCull::Only {
+            return None;
+        }
         // What is known of the corners: raw vertices' alpha bytes (where
         // the colour rules keep 0 at 0) and texture coordinates (where the
         // texel test applies), or the frame's vertices as they are.
