@@ -75,6 +75,13 @@ pub struct Raw3d {
     pub weights: [f32; MAX_WEIGHTS],
 }
 
+/// `VertexFormat::float_layout`: byte offsets in the vertex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloatLayout {
+    pub color_offset: u32,
+    pub position_offset: u32,
+}
+
 /// Where the fields of a format `VertexFormat::decode_common` handles are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommonLayout {
@@ -431,6 +438,17 @@ impl VertexFormat {
             position_offset: layout.position_offset,
             weight_count: if self.has_weights() { self.weight_count().min(MAX_WEIGHTS as u32) } else { 0 },
         })
+    }
+
+    /// Where position and colour lie in vertices with a float position, an
+    /// 8888 colour and no skinning weights, all of them at multiples of 4
+    /// from a vertex start that is one (`recorder::record_texgen_calls`; God
+    /// of War's, 0x1be). `None` for other formats.
+    pub fn float_layout(self, layout: &VertexLayout) -> Option<FloatLayout> {
+        let color_offset = layout.color_offset?;
+        let usable = !self.is_through() && self.position_format() == 3 && self.color_format() == 7 && !self.has_weights();
+        let aligned = (layout.size | color_offset | layout.position_offset) % 4 == 0;
+        (usable && aligned).then_some(FloatLayout { color_offset, position_offset: layout.position_offset })
     }
 
     /// `decode_3d` for a format with a `CommonLayout`, its colour format
