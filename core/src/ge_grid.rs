@@ -53,10 +53,14 @@ pub fn cut_for(rules: Rules, linear: bool) -> bool {
     rules.cut && (!linear || CUT_LINEAR.load(Ordering::Relaxed))
 }
 
-/// Centre texels (`CENTRE_TEXELS` above). Debug `centretexels`. On since
-/// 2026-12-21 (Persona 2's Velvet Room 1.781 -> 1.263 against Sony's
-/// picture); per game with the positions (game_quirks `ge_positions`).
-pub static CENTRE_TEXELS: AtomicBool = AtomicBool::new(true);
+/// Centre texels (`CENTRE_TEXELS` above). Debug `centretexels`. Off: on from
+/// 2026-12-21 to 2026-12-24 in every game, closer to Sony's pictures (Persona
+/// 2's Velvet Room 1.781 -> 1.263), but the longer programs cost 7 to 10 ms of
+/// GPU time a frame in 3D scenes (Need for Speed's race 15.9 -> 25.9,
+/// Monster Hunter's fly-over 10.4 -> 19.8, Mototrax's race 13.2 -> 20.3).
+/// Off, every draw takes its plain program, and none is looked through for
+/// magnified pixels.
+pub static CENTRE_TEXELS: AtomicBool = AtomicBool::new(false);
 
 /// The centre texels for draws with the bilinear filter too (true, the
 /// default), or for nearest ones only (false). Debug `centrelinear`.
@@ -936,6 +940,13 @@ mod tests {
         assert_eq!(uniform(256, 64, true)[..4], [4096.0, 1024.0, 0.5, 0.0]);
         assert!(applies(false, false, 1) && applies(false, false, 0));
         assert!(!applies(true, false, 0) && !applies(false, true, 0) && !applies(false, false, 4));
+    }
+
+    /// Off, every draw takes its plain program: the ones with the centre
+    /// texels cost 7 to 10 ms of GPU time a frame.
+    #[test]
+    fn the_centre_texels_are_off() {
+        assert!(!centre_for(true) && !centre_for(false));
     }
 
     /// Draws that read one of our targets never take the centre texels.

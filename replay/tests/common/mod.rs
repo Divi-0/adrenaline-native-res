@@ -41,7 +41,8 @@ pub const MODES: [Mode; 2] = [
 ///   VRAM screen holds pieces of the next frame's HUD.
 /// - Persona 2: 8-bit blends as the GE's in every frame (core game_quirks.rs
 ///   `EXACT_BLEND_GAMES`): `--exact-blends`.
-/// - The GE's positions and centre texels (`ge_positions`), the texel cut's
+/// - The centre texels never (core ge_grid `CENTRE_TEXELS`, off in every game).
+/// - The GE's positions (`ge_positions`), the texel cut's
 ///   mean (`texel_shift`) and the GE's bilinear filter (`ge_textures`) by core game_quirks' own lists, for the title
 ///   ID in the scene's name: as the Vita draws the game.
 pub fn scene_flags(name: &str) -> Vec<&'static str> {
@@ -49,8 +50,9 @@ pub fn scene_flags(name: &str) -> Vec<&'static str> {
     let title_id = game.rsplit('_').next().unwrap_or(game).as_bytes();
     let mut flags = own_flags(name).to_vec();
     if !nativeres_core::game_quirks::ge_positions(title_id) {
-        flags.extend(["--no-ge-grid", "--no-sample-lines", "--no-centre-texels"]);
+        flags.extend(["--no-ge-grid", "--no-sample-lines"]);
     }
+    flags.push("--no-centre-texels");
     if nativeres_core::game_quirks::texel_shift(title_id) {
         flags.push("--texel-shift");
     }

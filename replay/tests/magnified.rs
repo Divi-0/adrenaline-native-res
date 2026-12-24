@@ -16,7 +16,9 @@ use std::process::Command;
 /// the output.
 fn replay(name: &str, dump: &Path, picture: &Path, plain: bool) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_replay"));
-    command.arg(dump).arg(picture).args(["--raw", "--twice"]).args(scene_flags(name));
+    command.arg(dump).arg(picture).args(["--raw", "--twice"]);
+    // (Off in every game: on here, the rule itself is tested.)
+    command.args(scene_flags(name).into_iter().filter(|&flag| flag != "--no-centre-texels")).arg("--centre-texels");
     if plain {
         command.env("REPLAY_PLAIN_PROGRAMS", "1");
     }

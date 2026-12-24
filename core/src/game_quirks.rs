@@ -126,15 +126,15 @@ pub fn exact_blends(title_id: &[u8]) -> bool {
     EXACT_BLEND_GAMES.contains(&&title_id[..length])
 }
 
-/// Games drawn without the GE's corner positions and texel rules (ge_math
-/// `GE_POSITIONS`, ge_grid `CENTRE_TEXELS`), at our float positions as
+/// Games drawn without the GE's corner positions (ge_math `GE_POSITIONS`;
+/// the centre texels are off in every game), at our float positions as
 /// before 2026-12-21. None: Kenka Bancho (ULUS10442) was here, farther from
 /// Sony's pictures with them alone (word game 1.22 -> 1.31, move list glow
 /// 0.93 -> 1.01); with the texel offset too (`SHIFTED_GAMES`) its pins hold.
 const FLOAT_POSITION_GAMES: &[&[u8]] = &[];
 
 /// Whether the game `title_id` (NUL-terminated or not) is drawn with the
-/// GE's positions and centre texels (not one of `FLOAT_POSITION_GAMES`).
+/// GE's positions (not one of `FLOAT_POSITION_GAMES`).
 pub fn ge_positions(title_id: &[u8]) -> bool {
     let length = title_id.iter().position(|&byte| byte == 0).unwrap_or(title_id.len());
     !FLOAT_POSITION_GAMES.contains(&&title_id[..length])

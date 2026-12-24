@@ -525,6 +525,10 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
             nativeres_core::ge_grid::TEXEL_SHIFT.store(on, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    // `--centre-texels`: the centre texels alone (off in every game; debug `centretexels 1`).
+    if std::env::args().any(|arg| arg == "--centre-texels") {
+        nativeres_core::ge_grid::CENTRE_TEXELS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // The texel rules one by one (debug `texelcut`, `nearesttie`, `centretexels`).
     for (flag, rule) in [
         ("--no-texel-cut", &nativeres_core::ge_grid::TEXEL_CUT),
