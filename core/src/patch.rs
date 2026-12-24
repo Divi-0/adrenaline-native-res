@@ -1232,11 +1232,11 @@ impl<M: PspMemory> PspMemory for CurveMemory<'_, M> {
         self.inner.defer_from(address, bytes, exact)
     }
 
-    fn redirect_source(&mut self, address: u32, bytes: u32) -> Option<u32> {
+    fn redirect_source(&mut self, address: u32, bytes: u32, format: VertexFormat) -> Option<u32> {
         if Self::is_own(address) {
             return None;
         }
-        self.inner.redirect_source(address, bytes)
+        self.inner.redirect_source(address, bytes, format)
     }
 
     fn zero_copy(&self, address: u32, bytes: u32) -> bool {

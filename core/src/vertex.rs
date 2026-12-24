@@ -315,6 +315,43 @@ impl VertexFormat {
         layout.position_offset + POSITION_SIZE[self.position_format()]
     }
 
+    /// For looking at eight vertices of many whether they were rewritten:
+    /// the byte in the vertex each look reads the word of. Every other one
+    /// on the position, its components in turn, so all of it whatever the
+    /// vertex holds besides; between them the other fields in turn (weights,
+    /// texture coordinates, colour, normal; at most four), a second look at
+    /// the same field on its next component. A vertex of positions alone:
+    /// all eight on them.
+    pub fn field_samples(self, layout: &VertexLayout) -> [u32; 8] {
+        const NONE: (u32, u32, u32) = (0, 0, 0);
+        // (offset, bytes per component, components)
+        let position = (layout.position_offset, POSITION_SIZE[self.position_format()] / 3, 3);
+        let mut others = [NONE; 4];
+        let mut count = 0;
+        let weights = WEIGHT_SIZE[self.weight_format()];
+        for field in [
+            (weights != 0).then_some((0, weights, self.weight_count())),
+            layout.texcoord_offset.map(|offset| (offset, TEXCOORD_SIZE[self.texcoord_format()] / 2, 2)),
+            layout.color_offset.map(|offset| (offset, COLOR_SIZE[self.color_format()], 1)),
+            layout.normal_offset.map(|offset| (offset, NORMAL_SIZE[self.normal_format()] / 3, 3)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            others[count] = field;
+            count += 1;
+        }
+        core::array::from_fn(|k| {
+            let turn = k / 2;
+            let ((offset, size, components), component) = match (k % 2, count) {
+                (0, _) => (position, turn),
+                (_, 0) => (position, turn + 1),
+                (_, count) => (others[turn % count], turn / count),
+            };
+            offset + size * (component as u32 % components)
+        })
+    }
+
     /// Reads the vertex at `address`. Only the through-mode (2D)
     /// interpretation of positions and texture coordinates is implemented.
     pub fn read(self, memory: &mut impl PspMemory, address: u32, layout: &VertexLayout) -> Option<Vertex> {

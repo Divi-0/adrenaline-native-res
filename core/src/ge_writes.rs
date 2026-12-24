@@ -20,6 +20,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use crate::block_cache::{BLOCK_SIZE, BLOCK_WORDS};
 use crate::called_lists::{CalledList, CALLED_WORDS};
 use crate::memory::{physical, PspMemory, RAM_END, RAM_START};
+use crate::vertex::VertexFormat;
 
 /// How many called lists (`called_lists`) a frame keeps; NFS: one.
 const MAX_CALLED_LISTS: usize = 4;
@@ -30,7 +31,7 @@ pub const MAX_WRITTEN_BLOCKS: usize = 32;
 
 /// How the capture reads what redirects supply (debug `uploadreads`; 0: as
 /// before 2026-12-24). The bytes are the same either way.
-pub static UPLOAD_READS: AtomicU32 = AtomicU32::new(SAMPLES_WHEN_ASKED | DEFER_FROM_SOURCE);
+pub static UPLOAD_READS: AtomicU32 = AtomicU32::new(SAMPLES_WHEN_ASKED | DEFER_FROM_SOURCE | SAMPLES_FIELDS);
 
 /// `UPLOAD_READS`: a source is sampled (`SourceSample`) when something asks
 /// for it first, with single loads, not at every transfer through the block
@@ -43,6 +44,17 @@ pub const SAMPLES_WHEN_ASKED: u32 = 1;
 /// the copier or the recorder, like any others in main RAM
 /// (`PspMemory::defer_from`), not by the walk.
 pub const DEFER_FROM_SOURCE: u32 = 2;
+
+/// `UPLOAD_READS`, with `SAMPLES_WHEN_ASKED`: the samples fall on the fields
+/// of the vertices asked for, the position always among them
+/// (`VertexFormat::field_samples`), and a source that changed must read the
+/// same for a while (`TRIAL`). Without it the samples are eight words spread
+/// evenly over the source, which can be the same word of a vertex each time:
+/// God of War's loincloth, 128 vertices of 20 bytes, has a sample every 16
+/// vertices, all on the texture coordinates, which stay, while the game
+/// writes new positions every frame. It passed as steady and was drawn from
+/// the game's memory, up to 100 ms after the capture.
+pub const SAMPLES_FIELDS: u32 = 4;
 
 /// How many redirects (`Redirect`) a frame may hold at once. A new one
 /// drops the older ones it covers whole (`redirect_write`), so uploads
@@ -83,9 +95,24 @@ pub const SOURCE_SAMPLES: usize = 512;
 #[derive(Clone, Copy)]
 struct SourceSample {
     source: u32,
-    bytes: u32,
+    /// Hash of the upload's length and the sampled words.
     sample: u32,
+    /// Uploads that must read the same after its last change before it
+    /// counts as steady again, and how many of them are still to come
+    /// (0: it is steady).
+    trial: u16,
+    left: u16,
 }
+
+/// The first and the longest `SourceSample::trial`: twice as long with every
+/// change that comes before the trial is over. A model loaded to the same
+/// place is drawn from there again after 8 uploads. God of War's loincloth
+/// has new positions at nearly every upload; where the game was late once
+/// and it read the same twice, it was drawn from memory the game wrote 18 ms
+/// later. Its trial soon is the longest (~20 minutes): not drawn in place
+/// when the player stands still either, so the first frame it moves again,
+/// which nobody can know at the capture, is right too.
+const TRIAL: core::ops::RangeInclusive<u16> = 8..=32_768;
 
 /// The blocks written by block transfers in the current frame.
 pub struct GeWrites {
@@ -114,6 +141,8 @@ pub struct GeWrites {
     /// Upload sources of earlier frames (kept over `clear`), placed by
     /// address (`sample_slot`).
     sources: [SourceSample; SOURCE_SAMPLES],
+    /// The fields to sample of the vertex format asked for last.
+    fields: SampledFields,
     /// The frame's called lists the plugin sent (`called_lists`).
     called: [CalledList; MAX_CALLED_LISTS],
     called_count: usize,
@@ -133,7 +162,8 @@ impl GeWrites {
             redirect_count: 0,
             redirect_low: u32::MAX,
             redirect_high: 0,
-            sources: [SourceSample { source: 0, bytes: 0, sample: 0 }; SOURCE_SAMPLES],
+            sources: [SourceSample { source: 0, sample: 0, trial: 0, left: 0 }; SOURCE_SAMPLES],
+            fields: SampledFields::NONE,
             called: [CalledList { address: 0, words: [0; CALLED_WORDS] }; MAX_CALLED_LISTS],
             called_count: 0,
         }
@@ -153,9 +183,10 @@ impl GeWrites {
         }
     }
 
-    /// Notes `sample` for the upload source `source` of `bytes`; true if the
-    /// same source was noted before with the same size and sample.
-    fn note_source(&mut self, source: u32, bytes: u32, sample: u32) -> bool {
+    /// Notes `sample` for the upload source `source`; true if it is steady:
+    /// noted before with the same sample, and through its trial (`TRIAL`,
+    /// with `SAMPLES_FIELDS`) if it ever had another.
+    fn note_source(&mut self, source: u32, sample: u32) -> bool {
         const PROBES: usize = 8;
         let home = ((source >> 4) as usize).wrapping_mul(0x9E37_79B1) >> 7;
         let slot = (0..PROBES)
@@ -163,8 +194,18 @@ impl GeWrites {
             .find(|&slot| self.sources[slot].source == source || self.sources[slot].source == 0)
             .unwrap_or(home % SOURCE_SAMPLES);
         let known = self.sources[slot];
-        self.sources[slot] = SourceSample { source, bytes, sample };
-        known.source == source && known.bytes == bytes && known.sample == sample
+        let seen = known.source == source;
+        let same = seen && known.sample == sample;
+        let (trial, left) = if seen && !same {
+            let trial = known.trial.saturating_mul(2).clamp(*TRIAL.start(), *TRIAL.end());
+            (trial, trial)
+        } else if same && known.left > 1 {
+            (known.trial, known.left - 1)
+        } else {
+            (0, 0) // new, or the trial is over
+        };
+        self.sources[slot] = SourceSample { source, sample, trial, left };
+        same && (left == 0 || UPLOAD_READS.load(Relaxed) & SAMPLES_FIELDS == 0)
     }
 
     /// Forgets all writes and counts (frame end, reset).
@@ -273,6 +314,38 @@ impl Default for GeWrites {
     }
 }
 
+/// Which byte of a vertex each of the eight samples reads
+/// (`VertexFormat::field_samples`), kept for the next source: most have the
+/// format of the one before.
+#[derive(Clone, Copy)]
+struct SampledFields {
+    format: VertexFormat,
+    /// Bytes per vertex; 0: nothing worked out yet.
+    stride: u32,
+    offsets: [u32; 8],
+}
+
+impl SampledFields {
+    const NONE: SampledFields = SampledFields { format: VertexFormat(0), stride: 0, offsets: [0; 8] };
+
+    fn of(format: VertexFormat) -> SampledFields {
+        let layout = format.layout();
+        SampledFields { format, stride: layout.size, offsets: format.field_samples(&layout) }
+    }
+
+    /// The words of a source of `bytes` bytes to sample when it holds
+    /// vertices of this format, one of them at `start`: one field each of
+    /// eight vertices spread over the source. (What lies before the first or
+    /// after the last vertex, a list or others, is sampled as if it were
+    /// vertices too: any word of the source serves.)
+    fn positions(&self, bytes: u32, start: u32) -> [usize; 8] {
+        let first = start % self.stride;
+        let count = bytes.saturating_sub(first) / self.stride;
+        let last_word = (bytes / 4).saturating_sub(1);
+        core::array::from_fn(|k| ((first + count * k as u32 / 8 * self.stride + self.offsets[k]) / 4).min(last_word) as usize)
+    }
+}
+
 /// PSP memory as the GE sees it: the blocks in `writes` replace what
 /// `inner` holds there. Writes go into `writes`.
 pub struct Overlaid<'a, M: PspMemory> {
@@ -283,16 +356,26 @@ pub struct Overlaid<'a, M: PspMemory> {
 impl<M: PspMemory> Overlaid<'_, M> {
     /// Whether `bytes` bytes at `source` (an upload's source) read as when
     /// they were sampled last (`GeWrites::note_source`), by eight words
-    /// spread over them. `single_loads`: read by themselves instead of
-    /// through the block cache (which reads the whole line of each).
-    fn sample_source(&mut self, source: u32, bytes: u32, single_loads: bool) -> bool {
-        let positions: [usize; 8] = core::array::from_fn(|k| (bytes / 4) as usize * k / 8);
+    /// spread over them: of `vertices` (a format and where its vertices
+    /// start in the source; `SAMPLES_FIELDS`), else evenly. `single_loads`:
+    /// read by themselves instead of through the block cache (which reads
+    /// the whole line of each).
+    fn sample_source(&mut self, source: u32, bytes: u32, vertices: Option<(VertexFormat, u32)>, single_loads: bool) -> bool {
+        let positions = match vertices {
+            Some((format, start)) => {
+                if self.writes.fields.stride == 0 || self.writes.fields.format.0 != format.0 {
+                    self.writes.fields = SampledFields::of(format);
+                }
+                self.writes.fields.positions(bytes, start)
+            }
+            None => core::array::from_fn(|k| (bytes / 4) as usize * k / 8),
+        };
         let mut words = [0u32; 8];
         if !single_loads || self.inner.read_samples(source, &positions, &mut words).is_none() {
             words = positions.map(|position| self.inner.read_u32(source + 4 * position as u32).unwrap_or(0));
         }
-        let sample = words.iter().fold(0x811C_9DC5u32, |sample, &word| (sample ^ word).wrapping_mul(0x0100_0193));
-        self.writes.note_source(source, bytes, sample)
+        let sample = words.iter().fold(0x811C_9DC5 ^ bytes, |sample, &word| (sample ^ word).wrapping_mul(0x0100_0193));
+        self.writes.note_source(source, sample)
     }
 
     /// The written block's slot for `block_address`, taking a new one (a
@@ -408,7 +491,7 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
     }
 
     /// Only from a steady source (`SourceSample`).
-    fn redirect_source(&mut self, address: u32, bytes: u32) -> Option<u32> {
+    fn redirect_source(&mut self, address: u32, bytes: u32, format: VertexFormat) -> Option<u32> {
         if bytes == 0 {
             return None;
         }
@@ -416,7 +499,8 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
         let redirect = self.writes.redirects[index];
         let steady = match redirect.steady {
             Steady::Unknown => {
-                let steady = self.sample_source(redirect.source, redirect.end - redirect.start, true);
+                let vertices = (UPLOAD_READS.load(Relaxed) & SAMPLES_FIELDS != 0).then_some((format, source - redirect.source));
+                let steady = self.sample_source(redirect.source, redirect.end - redirect.start, vertices, true);
                 self.writes.redirects[index].steady = if steady { Steady::Yes } else { Steady::No };
                 steady
             }
@@ -539,7 +623,7 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
         }
         let steady = if UPLOAD_READS.load(Relaxed) & SAMPLES_WHEN_ASKED != 0 {
             Steady::Unknown
-        } else if self.sample_source(source, bytes, false) {
+        } else if self.sample_source(source, bytes, None, false) {
             Steady::Yes
         } else {
             Steady::No
@@ -572,6 +656,10 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// God of War's loincloth: 16-bit texture coordinates and colour, 8-bit
+    /// normals, float positions, 20 bytes a vertex.
+    const CLOTH: VertexFormat = VertexFormat(0x1B9);
     use crate::memory::test_memory::TestMemory;
 
     const VRAM: u32 = 0x0415_4000;
@@ -755,7 +843,7 @@ mod tests {
             assert!(memory.redirect_write(VRAM + 0x1000, RAM_B, 1024)); // nobody asks
             assert_eq!(memory.inner.samples, frame);
             for part in 0..4 {
-                assert_eq!(memory.redirect_source(VRAM + 64 * part, 64), (frame > 0).then_some(RAM_A + 64 * part));
+                assert_eq!(memory.redirect_source(VRAM + 64 * part, 64, CLOTH), (frame > 0).then_some(RAM_A + 64 * part));
             }
             writes.clear();
         }
@@ -802,14 +890,124 @@ mod tests {
         inner.write(changing, &[1; 64]);
         let mut writes = GeWrites::new();
         for frame in 0..3u32 {
-            inner.write(changing + 4 * 32, &[frame]);
+            inner.write(changing, &[frame; 64]);
             let mut memory = Overlaid { writes: &mut writes, inner: &mut inner };
             assert!(memory.redirect_write(VRAM, model, 256));
             assert!(memory.redirect_write(VRAM + 0x1000, changing, 256));
             let first_time = frame == 0;
-            assert_eq!(memory.redirect_source(VRAM + 16, 32), (!first_time).then_some(model + 16), "frame {frame}");
-            assert_eq!(memory.redirect_source(VRAM + 0x1000, 32), None, "rewritten every frame");
+            assert_eq!(memory.redirect_source(VRAM + 16, 32, CLOTH), (!first_time).then_some(model + 16), "frame {frame}");
+            assert_eq!(memory.redirect_source(VRAM + 0x1000, 32, CLOTH), None, "rewritten every frame");
             memory.writes.clear();
+        }
+    }
+
+    #[test]
+    fn vertices_rewritten_only_in_their_positions_are_not_steady() {
+        // God of War's shore: 2,560 bytes uploaded every frame, 128
+        // vertices, only the positions new.
+        let source = 0x09E3_D210;
+        let mut inner = TestMemory::default();
+        let mut writes = GeWrites::new();
+        for frame in 0..4u32 {
+            for vertex in 0..128 {
+                inner.write(source + 20 * vertex, &[vertex, 7, 1000 * frame + vertex, 2000 * frame + vertex, 3000 * frame + vertex]);
+            }
+            let mut memory = Overlaid { writes: &mut writes, inner: &mut inner };
+            assert!(memory.redirect_write(VRAM, source, 2560));
+            assert_eq!(memory.redirect_source(VRAM, 280, CLOTH), None, "frame {frame}");
+            memory.writes.clear();
+        }
+    }
+
+    /// Uploads `source` with `value` in every word and asks for its place.
+    fn uploaded(writes: &mut GeWrites, inner: &mut TestMemory, source: u32, value: u32) -> bool {
+        inner.write(source, &[value; 640]);
+        let mut memory = Overlaid { writes, inner };
+        assert!(memory.redirect_write(VRAM, source, 2560));
+        let place = memory.redirect_source(VRAM, 280, CLOTH);
+        memory.writes.clear();
+        assert!(place.is_none() || place == Some(source));
+        place.is_some()
+    }
+
+    #[test]
+    fn a_source_that_keeps_changing_is_not_steady_when_it_pauses() {
+        // The loincloth reads the same twice where the game was late, and
+        // stays the same while the player stands still.
+        let (mut writes, mut inner) = (GeWrites::new(), TestMemory::default());
+        for value in (1..20).chain([20, 20, 21, 21, 21, 22]) {
+            assert!(!uploaded(&mut writes, &mut inner, 0x09E3_D210, value), "{value}");
+        }
+        for upload in 0..2_000 {
+            assert!(!uploaded(&mut writes, &mut inner, 0x09E3_D210, 22), "at rest, {upload}");
+        }
+        assert!(!uploaded(&mut writes, &mut inner, 0x09E3_D210, 23), "the first new frame");
+    }
+
+    #[test]
+    fn a_model_loaded_to_the_same_place_is_steady_again_soon() {
+        let (mut writes, mut inner) = (GeWrites::new(), TestMemory::default());
+        assert!(!uploaded(&mut writes, &mut inner, 0x08F5_0000, 0), "new");
+        for model in 0..50 {
+            for upload in 0..20 {
+                let (first, trial) = (model == 0, if model == 0 { 0 } else { 8 });
+                assert_eq!(uploaded(&mut writes, &mut inner, 0x08F5_0000, model), first || upload >= trial, "model {model}, upload {upload}");
+            }
+        }
+    }
+
+    /// Every vertex format a raw draw may have, sources of many lengths, the
+    /// asked vertices anywhere in them: when one field of every vertex is
+    /// rewritten (the whole of it, for positions also one component alone),
+    /// a sample falls on it.
+    #[test]
+    fn samples_fall_on_every_field_of_every_vertex_format() {
+        let mut formats = 0;
+        for bits in 0..1 << 11 {
+            for weights in 1..=8 {
+                let format = VertexFormat(bits | (weights - 1) << 14);
+                let layout = format.layout();
+                let position_size = (format.bytes_used(&layout) - layout.position_offset) / 3;
+                if position_size == 0 || (weights > 1 && bits >> 9 == 0) {
+                    continue;
+                }
+                formats += 1;
+                let ends = [
+                    layout.texcoord_offset.map(|offset| (offset, [0, 2, 4, 8][(bits & 3) as usize])),
+                    layout.color_offset.map(|offset| (offset, if bits >> 2 & 7 == 7 { 4 } else { 2 })),
+                    layout.normal_offset.map(|offset| (offset, [0, 3, 6, 12][(bits >> 5 & 3) as usize])),
+                    (bits >> 9 != 0).then_some((0, [0, 1, 2, 4][(bits >> 9) as usize] * weights)),
+                    Some((layout.position_offset, position_size)),
+                    Some((layout.position_offset + position_size, position_size)),
+                    Some((layout.position_offset + 2 * position_size, position_size)),
+                ];
+                for (vertices, start) in [(8, 0), (9, 4), (26, 36), (128, 0), (131, 100)] {
+                    let first = start % layout.size;
+                    let bytes = (first + vertices * layout.size).next_multiple_of(4);
+                    let words = SampledFields::of(format).positions(bytes, start);
+                    for (offset, size) in ends.into_iter().flatten() {
+                        let hit = words.iter().any(|&word| {
+                            (0..vertices).any(|vertex| {
+                                let at = first + vertex * layout.size + offset;
+                                (at / 4..=(at + size - 1) / 4).contains(&(word as u32))
+                            })
+                        });
+                        assert!(hit, "format {:x}: {size} bytes at {offset}, {vertices} vertices from {start}", format.0);
+                    }
+                }
+            }
+        }
+        assert!(formats > 1000, "{formats}");
+    }
+
+    #[test]
+    fn samples_stay_inside_the_source() {
+        for bits in 0..1 << 11 {
+            for bytes in (4..200).step_by(4) {
+                for start in [0, 2, 20, bytes - 2] {
+                    assert!(SampledFields::of(VertexFormat(bits)).positions(bytes, start).iter().all(|&word| word < bytes as usize / 4));
+                }
+            }
         }
     }
 }
