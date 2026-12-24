@@ -671,6 +671,16 @@ fn gather_textures_are_whole_power_of_two_textures_without_levels() {
     assert!(!gpu::gather_texture(64, 64, 7, false, false));
 }
 
+#[test]
+fn a_target_is_gathered_from_only_whole_and_as_set() {
+    let taken = |width, height, setting| gpu::gather_target(width, height, 0, false, setting);
+    assert_eq!([0, 1, 2].map(|setting| taken(256, 160, setting)), [false, true, true]);
+    assert_eq!([0, 1, 2].map(|setting| taken(960, 544, setting)), [false, false, true]);
+    for setting in 0..3 {
+        assert!(!gpu::gather_target(256, 128, 0, true, setting) && !gpu::gather_target(256, 128, 2, false, setting));
+    }
+}
+
 /// A palette with transparent entries: opaque as long as no texel uses one
 /// (Need for Speed Underground Rivals' sky), with that palette only, and
 /// looked at again when the pixels change.

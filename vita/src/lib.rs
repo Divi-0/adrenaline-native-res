@@ -79,6 +79,7 @@ pub mod gxm;
 pub mod heap;
 pub mod io_hooks;
 pub mod log;
+pub mod marks;
 pub mod mem;
 pub mod menu;
 pub mod movie_memory;

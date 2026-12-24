@@ -875,6 +875,25 @@ mod tests {
         }
     }
 
+    /// The same of our targets (texture_cache `gather_target`), whose sizes are
+    /// no powers of two: the coordinates in 16ths are to the bit those of the
+    /// four point samples (nativeres_textured_f.cg `GeTexel`), and the gather is
+    /// as well inside.
+    #[test]
+    fn the_short_filter_of_our_targets() {
+        for size in (32u32..=512).step_by(32).chain([272, 480, 544, 960]) {
+            let [sixteenths, _, _, _, step, _, _, _] = uniform(size, size, true);
+            for part in -(1i32 << 12)..(1 << 16) + (1 << 12) {
+                let uv = part as f32 / 65536.0 + 1.0 / 3.0e6;
+                assert_eq!((uv * sixteenths).to_bits(), (uv * size as f32 * 16.0).to_bits());
+                let whole = (uv * sixteenths).floor();
+                let from = (whole * step + 0.5 * step) * size as f32 - 0.5;
+                let texel = ((whole as i32 - 8) >> 4) as f32;
+                assert!(from > texel + 1.0 / 33.0 && from < texel + 1.0 - 1.0 / 33.0, "{part} of {size}: {from}, not in {texel}");
+            }
+        }
+    }
+
     /// Phantasy Star Portable's letters (through mode, 1.25 x 1.58 texels per
     /// pixel): at the hub's (271, 213) the sample is on whole sixteenths, u
     /// 2630 and 2570, and the GE takes the ones before (Sony's 66, 82, 99;
