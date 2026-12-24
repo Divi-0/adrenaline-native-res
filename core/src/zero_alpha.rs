@@ -211,21 +211,33 @@ pub struct Culled {
 /// all are `zero`, written to `out` in their order. None if none goes (the
 /// list stays as it is) or `out` is shorter than the list.
 pub fn cull_list(list: &[u16], zero: impl FnMut(u16) -> bool, out: &mut [u16]) -> Option<Culled> {
-    cull_list_by(list, zero, |a, b, c| *a && *b && *c, out)
+    cull_list_by(list, true, zero, |a, b, c| *a && *b && *c, out)
 }
 
 /// `cull_list` with what is read of each corner (`corner`, e.g. its alpha
-/// and texture coordinates: `Corner`) and which triangles go (`gone`).
-pub fn cull_list_by<C>(list: &[u16], mut corner: impl FnMut(u16) -> C, mut gone: impl FnMut(&C, &C, &C) -> bool, out: &mut [u16]) -> Option<Culled> {
+/// and texture coordinates: `Corner`) and which triangles go (`gone`). A
+/// corner the triangle before had is not read again with `once` (a strip
+/// written out as a list names each of its vertices three times).
+pub fn cull_list_by<C: Copy>(list: &[u16], once: bool, mut corner: impl FnMut(u16) -> C, mut gone: impl FnMut(&C, &C, &C) -> bool, out: &mut [u16]) -> Option<Culled> {
     if out.len() < list.len() {
         return None;
     }
     let (mut indices, mut culled) = (0, 0);
+    let mut last: Option<([u16; 3], [C; 3])> = None;
     for triangle in list.chunks_exact(3) {
-        if gone(&corner(triangle[0]), &corner(triangle[1]), &corner(triangle[2])) {
+        let triangle = [triangle[0], triangle[1], triangle[2]];
+        let mut read = |index: u16| match &last {
+            Some(([a, _, _], corners)) if *a == index => corners[0],
+            Some(([_, b, _], corners)) if *b == index => corners[1],
+            Some(([_, _, c], corners)) if *c == index => corners[2],
+            _ => corner(index),
+        };
+        let corners = [read(triangle[0]), read(triangle[1]), read(triangle[2])];
+        last = once.then_some((triangle, corners));
+        if gone(&corners[0], &corners[1], &corners[2]) {
             culled += 1;
         } else {
-            out[indices..indices + 3].copy_from_slice(triangle);
+            out[indices..indices + 3].copy_from_slice(&triangle);
             indices += 3;
         }
     }
@@ -419,26 +431,40 @@ impl<'a> TexelTest<'a> {
         }
     }
 
+    /// The corner that is vertex number `vertex` of `bytes`: `corner` of
+    /// `uvs`' coordinates, worked out side by side.
+    #[inline(always)]
+    pub fn raw_corner(&self, zero: bool, uvs: &RawUv, bytes: &[u8], vertex: u16) -> Corner {
+        let size = [(16u32 << self.size_shift[0]) as f32, (16u32 << self.size_shift[1]) as f32];
+        match uvs.fixed(bytes, vertex, size) {
+            Some([u, v]) => Corner { zero, u, v },
+            None => Corner::alpha_only(zero),
+        }
+    }
+
     /// True if a triangle with these corners (`corner`) reads only texels
     /// of alpha 0.
+    #[inline]
     pub fn gone(&self, a: &Corner, b: &Corner, c: &Corner) -> bool {
         let Some((first_column, last_column)) = self.cells(0, [a.u, b.u, c.u]) else { return false };
         let Some((first_row, last_row)) = self.cells(1, [a.v, b.v, c.v]) else { return false };
         let columns = column_bits(first_column, last_column, self.mask.grid_shift[0]);
-        let rows = 1i64 << self.mask.grid_shift[1];
+        let rows = 1i32 << self.mask.grid_shift[1];
         let (first_row, count) = if last_row - first_row + 1 >= rows { (0, rows) } else { (first_row, last_row - first_row + 1) };
         (0..count).all(|k| self.visible[((first_row + k) & (rows - 1)) as usize] & columns == 0)
     }
 
     /// The cells (first, last; may run past the grid: they wrap) that the
     /// texels read along axis `axis` (0: u) fall into, from the corners'
-    /// coordinates in 1/16 texels.
-    fn cells(&self, axis: usize, values: [i32; 3]) -> Option<(i64, i64)> {
-        if values.contains(&Corner::UNKNOWN) {
+    /// coordinates in 1/16 texels. (All below `FIXED_LIMIT`, 2^19: 32 bits do.)
+    #[inline]
+    fn cells(&self, axis: usize, values: [i32; 3]) -> Option<(i32, i32)> {
+        let (low, high) = (values[0].min(values[1]).min(values[2]), values[0].max(values[1]).max(values[2]));
+        // (`UNKNOWN` is the smallest number there is.)
+        if low == Corner::UNKNOWN {
             return None;
         }
-        let (low, high) = (values[0].min(values[1]).min(values[2]) as i64, values[0].max(values[1]).max(values[2]) as i64);
-        let size = 1i64 << self.size_shift[axis];
+        let size = 1i32 << self.size_shift[axis];
         // Texels: `>> 4` is the floor of a 1/16 value; linear reads the two
         // around x - 0.5 (8/16), nearest the one at x; one texel of margin more.
         let (first, last) = if self.linear { (((low - 8) >> 4) - 1, ((high - 8) >> 4) + 2) } else { ((low >> 4) - 1, (high >> 4) + 1) };
@@ -454,10 +480,12 @@ impl<'a> TexelTest<'a> {
     }
 }
 
-/// The columns `first..=last` of a row of `1 << shift` cells (they wrap) as bits.
-fn column_bits(first: i64, last: i64, shift: u8) -> u32 {
-    let count = 1i64 << shift;
-    let bits = |from: i64, to: i64| (((1u64 << (to + 1)) - (1u64 << from)) & 0xFFFF_FFFF) as u32;
+/// The columns `first..=last` of a row of `1 << shift` cells (at most 32;
+/// they wrap) as bits.
+#[inline]
+fn column_bits(first: i32, last: i32, shift: u8) -> u32 {
+    let count = 1i32 << shift;
+    let bits = |from: i32, to: i32| (u32::MAX << from) & (u32::MAX >> (31 - to));
     if last - first + 1 >= count {
         return bits(0, count - 1);
     }
@@ -514,6 +542,46 @@ impl RawUv {
             _ => bytes.get(at..at + 8).map(|b| [f32::from_le_bytes([b[0], b[1], b[2], b[3]]), f32::from_le_bytes([b[4], b[5], b[6], b[7]])])?,
         };
         Some([raw[0] * self.uv[0] + self.uv[2], raw[1] * self.uv[1] + self.uv[3]])
+    }
+
+    /// `uv` times `size` as `to_fixed` takes it: whole 1/16 texels,
+    /// `Corner::UNKNOWN` where that isn't known.
+    #[cfg(not(target_arch = "arm"))]
+    fn fixed(&self, bytes: &[u8], vertex: u16, size: [f32; 2]) -> Option<[i32; 2]> {
+        self.uv(bytes, vertex).map(|[u, v]| [to_fixed(u, size[0]), to_fixed(v, size[1])])
+    }
+
+    /// The same bits with NEON: u and v side by side, and one transfer to the
+    /// integer side for both instead of four (each stalls the Cortex-A9).
+    /// Whole numbers that lie inside `FIXED_LIMIT` are those whose float does,
+    /// as the limit is whole; a NaN is not below it.
+    #[cfg(target_arch = "arm")]
+    #[inline(always)]
+    fn fixed(&self, bytes: &[u8], vertex: u16, size: [f32; 2]) -> Option<[i32; 2]> {
+        use core::arch::arm::*;
+        let at = vertex as usize * self.stride + self.at;
+        let bytes = bytes.get(at..at + [0, 2, 4, 8][self.kind as usize & 3])?;
+        // Safe: NEON (the target has it) on values; the loads read `bytes`, as long as the kind says.
+        unsafe {
+            let raw = match self.kind {
+                1 => vcvt_f32_u32(vset_lane_u32::<1>(bytes[1] as u32, vdup_n_u32(bytes[0] as u32))),
+                2 => {
+                    let both = (bytes.as_ptr() as *const u32).read_unaligned();
+                    vcvt_f32_u32(vset_lane_u32::<1>(both >> 16, vdup_n_u32(both & 0xFFFF)))
+                }
+                _ => {
+                    let both = (bytes.as_ptr() as *const [u32; 2]).read_unaligned();
+                    vreinterpret_f32_u32(vset_lane_u32::<1>(both[1], vdup_n_u32(both[0])))
+                }
+            };
+            let uv = vadd_f32(vmul_f32(raw, vld1_f32(self.uv.as_ptr())), vld1_f32(self.uv.as_ptr().add(2)));
+            let product = vmul_f32(uv, vld1_f32(size.as_ptr()));
+            let inside = vclt_f32(vabs_f32(product), vdup_n_f32(FIXED_LIMIT as f32));
+            let fixed = vbsl_s32(inside, vcvt_s32_f32(product), vdup_n_s32(Corner::UNKNOWN));
+            // (Both at once: VMOV r, r, d.)
+            let both = vget_lane_u64::<0>(vreinterpret_u64_s32(fixed));
+            Some([both as u32 as i32, (both >> 32) as u32 as i32])
+        }
     }
 }
 
@@ -1098,7 +1166,7 @@ mod tests {
                 let mut uv = |n: u32| (next(n) as f32 - n as f32 / 4.0) / (n as f32 / 2.0);
                 let corners = [0, 1, 2].map(|_| test.corner(false, Some([uv(400), uv(400)])));
                 let reference = match (test.cells(0, corners.map(|c| c.u)), test.cells(1, corners.map(|c| c.v))) {
-                    (Some(columns), Some(rows)) => mask.transparent_cells(columns, rows, transparent),
+                    (Some(columns), Some(rows)) => mask.transparent_cells((columns.0 as i64, columns.1 as i64), (rows.0 as i64, rows.1 as i64), transparent),
                     _ => false,
                 };
                 assert_eq!(test.gone(&corners[0], &corners[1], &corners[2]), reference, "{width}x{height} {corners:?} {transparent:x}");
@@ -1174,7 +1242,46 @@ mod tests {
         assert_eq!(strip_triangles(&out[..culled.indices]), wanted);
         // A list by triangles.
         let list = [0u16, 1, 2, 3, 4, 5, 6, 7, 8];
-        let culled = cull_list_by(&list, |v| v, |a, b, c| a + b + c == 12, &mut out).unwrap();
+        let culled = cull_list_by(&list, true, |v| v, |a, b, c| a + b + c == 12, &mut out).unwrap();
         assert_eq!(&out[..culled.indices], &[0, 1, 2, 6, 7, 8]);
+    }
+
+    /// Bits for bits what `corner` makes of `uv` (on the Pi too: NEON there).
+    #[test]
+    fn a_raw_corner_is_the_corner_of_its_coordinates() {
+        let (texture, data) = streak_texture(256, 32, false);
+        let mask = crate::texture::texel_mask(&data, &texture).unwrap();
+        let test = TexelTest::new(&mask, 1, [8, 5], true, [false, false]);
+        let floats = [0.0f32, -0.0, 0.5, 1.0, 127.99, 128.0, 128.01, -128.0, -128.01, 2047.9, 2048.0, -2048.0, 1.0e-40, 1.0e20, -1.0e20, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for uv in [[1.0f32, 1.0, 0.0, 0.0], [1.0 / 128.0, 1.0 / 32768.0, 0.25, -3.7], [-900.0, 1.0e30, 0.1, f32::NAN]] {
+            let mut bytes = Vec::new();
+            for (k, a) in floats.iter().enumerate() {
+                bytes.extend(a.to_le_bytes());
+                bytes.extend(floats[(k * 5 + 1) % floats.len()].to_le_bytes());
+            }
+            bytes.extend((0..=255u8).flat_map(|b| [b, b.wrapping_mul(37)]));
+            for (kind, size) in [(1u32, 2usize), (2, 4), (3, 8)] {
+                let uvs = RawUv { stride: size, at: 0, kind, uv };
+                for vertex in 0..(bytes.len() / size) as u16 + 1 {
+                    for zero in [false, true] {
+                        assert_eq!(test.raw_corner(zero, &uvs, &bytes, vertex), test.corner(zero, uvs.uv(&bytes, vertex)), "{uv:?} kind {kind} vertex {vertex}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each vertex read once, and the same triangles left out.
+    #[test]
+    fn a_strip_written_out_reads_no_corner_twice_in_a_row() {
+        let list = [0u16, 1, 2, 2, 1, 3, 2, 3, 4, 7, 7, 8, 8, 9, 10];
+        let mut asked = Vec::new();
+        let mut out = [0u16; 15];
+        let culled = cull_list_by(&list, true, |v| { asked.push(v); v }, |a, b, c| a + b + c == 9, &mut out).unwrap();
+        assert_eq!(asked, [0, 1, 2, 3, 4, 7, 7, 8, 9, 10]);
+        assert_eq!((culled.culled, &out[..culled.indices]), (1, &[0, 1, 2, 2, 1, 3, 7, 7, 8, 8, 9, 10][..]));
+        let mut again = [0u16; 15];
+        assert_eq!(cull_list_by(&list, false, |v| v, |a, b, c| a + b + c == 9, &mut again), Some(culled));
+        assert_eq!(again, out);
     }
 }

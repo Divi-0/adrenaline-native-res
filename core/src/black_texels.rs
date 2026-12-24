@@ -834,6 +834,13 @@ pub struct Sides {
     bottom: i32,
 }
 
+impl Sides {
+    /// The limits: left, right, top, bottom.
+    pub(crate) fn keys(&self) -> [i32; 4] {
+        [self.left, self.right, self.top, self.bottom]
+    }
+}
+
 impl BlackOutside {
     /// The limits of `side_code`. A limit is the texel position divided
     /// by the size, as a float: its rounding is far inside the margin.

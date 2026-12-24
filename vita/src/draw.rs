@@ -44,6 +44,7 @@ use nativeres_core::opaque_source::{
 };
 use nativeres_core::texture::ALL_ROWS_OPAQUE;
 use nativeres_core::vertex::VertexFormat;
+use nativeres_core::side_codes;
 use nativeres_core::zero_alpha;
 
 use crate::arenas;
@@ -531,6 +532,19 @@ fn flat_shading(frame: &Frame, draw: &Draw) -> bool {
 /// what asking first and `VertexWindow::wanted` save.
 pub static ZERO_ALPHA: AtomicI32 = AtomicI32::new(1);
 
+/// Debug "blackcodes 0|1": `cull_black_triangles` asks each vertex once on
+/// which sides of the lit texels it is, ahead (1, the default; core
+/// `side_codes`), or the corners of each triangle (0). The same triangles
+/// either way.
+pub static BLACK_CODES: AtomicBool = AtomicBool::new(true);
+
+/// Debug "cornersonce 0|1": the cull of `ZERO_ALPHA` reads a corner of a
+/// triangle list again for the next triangle that has it, and works its
+/// texture coordinates out one at a time (0), or keeps the last triangle's
+/// corners and does both at once (1, the default; core
+/// `TexelTest::raw_corner`). The same triangles either way.
+pub static CORNERS_ONCE: AtomicBool = AtomicBool::new(true);
+
 /// Debug "blacktiles 0|1": where the triangles `cull_black_triangles` keeps
 /// are large, they are drawn only in the tiles of GXM's region clip in which they
 /// can sample non-black texels (1, the default; core
@@ -770,7 +784,7 @@ fn texel_test(frame: &Frame, draw: &Draw) -> Option<zero_alpha::TexelTest<'stati
 /// The cull of index runs `runs` written out as a triangle list of
 /// `length` indices into `room` (as `draw_indices` does without strips),
 /// into `out`; None where the list doesn't fit the room.
-fn runs_as_list<C>(
+fn runs_as_list<C: Copy>(
     runs: &[u16],
     room: &mut core::mem::MaybeUninit<[u16; ZERO_ALPHA_MOST_INDICES]>,
     length: usize,
@@ -783,12 +797,12 @@ fn runs_as_list<C>(
     }
     let list = index_room(room, length);
     write_runs(runs, list);
-    zero_alpha::cull_list_by(list, corner, gone, out)
+    zero_alpha::cull_list_by(list, CORNERS_ONCE.load(Ordering::Relaxed), corner, gone, out)
 }
 
 /// `runs_as_list` for a memo strip (`MEMO_STRIP`): its triangles written
 /// out (core `strip_list`, `length` corners), then culled as a list.
-fn strip_as_list<C>(
+fn strip_as_list<C: Copy>(
     strip: &[u16],
     room: &mut core::mem::MaybeUninit<[u16; ZERO_ALPHA_MOST_INDICES]>,
     length: usize,
@@ -801,7 +815,7 @@ fn strip_as_list<C>(
     }
     let list = index_room(room, length);
     write_strip_list(strip, list);
-    zero_alpha::cull_list_by(list, corner, gone, out)
+    zero_alpha::cull_list_by(list, CORNERS_ONCE.load(Ordering::Relaxed), corner, gone, out)
 }
 
 /// The first `count` indices of `room` (at most its length), set to 0 and
@@ -3812,16 +3826,26 @@ impl Draws {
             Some(texels) => texels.corner(zero, uv),
             None => zero_alpha::Corner::alpha_only(zero),
         };
-        let corner = |vertex: u16| match (&mut window, &raw) {
-            (Some(window), Some((alphas, uvs, _, _))) => match window.at(vertex) {
-                Some(bytes) => make(alphas.is_some_and(|alphas| alphas.over(bytes).is_zero(0)), uvs.and_then(|uvs| uvs.uv(bytes, 0))),
-                None => zero_alpha::Corner::alpha_only(false),
-            },
-            (_, Some((alphas, uvs, bytes, _))) => make(alphas.is_some_and(|alphas| alphas.is_zero(vertex)), uvs.and_then(|uvs| uvs.uv(bytes, vertex))),
-            (_, None) => match own.get(vertex as usize) {
-                Some(vertex) => make(vertex.color >> 24 == 0, Some([vertex.u, vertex.v])),
-                None => zero_alpha::Corner::alpha_only(false),
-            },
+        let once = CORNERS_ONCE.load(Ordering::Relaxed);
+        let make_raw = |zero: bool, uvs: &Option<zero_alpha::RawUv>, bytes: &[u8], vertex: u16| match (&texels, uvs) {
+            (Some(texels), Some(uvs)) if once => texels.raw_corner(zero, uvs, bytes, vertex),
+            (Some(texels), Some(uvs)) => texels.corner(zero, uvs.uv(bytes, vertex)),
+            _ => zero_alpha::Corner::alpha_only(zero),
+        };
+        let asked = core::cell::Cell::new(0u32);
+        let corner = |vertex: u16| {
+            asked.set(asked.get() + 1);
+            match (&mut window, &raw) {
+                (Some(window), Some((alphas, uvs, _, _))) => match window.at(vertex) {
+                    Some(bytes) => make_raw(alphas.is_some_and(|alphas| alphas.over(bytes).is_zero(0)), uvs, bytes, 0),
+                    None => zero_alpha::Corner::alpha_only(false),
+                },
+                (_, Some((alphas, uvs, bytes, _))) => make_raw(alphas.is_some_and(|alphas| alphas.is_zero(vertex)), uvs, bytes, vertex),
+                (_, None) => match own.get(vertex as usize) {
+                    Some(vertex) => make(vertex.color >> 24 == 0, Some([vertex.u, vertex.v])),
+                    None => zero_alpha::Corner::alpha_only(false),
+                },
+            }
         };
         // Three corners of alpha 0, or only transparent texels between them.
         let (by_texels, any_gone) = (core::cell::Cell::new(0u32), core::cell::Cell::new(false));
@@ -3890,12 +3914,13 @@ impl Draws {
             runs_as_list(stored, &mut written_out, list_length, &mut corner, &mut gone, local)
         } else {
             // The frame's own triangle list.
-            zero_alpha::cull_list_by(stored, &mut corner, &mut gone, local)
+            zero_alpha::cull_list_by(stored, once, &mut corner, &mut gone, local)
         };
         if let Some(window) = &window {
             stats().alpha0_fills += window.fills;
             stats().alpha0_fill_bytes += window.fill_bytes;
         }
+        stats().alpha0_corners += asked.get();
         if texels.is_some() {
             stats().texel0_draws += 1;
             stats().texel0_culled += by_texels.get();
@@ -4071,12 +4096,13 @@ impl Draws {
         if CORNER_RUNS.load(Ordering::Relaxed) != 0 {
             let (centre, ways) = positions.unwrap_or((None, (false, false)));
             let placing = Placing { centre, ways, uv_scale, uv_shift };
+            let ahead = CORNER_RUNS.load(Ordering::Relaxed) & 4 != 0;
             match used {
                 Some(used) if used.len() < vertices.len() => {
-                    corner_run::place_used(vertices, used, out, &placing);
+                    corner_run::place_used(vertices, used, out, &placing, ahead);
                     stats().corners_left += (vertices.len() - used.len()) as u32;
                 }
-                _ => corner_run::place_all(vertices, out, &placing),
+                _ => corner_run::place_all(vertices, out, &placing, ahead),
             }
             stats().corners_placed += vertices.len() as u32;
             return Some(out);
@@ -6670,8 +6696,19 @@ fn cull_black_triangles(
     // display thread's time, frozen-frame redraws; GPU -22 ms.)
     let mut chunk = [0u16; 3 * 256];
     let mut kept = 0;
+    // Each vertex asked once, ahead (core `side_codes`), where they fit.
+    let mut codes = [0u8; side_codes::MOST_CODED];
+    let codes = codes.get_mut(..vertices.len()).filter(|_| BLACK_CODES.load(Ordering::Relaxed) && !black.lit.is_empty());
+    let codes = codes.map(|codes| {
+        side_codes::side_codes(&black.sides(), vertices, codes);
+        stats().black_coded += codes.len() as u32;
+        &*codes
+    });
     for part in list.chunks(chunk.len()) {
-        let count = black.cull_triangles(vertices, part, &mut chunk);
+        let count = match codes {
+            Some(codes) => side_codes::cull_coded(codes, part, &mut chunk),
+            None => black.cull_triangles(vertices, part, &mut chunk),
+        };
         out[kept..kept + count].copy_from_slice(&chunk[..count]);
         kept += count;
     }

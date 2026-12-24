@@ -100,6 +100,7 @@ pub mod raw_vertex;
 pub mod recorder;
 pub mod report;
 pub mod scissor;
+pub mod side_codes;
 pub mod snapshot;
 pub mod span;
 pub mod stats;
