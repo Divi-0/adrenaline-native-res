@@ -25,6 +25,29 @@
 
 use crate::frame::{RawCamera, RawTransform};
 
+/// What a raw draw's matrices alone say of how it lies on the screen: asked
+/// two or three times a draw, and the same for every draw of an object (a
+/// 3D scene has ~6 draws an object), so the display keeps the last one's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    /// `faces_screen`.
+    pub faces: bool,
+    /// `constant_w` of the camera's projection.
+    pub constant_w: bool,
+}
+
+impl Look {
+    pub fn of(transform: &RawTransform, camera: &RawCamera) -> Look {
+        Look { faces: faces_screen(transform, camera), constant_w: constant_w(&camera.projection) }
+    }
+}
+
+/// True if clip w is one number whatever the position: an orthographic
+/// projection, by rows or by columns.
+pub fn constant_w(m: &[[f32; 4]; 4]) -> bool {
+    (m[0][3] == 0.0 && m[1][3] == 0.0 && m[2][3] == 0.0) || (m[3][0] == 0.0 && m[3][1] == 0.0 && m[3][2] == 0.0)
+}
+
 /// True if the clip z and w of a raw draw's vertices (projection x view x
 /// world) don't depend on their model x and y: every model plane z = c is
 /// one depth at one w on the screen, a layer facing the screen. Turns about

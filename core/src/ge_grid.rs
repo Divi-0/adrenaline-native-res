@@ -161,6 +161,13 @@ pub fn filters(linear: bool, on_grid: bool, gathers: bool) -> bool {
     GE_TEXTURES.load(Ordering::Relaxed) && linear && !on_grid && gathers
 }
 
+/// Whether any of the settings a draw's texture is asked for is on: else it
+/// has no filter of the GE's (`filters`), no shift (`TEXEL_SHIFT`) and no
+/// centre (`centre_for`), whatever the texture.
+pub fn asks_textures() -> bool {
+    GE_TEXTURES.load(Ordering::Relaxed) || TEXEL_SHIFT.load(Ordering::Relaxed) || CENTRE_TEXELS.load(Ordering::Relaxed)
+}
+
 /// The fragment uniform buffer the programs read `uGeGrid` from
 /// (`BUFFER[0]`).
 pub const BUFFER: u32 = 0;

@@ -1622,7 +1622,7 @@ impl FrameLoop {
                         }
                         // A pass over what a stencil mark covers: in the tiles
                         // that can hold one.
-                        let marked = if framebuffer == frame.shown_framebuffer { self.marks.pass(frame, draw) } else { None };
+                        let marked = if framebuffer == frame.shown_framebuffer && self.marks.is_active() { self.marks.pass(frame, draw) } else { None };
                         if let Some(pass) = marked {
                             draw::draw_marked(pass);
                         }
@@ -1651,8 +1651,11 @@ impl FrameLoop {
                 stats().late_sky_misfits += 1;
             }
             step(steps::CONTENTS, 0);
-            self.note_contents(frame, draw, false);
-            if framebuffer == frame.shown_framebuffer {
+            // (Asked here: the calls save every register to find nothing to do.)
+            if self.scene_offscreen.is_some() {
+                self.note_contents(frame, draw, false);
+            }
+            if framebuffer == frame.shown_framebuffer && self.marks.is_active() {
                 self.marks.note(frame, draw);
             }
         }

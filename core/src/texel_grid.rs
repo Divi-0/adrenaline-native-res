@@ -585,6 +585,13 @@ pub fn may_be_on_grid(frame: &Frame, draw: &Draw) -> bool {
     setup(frame, draw).is_some()
 }
 
+/// Whether raw `draw` can't be on the grid, by its matrices (`look`) alone:
+/// where this is true `may_be_on_grid` is false (`affine`), and nothing else
+/// of the draw has to be read for it. Nearly all draws of a 3D scene.
+pub fn is_off_grid(draw: &Draw, look: facing::Look) -> bool {
+    draw.flags & draw_flags::RAW_VERTICES != 0 && !look.constant_w && (draw.bones != 0 || !look.faces)
+}
+
 /// The draw's `Setup`, or None if it can't be on the grid (switch off, not
 /// a textured draw without mip levels, perspective, no texture; nearest draws
 /// with `TEXEL_TURNS` off).
@@ -1156,11 +1163,10 @@ fn affine(frame: &Frame, draw: &Draw) -> bool {
             && !facing::turned(transform, camera)
             && frame.stored_indices(draw).is_some_and(|stored| stored.len() <= MAX_CORNERS)
     };
-    let constant_w = |m: &[[f32; 4]; 4]| (m[0][3] == 0.0 && m[1][3] == 0.0 && m[2][3] == 0.0) || (m[3][0] == 0.0 && m[3][1] == 0.0 && m[3][2] == 0.0);
     if draw.flags & draw_flags::RAW_VERTICES != 0 {
-        return frame.raw_transform_of(draw).is_some_and(|(transform, camera)| constant_w(&camera.projection) || layers(draw, transform, camera));
+        return frame.raw_transform_of(draw).is_some_and(|(transform, camera)| facing::constant_w(&camera.projection) || layers(draw, transform, camera));
     }
-    frame.transform_of(draw).is_none_or(|transform| constant_w(&transform.rows))
+    frame.transform_of(draw).is_none_or(|transform| facing::constant_w(&transform.rows))
 }
 
 /// One triangle: `Some(true)` if it lies on the texel grid, `None` if it
@@ -1442,6 +1448,51 @@ fn libm_hypot(x: f32, y: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `is_off_grid` says from the matrices is what `may_be_on_grid`
+    /// finds: matrices of zeros, ones, small numbers and NaNs, skinned or not.
+    #[test]
+    fn a_draw_off_the_grid_by_its_matrices_is_off_it() {
+        let mut frame = crate::frame::new_boxed_frame();
+        frame.textures[0] = crate::frame::TextureDescriptor { width: 256, height: 256, ..Default::default() };
+        (frame.texture_count, frame.raw_camera_count, frame.raw_transform_count, frame.raw_colors_count) = (1, 1, 1, 1);
+        let draw = Draw {
+            flags: draw_flags::TEXTURED | draw_flags::LINEAR_FILTER | draw_flags::RAW_VERTICES,
+            index_count: 6,
+            transform: 1,
+            raw_colors: 1,
+            ..Default::default()
+        };
+        let values = [0.0, 0.0, 0.0, 0.0, 0.0, -0.0, 1.0, -1.0, 0.6, f32::NAN];
+        let mut seed = 0x9E37_79B9u32;
+        let mut value = |most: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            values[(seed >> 5) as usize % most]
+        };
+        let (mut off, mut maybe) = (0, 0);
+        for round in 0..100_000 {
+            let most = if round % 4 == 0 { values.len() } else { 7 };
+            let mut camera = RawCamera::default();
+            camera.view.iter_mut().chain(&mut camera.projection).flatten().for_each(|number| *number = value(most));
+            frame.raw_cameras[0] = camera;
+            frame.raw_transforms[0] = RawTransform { world: core::array::from_fn(|_| core::array::from_fn(|_| value(most))), ..Default::default() };
+            let look = facing::Look::of(&frame.raw_transforms[0], &frame.raw_cameras[0]);
+            for bones in [0, 1] {
+                let draw = Draw { bones, ..draw };
+                if is_off_grid(&draw, look) {
+                    assert!(!may_be_on_grid(&frame, &draw), "{look:?} bones {bones}");
+                    off += 1;
+                } else {
+                    maybe += may_be_on_grid(&frame, &draw) as u32;
+                }
+            }
+        }
+        assert!(off > 10_000 && maybe > 10_000, "{off} {maybe}");
+        // (Not a raw draw: its own transform decides.)
+        assert!(!is_off_grid(&Draw { flags: draw_flags::TEXTURED, ..draw }, facing::Look::default()));
+    }
 
     fn corner(x: f32, y: f32, u: f32, v: f32) -> FrameVertex {
         FrameVertex { x, y, z: 0.5, w: 1.0, u, v, color: 0xFFFF_FFFF, fog: 1.0 }
