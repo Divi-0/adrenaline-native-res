@@ -16,6 +16,7 @@
 #   nativeres_textured_fix_f.cg     nativeres_textured_f.cg + BLEND_FIX (grey FIX B blending)
 #   nativeres_raw_sprite_factors_v.cg  nativeres_raw_sprite_v.cg + SPRITE_FACTORS
 #   nativeres_textured_test_fix_f.cg nativeres_textured_test_f.cg + BLEND_FIX
+#   nativeres_textured_testmask_f.cg nativeres_textured_test_f.cg + ALPHA_MASK (the GE's alpha-test mask)
 #   nativeres_textured[_fix|_test|_test_fix|_flat]_slope_f.cg
 #                                   the textured, BLEND_FIX, alpha-test and flat programs + SLOPE_LOD
 #                                   (the GE's slope level mode, setting `slopemip`)
@@ -109,6 +110,7 @@ variant nativeres_textured_f BLEND_FIX nativeres_textured_fix_f
 variant nativeres_textured_f GE_FILTER nativeres_textured_ge_f
 variant nativeres_textured_f "BLEND_FIX GE_FILTER" nativeres_textured_fix_ge_f
 variant nativeres_textured_test_f BLEND_FIX nativeres_textured_test_fix_f
+variant nativeres_textured_test_f ALPHA_MASK nativeres_textured_testmask_f
 variant nativeres_textured_f SLOPE_LOD nativeres_textured_slope_f
 variant nativeres_textured_f "BLEND_FIX SLOPE_LOD" nativeres_textured_fix_slope_f
 variant nativeres_textured_test_f SLOPE_LOD nativeres_textured_test_slope_f

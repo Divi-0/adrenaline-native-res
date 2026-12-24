@@ -391,6 +391,8 @@ pub struct FrameLoop {
     /// The tiles whose stencil a test of this frame reads, where its windows
     /// are drawn by tile (core `stencil_tiles`).
     stencil_tiles: Option<Tiles>,
+    /// Where the screen can hold stencil marks (marks.rs).
+    marks: crate::marks::Tracker,
     /// The game was quit: its frames still in the handover are never shown.
     after_quit: AfterQuit,
     /// This frame reads the shown framebuffer only from runs into other
@@ -488,6 +490,7 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     late_sky: LateSky::NONE,
     coats_fit: true,
     stencil_tiles: None,
+    marks: crate::marks::Tracker::NEW,
     after_quit: AfterQuit::new(),
     screen_from_target: false,
     screen_views: [null(); MAX_TEXTURES],
@@ -883,6 +886,11 @@ impl FrameLoop {
             unsafe { gxm::finish(drain::MEASURE_BEFORE) };
         }
         self.refresh_stale_targets(targets, frame, target);
+        // (Not a frame that leaves draws out to measure: its count of a pass not
+        // drawn would be zero, and the old marks still there.)
+        let whole = REDRAW_SKIP.load(Ordering::Relaxed) == 0 && DRAW_ONLY_COUNT.load(Ordering::Relaxed) == 0;
+        self.marks.begin(frame, &targets.targets[target], target, read || tested, whole && crate::marks::MARK_TILES.load(Ordering::Relaxed) != 0);
+        self.marks.ready();
 
         // What the off-screen targets hold is learnt anew from this frame's draws.
         self.contents.iter_mut().for_each(TargetContents::forget);
@@ -913,6 +921,7 @@ impl FrameLoop {
         };
         // Drawn into the shown framebuffer's target alone, which later
         // frames may draw early (early.rs).
+        self.marks.end(&targets.targets[target], end_result >= 0);
         self.last_simple = !uses_offscreen && !self.screen_from_target && !self.from_targets[..frame.textures().len()].contains(&true);
         self.frame_drawn(targets, frame, target, end_result, start, textures_us)
     }
@@ -1611,7 +1620,16 @@ impl FrameLoop {
                         if self.glow_onto == Some(i) && self.from_targets[t] {
                             draw::glow_tiles(self.lit.tiles());
                         }
+                        // A pass over what a stencil mark covers: in the tiles
+                        // that can hold one.
+                        let marked = if framebuffer == frame.shown_framebuffer { self.marks.pass(frame, draw) } else { None };
+                        if let Some(pass) = marked {
+                            draw::draw_marked(pass);
+                        }
                         draw::draw_textured(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), texture, self.palettes[t], uv_scale, self.opaque_rows[t], self.lowest_alpha[t], self.cutout[t], self.from_targets[t], black);
+                        if let Some(pass) = marked.filter(|_| draw::drawn_marked()) {
+                            self.marks.drawn(&pass, self.render_count);
+                        }
                     }
                 }
             } else if draw.flags & draw_flags::RAW_VERTICES != 0 {
@@ -1634,6 +1652,9 @@ impl FrameLoop {
             }
             step(steps::CONTENTS, 0);
             self.note_contents(frame, draw, false);
+            if framebuffer == frame.shown_framebuffer {
+                self.marks.note(frame, draw);
+            }
         }
         step(steps::SCENE, 0);
         if marks != Pass::Plain {

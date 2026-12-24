@@ -74,6 +74,7 @@ pub mod lighting;
 pub mod line;
 pub mod list_memo;
 pub mod lit_tiles;
+pub mod marked_tiles;
 pub mod loan;
 pub mod log_ring;
 pub mod memory;

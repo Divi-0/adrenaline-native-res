@@ -27,6 +27,7 @@ use nativeres_core::debug_hooks::{step, steps};
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use nativeres_core::lit_tiles::{TileRect, Tiles, COLUMNS, ROWS};
 use nativeres_core::stencil_tiles::{self, Part};
+use crate::marks::Pass as MarkPass;
 use nativeres_core::texel_grid::{GridSampling, KeptCorners};
 use nativeres_core::flat_color;
 use nativeres_core::frame::{
@@ -438,6 +439,23 @@ pub static FLAT_SHADING: AtomicI32 = AtomicI32::new(1);
 /// ~1.6 levels brighter than the PSP's),
 /// 2 = measuring: also the draws onto the screen (GoW +18..71 ms GPU).
 pub static GE_FILTER: AtomicI32 = AtomicI32::new(1);
+
+/// Such a draw takes the four texels of a target that is sampled whole from one
+/// gather (the GE_SHORT twin of the program it has without the filter) instead
+/// of four reads: core `gather_target`. The same pixels, 24-45 instructions a
+/// fragment in place of 67-80. 0 = the GE_FILTER programs, 1 = for off-screen
+/// targets, 2 = for the 960x544 ones too (the default). Debug `targetgather`.
+pub static TARGET_GATHER: AtomicU32 = AtomicU32::new(2);
+
+/// A masked alpha test (`masked_alpha_test_uniform`) of a draw that GXM blends
+/// (no frame-read program chosen, no FIX B, no stencil state) takes the
+/// alpha-test program with the mask (`Kind::TexturedTestMask`) instead of the
+/// generic frame-read one: the same test and shading, and GXM's blend where
+/// the generic program would blend in floats as GXM does for such a draw
+/// anyway (God of War's bright pass: ONE, ONE into an 8-bit target, exact in
+/// both). 180 -> 43 instructions a fragment. 1 = on (default), 0 = the generic
+/// program. Debug `maskedtest`.
+pub static MASKED_TEST: AtomicI32 = AtomicI32::new(1);
 
 /// Draws on the texel grid whose triangles the GE samples off the texel's
 /// centre take the TEXEL_SNAP programs (core texel_grid.rs `GridSampling`):
@@ -1617,7 +1635,7 @@ const ALPHA_ALL_PASS: [f32; 4] = alpha_test_uniform(0.0, 255.0, false);
 /// nativeres_textured_test_f.cg) for alpha values `lo..=hi` passing, or with
 /// `outside` the ones outside: the bounds half a step out, z the sign that
 /// makes a passing alpha's (alpha - x)(y - alpha) z positive; w the GE's
-/// alpha-test mask, 255 (only the generic frame-read program applies it,
+/// alpha-test mask, 255 (only two programs apply it,
 /// `masked_alpha_test_uniform`).
 const fn alpha_test_uniform(lo: f32, hi: f32, outside: bool) -> [f32; 4] {
     [lo - 0.5, hi + 0.5, if outside { -1.0 } else { 1.0 }, 255.0]
@@ -1631,8 +1649,8 @@ fn is_masked(uniform: [f32; 4]) -> bool {
 /// `alpha_test_uniform` for a test with mask `mask` (not 0xFF): the bounds
 /// are for the masked alpha against the masked reference, as the GE (and
 /// PPSSPP's fragment shader) compares `(alpha & mask) <op> (ref & mask)`;
-/// only the generic frame-read program applies the mask (God of War's bright
-/// pass: alpha == 0x20 under mask 0x20, the PSP's stencil mark sampled).
+/// only the generic frame-read program and nativeres_textured_testmask_f.cg
+/// (`MASKED_TEST`) apply the mask (God of War's bright pass: alpha == 0x20 under mask 0x20, the PSP's stencil mark sampled).
 fn masked_alpha_test_uniform(function: u32, reference: u32, mask: u32) -> [f32; 4] {
     match alpha_test_bounds(function, reference & mask) {
         Some((lo, hi, outside)) => {
@@ -2210,6 +2228,8 @@ pub struct Draws {
     /// The tiles where the next textured draw, the add of a glow buffer, may
     /// find light (`glow_tiles`, taken by it).
     lit_tiles: Option<Tiles>,
+    /// The only tiles the next textured draw can show in (`draw_marked`).
+    marked: Option<MarkPass>,
 }
 
 static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
@@ -2244,6 +2264,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     vertex_room: nativeres_core::vertex_room::VertexRoom::new(),
     near_view: near_pieces::View::NONE,
     lit_tiles: None,
+    marked: None,
 });
 
 /// The 960x544 targets' size (targets.rs `TARGET_WIDTH` / `TARGET_HEIGHT`).
@@ -2826,6 +2847,26 @@ impl Draws {
         if magnified { self.magnified_fragment(program) } else { program }
     }
 
+    /// The twin of `program` that filters `texture`, one of our targets, as the
+    /// GE from one gather, its uniforms bound; None: not such a texture
+    /// (`TARGET_GATHER`), or no twin.
+    fn target_gather(&mut self, program: *mut gxm::FragmentProgram, texture: &TextureObject) -> Option<*mut gxm::FragmentProgram> {
+        // Safe: a texture description of ours.
+        let (width, height, levels, strided) = unsafe {
+            (
+                gxm::sceGxmTextureGetWidth(&texture.gxm),
+                gxm::sceGxmTextureGetHeight(&texture.gxm),
+                gxm::sceGxmTextureGetMipmapCount(&texture.gxm),
+                gxm::sceGxmTextureGetType(&texture.gxm) == gxm::TEXTURE_TYPE_LINEAR_STRIDED,
+            )
+        };
+        if !nativeres_core::texture_cache::gpu::gather_target(width, height, levels, strided, TARGET_GATHER.load(Ordering::Relaxed)) {
+            return None;
+        }
+        let twin = self.programs.getexel_program(program, false)?;
+        self.bind_ge_grid(&nativeres_core::ge_grid::uniform(width, height, true)).then_some(twin)
+    }
+
     /// Binds `values` (core ge_grid `uniform`) as the textured fragment
     /// programs' uniform buffer `ge_grid::BUFFER` (`uGeGrid`, MagnifiedUv in
     /// nativeres_textured_f.cg) unless bound already: the rules off from the
@@ -3037,8 +3078,8 @@ impl Draws {
         let reference = (draw.tests >> test_flags::ALPHA_REFERENCE_SHIFT) & 0xFF;
         let mask = (draw.tests >> test_flags::ALPHA_MASK_SHIFT) & 0xFF;
         if mask != 0xFF {
-            // Only the generic frame-read program masks (the caller sends
-            // the draw there, `is_masked`).
+            // Only two programs mask (the caller sends the draw to one,
+            // `is_masked`).
             stats().alpha_tested += 1;
             stats().masked_alpha_tests += 1;
             return Some(masked_alpha_test_uniform(draw.tests >> test_flags::ALPHA_FUNCTION_SHIFT, reference, mask));
@@ -3168,7 +3209,12 @@ impl Draws {
             self.use_fragment_color(parameter, fog_and_scale);
             return;
         }
-        let (parameter, alpha_test) = (textured.fog_and_scale_test, textured.alpha_test);
+        // (Without a frame read a masked test has the program with the mask.)
+        let (parameter, alpha_test) = if textured.have_test_mask && is_masked(alpha_range) {
+            (textured.fog_and_scale_test_mask, textured.alpha_test_mask)
+        } else {
+            (textured.fog_and_scale_test, textured.alpha_test)
+        };
         let (fog_bits, range_bits) = (bits(&fog_and_scale), bits(&alpha_range));
         if self.tint_is(parameter, &fog_bits) && same_words(&self.alpha_test_cache, &range_bits) {
             return;
@@ -4404,10 +4450,21 @@ impl Draws {
         // alpha 255 (core `opaque_source`; MHF's ground). A normal blend of
         // it is the source itself: drawn unblended, no frame read. An alpha
         // test that lets 255 pass passes everywhere: dropped (no discard).
-        // A masked alpha test (`masked_alpha_test_uniform`): the generic
-        // frame-read program only, also into 8-bit targets.
+        // A masked alpha test (`masked_alpha_test_uniform`): the test program
+        // with the mask (`MASKED_TEST`; it has no twins that sample another
+        // way), or the generic frame-read one, also into 8-bit targets.
         let masked = tested && is_masked(alpha_range);
-        if masked {
+        let fix_b_blend = draw.blend & BLEND_ENABLED != 0 && draw.blend & BLEND_FIX_B_ALPHA != 0;
+        let mask_program = masked
+            && choice.is_none()
+            && !fix_b_blend
+            && (!keep || frame.stencil_state_of(draw).is_none())
+            && snap.is_none()
+            && !magnified
+            && !self.ge_filtered
+            && self.programs.textured.have_test_mask
+            && MASKED_TEST.load(Ordering::Relaxed) != 0;
+        if masked && !mask_program {
             choice = Some(ReadVariant::Generic);
         }
         // (An 8-bit target's normal blend of an opaque source: GXM's normal
@@ -4626,6 +4683,9 @@ impl Draws {
         } else if programs_ready {
             let kind = if stencil_value.is_some() {
                 if tested { Kind::TexturedTestFix } else { Kind::TexturedFix }
+            } else if tested && mask_program {
+                stats().mask_test_draws += 1;
+                Kind::TexturedTestMask
             } else if tested {
                 Kind::TexturedTest
             } else if double {
@@ -4688,6 +4748,7 @@ impl Draws {
         // the textured or BLEND_FIX program (`GE_FILTER`); the texture
         // point-filtered below, its size a uniform.
         let mut ge_size = None;
+        let mut gathers_target = false;
         if !read
             && !tested
             && !fragment.is_null()
@@ -4702,19 +4763,25 @@ impl Draws {
                 }
             }
         {
-            let kind = if stencil_value.is_some() { Kind::TexturedFixGe } else { Kind::TexturedGe };
-            let program = self.programs.blend_program_with(kind, draw.blend, keep, alpha_out);
-            if !program.is_null() {
+            if let Some(program) = self.target_gather(fragment, texture) {
                 fragment = program;
-                flat = false;
-                const_tint = None;
-                ge_size = Some(ge_texel_size(&texture.gxm, true));
-                stats().ge_filter_draws += 1;
+                gathers_target = true;
+                stats().target_gather_draws += 1;
+            } else {
+                let kind = if stencil_value.is_some() { Kind::TexturedFixGe } else { Kind::TexturedGe };
+                let program = self.programs.blend_program_with(kind, draw.blend, keep, alpha_out);
+                if !program.is_null() {
+                    fragment = program;
+                    flat = false;
+                    const_tint = None;
+                    ge_size = Some(ge_texel_size(&texture.gxm, true));
+                    stats().ge_filter_draws += 1;
+                }
             }
         }
         // Such a program cuts the coordinates itself: no offset for the
         // bilinear filter (core ge_grid `shift`; the nearest one's stays).
-        if ge_size.is_some() && (draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) {
+        if (ge_size.is_some() || gathers_target) && (draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) {
             self.uv_shift = [0.0; 2];
         }
         // Setting `slopemip`: a draw in the GE's slope level mode (core
@@ -5188,6 +5255,10 @@ impl Draws {
             }
             let in_tiles = match lit_tiles {
                 Some(lit) if read && !tested && near.is_none() => self.draw_by_tile(&lit, draw, read_variant, primitive, indices, index_count),
+                None if self.marked.is_some() && read && near.is_none() && black_tiles.is_none() && self.whole_target_open() => {
+                    self.draw_in_marked(primitive, indices, index_count);
+                    true
+                }
                 _ => match &black_tiles {
                     Some(tiles) if near.is_none() => {
                         self.draw_in_tiles(tiles, primitive, indices, index_count);
@@ -5493,6 +5564,52 @@ impl Draws {
             note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, count));
         }
         self.state.scissor = None; // the next draw sets its own
+    }
+
+    /// The pass in `marked` (its state set), in its tiles; those old marks can
+    /// be in under the visibility test (marks.rs). Takes `marked`: drawn.
+    ///
+    /// # Safety
+    /// As `draw_in_tiles`.
+    #[inline(never)]
+    unsafe fn draw_in_marked(&mut self, primitive: u32, indices: *const u16, count: u32) {
+        let Some(pass) = self.marked.take() else {
+            return;
+        };
+        self.draw_in_tiles(&pass.fresh, primitive, indices, count);
+        match pass.counter {
+            Some(first) => {
+                for (counter, part) in (first..).zip(&nativeres_core::marked_tiles::parts(&pass.covered)) {
+                    if *part != Tiles::NONE {
+                        self.draw_counted(part, Some(counter), primitive, indices, count);
+                    }
+                }
+                self.draw_in_tiles(&pass.old.without(&pass.covered), primitive, indices, count);
+            }
+            None => self.draw_in_tiles(&pass.old, primitive, indices, count),
+        }
+        if pass.check.is_some() {
+            let mut either = pass.fresh;
+            either.add(&pass.old);
+            self.draw_counted(&either.others(), pass.check, primitive, indices, count);
+        }
+    }
+
+    /// `draw_in_tiles`, the fragments that pass counted in visibility counter
+    /// `counter` (None: not counted).
+    ///
+    /// # Safety
+    /// As `draw_in_tiles`.
+    unsafe fn draw_counted(&mut self, tiles: &Tiles, counter: Option<u32>, primitive: u32, indices: *const u16, count: u32) {
+        if let Some(counter) = counter {
+            gxm::sceGxmSetFrontVisibilityTestIndex(context(), counter);
+            gxm::sceGxmSetFrontVisibilityTestOp(context(), gxm::VISIBILITY_TEST_INCREMENT);
+            gxm::sceGxmSetFrontVisibilityTestEnable(context(), gxm::VISIBILITY_TEST_ENABLED);
+        }
+        self.draw_in_tiles(tiles, primitive, indices, count);
+        if counter.is_some() {
+            gxm::sceGxmSetFrontVisibilityTestEnable(context(), gxm::VISIBILITY_TEST_DISABLED);
+        }
     }
 
     /// The add of a glow buffer (its state set) over the screen: where the
@@ -6785,6 +6902,17 @@ pub fn draw_raw_colored(frame: &Frame, draw: &Draw, indices: DrawIndices) {
 /// light in the tiles `lit` only.
 pub fn glow_tiles(lit: Tiles) {
     draws().lit_tiles = Some(lit);
+}
+
+/// The next `draw_textured` (`draw`) is a pass that shows in the tiles of
+/// `pass` only. `drawn_marked` after it: whether it was drawn so.
+pub fn draw_marked(pass: MarkPass) {
+    draws().marked = Some(pass);
+}
+
+/// True if the pass handed to `draw_marked` was drawn by its tiles.
+pub fn drawn_marked() -> bool {
+    draws().marked.take().is_none()
 }
 
 /// Untextured draw `draw` of `frame` (its indices: `indices`), in `part`'s
