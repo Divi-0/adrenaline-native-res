@@ -582,9 +582,9 @@ fn with_background(depth: *const gxm::DepthStencilSurface, start: Option<f32>) -
 /// keeps 24 bits: exact only for depths from 0.5 up, as ours are except
 /// raw draws past the near plane; a lab on the Vita:
 /// one quad drawn twice with depth test EQUAL across the
-/// split). No stencil: the renderer
-/// never sets GXM's stencil test (the PSP's stencil is the target's alpha,
-/// `draw::stencil_way`), so the S8D24 surface's stencil is never read.
+/// split). No stencil: only the late sky tests GXM's (core `late_sky`; the
+/// PSP's stencil is the target's alpha, `draw::stencil_way`), which a frame
+/// in several scenes of the screen that share the depth doesn't use.
 ///
 /// In CDRAM when it can have a block of its own there (made on the first
 /// split, `CDRAM_RESERVE` kept free): the store and load then cost the GPU

@@ -303,6 +303,11 @@ pub const DEPTH_WRITE_DISABLED: u32 = 0x0010_0000;
 /// SceGxmFragmentProgramMode.
 pub const FRAGMENT_PROGRAM_ENABLED: u32 = 0x0000_0000;
 pub const FRAGMENT_PROGRAM_DISABLED: u32 = 0x0020_0000;
+/// SceGxmStencilFunc, SceGxmStencilOp.
+pub const STENCIL_FUNC_EQUAL: u32 = 0x0400_0000;
+pub const STENCIL_FUNC_ALWAYS: u32 = 0x0E00_0000;
+pub const STENCIL_OP_KEEP: u32 = 0;
+pub const STENCIL_OP_REPLACE: u32 = 2;
 /// SceGxmCullMode.
 pub const CULL_NONE: u32 = 0;
 pub const CULL_CW: u32 = 1;
@@ -414,6 +419,8 @@ extern "C" {
         data: *const f32,
     ) -> i32;
     pub fn sceGxmSetFrontDepthFunc(context: *mut Context, function: u32);
+    pub fn sceGxmSetFrontStencilFunc(context: *mut Context, function: u32, stencil_fail: u32, depth_fail: u32, pass: u32, compare_mask: u8, write_mask: u8);
+    pub fn sceGxmSetFrontStencilRef(context: *mut Context, reference: u32);
     pub fn sceGxmSetFrontDepthBias(context: *mut Context, factor: i32, units: i32);
     pub fn sceGxmSetFrontDepthWriteEnable(context: *mut Context, mode: u32);
     pub fn sceGxmSetFrontFragmentProgramEnable(context: *mut Context, mode: u32);

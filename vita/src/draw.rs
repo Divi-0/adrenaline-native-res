@@ -52,6 +52,7 @@ use crate::programs::{AlphaOut, Kind, Programs, RawColor, RawUniforms, RawVarian
 use crate::render_stats::stats;
 use crate::draw_ahead::{self, Ahead};
 use nativeres_core::kept::Kept;
+use nativeres_core::late_sky::{Pass, MOST_APART};
 use crate::raw_uniforms::{self, RawValues};
 use crate::near_pieces::{self, NearPieces};
 use crate::{basic_programs, render_log, sys, SingleThreaded};
@@ -2019,6 +2020,58 @@ const FORGOTTEN: GxmState = GxmState {
     ge_grid: None,
 };
 
+/// What a shade's first time (core `late_sky`) made of its vertices and
+/// indices, in the frame pool, for its second time in the same scene.
+#[derive(Clone, Copy)]
+struct MadeShade {
+    vertices: *mut FrameVertex,
+    indices: *const u16,
+    index_count: u32,
+    primitive: u32,
+    /// The only tiles it changes, if known.
+    tiles: Option<Tiles>,
+    /// Nothing to see of it.
+    nothing: bool,
+    uv_scale: [f32; 2],
+    uv_shift: [f32; 2],
+    positions: (bool, bool),
+}
+
+/// The scene's shades so far.
+struct MadeShades {
+    /// Which draw: its first vertex and index, how many of each.
+    draws: [[u32; 4]; MOST_APART],
+    made: [core::mem::MaybeUninit<MadeShade>; MOST_APART],
+    count: usize,
+    pass: Pass,
+}
+
+impl MadeShades {
+    const NONE: MadeShades = MadeShades { draws: [[0; 4]; MOST_APART], made: [const { core::mem::MaybeUninit::uninit() }; MOST_APART], count: 0, pass: Pass::Plain };
+
+    fn words(draw: &Draw) -> [u32; 4] {
+        [draw.first_vertex, draw.first_index, draw.vertex_count, draw.index_count]
+    }
+
+    fn find(&self, draw: &Draw) -> Option<MadeShade> {
+        if self.pass != Pass::Behind || draw.flags & draw_flags::RAW_VERTICES != 0 {
+            return None;
+        }
+        let words = Self::words(draw);
+        let index = self.draws[..self.count].iter().position(|kept| *kept == words)?;
+        // Safe: written by `keep`, which counted it.
+        Some(unsafe { self.made[index].assume_init() })
+    }
+
+    fn keep(&mut self, draw: &Draw, made: MadeShade) {
+        if self.pass == Pass::Shade && self.count < MOST_APART {
+            self.draws[self.count] = Self::words(draw);
+            self.made[self.count] = core::mem::MaybeUninit::new(made);
+            self.count += 1;
+        }
+    }
+}
+
 /// The scissor clip slots' use (`clip_slot_for`): the scene each was last
 /// bound in, and the scenes ended so far (`end_draws`). Display thread only.
 struct ClipRing {
@@ -2115,6 +2168,7 @@ pub struct Draws {
     /// The texel grid results of small draws (HUD quads), by their corners
     /// (core `texel_grid::GridMemo`, debug `gridmemo`).
     grid_memo: nativeres_core::texel_grid::GridMemo,
+    made_shades: MadeShades,
     /// The vertices of the draw being drawn, if the GPU reads them in place
     /// and it may be on the texel grid (core `texel_grid::copy_in_place`).
     vertex_room: nativeres_core::vertex_room::VertexRoom,
@@ -2153,6 +2207,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     ge_filtered: false,
     magnified_memo: nativeres_core::ge_grid::MagnifiedMemo::new(),
     grid_memo: nativeres_core::texel_grid::GridMemo::new(),
+    made_shades: MadeShades::NONE,
     vertex_room: nativeres_core::vertex_room::VertexRoom::new(),
     near_view: near_pieces::View::NONE,
     lit_tiles: None,
@@ -4103,7 +4158,13 @@ impl Draws {
         let (memo_hits, turned_down) = (self.grid_memo.hits, self.grid_memo.turned_down);
         let ahead = draw_ahead::of_draw(draw);
         self.vertex_room.clear();
+        // A shade again behind the late sky: with what its first time made.
+        let made = self.made_shades.find(draw);
+        if made.is_some_and(|made| made.nothing) {
+            return;
+        }
         let grid = match ahead {
+            _ if made.is_some() => None,
             Ahead::Entry(entry) => entry.grid,
             Ahead::Nothing => None,
             // (Asked once for the draws that can't be on it, most of a 3D
@@ -4152,20 +4213,24 @@ impl Draws {
         // `GridSampling::turns`): its own program, our corners. (Not over a
         // target texture's scale, nor where nearest draws are filtered.)
         let turns = grid.filter(|grid| grid.turns && uv_scale == [1.0, 1.0] && !smooth_textures());
-        let black = black.filter(|_| snap.is_none() && turns.is_none());
-        let Some((indices, index_count)) = self.draw_indices(frame, draw, source, snap.is_none() && turns.is_none()) else {
+        let black = black.filter(|_| snap.is_none() && turns.is_none() && made.is_none());
+        let made_indices = made.map(|made| {
+            self.index_primitive = made.primitive;
+            (made.indices, made.index_count)
+        });
+        let Some((indices, index_count)) = made_indices.or_else(|| self.draw_indices(frame, draw, source, snap.is_none() && turns.is_none())) else {
             return; // the frame pool is full
         };
         let snap = snap.filter(|grid| index_count == 3 * grid.triangles as u32 && self.index_primitive == gxm::PRIMITIVE_TRIANGLES);
         let (mut indices, mut index_count) = (indices, index_count);
         // The only tiles it changes, if found (`BLACK_TILES`).
-        let mut black_tiles = None;
+        let mut black_tiles = made.and_then(|made| made.tiles);
         if skip(8) {
             return;
         }
         // Triangles next to the camera, as the GE cuts them or throws them
         // away (core near_cut): the draw without them, then their pieces.
-        let near = if snap.is_none() && !matches!(ahead, Ahead::Nothing) { self.near_pieces(frame, draw, source, uv_scale, ahead.entry()) } else { None };
+        let near = if snap.is_none() && made.is_none() && !matches!(ahead, Ahead::Nothing) { self.near_pieces(frame, draw, source, uv_scale, ahead.entry()) } else { None };
         if let Some(near) = &near {
             if near.count == 0 && near.corner_count == 0 {
                 return; // nothing of the draw is left
@@ -4176,7 +4241,7 @@ impl Draws {
         // Triangles whose corners all have alpha 0 in a blend that then
         // keeps the target: left out (core zero_alpha). (Not next to the
         // black-texel cull below, which reads the draw's own index list.)
-        if black.is_none() && snap.is_none() && turns.is_none() && near.is_none() {
+        if made.is_none() && black.is_none() && snap.is_none() && turns.is_none() && near.is_none() {
             if let Some((list, count)) = self.cull_zero_alpha(frame, draw, source, indices, index_count) {
                 if count == 0 {
                     return; // nothing of the draw is left
@@ -4869,7 +4934,11 @@ impl Draws {
                 // The 3D program scales texture coordinates itself (uUvScale).
                 // (Screen-space corners only: the 3D program places its own.)
                 let positions = transform.is_none().then_some((ge_centre, self.positions));
-                let Some(vertices) = Self::textured_vertices(frame, draw, if transform.is_some() { [1.0, 1.0] } else { uv_scale }, self.uv_shift, positions)
+                // Safe: in the frame pool since its first time, for as many vertices.
+                let made = made.filter(|made| (made.uv_scale, made.uv_shift, made.positions) == (uv_scale, self.uv_shift, self.positions));
+                let made = made.map(|made| unsafe { core::slice::from_raw_parts_mut(made.vertices, draw.vertex_count as usize) });
+                let first_time = made.is_none();
+                let Some(vertices) = made.or_else(|| Self::textured_vertices(frame, draw, if transform.is_some() { [1.0, 1.0] } else { uv_scale }, self.uv_shift, positions))
                 else {
                     return; // the frame pool is full
                 };
@@ -4886,6 +4955,19 @@ impl Draws {
                 }
                 if smooth_textures() && draw.flags & draw_flags::RECTANGLES != 0 {
                     keep_filter_inside_sprites(vertices, &texture.gxm);
+                } else if first_time && transform.is_none() && grid.is_none() && near.is_none() {
+                    self.made_shades.keep(draw, MadeShade {
+                        vertices: vertices.as_mut_ptr(),
+                        indices,
+                        index_count,
+                        primitive: self.index_primitive,
+                        tiles: black_tiles,
+                        // Safe: that many indices. (One triangle without an area: `cull_black_triangles`.)
+                        nothing: index_count == 3 && unsafe { *indices == *indices.add(1) },
+                        uv_scale,
+                        uv_shift: self.uv_shift,
+                        positions: self.positions,
+                    });
                 }
                 out = vertices.as_ptr() as *const c_void;
                 check_region = out as *const u8;
@@ -6494,6 +6576,37 @@ pub fn draw_state(vertices: &[FrameVertex], draw: &Draw, indices: DrawIndices) {
     draws.plane = None;
     draws.layered = false;
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
+}
+
+/// GXM's stencil for the draws that follow: 1 on the pixels painted since the
+/// clear (core `late_sky`). Only for a scene whose depth surface has a
+/// stencil. `Pass::Plain`: GXM's default.
+pub fn set_marks(pass: Pass) {
+    use gxm::{STENCIL_FUNC_ALWAYS as ALWAYS, STENCIL_FUNC_EQUAL as EQUAL, STENCIL_OP_KEEP as KEEP, STENCIL_OP_REPLACE as REPLACE};
+    // What a pixel's mark must be, and what becomes of it where the draw's
+    // fragment stays.
+    let (function, mark, passed) = match pass {
+        Pass::Plain => (ALWAYS, 0, KEEP),
+        Pass::Clear => (ALWAYS, 0, REPLACE),
+        Pass::World => (ALWAYS, 1, REPLACE),
+        Pass::Shade => (EQUAL, 1, KEEP),
+        Pass::Behind => (EQUAL, 0, KEEP),
+    };
+    // Safe: the display's context.
+    unsafe {
+        gxm::sceGxmSetFrontStencilRef(context(), mark);
+        gxm::sceGxmSetFrontStencilFunc(context(), function, KEEP, KEEP, passed, 0xFF, if passed == KEEP { 0 } else { 0xFF });
+    }
+    let shades = &mut draws().made_shades;
+    shades.pass = pass;
+    if pass == Pass::Clear {
+        shades.count = 0; // a new scene's
+    }
+}
+
+/// The vertex program of the last draw.
+pub fn vertex_program() -> *const c_void {
+    draws().state.vertex_program as *const c_void
 }
 
 /// The bytes the GPU reads from PSP address `address` on, to the end of the

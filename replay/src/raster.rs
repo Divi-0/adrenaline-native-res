@@ -20,6 +20,7 @@
 use nativeres_core::blend::{channel_mask, reads_destination_alpha, samples_target_alpha, StencilState, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_FIX_B_SHIFT, BLEND_PREMULTIPLY_SHIFT};
 use nativeres_core::frame::{draw_flags, ge_blend_term, test_flags, texture_flags, wide_variant, Draw, Frame, FrameVertex, TextureDescriptor};
 use nativeres_core::black_texels;
+use nativeres_core::late_sky::{self, LateSky, Pass};
 use nativeres_core::zero_alpha;
 use nativeres_core::covered_tiles;
 use nativeres_core::hidden_draws::{self, HiddenDraws};
@@ -33,6 +34,14 @@ use crate::frag_stats;
 pub const WIDTH: usize = 960;
 pub const HEIGHT: usize = 544;
 const SCALE: f32 = 2.0;
+
+thread_local! {
+    /// The current draw's pass, and the pixels with a mark (core `late_sky`).
+    static PASS: std::cell::Cell<Pass> = const { std::cell::Cell::new(Pass::Plain) };
+    static MARKS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Fragments drawn behind the marks, and left out there.
+    static BEHIND: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
 
 thread_local! {
     // Debugging: REPLAY_DEPTH_MODE=n draws with another depth model (`psp_depth`).
@@ -425,7 +434,20 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     let stencil_needed = by_tile.then(|| stencil_tiles::needed(frame)).flatten();
     let (mut black_kept, mut black_culled) = (0u32, 0u32);
     let mut blend_ways = [0u32; 6];
-    for (index, draw) in frame.draws().iter().enumerate().take(max_draws) {
+    // What the frame draws before its depth clear, behind the opaque world, on
+    // the pixels that left alone (core late_sky), as on the Vita.
+    // REPLAY_LATE_SKY=0: at its place; the same picture.
+    let mut late = LateSky::NONE;
+    if cover.is_none() && max_draws >= frame.draws().len() && std::env::var("REPLAY_LATE_SKY").map_or(true, |value| value != "0") {
+        let start = if frame.start_depth.is_nan() { 1.0 } else { frame.start_depth };
+        late.find(frame, start, &|index| hidden.is_hidden(index), true);
+        MARKS.with(|marks| marks.borrow_mut().resize(WIDTH * HEIGHT, false));
+        BEHIND.with(|cell| cell.set([0; 2]));
+    }
+    let whole = 0..max_draws.min(frame.draws().len());
+    for (index, pass) in late_sky::steps(whole.clone(), late.within(&whole)) {
+        let draw = &frame.draws()[index];
+        PASS.with(|cell| cell.set(pass));
         let resolved = nativeres_core::target_alpha::resolved(draw, constant_alpha);
         let draw = resolved.as_ref().unwrap_or(draw);
         // Debugging: REPLAY_STENCIL_LIST=1 lists the draws with an exact
@@ -871,6 +893,12 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     }
     // Debugging: REPLAY_FRAG_STATS=1, the fragments of every draw by what
     // becomes of them (frag_stats.rs).
+    if late.within(&whole).is_some() {
+        let coats: Vec<usize> = late.apart().filter(|(_, coat)| *coat).map(|(index, _)| index).collect();
+        let [drawn, left_out] = BEHIND.with(|cell| cell.get());
+        println!("late sky: draws {}..{} before draw {}, {} others between, coats {coats:?}; of its fragments {drawn} drawn, {left_out} left out", late.sky, late.clear, late.place, late.apart().count());
+    }
+    PASS.with(|cell| cell.set(Pass::Plain));
     if frag_stats::on() {
         frag_stats::print(frame);
     }
@@ -1564,6 +1592,7 @@ fn draw_triangle(
     let centre_texels = DRAW_RULES.with(|cell| cell.get()).centre;
     let sample_lines = exact_sample_lines();
     let hole = HOLE.with(|hole| hole.get());
+    let pass = PASS.with(|cell| cell.get());
     let part = PART.with(|part| part.get());
     let state = stencil;
     for y in min_y..max_y {
@@ -1665,6 +1694,15 @@ fn draw_triangle(
                 let depth_fails = depth_test && !passes(depth_function, z, depth[index]);
                 let stencil_fails = !depth_fails && stencil.is_some_and(|state| !state.passes((screen[index] >> 24) as u8));
                 frag_stats::covered(x as usize, y as usize, depth_test && depth[index] == 1.0, depth_fails, stencil_fails);
+            }
+            if pass != Pass::Plain && pass != Pass::World {
+                let marked = MARKS.with(|marks| marks.borrow()[index]);
+                if pass == Pass::Behind {
+                    BEHIND.with(|cell| cell.set([cell.get()[0] + !marked as u64, cell.get()[1] + marked as u64]));
+                }
+                if (pass == Pass::Shade && !marked) || (pass == Pass::Behind && marked) {
+                    continue;
+                }
             }
             if depth_test && !passes(depth_function, z, depth[index]) {
                 continue;
@@ -1784,6 +1822,9 @@ fn draw_triangle(
                 frag_stats::texels_seen((x as usize, y as usize), seen.0, seen.1, true);
                 frag_stats::written(x as usize, y as usize);
                 frag_stats::source([source.r, source.g, source.b, source.a].map(|value| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+            }
+            if matches!(pass, Pass::World | Pass::Clear) {
+                MARKS.with(|marks| marks.borrow_mut()[index] = pass == Pass::World);
             }
             if depth_write {
                 depth[index] = z;

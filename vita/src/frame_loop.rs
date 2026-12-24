@@ -26,6 +26,7 @@ use nativeres_core::lit_tiles::{Lit, Tiles, LIT_TILES};
 use nativeres_core::frame::{draw_flags, test_flags, texture_flags, Draw, Frame, TextureDescriptor, MAX_TEXTURES};
 use nativeres_core::covered_tiles::{self, Cover, COVERED_TILES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
+use nativeres_core::late_sky::{self, LateSky, Pass};
 use nativeres_core::offscreen::{self, DepthFrom, DepthLink};
 use nativeres_core::stencil_tiles::{self, STENCIL_TILES};
 use nativeres_core::opaque_source::{palette_texture_cutout, palette_texture_lowest_alpha, palette_texture_opaque};
@@ -158,6 +159,11 @@ const MID_FLUSH_MIN_DRAWS: u32 = 64;
 /// 1 = on (default), 2 = depth-only draws drawn in full, 0 = every draw
 /// drawn.
 pub static HIDE_DRAWS: AtomicI32 = AtomicI32::new(1);
+/// What a frame draws before it clears the depth (God of War's sky) goes in
+/// behind the opaque world, only on the pixels that left alone (core
+/// `late_sky`): the same picture. 1 = on (default), 0 = at its own place.
+/// Debug `latesky`.
+pub static LATE_SKY: AtomicBool = AtomicBool::new(true);
 /// Our targets' alpha holds the PSP's stencil values only while draws keep
 /// it (colour mask RGB, `blend::BLEND_WRITES_ALPHA`), which costs the GPU
 /// (MTX race frame 12.3 -> 14.6 ms): so only while the game reads it
@@ -376,6 +382,12 @@ pub struct FrameLoop {
     /// The draw that covers part of the screen: those before it are kept out
     /// (core `covered_tiles`; in any frame).
     cover: Option<Cover>,
+    /// What this frame draws before its depth clear, for behind the opaque
+    /// world (`LATE_SKY`).
+    late_sky: LateSky,
+    /// Every coat of a stretch so far came from its world draw's vertex
+    /// program (core `late_sky`).
+    coats_fit: bool,
     /// The tiles whose stencil a test of this frame reads, where its windows
     /// are drawn by tile (core `stencil_tiles`).
     stencil_tiles: Option<Tiles>,
@@ -473,6 +485,8 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     hiding: false,
     depth_only: false,
     cover: None,
+    late_sky: LateSky::NONE,
+    coats_fit: true,
     stencil_tiles: None,
     after_quit: AfterQuit::new(),
     screen_from_target: false,
@@ -834,6 +848,7 @@ impl FrameLoop {
         // Right after `waits_for_textures`, which brought the draws into the
         // cache (read cold, they cost MHF's intro ~0.25 ms here).
         self.find_hidden(frame);
+        self.find_late_sky(frame);
         // Textures the game rewrote after the GE drew this frame (MTX's
         // menus load the next screen's pictures while the old screen's last
         // frame is on its way; decoded now they showed as noise or wrong
@@ -1210,6 +1225,20 @@ impl FrameLoop {
     /// `hidden_draws`, `HIDE_DRAWS`), from the textures' opaque rows.
     fn find_hidden(&mut self, frame: &Frame) {
         self.find_hidden_in(frame, false);
+        self.late_sky.place = 0;
+    }
+
+    /// `LATE_SKY`, after `find_hidden`. (Not for a frame begun early: its
+    /// scene may have no stencil. Not with draws left out for a measurement,
+    /// nor below a cover: its hole is filled with other depths.)
+    fn find_late_sky(&mut self, frame: &Frame) {
+        if !LATE_SKY.load(Ordering::Relaxed) || DRAW_ONLY_COUNT.load(Ordering::Relaxed) != 0 || self.cover.is_some() {
+            return;
+        }
+        let begun = draw::draw_clock();
+        let hidden = |index: usize| self.hiding && self.hidden.is_hidden(index);
+        self.late_sky.find(frame, start_depth(frame).unwrap_or(1.0), &hidden, self.coats_fit);
+        stats().late_sky_us += draw::draw_clock().wrapping_sub(begun);
     }
 
     /// `find_hidden`; `in_runs`: within the runs of the shown framebuffer.
@@ -1443,7 +1472,18 @@ impl FrameLoop {
         // stands in this scene's depth (core `covered_tiles`).
         let cover = self.cover.filter(|_| framebuffer == frame.shown_framebuffer);
         let mut barrier = false;
-        for (i, draw) in frame.with_missed_draws().iter().enumerate().take(range.end).skip(range.start) {
+        // What the frame draws before its depth clear goes in behind the
+        // opaque world (core `late_sky`).
+        let late_sky = if framebuffer == frame.shown_framebuffer && split.is_none() { self.late_sky } else { LateSky::NONE };
+        let late = late_sky.within(&range);
+        let mut marks = Pass::Plain;
+        let draws = frame.with_missed_draws();
+        for (i, pass) in late_sky::steps(range.start..range.end.min(draws.len()), late) {
+            let draw = &draws[i];
+            if pass != marks {
+                marks = pass;
+                draw::set_marks(pass);
+            }
             if draw.framebuffer == framebuffer {
                 if let Some(window) = split.filter(|window| i >= window.first) {
                     let ready = !window.wait_for_gpu || frame_pool::gpu_idle();
@@ -1528,6 +1568,13 @@ impl FrameLoop {
             if draw.tests & (always | 7 << test_flags::DEPTH_FUNCTION_SHIFT | test_flags::DEPTH_WRITE_DISABLED) == always {
                 barrier = false;
             }
+            // (Counted from the clear on: before the sky, `late` is `Plain` too.)
+            let coat = late.is_some_and(|late| pass == Pass::Plain && (late.clear as usize..late.place as usize).contains(&i));
+            let program_before = if coat { draw::vertex_program() } else { null() };
+            if pass == Pass::Behind {
+                stats().late_sky_draws += (i < late_sky.clear as usize) as u32;
+                stats().late_sky_again += (i > late_sky.clear as usize) as u32;
+            }
             let indices = draw::DrawIndices::of_frame(frame, draw, i);
             draw::draw_state(frame.vertices(), draw, indices); // scissor, depth, cull
             draw::draw_plane(frame, draw, indices);
@@ -1572,7 +1619,14 @@ impl FrameLoop {
                 let part = needed.and_then(|needed| stencil_tiles::part(frame, i, needed));
                 draw::draw_colored(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), part);
             }
+            if coat && draw::vertex_program() != program_before {
+                self.coats_fit = false; // its corners may lie elsewhere
+                stats().late_sky_misfits += 1;
+            }
             self.note_contents(frame, draw, false);
+        }
+        if marks != Pass::Plain {
+            draw::set_marks(Pass::Plain);
         }
         if alpha_read {
             self.target_alpha_read = self.render_count;
@@ -1827,6 +1881,11 @@ impl FrameLoop {
                 let first = !self.shown_scene_begun;
                 self.shown_scene_begun = true;
                 let start = if first { start_depth(frame) } else { None };
+                // (Those depth surfaces have no stencil; and `find` took the
+                // first scene's depth.)
+                if carry != DepthLink::default() || (!first && start_depth(frame).is_some()) {
+                    self.late_sky.place = 0;
+                }
                 match (carry.load == DepthFrom::Screen, carry.store) {
                     (false, false) => targets.begin_scene(target, start),
                     (load, store) => targets.begin_carried_scene(target, start, load, store),
