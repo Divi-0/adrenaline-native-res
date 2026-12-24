@@ -1591,6 +1591,7 @@ impl FrameLoop {
             step(steps::STATE, 0);
             let indices = draw::DrawIndices::of_frame(frame, draw, i);
             draw::draw_state(frame.vertices(), draw, indices); // scissor, depth, cull
+            step(steps::PLANE, 0);
             draw::draw_plane(frame, draw, indices);
             if skip & 16 != 0 {
                 continue;

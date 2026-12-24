@@ -121,9 +121,19 @@ pub mod steps {
     pub const CONTENTS: u32 = 20;
     /// An untextured draw, whole.
     pub const COLORED: u32 = 21;
-    pub const NAMES: [&str; 22] = [
+    /// Whether it lies at one depth.
+    pub const PLANE: u32 = 22;
+    /// In `DECIDE`: whether its source is opaque, its alpha test needed.
+    pub const OPAQUE: u32 = 23;
+    /// Whether its fog changes anything.
+    pub const FOG: u32 = 24;
+    /// Its programs chosen, after those two.
+    pub const CHOOSE: u32 = 25;
+    /// Its screen-space vertices copied for the GPU, triangles of black texels left out.
+    pub const VERTICES: u32 = 26;
+    pub const NAMES: [&str; 27] = [
         "outside", "wait", "frame", "scene", "draw", "state", "black", "grid", "filter", "indices", "near", "zero_alpha", "kind", "decide",
-        "programs", "reserve", "vertex_uniforms", "fragment_uniforms", "texture", "issue", "contents", "colored",
+        "programs", "reserve", "vertex_uniforms", "fragment_uniforms", "texture", "issue", "contents", "colored", "plane", "opaque", "fog", "choose", "vertices",
     ];
 }
 

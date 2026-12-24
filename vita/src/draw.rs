@@ -4386,12 +4386,14 @@ impl Draws {
             let kinds = unsafe { KINDS.get() };
             let mut known = kinds.find(*hash, words).copied();
             if known.is_some_and(|known| matches!(known.uniforms, KindUniforms::AsksFog)) {
+                step(steps::FOG, 0);
                 let proven = fog_proven(frame, draw, source);
                 fog_answer = Some(proven);
                 words[7] |= fog_answer_bits(proven);
                 *hash = nativeres_core::kept::hash(*words);
                 known = kinds.find(*hash, words).copied();
             }
+            step(steps::KIND, 0);
             if let Some(known) = known {
                 self.draw_known_kind(frame, draw, &known, texture, palette, indices, index_count, magnified);
                 return;
@@ -4491,6 +4493,7 @@ impl Draws {
             && choice.is_some_and(|variant| for_opaque_source(variant) != variant || wide_normal(variant))
             && OPAQUE_SOURCES.load(Ordering::Relaxed) != 0;
         let untest = tested && !masked && alpha_test_lets_255_pass(alpha_range) && OPAQUE_UNTESTED.load(Ordering::Relaxed) != 0;
+        step(steps::OPAQUE, 0);
         if opaque_rows != 0 && (unblend || untest) {
             by_vertices |= alpha_in_vertices;
             let start = draw_clock();
@@ -4546,6 +4549,7 @@ impl Draws {
             }
             stats().opaque_us += draw_clock().wrapping_sub(start);
         }
+        step(steps::CHOOSE, 0);
         // The fast frame-read programs test one side only (alpha from lo
         // up); other tests (less, equal, not equal) take the generic one.
         // (8-bit targets: GXM's blending then, as before; a stencil value
@@ -4597,7 +4601,9 @@ impl Draws {
         // pixels.
         if let Some(twin) = choice.and_then(ReadVariant::fogless_twin) {
             if draw.flags & (draw_flags::FOG | draw_flags::TEXTURED) == draw_flags::FOG | draw_flags::TEXTURED {
+                step(steps::FOG, 0);
                 let proven = fog_answer.unwrap_or_else(|| fog_proven(frame, draw, source));
+                step(steps::CHOOSE, 0);
                 if proven {
                     choice = Some(twin);
                 }
@@ -5070,6 +5076,7 @@ impl Draws {
                 check_stride = core::mem::size_of::<FrameVertex>() as u32;
                 check_tail = check_stride;
             } else {
+                step(steps::VERTICES, 0);
                 // The 3D program scales texture coordinates itself (uUvScale).
                 // (Screen-space corners only: the 3D program places its own.)
                 let positions = transform.is_none().then_some((ge_centre, self.positions));
@@ -5115,6 +5122,7 @@ impl Draws {
                 check_tail = check_stride;
             }
             stats().convert_us += draw_clock().wrapping_sub(convert_start);
+            step(steps::PROGRAMS, 0);
             self.use_draw_viewport();
             if !skip(2) {
                 match transform {
