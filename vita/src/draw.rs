@@ -26,7 +26,7 @@ use nativeres_core::black_texels::BlackOutside;
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
 use nativeres_core::lit_tiles::{TileRect, Tiles, COLUMNS, ROWS};
 use nativeres_core::stencil_tiles::{self, Part};
-use crate::marks::Pass;
+use crate::marks::Pass as MarkPass;
 use nativeres_core::texel_grid::{GridSampling, KeptCorners};
 use nativeres_core::flat_color;
 use nativeres_core::frame::{
@@ -443,8 +443,8 @@ pub static GE_FILTER: AtomicI32 = AtomicI32::new(1);
 /// gather (the GE_SHORT twin of the program it has without the filter) instead
 /// of four reads: core `gather_target`. The same pixels, 24-45 instructions a
 /// fragment in place of 67-80. 0 = the GE_FILTER programs, 1 = for off-screen
-/// targets, 2 = for the 960x544 ones too. Debug `targetgather`.
-pub static TARGET_GATHER: AtomicU32 = AtomicU32::new(0);
+/// targets, 2 = for the 960x544 ones too (the default). Debug `targetgather`.
+pub static TARGET_GATHER: AtomicU32 = AtomicU32::new(2);
 
 /// A masked alpha test (`masked_alpha_test_uniform`) of a draw that GXM blends
 /// (no frame-read program chosen, no FIX B, no stencil state) takes the
@@ -2228,7 +2228,7 @@ pub struct Draws {
     /// find light (`glow_tiles`, taken by it).
     lit_tiles: Option<Tiles>,
     /// The only tiles the next textured draw can show in (`draw_marked`).
-    marked: Option<Pass>,
+    marked: Option<MarkPass>,
 }
 
 static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
@@ -6882,7 +6882,7 @@ pub fn glow_tiles(lit: Tiles) {
 
 /// The next `draw_textured` (`draw`) is a pass that shows in the tiles of
 /// `pass` only. `drawn_marked` after it: whether it was drawn so.
-pub fn draw_marked(pass: Pass) {
+pub fn draw_marked(pass: MarkPass) {
     draws().marked = Some(pass);
 }
 
