@@ -2363,6 +2363,7 @@ fn record_on_cpu(
     });
     let mut corners = VertexReader::new(format, layout, memory, call.vertex_address, call.index_address);
     let mut screen_corners = CornerCache::new();
+    let mut through_corners = ThroughCorners::new();
     // A curve tile (`record_curve`, its vertices served at `patch::VERTEX_BASE`)
     // is an indexed triangle list over a grid: a vertex is a corner of up to
     // six triangles, more than `CornerCache`'s last three remember. Its
@@ -2430,11 +2431,14 @@ fn record_on_cpu(
             };
             match transform.as_ref() {
                 None => {
-                    let [Some(a), Some(b), Some(c)] = indices.map(|index| corners.get(index)) else {
+                    let made = indices.map(|index| {
+                        through_corners.get(index, || corners.get(index).map(|vertex| to_frame(&vertex, color_of(&vertex), 1.0, 1.0)))
+                    });
+                    let [Some(a), Some(b), Some(c)] = made else {
                         return Err(Failure::Unreadable);
                     };
                     for vertex in [a, b, c] {
-                        geometry.add_corner(first_vertex, to_frame(&vertex, color_of(&vertex), 1.0, 1.0)).ok_or(Failure::FrameFull)?;
+                        geometry.add_corner(first_vertex, vertex).ok_or(Failure::FrameFull)?;
                     }
                 }
                 Some(transform) => {
@@ -5104,6 +5108,40 @@ impl CornerCache {
     }
 }
 
+/// Through-mode corners are made once per vertex of a strip or fan (true,
+/// default) or for every triangle again (false, as before 2026-12-24): the
+/// same vertices either way. Debug `throughcorners`, replay
+/// NATIVERES_THROUGH_CORNERS.
+pub static THROUGH_CORNERS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The last corners made of a through-mode PRIM's triangles, by vertex. Every
+/// triangle still gets vertices of its own in the frame (the display's 2D
+/// rules look at them three by three); only reading and converting a vertex
+/// that the triangle before had is saved. God of War's fight: 329 strips of
+/// ~10 vertices a frame, nearly every vertex in three triangles.
+struct ThroughCorners {
+    recent: [(u32, FrameVertex); 3],
+    shared: bool,
+}
+
+impl ThroughCorners {
+    fn new() -> Self {
+        let shared = THROUGH_CORNERS.load(core::sync::atomic::Ordering::Relaxed);
+        ThroughCorners { recent: [(u32::MAX, FrameVertex::default()); 3], shared }
+    }
+
+    /// Vertex `index` as made by `make` (`None`: unreadable, asked again
+    /// next time).
+    #[inline]
+    fn get(&mut self, index: u32, make: impl FnOnce() -> Option<FrameVertex>) -> Option<FrameVertex> {
+        let slot = &mut self.recent[index as usize % 3];
+        if slot.0 != index || !self.shared {
+            *slot = (index, make()?);
+        }
+        Some(slot.1)
+    }
+}
+
 /// The parts of a draw that follow from the GE state alone, not from its
 /// vertices: worked out once and reused while the state stays the same.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -7680,6 +7718,41 @@ mod tests {
                     assert!(old == new, "{case}: other triangles");
                     assert_eq!((old_runs, new_runs), (0, !behind as u32), "{case}: long runs");
                 }
+            }
+        }
+    }
+
+    /// Through-mode corners made once per vertex (`THROUGH_CORNERS`) give the
+    /// frame of making them for every triangle: strips, fans and lists, and
+    /// where the readable memory ends in the middle of a PRIM.
+    #[test]
+    fn through_corners_made_once_give_the_same_frame() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let format = VertexFormat(0x80_011E); // through: u16 uv, 8888, s16 position
+        assert_eq!(format.layout().size, 16);
+        for primitive_type in [primitive::TRIANGLES, primitive::TRIANGLE_STRIP, primitive::TRIANGLE_FAN] {
+            for readable in [64, 20] {
+                let mut ge = ge_for_3d();
+                ge.set_register(cmd(op::VERTEX_TYPE, format.0));
+                ge.vertex_address = VERTICES;
+                let words: Vec<u32> = (0..readable)
+                    .flat_map(|i: u32| [i * 3 << 16 | i, 0x8000_0000 | i.wrapping_mul(0x0004_3457), (i * 7 % 200) << 16 | i * 5 % 400, i * 9])
+                    .collect();
+                let prims: Vec<Command> = [4u32, 3, 7, 30, 2, 5].iter().map(|count| cmd(op::PRIM, primitive_type << 16 | count)).collect();
+                let record = |once: bool| {
+                    THROUGH_CORNERS.store(once, Relaxed);
+                    let mut memory = Lending { base: VERTICES, words: words.clone() };
+                    let (mut frame, mut stats) = (new_boxed_frame(), FrameStats::new());
+                    record_now(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, &prims);
+                    THROUGH_CORNERS.store(true, Relaxed);
+                    let bits = |v: &FrameVertex| [v.x, v.y, v.z, v.w, v.u, v.v, f32::from_bits(v.color), v.fog].map(f32::to_bits);
+                    let vertices: Vec<[u32; 8]> = frame.vertices().iter().map(bits).collect();
+                    (frame.draws().to_vec(), vertices, frame.indices[..frame.index_count as usize].to_vec())
+                };
+                let (each, once) = (record(false), record(true));
+                let case = format!("primitive {primitive_type}, {readable} readable");
+                assert!(each.1.len() > 10, "{case}: {} vertices", each.1.len());
+                assert!(each == once, "{case}: recorded otherwise");
             }
         }
     }
