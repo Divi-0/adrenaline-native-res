@@ -25,6 +25,8 @@ impl Command {
 /// Opcodes we care about so far.
 pub mod op {
     pub const NOP: u8 = 0x00;
+    /// Does nothing either (padding in some games' lists).
+    pub const NOP_FF: u8 = 0xFF;
     /// Vertex data address (relative, see `GeState::relative_address`).
     pub const VERTEX_ADDRESS: u8 = 0x01;
     /// Index data address (relative).

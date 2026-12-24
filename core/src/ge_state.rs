@@ -106,6 +106,11 @@ const MATRIX_DATA_FLAGS_ARE_MATRIX_ONLY: () = {
 #[allow(clippy::let_unit_value)]
 const _: () = MATRIX_DATA_FLAGS_ARE_MATRIX_ONLY;
 
+/// `GeState::run_nops` sets a NOP's register without the counters.
+const NOPS_COUNT_NOWHERE: () = assert!(COMMAND_FLAGS[op::NOP as usize] == 0 && COMMAND_FLAGS[op::NOP_FF as usize] == 0);
+#[allow(clippy::let_unit_value)]
+const _: () = NOPS_COUNT_NOWHERE;
+
 const fn command_flag_table() -> [u8; 256] {
     let mut flags = [0u8; 256];
     let mut index = 0;
@@ -708,6 +713,26 @@ impl GeState {
         self.lighting_changes = self.lighting_changes.wrapping_add(changed & ((flags & command_flags::LIGHTING) >> 3) as u32);
     }
 
+    /// Runs the NOPs at the start of `words` that share the first one's opcode
+    /// (`NOP` or `NOP_FF`), with the same result as `set_plain_register` for
+    /// each: a NOP's register counts in no change counter
+    /// (`NOPS_COUNT_NOWHERE`), so only the last one's data stays. Returns how
+    /// many it ran (>= 1 for a NOP).
+    ///
+    /// God of War calls one list of 160 NOPs over and over (129 times in a
+    /// frame of a fight: 20,000 of its 71,000 commands). Eight words at a
+    /// time are NOPs if none differs from the first in its upper byte.
+    pub fn run_nops(&mut self, words: &[u32]) -> usize {
+        let Some(&first) = words.first() else {
+            return 0;
+        };
+        let eights = words.chunks_exact(8).take_while(|eight| eight.iter().fold(0, |all, &word| all | (word ^ first)) >> 24 == 0).count();
+        let mut count = 8 * eights;
+        count += words[count..].iter().take_while(|&&word| (word ^ first) >> 24 == 0).count();
+        self.registers[Command(first).opcode() as usize] = Command(words[count - 1]).data();
+        count
+    }
+
     /// Runs the matrix DATA commands at the start of `words` that share the
     /// first one's opcode, with the same result as `set_register` for each:
     /// one loop instead of a call and a lookup per command (~13,000 such
@@ -880,6 +905,29 @@ mod tests {
     /// `upload_matrix_run` leaves the state as `set_register` one command
     /// at a time does: matrices, positions (also past a matrix's end),
     /// registers, generations and state counters.
+    #[test]
+    fn a_run_of_nops_does_what_the_commands_one_by_one_do() {
+        let kinds = [(op::NOP, op::NOP_FF), (op::NOP_FF, op::NOP), (op::NOP, op::VERTEX_TYPE), (op::NOP_FF, op::RET)];
+        for length in 1..40usize {
+            for (nop, after) in kinds {
+                let (mut slow, mut fast) = (GeState::new(), GeState::new());
+                let mut words: Vec<u32> = (0..length as u32).map(|index| cmd(nop, index * 0x1_2345 & 0xFF_FFFF).0).collect();
+                for &word in &words {
+                    slow.set_plain_register(Command(word));
+                }
+                if length % 3 > 0 {
+                    words.push(cmd(after, 5).0);
+                }
+                assert_eq!(fast.run_nops(&words), length);
+                assert_eq!(fast.registers, slow.registers);
+                assert_eq!(
+                    (fast.state_changes, fast.transform_changes, fast.lighting_changes),
+                    (slow.state_changes, slow.transform_changes, slow.lighting_changes)
+                );
+            }
+        }
+    }
+
     #[test]
     fn matrix_runs_upload_as_the_commands_one_by_one() {
         let (mut slow, mut fast) = (GeState::new(), GeState::new());

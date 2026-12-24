@@ -707,6 +707,7 @@ fn run_plain_commands(
                     ge.set_plain_register(command);
                     done += 1;
                 }
+                PlainAction::Nops => done += ge.run_nops(&words[done..]),
                 PlainAction::MatrixRun => {
                     crate::phase::enter(crate::phase::MATRIX);
                     let started = crate::cycles::start(crate::cycles::MATRIX);
@@ -859,6 +860,8 @@ fn commands_before_stall(stall: Option<u32>, pc: u32, count: usize) -> usize {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PlainAction {
     SetRegister,
+    /// NOP or NOP_FF: the run of them at once (`GeState::run_nops`).
+    Nops,
     /// A matrix DATA command: the run of them at once.
     MatrixRun,
     /// VERTEX_ADDRESS, INDEX_ADDRESS, OFFSET_ADDRESS
@@ -886,6 +889,10 @@ pub enum PlainAction {
     /// Not plain, or the visitor wants it: `walk` handles it.
     Stop,
 }
+
+/// Whether runs of NOPs are taken at once (`PlainAction::Nops`); off: one by
+/// one, like any other register. Debug `nopruns`.
+pub static NOP_RUNS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// `PlainAction` for every opcode, worked out once per `walk` (the
 /// visitor's `wants` and `PLAIN_COMMANDS` folded together), so the run's
@@ -918,6 +925,8 @@ impl PlainActions {
                 PlainAction::Stop
             } else if is_matrix_data(opcode) {
                 PlainAction::MatrixRun
+            } else if (opcode == op::NOP || opcode == op::NOP_FF) && NOP_RUNS.load(core::sync::atomic::Ordering::Relaxed) {
+                PlainAction::Nops
             } else {
                 PlainAction::SetRegister
             }

@@ -250,6 +250,8 @@ pub struct CopiedRange {
     /// read them again for a vertex-cache hit (`CopiedMemory::copied_hash`).
     /// Live A/B 2026-11-08 (MTX paused race, 3 rounds): recorder busy 33.4-33.7
     /// -> 31.1-31.3 ms per frame, 27.2-27.6 -> 28.4-28.8 fps.
+    /// While the range is `deferred` it has no hash yet, and this holds where
+    /// it is read from (`source`): the jobs' ring has no room for more.
     pub hash: u64,
     pub hashed: bool,
     /// Left in PSP RAM for the GPU (`QueuedDraw::zero_copy_vertices`): the
@@ -261,6 +263,19 @@ pub struct CopiedRange {
 impl CopiedRange {
     const NONE: CopiedRange =
         CopiedRange { address: 0, first_word: 0, word_count: 0, deferred: false, hash: 0, hashed: false, zero_copy: false };
+
+    /// Where a deferred range is read from: `address`, or the source of the
+    /// GE block transfer that wrote it (`PspMemory::defer_from`).
+    fn source(&self) -> u32 {
+        debug_assert!(self.deferred);
+        self.hash as u32
+    }
+
+    /// Whether whoever reads the range later finds it at its own address, as
+    /// the GPU does: not what a block transfer wrote.
+    fn in_place(&self) -> bool {
+        self.deferred && self.source() == self.address
+    }
 }
 
 /// Reads `out.len()` words of PSP memory at physical, word-aligned
@@ -650,10 +665,11 @@ impl DrawStream {
             let hash_vertices = (*rings).jobs[slot].hash_vertices;
             for (which, range) in (*ranges).iter_mut().enumerate().filter(|(_, range)| range.deferred && !range.zero_copy) {
                 let out = core::slice::from_raw_parts_mut(words.add(range.first_word as usize), range.word_count as usize);
-                let read = self.reader.is_some_and(|reader| read_stable(reader, range.address, out));
+                let source = range.source();
+                let read = self.reader.is_some_and(|reader| read_stable(reader, source, out));
                 range.deferred = false;
                 if read {
-                    crate::copy_watch::note(range.address, out);
+                    crate::copy_watch::note(source, out);
                     if hash_vertices && which == 0 {
                         range.hash = crate::vertex_cache::data_hash(out);
                         range.hashed = true;
@@ -738,7 +754,7 @@ impl DrawStream {
     /// `copy_task`'s first half: `task` published for the copier if there
     /// is one and it can read the source now (`PspMemory::defer`). False:
     /// nothing done, the caller copies it its own way.
-    pub(crate) fn hand_over_task(&mut self, memory: &mut impl PspMemory, task: CopyTask) -> bool {
+    pub(crate) fn hand_over_task(&mut self, memory: &mut impl PspMemory, mut task: CopyTask) -> bool {
         let start = task.source & !3;
         let span = (task.source - start) + task.length;
         let stable = STABLE_COPIES.load(Ordering::Relaxed);
@@ -746,13 +762,13 @@ impl DrawStream {
             return false;
         };
         // A palette is asked for exactly in VRAM (`PspMemory::defer_exact`).
-        let deferred = match task.layout {
-            crate::copy_tasks::Layout::Palette { .. } => memory.defer_exact(start, span.next_multiple_of(4)),
-            _ => memory.defer(start, span.next_multiple_of(4)),
-        };
-        if !deferred {
+        let exact = matches!(task.layout, crate::copy_tasks::Layout::Palette { .. });
+        let Some(from) = memory.defer_from(start, span.next_multiple_of(4), exact) else {
             return false;
-        }
+        };
+        // (Elsewhere for what a block transfer wrote: `defer_from`.)
+        task.source = from + (task.source - start);
+        let start = from;
         if (crate::memory::VRAM_START..crate::memory::VRAM_END).contains(&physical(start)) {
             // Published at once and never left behind (`VRAM_LAG_TASKS`).
             self.vram_tasks
@@ -1021,7 +1037,7 @@ impl DrawStream {
         }
         // The vertices are the second range after an indexed draw's indices.
         let vertex_range = if draw.memory[1].1 > 0 { 1 } else { 0 };
-        ranges[vertex_range].zero_copy = draw.zero_copy_vertices && ranges[vertex_range].deferred;
+        ranges[vertex_range].zero_copy = draw.zero_copy_vertices && ranges[vertex_range].in_place();
         // Not copied yet (the slot's previous job is recorded, so nobody
         // reads the flag now; published below with release).
         self.copy_done[self.job_position as usize % MAX_JOBS].store(false, Ordering::Relaxed);
@@ -1298,9 +1314,9 @@ impl DrawStream {
         let start = physical(address) & !3;
         let first_word = self.take(Ring::Words, count);
         let bytes = 4 * count as u32;
-        if self.reader.is_some() && (if exact { memory.defer_exact(start, bytes) } else { memory.defer(start, bytes) }) {
+        if let Some(source) = self.reader.and_then(|_| memory.defer_from(start, bytes, exact)) {
             // The consumer copies them (`record_published`).
-            return CopiedRange { address: start, first_word: first_word as u32, word_count: count as u32, deferred: true, ..CopiedRange::NONE };
+            return CopiedRange { address: start, first_word: first_word as u32, word_count: count as u32, deferred: true, hash: source as u64, ..CopiedRange::NONE };
         }
         let out = &mut ring[first_word..first_word + count];
         let mut copied = count;
@@ -1383,10 +1399,11 @@ impl CopiedMemory<'_> {
         // Safe: the job's own words (see the struct).
         let words = unsafe { core::slice::from_raw_parts_mut(self.words.add(range.first_word as usize), range.word_count as usize) };
         if range.deferred {
+            let source = range.source();
             range.deferred = false;
             let started = crate::cycles::start(crate::cycles::COPIES);
             let copying = crate::phase::recorder::enter(crate::phase::recorder::COPY);
-            let copied = self.reader.is_some_and(|reader| (reader.read)(range.address, words));
+            let copied = self.reader.is_some_and(|reader| (reader.read)(source, words));
             crate::phase::recorder::leave(copying);
             crate::cycles::add(crate::cycles::COPIES, started);
             if !copied {
@@ -1406,7 +1423,7 @@ impl PspMemory for CopiedMemory<'_> {
         let range = self.ranges[which];
         if range.deferred {
             let mut word = [0u32];
-            return self.reader.is_some_and(|reader| (reader.read)(physical(address), &mut word)).then_some(word[0]);
+            return self.reader.is_some_and(|reader| (reader.read)(range.source() + 4 * offset as u32, &mut word)).then_some(word[0]);
         }
         // Safe: the job's own words.
         Some(unsafe { *self.words.add(range.first_word as usize + offset) })
@@ -1446,7 +1463,7 @@ impl PspMemory for CopiedMemory<'_> {
         let range = self.ranges[which];
         if range.deferred {
             let reader = self.reader?;
-            return (reader.sample)(physical(address), positions, out).then_some(());
+            return (reader.sample)(range.source() + 4 * offset as u32, positions, out).then_some(());
         }
         for (word, &position) in out.iter_mut().zip(positions) {
             // Safe: the job's own words, inside the range (checked above).
@@ -1584,6 +1601,52 @@ mod tests {
         // Copied: samples from the ring.
         assert_eq!(copied.read_samples(0x0890_0000, &[0, 2], &mut samples), Some(()));
         assert_eq!(samples, [0x0890_0000, 0x0890_0008]);
+    }
+
+    /// What a block transfer wrote is read later at the transfer's source, by
+    /// the copier, the recorder and as samples, though the draw names its own
+    /// address.
+    #[test]
+    fn an_uploaded_range_is_read_from_its_source() {
+        const VRAM: u32 = 0x0418_A000;
+        const SOURCE: u32 = 0x0890_0000;
+        static HOOKS: CopierHooks = CopierHooks { wake: || {} };
+        let mut inner = Deferrable(TestMemory::default());
+        let mut writes = crate::ge_writes::GeWrites::new();
+        let mut memory = crate::ge_writes::Overlaid { writes: &mut writes, inner: &mut inner };
+        assert!(memory.redirect_write(VRAM, SOURCE, 256));
+        let reader = DeferredReader {
+            copy_bytes: |address, out| {
+                out.fill((address >> 4) as u8);
+                true
+            },
+            ..FAKE_READER
+        };
+        let mut stream = Box::new(DrawStream::new());
+        stream.reader = Some(reader);
+        stream.copier = Some(&HOOKS);
+        let mut ring = Box::new([0u32; MAX_WORDS]);
+        let range = stream.copy(&mut ring, &mut memory, 0x4000_0000 | (VRAM + 16), 32, false);
+        assert_eq!((range.address, range.source(), range.deferred), (VRAM + 16, SOURCE + 16, true));
+        assert!(!range.in_place(), "the GPU would read VRAM");
+        let mut copied = CopiedMemory {
+            words: ring.as_mut_ptr(),
+            ranges: [range, CopiedRange::NONE, CopiedRange::NONE],
+            reader: Some(reader),
+            lifetime: core::marker::PhantomData,
+        };
+        assert_eq!(copied.read_u32(VRAM + 24), Some(SOURCE + 24));
+        let mut samples = [0u32; 2];
+        assert_eq!(copied.read_samples(VRAM + 20, &[0, 2], &mut samples), Some(()));
+        assert_eq!(samples, [SOURCE + 20, SOURCE + 28]);
+        assert_eq!(copied.borrow_words(VRAM + 20, 2), Some(&[SOURCE + 20, SOURCE + 24][..]));
+        // A copy task, from an odd address on.
+        let mut bytes = [0u8; 9];
+        let task = crate::copy_tasks::CopyTask { source: VRAM + 0x33, length: 9, destination: bytes.as_mut_ptr(), layout: crate::copy_tasks::Layout::Plain };
+        assert!(stream.hand_over_task(&mut memory, task));
+        assert_eq!((stream.tasks.untaken(), stream.vram_tasks.untaken()), (1, 0), "a task in main RAM");
+        stream.wait_for_tasks();
+        assert_eq!(bytes, [((SOURCE + 0x33) >> 4) as u8; 9]);
     }
 
     /// Zero copy: the copier leaves a job's zero-copy range in PSP RAM (the

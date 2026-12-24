@@ -106,6 +106,15 @@ pub trait PspMemory {
         self.defer(address, bytes)
     }
 
+    /// `defer` (`exact`: `defer_exact`), with the address to read them from
+    /// later: another one than `address` where a GE block transfer wrote them
+    /// this frame (`ge_writes::Overlaid`: the transfer's source, which PSP
+    /// memory holds already). `None`: they are to be read now, through this
+    /// memory.
+    fn defer_from(&mut self, address: u32, bytes: u32, exact: bool) -> Option<u32> {
+        (if exact { self.defer_exact(address, bytes) } else { self.defer(address, bytes) }).then_some(address)
+    }
+
     /// Where the `bytes` bytes at `address` came from if a GE block transfer
     /// from main RAM wrote them this frame, all of them from one source
     /// (`ge_writes::Overlaid`, its redirects): reading the source gives the
