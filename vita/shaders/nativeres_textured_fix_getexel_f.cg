@@ -142,7 +142,13 @@ float4 GeTexel(sampler2D tex, float2 uv, float4 size)
 }
 #define SAMPLE(tex, uv) GeTexel(tex, uv, uTexSize)
 #else
+// GE_MAGNIFIED (below): the level given (these textures have only one, `ge_grid::applies`).
+// Without it the compiler works out the centre's coordinates for undrawn pixels too.
+#ifdef GE_MAGNIFIED
+#define SAMPLE(tex, uv) tex2Dlod<half4>(tex, float4(uv, 0.0f, 0.0f))
+#else
 #define SAMPLE(tex, uv) tex2D<half4>(tex, uv)
+#endif
 #endif
 #ifdef SLOPE_LOD
 // SLOPE_LOD (nativeres_textured[_fix|_test|_test_fix|_flat]_slope_f.cg, setting

@@ -32,7 +32,15 @@
 // Compiled on the Vita with the shader compiler app (README.md "Shaders").
 #define FLOOR(x) ((x) - frac(x))
 
+// GE_MAGNIFIED (below): the level given (these textures have only one, `ge_grid::applies`).
+// Without it the compiler works out the centre's coordinates for undrawn pixels too.
+#ifdef GE_MAGNIFIED
+#define SAMPLE(tex, uv) tex2Dlod<half4>(tex, float4(uv, 0.0f, 0.0f))
+#define SAMPLE32(tex, uv) tex2Dlod<float4>(tex, float4(uv, 0.0f, 0.0f))
+#else
 #define SAMPLE(tex, uv) tex2D<half4>(tex, uv)
+#define SAMPLE32(tex, uv) tex2D<float4>(tex, uv)
+#endif
 #ifdef SLOPE_LOD
 // SLOPE_LOD (nativeres_textured[_fix|_test|_test_fix|_flat]_slope_f.cg, setting
 // `slopemip`, core texture.rs slope_level): the draw's texture in the GE's
@@ -180,7 +188,7 @@ __regformat unsigned char4 main(
 #ifdef GE_SHORT
 	float4 x = q * SAMPLE(tex, uv) * (float4(uFogAndScale.aaa, 1.0f) * (1.0f / 256.0f * (1.0f + 1.0f / 524288.0f))); // whole texels
 #else
-	float4 x = q * tex2D<float4>(tex, uv) * (float4(uFogAndScale.aaa, 1.0f) * (255.0f / 256.0f * (1.0f + 1.0f / 524288.0f)));
+	float4 x = q * SAMPLE32(tex, uv) * (float4(uFogAndScale.aaa, 1.0f) * (255.0f / 256.0f * (1.0f + 1.0f / 524288.0f)));
 #endif
 	float4 m = float4(-0.5f, -0.5f, -0.5f, 0.0f) - WHOLE(x);
 	float k = m.a * (1.0f / 128.0f) - (1.0f / 512.0f);

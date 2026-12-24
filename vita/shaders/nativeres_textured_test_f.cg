@@ -106,7 +106,13 @@ float4 GeShade(float4 texel, float4 vertexColor, float3 specular, float fog, flo
 	return c;
 }
 
+// GE_MAGNIFIED (below): the level given (these textures have only one, `ge_grid::applies`).
+// Without it the compiler works out the centre's coordinates for undrawn pixels too.
+#ifdef GE_MAGNIFIED
+#define SAMPLE(tex, uv) tex2Dlod<half4>(tex, float4(uv, 0.0f, 0.0f))
+#else
 #define SAMPLE(tex, uv) tex2D<half4>(tex, uv)
+#endif
 #ifdef TEXEL_SNAP
 // The PSP pixel's sample (TEXEL_SNAP above): the texel the nearest texel
 // takes (each of our pixels lies a quarter texel from the PSP pixel's centre,
