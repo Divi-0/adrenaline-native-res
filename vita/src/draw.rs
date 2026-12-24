@@ -392,7 +392,10 @@ pub static WIDE_STENCIL_FAST: AtomicI32 = AtomicI32::new(1);
 /// alpha and writes nothing (Kenka Bancho's HUD flames over a fight) by the
 /// fast program's twin that does the test (1, default; core
 /// `wide_stencil_test_variant`: 39 instructions per pixel) or, as before,
-/// the generic one (0; 180: the same pixels). Debug `widestest`.
+/// the generic one (0; 180: the same pixels). So are normal and additive ones
+/// that also write a value where the test passes (core
+/// `wide_stencil_mark_variant`: God of War's blood and glow sprites). Debug
+/// `widestest`.
 pub static WIDE_STENCIL_TEST: AtomicI32 = AtomicI32::new(1);
 
 /// Textured normal alpha blends into 5551 whose every fragment is opaque
@@ -1699,6 +1702,12 @@ fn wide_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool, exact_blends
             None
         };
         return Some(fast.unwrap_or(ReadVariant::Generic));
+    }
+    // A stencil value written where the test passes (God of War's sprites).
+    if keep_target_alpha && WIDE_STENCIL_TEST.load(Ordering::Relaxed) != 0 && !separate_specular(frame, draw) {
+        if let Some(variant) = nativeres_core::frame::wide_stencil_mark_variant(draw.flags, draw.blend, frame.stencil_state_of(draw)) {
+            return Some(variant);
+        }
     }
     let mut variant = nativeres_core::frame::wide_variant(draw.flags, draw.blend, keep_target_alpha)?;
     let fix_b = matches!(variant, ReadVariant::Fast { way: ReadWay::FixB, .. });
@@ -3177,7 +3186,12 @@ impl Draws {
         if !program.stencil_test.is_null() {
             // The FIX B program's stencil test (all pass without a state),
             // or the value of a program that writes it (uStencilWrite).
-            let uniform = blend::stencil_uniforms(stencil)[crate::programs::writes_stencil(variant) as usize];
+            // Or both in one.
+            let uniform = if crate::programs::tests_and_writes_stencil(variant) {
+                blend::stencil_mark_uniform(stencil)
+            } else {
+                blend::stencil_uniforms(stencil)[crate::programs::writes_stencil(variant) as usize]
+            };
             list.push(program.stencil_test, &uniform);
         }
         if generic {

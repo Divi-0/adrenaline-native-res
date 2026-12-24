@@ -23,7 +23,13 @@
 // Compiled on the Vita with the shader compiler app (README.md "Shaders").
 #define FLOOR(x) ((x) - frac(x))
 
+// GE_MAGNIFIED (below): the level given (these textures have only one, `ge_grid::applies`).
+// Without it the compiler works out the centre's coordinates for undrawn pixels too.
+#ifdef GE_MAGNIFIED
+#define SAMPLE(tex, uv) tex2Dlod<half4>(tex, float4(uv, 0.0f, 0.0f))
+#else
 #define SAMPLE(tex, uv) tex2D<half4>(tex, uv)
+#endif
 
 #ifdef GE_SHORT
 // GE_SHORT (the nativeres_x_getexel_f twins, getexel_twins.txt; games of core

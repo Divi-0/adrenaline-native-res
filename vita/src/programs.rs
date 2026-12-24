@@ -819,14 +819,21 @@ const WIDE_WAYS: usize = 3;
 /// x fogless or not with the alpha kept, never dithered; then the normal
 /// and the add way that write the stencil value, `writes_stencil`, each
 /// fogless or not; then the normal way with the stencil test,
-/// `ReadVariant::Fast::stencil_test`, fogless or not).
-const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2 + 4 + 2;
+/// `ReadVariant::Fast::stencil_test`, fogless or not; then the normal and
+/// the add way that test and write, `tests_and_writes_stencil`).
+const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2 + 4 + 2 + 2;
 
 /// Whether `variant` is one of the 8-bit targets' programs that write the
 /// draw's stencil value as the alpha (core `wide_stencil_variant`,
 /// uStencilWrite).
 pub fn writes_stencil(variant: ReadVariant) -> bool {
     matches!(variant, ReadVariant::Fast { wide: true, keep_alpha: false, .. })
+}
+
+/// Whether `variant` also tests the stencil (core `wide_stencil_mark_variant`):
+/// one uniform for both, uStencilTest (core `blend::stencil_mark_uniform`).
+pub fn tests_and_writes_stencil(variant: ReadVariant) -> bool {
+    matches!(variant, ReadVariant::Fast { wide: true, keep_alpha: false, stencil_test: true, .. })
 }
 
 /// The place of an 8-bit target's way among `WIDE_WAYS`.
@@ -892,7 +899,10 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
     // 5551: 0..READ_WAYS * 4; 565 after them (never keeping the alpha);
     // then the 8-bit ones (never dithered).
     let fast = |way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool, stencil_test: bool| {
-        if stencil_test {
+        if stencil_test && wide && !keep_alpha {
+            // `tests_and_writes_stencil`: a program per way.
+            READ_WAYS * 8 + 2 * WIDE_WAYS + 6 + (wide_way(way) & 1)
+        } else if stencil_test {
             // The normal way with the stencil test, fogless or not.
             READ_WAYS * 8 + 2 * WIDE_WAYS + 4 + fogless as usize
         } else if wide && !keep_alpha {
@@ -1045,6 +1055,14 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
     let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test } = with_made_fog(tested, variant) else {
         return if textured { gxp(&nativeres_textured_read_f) } else { gxp(&nativeres_color_read_f) };
     };
+    if stencil_test && !keep_alpha {
+        // `tests_and_writes_stencil`: the normal way's has the fog step, the add way's not.
+        return match (textured && wide && !tested, way, fogless) {
+            (true, Normal, _) => gxp(&nativeres_textured_read_normalwidemark_f),
+            (true, Add, true) => gxp(&nativeres_textured_read_addwidemarknofog_f),
+            _ => null(),
+        };
+    }
     // The 8-bit targets' normal way with the stencil test (core
     // `wide_stencil_test_variant`): textured.
     if stencil_test {

@@ -417,7 +417,9 @@ pub enum ReadVariant {
     /// `stencil_test`: with `wide` and `keep_alpha`, the normal way only: the
     /// program also does the draw's stencil test on the target's alpha (its
     /// stencil state tests and writes nothing: `wide_stencil_test_variant`),
-    /// as the generic program does. False everywhere else.
+    /// as the generic program does. With `wide` and not `keep_alpha`: tested
+    /// and the value written (`wide_stencil_mark_variant`: the normal way, and
+    /// the additive one `fogless`). False everywhere else.
     Fast { way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool, stencil_test: bool },
 }
 
@@ -761,6 +763,26 @@ pub fn wide_stencil_test_variant(flags: u32, blend: u32, state: Option<crate::bl
         }),
         _ => None,
     }
+}
+
+/// The fast program for a textured draw into an 8-bit target whose stencil
+/// state (`state`) tests the target's alpha and writes a value where it
+/// passes, while the game reads that alpha: the normal blend (one program,
+/// with fog) or the additive one without fog
+/// (nativeres_textured_read_f.cg READ_STENCIL with READ_STENCIL_TEST), the
+/// same pixels as the generic program. None for anything else.
+/// God of War draws blood, smoke and glow sprites so ("greater, 0x10", 0x10
+/// written: each pixel once), up to ten in a frame of its fights.
+pub fn wide_stencil_mark_variant(flags: u32, blend: u32, state: Option<crate::blend::StencilState>) -> Option<ReadVariant> {
+    if flags & draw_flags::TEXTURED == 0 || !state.is_some_and(|state| state.test().is_some() && state.write().is_some()) {
+        return None;
+    }
+    let (way, fogless) = match wide_variant(flags, blend, false) {
+        Some(ReadVariant::Fast { way: ReadWay::Normal, .. }) => (ReadWay::Normal, false),
+        Some(ReadVariant::Fast { way: ReadWay::Add, fogless: true, .. }) => (ReadWay::Add, true),
+        _ => return None,
+    };
+    Some(ReadVariant::Fast { way, keep_alpha: false, dither: false, green6: false, fogless, wide: true, stencil_test: true })
 }
 
 /// Whether a draw filters its texture as the GE does (the GE_FILTER
@@ -4332,6 +4354,26 @@ mod tests {
         assert_eq!(wide_stencil_test_variant(fogged, add, tested), None);
         assert_eq!(wide_stencil_test_variant(fogged, normal | BLEND_WRITES_ALPHA, tested), None);
         assert_eq!(wide_stencil_test_variant(fogged | 2 << draw_flags::TARGET_FORMAT_SHIFT, normal, tested), None);
+    }
+
+    #[test]
+    fn stencil_tests_with_a_write_take_the_marking_program() {
+        use crate::blend::{StencilState, BLEND_ENABLED, BLEND_WRITES_ALPHA};
+        // God of War's sprites (the fight dump's draws 857 and 867..878).
+        let normal = BLEND_ENABLED | BLEND_WRITES_ALPHA | 4 | 5 << 4;
+        let add = BLEND_ENABLED | BLEND_WRITES_ALPHA | 4 | 1 << 4;
+        let fogged = draw_flags::TEXTURED | draw_flags::FOG;
+        let marks = Some(StencilState::new(Some((6, 0x10, 0xFF)), Some(0x10)));
+        let mark = |way, fogless| Some(ReadVariant::Fast { way, keep_alpha: false, dither: false, green6: false, fogless, wide: true, stencil_test: true });
+        assert_eq!(wide_stencil_mark_variant(fogged, normal, marks), mark(ReadWay::Normal, false));
+        assert_eq!(wide_stencil_mark_variant(draw_flags::TEXTURED, normal, marks), mark(ReadWay::Normal, false), "one program, with fog");
+        assert_eq!(wide_stencil_mark_variant(draw_flags::TEXTURED, add, marks), mark(ReadWay::Add, true));
+        assert_eq!(wide_stencil_mark_variant(fogged, add, marks), None, "no program: the generic one");
+        assert_eq!(wide_stencil_mark_variant(draw_flags::FOG, normal, marks), None);
+        assert_eq!(wide_stencil_mark_variant(fogged, normal, Some(StencilState::new(Some((6, 0x10, 0xFF)), None))), None);
+        assert_eq!(wide_stencil_mark_variant(fogged, normal, Some(StencilState::new(None, Some(0x10)))), None);
+        assert_eq!(wide_stencil_mark_variant(fogged | draw_flags::DITHER, normal, marks), None);
+        assert_eq!(wide_stencil_mark_variant(fogged, BLEND_ENABLED | BLEND_WRITES_ALPHA | 2 | 3 << 4, marks), None);
     }
 
     #[test]

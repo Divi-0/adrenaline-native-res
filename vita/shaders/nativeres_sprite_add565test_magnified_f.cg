@@ -50,8 +50,12 @@ float2 MagnifiedUv(float2 uv, float2 position)
 	return uv + dx * gate.x + dy * gate.y;
 }
 #define GRID_UV(uv, position) MagnifiedUv(uv, position)
+// (The level given, these textures have only one: `ge_grid::applies`. Without it the
+// compiler works out the centre's coordinates for undrawn pixels too.)
+#define SAMPLE(tex, uv) tex2Dlod(tex, float4(uv, 0.0f, 0.0f))
 #else
 #define GRID_UV(uv, position) (uv)
+#define SAMPLE(tex, uv) tex2D(tex, uv)
 #endif
 
 __nativecolor __regformat unsigned char4 main(
@@ -66,7 +70,7 @@ __nativecolor __regformat unsigned char4 main(
 	// (p + 1) t >> 8: the texel arrives as t / 255 within a few ulp, the
 	// product is a multiple of 1/256 (TEXEL_WHOLE there).
 	// The alpha less the filter's loss: above -1, so |x| below is its 0.
-	float4 x = vColor * tex2D(tex, GRID_UV(vTexcoord, vPosition.xy)) + float4((float3)(1.0f / 512.0f), 1.0f / 512.0f - 1.0f);
+	float4 x = vColor * SAMPLE(tex, GRID_UV(vTexcoord, vPosition.xy)) + float4((float3)(1.0f / 512.0f), 1.0f / 512.0f - 1.0f);
 	// alpha < lo (uAlphaTest.x = lo - 0.5), the same before the floor.
 	if (x.a < uAlphaTest.x + 0.5f)
 		discard;
