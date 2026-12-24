@@ -69,11 +69,10 @@ pub static nativeres_plan_fixed_shader_patcher: u32 =
 
 /// More USSE memory when the fixed blocks are full (`usse_growth`; GXM takes
 /// either fixed USSE memory or callbacks, 0x805B0003 with both: the fixed
-/// blocks are the callbacks' first chunks): God of
-/// War's GE_DEPTH vertex programs are ~6 KB each once patched per vertex
-/// format; with the float set made earlier, 64 KB ran out (0x805B0023,
-/// Kratos's four-bone programs missing, 2026-11-24). Only a game that needs
-/// it takes it, in chunks of this size, at most USSE_GROWTH_CHUNKS per kind.
+/// blocks are the callbacks' first chunks). Only a game with that many
+/// vertex formats takes it (64 KB ran out with programs of ~6 KB each,
+/// 0x805B0023: draws missing), in chunks of this size, at most
+/// USSE_GROWTH_CHUNKS per kind.
 const USSE_GROWTH_BYTES: usize = 64 * 1024;
 const USSE_GROWTH_CHUNKS: usize = 4;
 #[no_mangle]
@@ -274,7 +273,6 @@ pub fn patcher() -> *mut gxm::ShaderPatcher {
 pub const MULTISAMPLE_MODE: u32 = gxm::MULTISAMPLE_NONE as u32;
 
 /// A pointer to a GXP's bytes as GXM wants it.
-/// For a `Twin`, the one this game uses (`shaders::psp_depth`).
 pub fn gxp<P: shaders::Program>(program: &P) -> *const gxm::Program {
     program.start() as *const gxm::Program
 }
@@ -521,23 +519,8 @@ pub unsafe fn clear_screen() {
     gxm::sceGxmDraw(context, gxm::PRIMITIVE_TRIANGLES, gxm::INDEX_FORMAT_U16, indices as *const c_void, 3);
 }
 
-/// Where the GE's reciprocal segments lie in the clear triangle's page
-/// (`ge_recip_table`): its 48 bytes leave the rest of the page free.
-const GE_RECIP_OFFSET: usize = 1024;
-
-/// The GE's reciprocal segments (core ge_math `RECIP`: start, slope as
-/// 128 float2) for the raw vertex programs' GE_DEPTH (nativeres_raw_v.cg
-/// uRecip, uniform buffer 0); null without memory. They live in the clear
-/// triangle's page (made with the basic programs), so they cost no memory.
-pub fn ge_recip_table() -> *const c_void {
-    match get() {
-        Some(basic) if !basic.clear_triangle.is_null() => (basic.clear_triangle as *const u8).wrapping_add(GE_RECIP_OFFSET) as *const c_void,
-        _ => null(),
-    }
-}
-
 /// Where the GE's texel rules switched off lie in the clear triangle's page
-/// (`ge_grid_off`), between its vertices and the reciprocal table.
+/// (`ge_grid_off`), after its vertices (48 bytes).
 const GE_GRID_OFF_OFFSET: usize = 512;
 
 /// The textured fragment programs' `uGeGrid` without the centre texels (core
@@ -551,8 +534,8 @@ pub fn ge_grid_off() -> *const c_void {
 }
 
 /// Where the scissor's clip slots lie in the clear triangle's page
-/// (`scissor_slots`), after the reciprocal table.
-const SCISSOR_SLOTS_OFFSET: usize = GE_RECIP_OFFSET + 1024;
+/// (`scissor_slots`), after the texel rules.
+const SCISSOR_SLOTS_OFFSET: usize = 1024;
 /// How many clip slots fit the rest of the page: slot 0 clips nothing.
 pub const SCISSOR_SLOTS: usize = (4096 - SCISSOR_SLOTS_OFFSET) / core::mem::size_of::<nativeres_core::scissor::ClipPlanes>();
 
@@ -568,12 +551,10 @@ pub fn scissor_slots() -> *mut nativeres_core::scissor::ClipPlanes {
 
 /// The clear's triangle in GPU memory: (-1, -1), (3, -1), (-1, 3) after
 /// the projection, twice the screen in both directions; opaque black. The
-/// GE's reciprocal table, the scissor's clip slots and the texel rules
-/// switched off go into the same page (`ge_recip_table`, `scissor_slots`,
-/// `ge_grid_off`).
+/// scissor's clip slots and the texel rules switched off go into the same
+/// page (`scissor_slots`, `ge_grid_off`).
 fn make_clear_triangle() -> *mut ColorVertex {
-    const _: () = assert!(GE_RECIP_OFFSET + 1024 <= SCISSOR_SLOTS_OFFSET && 3 * core::mem::size_of::<ColorVertex>() <= GE_RECIP_OFFSET);
-    const _: () = assert!(3 * core::mem::size_of::<ColorVertex>() <= GE_GRID_OFF_OFFSET && GE_GRID_OFF_OFFSET + 16 <= GE_RECIP_OFFSET);
+    const _: () = assert!(3 * core::mem::size_of::<ColorVertex>() <= GE_GRID_OFF_OFFSET && GE_GRID_OFF_OFFSET + 16 <= SCISSOR_SLOTS_OFFSET);
     const _: () = assert!(SCISSOR_SLOTS >= 8 && SCISSOR_SLOTS_OFFSET + SCISSOR_SLOTS * core::mem::size_of::<nativeres_core::scissor::ClipPlanes>() <= 4096);
     let Some(block) = crate::gpu_memory::gpu_input(b"NativeResClearTriangle\0", sys::pages(3 * core::mem::size_of::<ColorVertex>())) else {
         return null_mut();
@@ -584,21 +565,13 @@ fn make_clear_triangle() -> *mut ColorVertex {
         // Safe: inside the block.
         unsafe { vertices.add(i).write(ColorVertex { x, y, z: 0.0, color: BLACK }) };
     }
-    let table = block.base.wrapping_add(GE_RECIP_OFFSET) as *mut f32;
-    for (i, (start, slope)) in nativeres_core::ge_math::RECIP.iter().enumerate() {
-        // Safe: 256 floats from GE_RECIP_OFFSET fit the page (checked above).
-        unsafe {
-            table.add(2 * i).write(*start as f32);
-            table.add(2 * i + 1).write(*slope as f32);
-        }
-    }
     let slots = block.base.wrapping_add(SCISSOR_SLOTS_OFFSET) as *mut nativeres_core::scissor::ClipPlanes;
     for i in 0..SCISSOR_SLOTS {
         // Safe: SCISSOR_SLOTS slots from SCISSOR_SLOTS_OFFSET fit the page (checked above).
         unsafe { slots.add(i).write(nativeres_core::scissor::NO_CLIP) };
     }
     let off = block.base.wrapping_add(GE_GRID_OFF_OFFSET) as *mut [f32; 4];
-    // Safe: 16 bytes from GE_GRID_OFF_OFFSET fit before the table (checked above).
+    // Safe: 16 bytes from GE_GRID_OFF_OFFSET fit before the slots (checked above).
     unsafe { off.write(nativeres_core::ge_grid::OFF) };
     vertices
 }

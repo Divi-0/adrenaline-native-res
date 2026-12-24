@@ -26,8 +26,8 @@
 //! also prints the difference in that box at 480x272, our picture averaged
 //! 2x2 (mean absolute difference and signed bias per channel).
 //!
-//! `--ge-filter`: every textured draw filters as the GE, as the Vita draws
-//! the games of core game_quirks.rs `PSP_DEPTH_GAMES` (God of War).
+//! `--ge-filter`: every textured draw filters as the GE
+//! (measuring).
 //!
 //! Runs the same `nativeres-core` code as the Vita: restores the capture
 //! state from the start of the frame, feeds the frame's events through
@@ -425,13 +425,8 @@ fn new_vertex_cache() -> Option<&'static mut VertexCache> {
     // 2026-11-22 (`lighting::POINT_LIGHTS_GPU`, on by default as on the Vita).
     let point_lights = std::env::var("NATIVERES_POINT_LIGHTS").map_or(true, |value| value != "0");
     nativeres_core::lighting::POINT_LIGHTS_GPU.store(point_lights, std::sync::atomic::Ordering::Relaxed);
-    // `--ge-light` (or REPLAY_GE_LIGHT=1): GPU-lit colours with point lights
-    // in the GE's integer arithmetic too, as God of War's program set
-    // (`lighting::GE_LIGHTING`).
-    let ge_light = std::env::args().any(|arg| arg == "--ge-light") || std::env::var_os("REPLAY_GE_LIGHT").is_some();
-    nativeres_core::lighting::GE_LIGHTING.store(ge_light, std::sync::atomic::Ordering::Relaxed);
-    // `--float-light`: directional lights in float, as every program set but
-    // God of War's before 2026-12-11 (`lighting::GE_DIRECTIONAL_LIGHTING`).
+    // `--float-light`: directional lights in float, as before
+    // 2026-12-11 (`lighting::GE_DIRECTIONAL_LIGHTING`).
     if std::env::args().any(|arg| arg == "--float-light") {
         nativeres_core::lighting::GE_DIRECTIONAL_LIGHTING.store(false, std::sync::atomic::Ordering::Relaxed);
     }

@@ -34,14 +34,6 @@ pub struct GpuTexture {
 /// The smooth filter needs RGBA: it changes individual texels (see
 /// `texture::bleed_transparent_texels`).
 ///
-/// `Wide16`: RGBA with 16 bits a
-/// channel, k x 257 (the same k / 255 when sampled), for the programs that
-/// filter as the GE from two LINEAR reads (GE_WIDE:
-/// the texture unit lerps 16-bit channels exactly enough, 8-bit
-/// ones it rounds). 8 bytes a texel. The copies of our targets (vita
-/// wide_targets.rs); decoded textures in the cache's wide mode
-/// (`FrameStart::wide`) only up to `WIDE_MAX` texels, none by default.
-///
 /// The numbers are what the C side's `NativeResCreateTexture` expects.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,20 +48,14 @@ pub enum GpuFormat {
     Abgr1555 = 3,
     /// SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_ABGR (PSP ABGR4444)
     Abgr4444 = 4,
-    /// SCE_GXM_TEXTURE_FORMAT_U16U16U16U16_ABGR: RGBA, each channel k x 257
-    /// (`wide_texture`).
-    Wide16 = 5,
 }
 
 impl GpuFormat {
     /// The format a PSP texture is decoded into, with or without the smooth
-    /// texture filter, in the cache's wide mode or not (`wide_texture`).
-    pub fn for_texture(texture: &TextureDescriptor, smooth: bool, wide: bool) -> GpuFormat {
+    /// texture filter.
+    pub fn for_texture(texture: &TextureDescriptor, smooth: bool) -> GpuFormat {
         if smooth {
             return GpuFormat::Rgba8888;
-        }
-        if wide && wide_texture(texture) {
-            return GpuFormat::Wide16;
         }
         match texture.format {
             format::CLUT4 | format::CLUT8 => GpuFormat::Palette8,
@@ -101,7 +87,6 @@ impl GpuFormat {
         match self {
             GpuFormat::Palette8 => 1,
             format if format.is_16_bit() => 2,
-            GpuFormat::Wide16 => 8,
             _ => 4,
         }
     }
@@ -134,22 +119,8 @@ pub fn stages_as_texels(as_texture: &TextureDescriptor, gpu_format: GpuFormat, s
         && as_texture.buffer_width == as_texture.width as u32
 }
 
-/// True if `texture` is decoded as `GpuFormat::Wide16` in the cache's wide
-/// mode: the formats whose colours the RGBA decode gives exactly as the
-/// other ways do (palette and 8888 texels: `decode_texture` and the palette
-/// tables share `PaletteColors`, 8888 is copied), of power-of-two sizes (the
-/// GE_WIDE programs' coordinates are exact only then; PSP textures always
-/// are), without mip levels (the GPU would pick a level for its LINEAR
-/// reads). 16-bit ones stay as they are (God of War has few).
-pub fn wide_texture(texture: &TextureDescriptor) -> bool {
-    matches!(texture.format, format::CLUT4 | format::CLUT8 | format::ABGR8888)
-        && texture.width.is_power_of_two()
-        && texture.height.is_power_of_two()
-        && texture_level_count(texture) == 1
-}
-
 /// True if a GE-filtered draw may take the four texels of its texture from
-/// one gather (the GE_GATHER programs' `tex2D_gather4`)
+/// one gather (the GE_SHORT and TEXEL_SNAP programs' `tex2D_gather4`)
 /// instead of four point samples:
 ///
 /// - never a strided texture (the views of parts of our targets,
@@ -160,7 +131,7 @@ pub fn wide_texture(texture: &TextureDescriptor) -> bool {
 ///   block crashed the GPU ("GPU Driver detects GPU Crash", 2026-11-26,
 ///   twice at the same scene): the reads leave the mapped memory;
 /// - never a view of one of our targets at all (`from_target`): those are
-///   the strided ones today, and their parts have wide copies;
+///   the strided ones today;
 /// - sizes that are powers of two (the twin's grouped size x 16 is the four
 ///   point samples' product only then; PSP textures always are);
 /// - no mip levels (the unit would gather from the level it picks; `levels`
@@ -183,28 +154,17 @@ pub struct TextureShape {
     /// Mip levels, level 0 included (1: none; `texture_flags::LEVELS_SHIFT`):
     /// laid out as `texture::mip_level_offset` says.
     pub levels: u8,
-    /// With room for its picture of shown texels after everything else
-    /// (`shown_texels`; `shown_offset`).
-    pub shown: bool,
 }
 
 impl TextureShape {
     /// A texture for `texture`'s size in `format`.
     pub fn new(texture: &TextureDescriptor, format: GpuFormat, render_target: bool) -> TextureShape {
-        TextureShape { width: texture.width, height: texture.height, format, render_target, levels: texture_level_count(texture) as u8, shown: false }
+        TextureShape { width: texture.width, height: texture.height, format, render_target, levels: texture_level_count(texture) as u8 }
     }
 
     /// The memory the host allocates for it: rows padded to 8 texels, whole
-    /// 4 KiB pages, plus a page for the colour table of palette textures,
-    /// plus the pages of the picture of shown texels.
+    /// 4 KiB pages, plus a page for the colour table of palette textures.
     pub fn bytes(&self) -> u32 {
-        let shown = if self.shown { (self.width as u32 * self.height as u32 + 0xFFF) & !0xFFF } else { 0 };
-        self.shown_offset() + shown
-    }
-
-    /// Where the picture of shown texels starts (`shown`), and the texture's
-    /// own memory ends.
-    pub fn shown_offset(&self) -> u32 {
         let texel_bytes = self.format.texel_bytes();
         // All levels: the offset a level after the last would have.
         let texels = texture::mip_level_offset(self.width as u32, self.height as u32, texel_bytes, self.levels.max(1) as u32);

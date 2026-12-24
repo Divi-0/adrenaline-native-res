@@ -58,20 +58,13 @@ pub enum Kind {
     TexturedFlat,
     /// `TexturedFlat` with the colour times 2 x its alpha (core
     /// `blend::doubles_source_alpha`; nativeres_textured_double_f.cg); its
-    /// uniform lies where the flat one's does. Not in the PSP-depth set.
+    /// uniform lies where the flat one's does.
     TexturedDouble,
-    /// `TexturedFlat` for draws whose vertices share one colour and that
-    /// need no PSP depth (nativeres_textured_const_f.cg): the colour as a
+    /// `TexturedFlat` for draws whose vertices share one colour
+    /// (nativeres_textured_const_f.cg): the colour as a
     /// uniform, the same pixels, half the work again.
     TexturedConst,
-    /// `Textured` for draws whose specular part is 0 (nativeres_textured_nospec_f.cg,
-    /// NO_SPECULAR; only in the PSP-depth set, and only with `Textured`'s
-    /// uniform layout: draws set the same uniforms).
-    TexturedNoSpec,
     TexturedTest,
-    /// `TexturedTest` with the GE's alpha-test mask (nativeres_textured_testmask_f.cg,
-    /// ALPHA_MASK; only in the PSP-depth set): masked tests of draws GXM blends.
-    TexturedTestMask,
     TexturedFix,
     TexturedTestFix,
     /// `Textured` / `TexturedFix` with the GE's bilinear filter
@@ -86,44 +79,27 @@ const RAW_PROGRAMS: usize = 32;
 /// Blend programs kept.
 const MAX_BLEND_PROGRAMS: usize = 96;
 
-/// GE-filtered fragment programs of the PSP-depth set that may get a wide
-/// sibling (`Programs::wide_program`), or the normal set's that may get one
-/// with the centre texels (`Programs::magnified_program`): blend and
+/// Textured programs that may get siblings with the centre texels and the
+/// GE's filter (`Programs::magnified_program`, `getexel_program`): blend and
 /// frame-read programs.
-const MAX_WIDE_SIBLINGS: usize = 96;
+const MAX_SAMPLED_SIBLINGS: usize = 96;
 
 /// Entries of `Programs::magnified_last` (a power of two).
 const MAGNIFIED_LAST: usize = 16;
 
-/// A GE_FILTER fragment program of the PSP-depth set and, made on first
-/// use, the same program from its GE_WIDE twin (nativeres_x_pspwide_f:
-/// two LINEAR reads of a U16x4 texture instead of four point samples),
-/// with the same blending and vertex
-/// program. Its uniforms are the point program's own (made only if their
-/// layout is the same: `same_uniforms`), so draws set them as before.
-///
-/// In the normal set: a textured program and, as `wide`, the same from its
-/// GE_MAGNIFIED twin (nativeres_x_magnified_f: core ge_grid's centre texels).
+/// A textured fragment program and, made on first use, the same from its
+/// GE_MAGNIFIED twin (nativeres_x_magnified_f: core ge_grid's centre texels)
+/// and its GE_SHORT ones (nativeres_x_getexel_f, _getexelmagnified_f: the
+/// GE's bilinear filter), with the same blending and vertex program and its
+/// uniforms where it has them (`extends_uniforms`), so draws set them as before.
 #[derive(Clone, Copy)]
-struct WideSibling {
+struct SampledSibling {
     point: *mut gxm::FragmentProgram,
     /// Null: not made (yet, or it couldn't be: `tried`).
-    wide: *mut gxm::FragmentProgram,
+    magnified: *mut gxm::FragmentProgram,
     tried: bool,
-    /// The same from its GE_GATHER twin (nativeres_x_pspgather_f: one gather
-    /// of the texture as it is).
-    gather: *mut gxm::FragmentProgram,
-    gather_tried: bool,
-    /// The point, wide and gather program again without the PSP depth
-    /// output (`Programs::nodepth_program`; null: not made).
-    nodepth: [*mut gxm::FragmentProgram; 3],
-    nodepth_tried: [bool; 3],
-    /// The gather program again that ends fragments of transparent texels at
-    /// once (`Programs::skip_program`; null: not made).
-    skip: *mut gxm::FragmentProgram,
-    skip_tried: bool,
-    /// In the normal set: the same with the GE's bilinear filter, without and
-    /// with the centre texels (`Programs::getexel_program`; null: not made).
+    /// The same with the GE's bilinear filter, without and with the centre
+    /// texels (`Programs::getexel_program`; null: not made).
     getexel: [*mut gxm::FragmentProgram; 2],
     getexel_tried: [bool; 2],
     fragment_gxp: *const gxm::Program,
@@ -131,16 +107,10 @@ struct WideSibling {
     info: Option<gxm::BlendInfo>,
 }
 
-const NO_WIDE_SIBLING: WideSibling = WideSibling {
+const NO_SAMPLED_SIBLING: SampledSibling = SampledSibling {
     point: null_mut(),
-    wide: null_mut(),
+    magnified: null_mut(),
     tried: false,
-    gather: null_mut(),
-    gather_tried: false,
-    nodepth: [null_mut(); 3],
-    nodepth_tried: [false; 3],
-    skip: null_mut(),
-    skip_tried: false,
     getexel: [null_mut(); 2],
     getexel_tried: [false; 2],
     fragment_gxp: null(),
@@ -152,7 +122,7 @@ const NO_WIDE_SIBLING: WideSibling = WideSibling {
 /// (`Programs::slope_program`).
 const MAX_SLOPE_SIBLINGS: usize = 64;
 
-/// A textured blend program of the normal set and, made on first use, the
+/// A textured blend program and, made on first use, the
 /// same program from its SLOPE_LOD twin (setting `slopemip`: the GE's slope
 /// level mode per pixel), with the same blending and vertex program. The
 /// twin has the program's uniforms where it has them, plus uTexSize last
@@ -193,8 +163,8 @@ const NO_SLOPE_SIBLING: SlopeSibling = SlopeSibling {
     snap_tried: false,
 };
 
-/// The TEXEL_SNAP twin of textured `kind`'s program (normal set only; the
-/// alpha-test programs, which also take untested draws with a range that
+/// The TEXEL_SNAP twin of textured `kind`'s program (the
+/// alpha-test programs only, which also take untested draws with a range that
 /// passes everything).
 fn snap_gxp(kind: Kind) -> Option<*const gxm::Program> {
     Some(match kind {
@@ -204,7 +174,7 @@ fn snap_gxp(kind: Kind) -> Option<*const gxm::Program> {
     })
 }
 
-/// The SLOPE_LOD twin of textured `kind`'s program (normal set only).
+/// The SLOPE_LOD twin of textured `kind`'s program.
 fn slope_gxp(kind: Kind) -> Option<*const gxm::Program> {
     Some(match kind {
         Kind::Textured => gxp(&shaders::nativeres_textured_slope_f),
@@ -292,21 +262,6 @@ fn same_uniforms(a: *const gxm::Program, b: *const gxm::Program) -> bool {
     }
 }
 
-/// `same_uniforms` for program `b` that also reads a texture `a` doesn't:
-/// sampler `extra` on texture unit 1.
-fn adds_sampler(a: *const gxm::Program, b: *const gxm::Program, extra: &core::ffi::CStr) -> bool {
-    if a.is_null() || b.is_null() {
-        return false; // (a packed program that couldn't be unpacked)
-    }
-    // Safe: checked programs; parameters and names come from them.
-    unsafe {
-        let is_extra = |p: &Option<Parameter>| p.as_ref().is_some_and(|p| p.name == Some(extra.to_bytes()));
-        gxm::sceGxmProgramGetDefaultUniformBufferSize(a) == gxm::sceGxmProgramGetDefaultUniformBufferSize(b)
-            && parameters_of(b).any(|p| is_extra(&p) && p.is_some_and(|p| p.index == 1))
-            && reads_parameters_of(parameters_of(b).filter(|p| !is_extra(p)), parameters_of(a))
-    }
-}
-
 /// Where `format` is in `formats`. Looked up for every raw draw: as an
 /// iterator search, LLVM vectorized it into NEON compares whose results went
 /// back to ARM registers lane by lane (slow on the Cortex-A9; a set has a
@@ -340,46 +295,23 @@ pub struct Textured {
     fragment_id: PatcherId,
     pub vertex: *mut gxm::VertexProgram,
     pub wvp: *const ProgramParameter,
-    /// uDepthFar: which end of the PSP depth is far for the draw (1: 65535,
-    /// -1: 0), see nativeres_textured_v.cg; draw.rs `set_textured_depth_far`.
-    pub depth_far: *const ProgramParameter,
     pub fog_and_scale: *const ProgramParameter,
-    /// uTexSize of the textured, flat, alpha-test and BLEND_FIX programs:
-    /// set only where the program filters as the GE (`GeTexel`: the
-    /// PSP-depth set's twins, core game_quirks.rs `PSP_DEPTH_GAMES`), else null.
-    pub tex_size: *const ProgramParameter,
-    pub tex_size_flat: *const ProgramParameter,
-    pub tex_size_test: *const ProgramParameter,
-    pub tex_size_fix: *const ProgramParameter,
-    pub tex_size_test_fix: *const ProgramParameter,
-    pub tex_size_test_mask: *const ProgramParameter,
     /// nativeres_textured_flat_f.cg: without fog and specular.
     pub have_flat: bool,
     fragment_flat_id: PatcherId,
     /// nativeres_textured_double_f.cg (`Kind::TexturedDouble`).
     pub have_double: bool,
     fragment_double_id: PatcherId,
-    /// nativeres_textured_nospec_f.cg: without the specular part; its
-    /// uniforms are `fog_and_scale` and `tex_size` (the same layout).
-    pub have_nospec: bool,
-    fragment_nospec_id: PatcherId,
     pub fog_and_scale_flat: *const ProgramParameter,
-    /// nativeres_textured_const_f.cg: one vertex colour (uTint), no PSP depth.
+    /// nativeres_textured_const_f.cg: one vertex colour (uTint).
     pub have_const: bool,
     fragment_const_id: PatcherId,
     pub tint_const: *const ProgramParameter,
-    pub tex_size_const: *const ProgramParameter,
     /// nativeres_textured_test_f.cg: the fragment program with the alpha test.
     pub have_test: bool,
     fragment_test_id: PatcherId,
     pub fog_and_scale_test: *const ProgramParameter,
     pub alpha_test: *const ProgramParameter,
-    /// nativeres_textured_testmask_f.cg: the alpha test on the alpha ANDed
-    /// with the GE's mask (uAlphaTest.w); the PSP-depth set only.
-    pub have_test_mask: bool,
-    fragment_test_mask_id: PatcherId,
-    pub fog_and_scale_test_mask: *const ProgramParameter,
-    pub alpha_test_mask: *const ProgramParameter,
     /// nativeres_textured_(test_)fix_f.cg: grey FIX B blending through the alpha.
     pub have_fix: bool,
     fragment_fix_id: PatcherId,
@@ -440,8 +372,7 @@ pub enum RawVariant {
     Lit4Point,
     /// `Plain` with texture coordinates from the vertex's normal (core
     /// `RawColors::texgen_from_normal`; nativeres_raw_normaltexgen_v.cg:
-    /// uTexgenV, aNormal instead of aTexcoord; generic colour only, no
-    /// PSP-depth twin).
+    /// uTexgenV, aNormal instead of aTexcoord; generic colour only).
     NormalTexgen,
 }
 
@@ -731,14 +662,6 @@ pub struct RawUniforms {
     pub ambient: *const ProgramParameter,
     pub emissive: *const ProgramParameter,
     pub colors: *const ProgramParameter,
-    /// uDepth: the camera's depth centre and scale (`RawCamera::depth`), for
-    /// the PSP depth the fragment programs write (nativeres_textured_f.cg).
-    pub depth: *const ProgramParameter,
-    /// uGeZ, uGeW, uGeDepth: the GE's own depth arithmetic (GE_DEPTH twins,
-    /// nativeres_raw_v.cg; draw.rs `ge_depth_uniforms`); null in the others.
-    pub ge_z: *const ProgramParameter,
-    pub ge_w: *const ProgramParameter,
-    pub ge_depth: *const ProgramParameter,
 }
 
 impl RawUniforms {
@@ -756,10 +679,6 @@ impl RawUniforms {
         ambient: null(),
         emissive: null(),
         colors: null(),
-        depth: null(),
-        ge_z: null(),
-        ge_w: null(),
-        ge_depth: null(),
     };
 
     fn find(program: *const gxm::Program) -> RawUniforms {
@@ -777,10 +696,6 @@ impl RawUniforms {
             ambient: parameter(program, b"uAmbient\0"),
             emissive: parameter(program, b"uEmissive\0"),
             colors: parameter(program, b"uColors\0"),
-            depth: parameter(program, b"uDepth\0"),
-            ge_z: parameter(program, b"uGeZ\0"),
-            ge_w: parameter(program, b"uGeW\0"),
-            ge_depth: parameter(program, b"uGeDepth\0"),
         }
     }
 
@@ -863,9 +778,6 @@ pub struct ReadProgram {
     /// stencil-writing ones (`writes_stencil`; the generic one's:
     /// `GenericUniforms`), else null.
     pub stencil_test: *const ProgramParameter,
-    /// Textured ones that filter as the GE (`GeTexel`, the PSP-depth set's
-    /// twins), else null.
-    pub tex_size: *const ProgramParameter,
     /// Its TEXEL_SNAP twin and that one's uTexSize (`Programs::read_snap_program`).
     snap: *mut gxm::FragmentProgram,
     snap_tex_size: *const ProgramParameter,
@@ -907,21 +819,14 @@ const WIDE_WAYS: usize = 3;
 /// x fogless or not with the alpha kept, never dithered; then the normal
 /// and the add way that write the stencil value, `writes_stencil`, each
 /// fogless or not; then the normal way with the stencil test,
-/// `ReadVariant::Fast::stencil_test`, fogless or not; then the normal and
-/// the add way that test and write, `tests_and_writes_stencil`).
-const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2 + 4 + 2 + 2;
+/// `ReadVariant::Fast::stencil_test`, fogless or not).
+const READ_FAST_SLOTS: usize = 2 * READ_WAYS * 4 + WIDE_WAYS * 2 + 4 + 2;
 
 /// Whether `variant` is one of the 8-bit targets' programs that write the
 /// draw's stencil value as the alpha (core `wide_stencil_variant`,
 /// uStencilWrite).
 pub fn writes_stencil(variant: ReadVariant) -> bool {
     matches!(variant, ReadVariant::Fast { wide: true, keep_alpha: false, .. })
-}
-
-/// Whether `variant` also tests the stencil (core `wide_stencil_mark_variant`):
-/// one uniform for both, uStencilTest (core `blend::stencil_mark_uniform`).
-pub fn tests_and_writes_stencil(variant: ReadVariant) -> bool {
-    matches!(variant, ReadVariant::Fast { wide: true, keep_alpha: false, stencil_test: true, .. })
 }
 
 /// The place of an 8-bit target's way among `WIDE_WAYS`.
@@ -966,12 +871,11 @@ fn short_slot(way: ReadWay, tested: bool, dither: bool) -> Option<usize> {
 
 /// `variant` as a program exists for it: a 5551 draw without fog of another
 /// way (`short_slot`) takes the program with fog (the fog step then changes
-/// nothing), and so does every one in the PSP-depth set, which has no twins
-/// of the programs without it.
+/// nothing).
 fn with_made_fog(tested: bool, variant: ReadVariant) -> ReadVariant {
     match variant {
         ReadVariant::Fast { way: way @ (ReadWay::Normal | ReadWay::Add | ReadWay::Off), keep_alpha, dither, green6: false, fogless: true, wide: false, stencil_test }
-            if short_slot(way, tested, dither).is_none() || shaders::psp_depth() =>
+            if short_slot(way, tested, dither).is_none() =>
         {
             ReadVariant::Fast { way, keep_alpha, dither, green6: false, fogless: false, wide: false, stencil_test }
         }
@@ -988,10 +892,7 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
     // 5551: 0..READ_WAYS * 4; 565 after them (never keeping the alpha);
     // then the 8-bit ones (never dithered).
     let fast = |way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool, stencil_test: bool| {
-        if stencil_test && wide && !keep_alpha {
-            // `tests_and_writes_stencil`: a program per way.
-            READ_WAYS * 8 + 2 * WIDE_WAYS + 6 + (wide_way(way) & 1)
-        } else if stencil_test {
+        if stencil_test {
             // The normal way with the stencil test, fogless or not.
             READ_WAYS * 8 + 2 * WIDE_WAYS + 4 + fogless as usize
         } else if wide && !keep_alpha {
@@ -1033,8 +934,7 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
 /// and for `ReadWay::Precut` (GXM blends).
 /// The TEXEL_SNAP twin of the textured frame-read program `read_gxp` gives
 /// (the generic one, the 8-bit targets' ways and the 5551 normal, off and
-/// precut ways, normal set; in the PSP-depth set the SNAP-marked twins
-/// without the PSP depth, `shaders::snap_twin`), or None.
+/// precut ways), or None.
 /// Whether frame-read `variant` has a TEXEL_SNAP twin (`read_snap_gxp`), for
 /// a draw sampled at the PSP pixel's centre (`centre`) also one of
 /// `read_centre_gxp`.
@@ -1043,15 +943,11 @@ pub fn has_read_snap(tested: bool, variant: ReadVariant, centre: bool) -> bool {
 }
 
 /// The twin of a fogless 565 normal or off way that samples at the PSP
-/// pixel's centre and nowhere else (TEXEL_SNAP with SNAP_CENTRE; normal set
-/// only): for `GridSampling::is_centre` draws, never for one on the texel
+/// pixel's centre and nowhere else (TEXEL_SNAP with SNAP_CENTRE): for `GridSampling::is_centre` draws, never for one on the texel
 /// grid. Need for Speed Underground Rivals draws all its 2D this way; the
 /// ways it doesn't take have none.
 fn read_centre_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Program> {
     use shaders::*;
-    if shaders::psp_depth() {
-        return None;
-    }
     let ReadVariant::Fast { way, dither, green6: true, fogless: true, wide: false, stencil_test: false, .. } = variant else {
         return None;
     };
@@ -1086,22 +982,14 @@ fn short_snap(tested: bool, variant: ReadVariant, centre: bool) -> Option<usize>
 }
 
 /// Whether frame-read `variant` has a short twin (`Programs::
-/// short_snap_program`) for a draw without fog; not in the PSP-depth set.
+/// short_snap_program`) for a draw without fog.
 pub fn has_short_snap(tested: bool, variant: ReadVariant, centre: bool) -> bool {
-    !shaders::psp_depth() && short_snap(tested, variant, centre).is_some()
+    short_snap(tested, variant, centre).is_some()
 }
 
 fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Program> {
     use ReadWay::{Add, FixB, Normal, Off, Precut};
     use shaders::*;
-    if shaders::psp_depth() {
-        // The PSP-depth set (God of War): the program's twin without the
-        // PSP depth + TEXEL_SNAP from the depth pack (marked SNAP in
-        // psp_depth_twins.txt: the generic way and the 8-bit targets' normal
-        // and FIX B ways its 2D panels take), with the program's own
-        // uniforms; for draws without depth test only (draw.rs).
-        return shaders::snap_twin(read_gxp(true, tested, variant));
-    }
     let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test } = variant else {
         return Some(gxp(&nativeres_textured_read_snap_f));
     };
@@ -1158,18 +1046,9 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
         return if textured { gxp(&nativeres_textured_read_f) } else { gxp(&nativeres_color_read_f) };
     };
     // The 8-bit targets' normal way with the stencil test (core
-    // `wide_stencil_test_variant`): textured, the normal set only (the
-    // PSP-depth set's draws take the generic program).
-    if stencil_test && !keep_alpha {
-        // The PSP-depth set only; the normal way's has the fog step, the add way's not.
-        return match (textured && shaders::psp_depth() && wide && !tested, way, fogless) {
-            (true, Normal, _) => gxp(&nativeres_textured_read_normalwidemark_f),
-            (true, Add, true) => gxp(&nativeres_textured_read_addwidemarknofog_f),
-            _ => null(),
-        };
-    }
+    // `wide_stencil_test_variant`): textured.
     if stencil_test {
-        if !textured || shaders::psp_depth() || !wide || !keep_alpha || way != Normal || dither || green6 {
+        if !textured || !wide || !keep_alpha || way != Normal || dither || green6 {
             return null();
         }
         return match (fogless, tested) {
@@ -1194,13 +1073,10 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             return null();
         }
         if !keep_alpha {
-            // The stencil value written (`writes_stencil`): textured. The
-            // PSP-depth set has twins of the untested ones without fog only
-            // (God of War's second pass over a mesh, its flames); its other
-            // draws take the generic program.
+            // The stencil value written (`writes_stencil`): textured.
             // `fogless`: for draws whose fog changes nothing (core
             // fog_proof.rs, draw.rs `fog_proven`).
-            return match (textured && (!shaders::psp_depth() || (fogless && !tested)), way, fogless, tested) {
+            return match (textured, way, fogless, tested) {
                 (true, Normal, false, false) => gxp(&nativeres_textured_read_normalwidestencil_f),
                 (true, Normal, false, true) => gxp(&nativeres_textured_read_normalwidestenciltest_f),
                 (true, Normal, true, false) => gxp(&nativeres_textured_read_normalwidestencilnofog_f),
@@ -1374,7 +1250,6 @@ impl ReadProgram {
             alpha_test: null(),
             blend_fix: null(),
             stencil_test: null(),
-            tex_size: null(),
             snap: null_mut(),
             snap_tex_size: null(),
             snap_tried: false,
@@ -1428,7 +1303,6 @@ impl ReadProgram {
             self.fog_and_scale = parameter(fragment_gxp, b"uFogAndScale\0");
             // (The sprites' program has the colour scale in its vertices' factors.)
             missing |= self.fog_and_scale.is_null() && !matches!(variant, ReadVariant::Fast { way: ReadWay::SpriteAdd, .. });
-            self.tex_size = parameter(fragment_gxp, b"uTexSize\0");
             if generic || tested {
                 self.alpha_test = parameter(fragment_gxp, b"uAlphaTest\0");
                 missing |= self.alpha_test.is_null();
@@ -1524,23 +1398,14 @@ pub struct Programs {
     read: [ReadProgram; READ_PROGRAMS],
     /// The generic programs' own parameters: untextured, textured.
     read_generic: [GenericUniforms; 2],
-    /// GE-filtered programs and their wide siblings (`wide_program`).
-    wide: [WideSibling; MAX_WIDE_SIBLINGS],
-    wide_count: usize,
-    /// The last `wide_program` answer (point, wide): consecutive draws
-    /// mostly share their program.
-    wide_last: (*mut gxm::FragmentProgram, *mut gxm::FragmentProgram),
+    /// Programs and their siblings that sample another way (`SampledSibling`).
+    sampled: [SampledSibling; MAX_SAMPLED_SIBLINGS],
+    sampled_count: usize,
     /// The programs `magnified_program` found last, by their address (a
     /// frame's draws take turns with a few of them, and the list is long).
     magnified_last: [(*mut gxm::FragmentProgram, *mut gxm::FragmentProgram); MAGNIFIED_LAST],
     /// The same for `getexel_program`, per form.
     getexel_last: [[(*mut gxm::FragmentProgram, *mut gxm::FragmentProgram); MAGNIFIED_LAST]; 2],
-    /// The same for `gather_program`.
-    gather_last: (*mut gxm::FragmentProgram, *mut gxm::FragmentProgram),
-    /// The last `nodepth_program` answer (program, its sibling or null).
-    nodepth_last: (*mut gxm::FragmentProgram, *mut gxm::FragmentProgram),
-    /// The same for `skip_program`.
-    skip_last: (*mut gxm::FragmentProgram, *mut gxm::FragmentProgram),
     /// Textured programs and their SLOPE_LOD siblings (`slope_program`).
     slope: [SlopeSibling; MAX_SLOPE_SIBLINGS],
     slope_count: usize,
@@ -1846,33 +1711,19 @@ impl Textured {
             fragment_id: null_mut(),
             vertex: null_mut(),
             wvp: null(),
-            depth_far: null(),
             fog_and_scale: null(),
             have_flat: false,
             have_double: false,
             fragment_double_id: null_mut(),
-            have_nospec: false,
-            fragment_nospec_id: null_mut(),
             have_const: false,
             fragment_const_id: null_mut(),
             tint_const: null(),
-            tex_size_const: null(),
             fragment_flat_id: null_mut(),
             fog_and_scale_flat: null(),
-            tex_size: null(),
-            tex_size_flat: null(),
-            tex_size_test: null(),
-            tex_size_fix: null(),
-            tex_size_test_fix: null(),
-            tex_size_test_mask: null(),
             have_test: false,
             fragment_test_id: null_mut(),
             fog_and_scale_test: null(),
             alpha_test: null(),
-            have_test_mask: false,
-            fragment_test_mask_id: null_mut(),
-            fog_and_scale_test_mask: null(),
-            alpha_test_mask: null(),
             have_fix: false,
             fragment_fix_id: null_mut(),
             fragment_test_fix_id: null_mut(),
@@ -1923,130 +1774,35 @@ impl Programs {
             blend_count: 0,
             read: [const { ReadProgram::new() }; READ_PROGRAMS],
             read_generic: [const { GenericUniforms::new() }; 2],
-            wide: [NO_WIDE_SIBLING; MAX_WIDE_SIBLINGS],
-            wide_count: 0,
-            wide_last: (null_mut(), null_mut()),
+            sampled: [NO_SAMPLED_SIBLING; MAX_SAMPLED_SIBLINGS],
+            sampled_count: 0,
             magnified_last: [(null_mut(), null_mut()); MAGNIFIED_LAST],
             getexel_last: [[(null_mut(), null_mut()); MAGNIFIED_LAST]; 2],
-            gather_last: (null_mut(), null_mut()),
-            nodepth_last: (null_mut(), null_mut()),
-            skip_last: (null_mut(), null_mut()),
             slope: [NO_SLOPE_SIBLING; MAX_SLOPE_SIBLINGS],
             slope_count: 0,
             short_snaps: [NO_SHORT_SNAP; SHORT_SNAPS],
         }
     }
 
-    /// Writes `Programs::new()` at `place` part by part: no 20 KB value on
-    /// the stack or in the image (draw.rs makes the second program set in a
-    /// memory block this way, `Draws::choose_programs`). Must write every
-    /// field `new` sets.
-    ///
-    /// # Safety
-    /// `place` must be valid for writing a `Programs` and aligned for it.
-    pub unsafe fn init_at(place: *mut Programs) {
-        use core::ptr::addr_of_mut;
-        addr_of_mut!((*place).textured).write(Textured::new());
-        addr_of_mut!((*place).raw).write(RawSet::new(RawVariant::Full, RawColor::Any));
-        addr_of_mut!((*place).raw_plain).write(RawSet::new(RawVariant::Plain, RawColor::Any));
-        addr_of_mut!((*place).raw_plain4).write(RawSet::new(RawVariant::Plain4, RawColor::Any));
-        addr_of_mut!((*place).raw_lit1).write(RawSet::new(RawVariant::Lit1, RawColor::Any));
-        addr_of_mut!((*place).raw_lit4).write(RawSet::new(RawVariant::Lit4, RawColor::Any));
-        addr_of_mut!((*place).raw_lit1_flat).write(RawSet::new(RawVariant::Lit1Flat, RawColor::Any));
-        addr_of_mut!((*place).raw_lit4_flat).write(RawSet::new(RawVariant::Lit4Flat, RawColor::Any));
-        addr_of_mut!((*place).raw_lit1_point).write(RawSet::new(RawVariant::Lit1Point, RawColor::Any));
-        addr_of_mut!((*place).raw_lit4_point).write(RawSet::new(RawVariant::Lit4Point, RawColor::Any));
-        addr_of_mut!((*place).raw_normal_texgen).write(RawSet::new(RawVariant::NormalTexgen, RawColor::Any));
-        let fixed = addr_of_mut!((*place).raw_fixed) as *mut RawSet;
-        for i in 0..FIXED_VARIANTS * FIXED_COLORS {
-            fixed.add(i).write(fixed_raw_set(i));
-        }
-        addr_of_mut!((*place).sprites).write(SpriteSet::new(false));
-        addr_of_mut!((*place).factor_sprites).write(SpriteSet::new(true));
-        let blend = addr_of_mut!((*place).blend) as *mut BlendProgram;
-        for i in 0..MAX_BLEND_PROGRAMS {
-            blend.add(i).write(NO_BLEND_PROGRAM);
-        }
-        addr_of_mut!((*place).blend_count).write(0);
-        let read = addr_of_mut!((*place).read) as *mut ReadProgram;
-        for i in 0..READ_PROGRAMS {
-            read.add(i).write(ReadProgram::new());
-        }
-        let generic = addr_of_mut!((*place).read_generic) as *mut GenericUniforms;
-        for i in 0..2 {
-            generic.add(i).write(GenericUniforms::new());
-        }
-        let wide = addr_of_mut!((*place).wide) as *mut WideSibling;
-        for i in 0..MAX_WIDE_SIBLINGS {
-            wide.add(i).write(NO_WIDE_SIBLING);
-        }
-        addr_of_mut!((*place).wide_count).write(0);
-        addr_of_mut!((*place).wide_last).write((null_mut(), null_mut()));
-        addr_of_mut!((*place).magnified_last).write([(null_mut(), null_mut()); MAGNIFIED_LAST]);
-        addr_of_mut!((*place).getexel_last).write([[(null_mut(), null_mut()); MAGNIFIED_LAST]; 2]);
-        addr_of_mut!((*place).gather_last).write((null_mut(), null_mut()));
-        addr_of_mut!((*place).nodepth_last).write((null_mut(), null_mut()));
-        addr_of_mut!((*place).skip_last).write((null_mut(), null_mut()));
-        let slope = addr_of_mut!((*place).slope) as *mut SlopeSibling;
-        for i in 0..MAX_SLOPE_SIBLINGS {
-            slope.add(i).write(NO_SLOPE_SIBLING);
-        }
-        addr_of_mut!((*place).slope_count).write(0);
-        addr_of_mut!((*place).short_snaps).write([NO_SHORT_SNAP; SHORT_SNAPS]);
-    }
-
     /// Notes `point`, made from `fragment_gxp` with `info` for `vertex_gxp`,
-    /// as a program that may get a sibling: a wide one, only GE_FILTER twins of
-    /// the PSP-depth set have one (`shaders::wide_twin`), or one with the
-    /// centre texels, in the normal set (`shaders::magnified_twins`).
-    fn note_wide_candidate(
+    /// as a program that may get a sibling that samples another way
+    /// (`shaders::magnified_twins`).
+    fn note_sampled_candidate(
         &mut self,
         point: *mut gxm::FragmentProgram,
         fragment_gxp: *const gxm::Program,
         info: Option<gxm::BlendInfo>,
         vertex_gxp: *const gxm::Program,
     ) {
-        let has_twin = if shaders::psp_depth() { shaders::wide_twin(fragment_gxp).is_some() } else { shaders::has_magnified_twin(fragment_gxp) };
-        if point.is_null() || self.wide_count == MAX_WIDE_SIBLINGS || !has_twin {
+        let has_twin = shaders::has_magnified_twin(fragment_gxp);
+        if point.is_null() || self.sampled_count == MAX_SAMPLED_SIBLINGS || !has_twin {
             return;
         }
-        self.wide[self.wide_count] = WideSibling { point, fragment_gxp, vertex_gxp, info, ..NO_WIDE_SIBLING };
-        self.wide_count += 1;
+        self.sampled[self.sampled_count] = SampledSibling { point, fragment_gxp, vertex_gxp, info, ..NO_SAMPLED_SIBLING };
+        self.sampled_count += 1;
     }
 
-    /// The wide sibling of fragment program `point` (for draws of a wide
-    /// texture, core `GpuFormat::Wide16`), made on first use; None if
-    /// `point` has none (not a GE-filtered program of the PSP-depth set, or
-    /// its twin couldn't be made or has other uniforms): the draw then keeps
-    /// `point`, whose four point samples of the wide texture give the same
-    /// pixels.
-    pub fn wide_program(&mut self, point: *mut gxm::FragmentProgram) -> Option<*mut gxm::FragmentProgram> {
-        if self.wide_last.0 == point && !point.is_null() {
-            return (!self.wide_last.1.is_null()).then_some(self.wide_last.1);
-        }
-        let index = (0..self.wide_count).find(|&i| self.wide[i].point == point)?;
-        let sibling = &mut self.wide[index];
-        if !sibling.tried {
-            sibling.tried = true;
-            let wide_gxp = shaders::wide_twin(sibling.fragment_gxp).unwrap_or(null());
-            let fits = !wide_gxp.is_null() && same_uniforms(sibling.fragment_gxp, wide_gxp);
-            if fits {
-                if let Some(id) = register(wide_gxp) {
-                    let info = sibling.info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
-                    sibling.wide = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
-                }
-            }
-            render_log::line(format_args!(
-                "wide program {}: {}\n",
-                index,
-                if !fits { "other uniforms (not used)" } else if sibling.wide.is_null() { "failed" } else { "ready" }
-            ));
-        }
-        self.wide_last = (point, sibling.wide);
-        (!sibling.wide.is_null()).then_some(sibling.wide)
-    }
-
-    /// The sibling of the normal set's fragment program `point` with the centre
+    /// The sibling of fragment program `point` with the centre
     /// texels (core ge_grid; draw.rs `use_ge_grid`), made on first use: the
     /// same uniforms and `uGeGrid` in its own buffer. None if `point` has
     /// none, or it couldn't be made.
@@ -2055,11 +1811,8 @@ impl Programs {
         if self.magnified_last[last].0 == point && !point.is_null() {
             return (!self.magnified_last[last].1.is_null()).then_some(self.magnified_last[last].1);
         }
-        if shaders::psp_depth() {
-            return None;
-        }
-        let index = (0..self.wide_count).find(|&i| self.wide[i].point == point)?;
-        let sibling = &mut self.wide[index];
+        let index = (0..self.sampled_count).find(|&i| self.sampled[i].point == point)?;
+        let sibling = &mut self.sampled[index];
         if !sibling.tried {
             sibling.tried = true;
             let twin_gxp = shaders::magnified_twin(sibling.fragment_gxp).unwrap_or(null());
@@ -2067,20 +1820,20 @@ impl Programs {
             if fits {
                 if let Some(id) = register(twin_gxp) {
                     let info = sibling.info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
-                    sibling.wide = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
+                    sibling.magnified = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
                 }
             }
             render_log::line(format_args!(
                 "magnified program {}: {}\n",
                 index,
-                if twin_gxp.is_null() { "not unpacked" } else if !fits { "other uniforms (not used)" } else if sibling.wide.is_null() { "failed" } else { "ready" }
+                if twin_gxp.is_null() { "not unpacked" } else if !fits { "other uniforms (not used)" } else if sibling.magnified.is_null() { "failed" } else { "ready" }
             ));
         }
-        self.magnified_last[last] = (point, sibling.wide);
-        (!sibling.wide.is_null()).then_some(sibling.wide)
+        self.magnified_last[last] = (point, sibling.magnified);
+        (!sibling.magnified.is_null()).then_some(sibling.magnified)
     }
 
-    /// The sibling of the normal set's fragment program `point` with the GE's
+    /// The sibling of fragment program `point` with the GE's
     /// bilinear filter (core ge_grid `GE_TEXTURES`), `magnified`: with the centre
     /// texels too; made on first use: the same uniforms and `uGeTexel` in the
     /// centre texels' buffer. None as `magnified_program`.
@@ -2090,11 +1843,8 @@ impl Programs {
         if self.getexel_last[form][last].0 == point && !point.is_null() {
             return (!self.getexel_last[form][last].1.is_null()).then_some(self.getexel_last[form][last].1);
         }
-        if shaders::psp_depth() {
-            return None;
-        }
-        let index = (0..self.wide_count).find(|&i| self.wide[i].point == point)?;
-        let sibling = &mut self.wide[index];
+        let index = (0..self.sampled_count).find(|&i| self.sampled[i].point == point)?;
+        let sibling = &mut self.sampled[index];
         if !sibling.getexel_tried[form] {
             sibling.getexel_tried[form] = true;
             let twin_gxp = shaders::getexel_twin(sibling.fragment_gxp, magnified).unwrap_or(null());
@@ -2116,132 +1866,10 @@ impl Programs {
         (!sibling.getexel[form].is_null()).then_some(sibling.getexel[form])
     }
 
-    /// The gather sibling of fragment program `point` (for GE-filtered draws
-    /// of a texture the gather can read: draw.rs `GE_GATHER`), made on first
-    /// use; None as `wide_program`: the draw then keeps `point` and its four
-    /// point samples, the same pixels.
-    pub fn gather_program(&mut self, point: *mut gxm::FragmentProgram) -> Option<*mut gxm::FragmentProgram> {
-        if self.gather_last.0 == point && !point.is_null() {
-            return (!self.gather_last.1.is_null()).then_some(self.gather_last.1);
-        }
-        let index = (0..self.wide_count).find(|&i| self.wide[i].point == point)?;
-        let sibling = &mut self.wide[index];
-        if !sibling.gather_tried {
-            sibling.gather_tried = true;
-            let gather_gxp = shaders::gather_twin(sibling.fragment_gxp).unwrap_or(null());
-            let fits = !gather_gxp.is_null() && same_uniforms(sibling.fragment_gxp, gather_gxp);
-            if fits {
-                if let Some(id) = register(gather_gxp) {
-                    let info = sibling.info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
-                    sibling.gather = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
-                }
-            }
-            render_log::line(format_args!(
-                "gather program {}: {}\n",
-                index,
-                if !fits { "other uniforms (not used)" } else if sibling.gather.is_null() { "failed" } else { "ready" }
-            ));
-        }
-        self.gather_last = (point, sibling.gather);
-        (!sibling.gather.is_null()).then_some(sibling.gather)
-    }
-
-    /// The sibling of fragment program `program` WITHOUT the PSP depth
-    /// output, for a draw without depth test: such a draw does not use the
-    /// depth its program writes (draw.rs `use_depth`: ALWAYS, no depth
-    /// writes), and a program without it runs in one pass with 16
-    /// instructions less. `program`: a
-    /// GE-filtered program of the PSP-depth set (`note_wide_candidate`) or
-    /// its wide or gather sibling. Made on first use from the twin
-    /// `shaders::nodepth_twin` names, with the same blending and vertex
-    /// program; None if there is none (only a few programs have one:
-    /// psp_depth_twins.txt NO_DEPTH), it has other uniforms or it couldn't be
-    /// made: the draw then keeps `program`, the same pixels.
-    pub fn nodepth_program(&mut self, program: *mut gxm::FragmentProgram) -> Option<*mut gxm::FragmentProgram> {
-        if program.is_null() {
-            return None;
-        }
-        if self.nodepth_last.0 == program {
-            return (!self.nodepth_last.1.is_null()).then_some(self.nodepth_last.1);
-        }
-        self.nodepth_last = (program, null_mut());
-        // Which sibling entry `program` belongs to, and as which form.
-        let (index, form) = (0..self.wide_count).find_map(|i| {
-            let sibling = &self.wide[i];
-            [sibling.point, sibling.wide, sibling.gather].iter().position(|&known| known == program).map(|form| (i, form))
-        })?;
-        let sibling = &mut self.wide[index];
-        if !sibling.nodepth_tried[form] {
-            sibling.nodepth_tried[form] = true;
-            let form_gxp = match form {
-                0 => Some(sibling.fragment_gxp),
-                1 => shaders::wide_twin(sibling.fragment_gxp),
-                _ => shaders::gather_twin(sibling.fragment_gxp),
-            };
-            if let Some(twin_gxp) = form_gxp.and_then(shaders::nodepth_twin) {
-                let fits = same_uniforms(form_gxp.unwrap_or(null()), twin_gxp);
-                if fits {
-                    if let Some(id) = register(twin_gxp) {
-                        let info = sibling.info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
-                        sibling.nodepth[form] = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
-                    }
-                }
-                render_log::line(format_args!(
-                    "no-depth program {} (form {}): {}\n",
-                    index,
-                    form,
-                    if !fits { "other uniforms (not used)" } else if sibling.nodepth[form].is_null() { "failed" } else { "ready" }
-                ));
-            }
-        }
-        self.nodepth_last = (program, sibling.nodepth[form]);
-        (!sibling.nodepth[form].is_null()).then_some(sibling.nodepth[form])
-    }
-
-    /// The sibling of fragment program `program` that ends fragments whose
-    /// texels are all transparent before the filter and the blend, for a draw
-    /// that leaves the target as it is there (draw.rs `SKIP_CLEAR`): it also
-    /// reads the texture's picture of shown texels, on texture unit 1.
-    /// `program`: the gather sibling of a GE-filtered program of the PSP-depth
-    /// set (the wide ones draw copies of our targets, which have none). Made on first use from the twin `shaders::skip_twin`
-    /// names, with the same blending and vertex program; None as
-    /// `nodepth_program`: the draw then keeps `program`, the same pixels.
-    pub fn skip_program(&mut self, program: *mut gxm::FragmentProgram) -> Option<*mut gxm::FragmentProgram> {
-        if program.is_null() {
-            return None;
-        }
-        if self.skip_last.0 == program {
-            return (!self.skip_last.1.is_null()).then_some(self.skip_last.1);
-        }
-        self.skip_last = (program, null_mut());
-        let index = self.wide[..self.wide_count].iter().position(|sibling| sibling.gather == program)?;
-        let sibling = &mut self.wide[index];
-        if !sibling.skip_tried {
-            sibling.skip_tried = true;
-            let gather_gxp = shaders::gather_twin(sibling.fragment_gxp);
-            if let Some(twin_gxp) = gather_gxp.and_then(shaders::skip_twin) {
-                let fits = adds_sampler(gather_gxp.unwrap_or(null()), twin_gxp, c"uShownTexels");
-                if fits {
-                    if let Some(id) = register(twin_gxp) {
-                        let info = sibling.info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
-                        sibling.skip = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
-                    }
-                }
-                render_log::line(format_args!(
-                    "skip program {}: {}\n",
-                    index,
-                    if !fits { "other uniforms (not used)" } else if sibling.skip.is_null() { "failed" } else { "ready" }
-                ));
-            }
-        }
-        self.skip_last = (program, sibling.skip);
-        (!sibling.skip.is_null()).then_some(sibling.skip)
-    }
-
     /// The SLOPE_LOD sibling of textured blend program `point` and its
     /// uTexSize (setting `slopemip`: draws in the GE's slope level mode),
-    /// made on first use; None if `point` has none (not a textured program
-    /// of the normal set, or the twin couldn't be made or doesn't extend its
+    /// made on first use; None if `point` has none (not a textured program,
+    /// or the twin couldn't be made or doesn't extend its
     /// uniforms): the draw then samples level 0 (draw.rs).
     pub fn slope_program(&mut self, point: *mut gxm::FragmentProgram) -> Option<(*mut gxm::FragmentProgram, *const ProgramParameter)> {
         let index = (0..self.slope_count).find(|&i| self.slope[i].point == point)?;
@@ -2269,8 +1897,8 @@ impl Programs {
     /// The TEXEL_SNAP sibling of alpha-test blend program `point` and its
     /// uTexSize (core texel_grid.rs `GridSampling`: draws on the texel grid
     /// with a triangle the GE samples off the texel's centre), made on first
-    /// use; None if `point` has none (not an alpha-test program of the normal
-    /// set, or the twin couldn't be made or doesn't extend its uniforms): the
+    /// use; None if `point` has none (not an alpha-test program,
+    /// or the twin couldn't be made or doesn't extend its uniforms): the
     /// draw then takes the nearest texel (draw.rs).
     pub fn snap_program(&mut self, point: *mut gxm::FragmentProgram) -> Option<(*mut gxm::FragmentProgram, *const ProgramParameter)> {
         let index = (0..self.slope_count).find(|&i| self.slope[i].point == point)?;
@@ -2309,7 +1937,7 @@ impl Programs {
         let ready = program.ready(&mut self.read_generic[textured as usize], textured, tested, variant);
         if ready && first && textured {
             let made = self.read[index].program;
-            self.note_wide_candidate(made, read_gxp(textured, tested, variant), read_blend_info(variant), gxp(&shaders::nativeres_textured_v));
+            self.note_sampled_candidate(made, read_gxp(textured, tested, variant), read_blend_info(variant), gxp(&shaders::nativeres_textured_v));
         }
         ready.then_some(&self.read[index])
     }
@@ -2336,11 +1964,7 @@ impl Programs {
             program.snap_tried = true;
             let base = read_gxp(true, tested, variant);
             let twin = if only_centre { read_centre_gxp(tested, variant) } else { read_snap_gxp(tested, variant) };
-            // The PSP-depth set's twins keep the program's uniforms (its GE
-            // filter's uTexSize takes the offset); the others add uTexSize last.
-            let fits = twin.is_some_and(|twin| {
-                !base.is_null() && if shaders::psp_depth() { same_uniforms(base, twin) } else { extends_uniforms(base, twin, b"uTexSize\0") }
-            });
+            let fits = twin.is_some_and(|twin| extends_uniforms(base, twin, b"uTexSize\0"));
             if let (true, Some(twin)) = (fits, twin) {
                 if let Some(id) = register(twin) {
                     let info = read_blend_info(variant);
@@ -2444,9 +2068,7 @@ impl Programs {
         let color = parameter(vertex_gxp, b"aColor\0");
         let fog = parameter(vertex_gxp, b"aFog\0");
         textured.wvp = parameter(vertex_gxp, b"wvp\0");
-        textured.depth_far = parameter(vertex_gxp, b"uDepthFar\0");
         textured.fog_and_scale = parameter(fragment_gxp, b"uFogAndScale\0");
-        textured.tex_size = parameter(fragment_gxp, b"uTexSize\0");
         if [position, texcoord, color, fog, textured.wvp, textured.fog_and_scale].iter().any(|parameter| parameter.is_null()) {
             render_log::line(format_args!("our programs: parameters missing\n"));
             return false;
@@ -2464,10 +2086,8 @@ impl Programs {
         }
         render_log::line(format_args!("our programs ready\n"));
         self.make_flat_program();
-        self.make_nospec_program();
         self.make_const_program();
         self.make_alpha_test_program();
-        self.make_alpha_mask_program();
         self.make_blend_fix_programs();
         self.make_ge_filter_programs();
         self.make_3d_program();
@@ -2484,43 +2104,19 @@ impl Programs {
         };
         textured.fragment_flat_id = id;
         textured.fog_and_scale_flat = parameter(program, b"uFogAndScale\0");
-        textured.tex_size_flat = parameter(program, b"uTexSize\0");
         if textured.fog_and_scale_flat.is_null() {
             render_log::line(format_args!("flat program: parameters missing\n"));
             return;
         }
         textured.have_flat = true;
         let program = gxp(&shaders::nativeres_textured_double_f);
-        if crate::shaders::psp_depth() || !same_uniforms(gxp(&shaders::nativeres_textured_flat_f), program) {
+        if !same_uniforms(gxp(&shaders::nativeres_textured_flat_f), program) {
             return;
         }
         if let Some(id) = register(program) {
             textured.fragment_double_id = id;
             textured.have_double = true;
         }
-    }
-
-    /// The variant without the specular part (nativeres_textured_nospec_f.cg),
-    /// only where its program filters as the GE (the PSP-depth set: its twins
-    /// are in the depth pack) and only if its uniforms lie where the
-    /// textured program's do, so a draw sets them as for `Kind::Textured`.
-    fn make_nospec_program(&mut self) {
-        if !crate::shaders::psp_depth() {
-            return;
-        }
-        let program = gxp(&shaders::nativeres_textured_nospec_f);
-        if !same_uniforms(gxp(&shaders::nativeres_textured_f), program) {
-            render_log::line(format_args!("no-specular program: uniforms differ from the textured program's
-"));
-            return;
-        }
-        let Some(id) = register(program) else {
-            render_log::line(format_args!("no-specular program: invalid GXP
-"));
-            return;
-        };
-        self.textured.fragment_nospec_id = id;
-        self.textured.have_nospec = true;
     }
 
     /// The variant for one vertex colour (nativeres_textured_const_f.cg).
@@ -2533,7 +2129,6 @@ impl Programs {
         };
         textured.fragment_const_id = id;
         textured.tint_const = parameter(program, b"uTint\0");
-        textured.tex_size_const = parameter(program, b"uTexSize\0");
         if textured.tint_const.is_null() {
             render_log::line(format_args!("constant-colour program: parameters missing\n"));
             return;
@@ -2554,7 +2149,6 @@ impl Programs {
         textured.fragment_test_id = id;
         textured.fog_and_scale_test = parameter(program, b"uFogAndScale\0");
         textured.alpha_test = parameter(program, b"uAlphaTest\0");
-        textured.tex_size_test = parameter(program, b"uTexSize\0");
         if textured.fog_and_scale_test.is_null() || textured.alpha_test.is_null() {
             render_log::line(format_args!("alpha test program: parameters missing\n"));
             return;
@@ -2562,33 +2156,6 @@ impl Programs {
         textured.have_test = true;
         crate::capture::set_alpha_test_ready(1);
         render_log::line(format_args!("alpha test program ready\n"));
-    }
-
-    /// The alpha-test variant with the GE's mask (nativeres_textured_testmask_f.cg),
-    /// only where its program filters as the GE (the PSP-depth set: its twins
-    /// are in the depth pack); elsewhere masked tests keep the generic
-    /// frame-read program.
-    fn make_alpha_mask_program(&mut self) {
-        if !crate::shaders::psp_depth() || !self.textured.have_test {
-            return;
-        }
-        let textured = &mut self.textured;
-        let program = gxp(&shaders::nativeres_textured_testmask_f);
-        let Some(id) = register(program) else {
-            render_log::line(format_args!("alpha mask program: invalid GXP
-"));
-            return;
-        };
-        textured.fragment_test_mask_id = id;
-        textured.fog_and_scale_test_mask = parameter(program, b"uFogAndScale ");
-        textured.alpha_test_mask = parameter(program, b"uAlphaTest ");
-        textured.tex_size_test_mask = parameter(program, b"uTexSize ");
-        if textured.fog_and_scale_test_mask.is_null() || textured.alpha_test_mask.is_null() || textured.tex_size_test_mask.is_null() {
-            render_log::line(format_args!("alpha mask program: parameters missing
-"));
-            return;
-        }
-        textured.have_test_mask = true;
     }
 
     /// The BLEND_FIX variants (grey FIX B through the alpha, core blend.rs).
@@ -2607,8 +2174,6 @@ impl Programs {
         textured.fog_and_scale_test_fix = parameter(test_program, b"uFogAndScale\0");
         textured.alpha_test_fix = parameter(test_program, b"uAlphaTest\0");
         textured.blend_fix_test = parameter(test_program, b"uBlendFix\0");
-        textured.tex_size_fix = parameter(program, b"uTexSize\0");
-        textured.tex_size_test_fix = parameter(test_program, b"uTexSize\0");
         let all = [
             textured.fog_and_scale_fix,
             textured.blend_fix,
@@ -2625,13 +2190,8 @@ impl Programs {
     }
 
     /// The GE_FILTER variants (the GE's bilinear filter for draws reading
-    /// our targets). Failing leaves those draws with the GPU's filter. Not
-    /// in the PSP-depth set: its textured programs all filter as the GE
-    /// (`Textured::tex_size`), these would be the same programs again.
+    /// our targets). Failing leaves those draws with the GPU's filter.
     fn make_ge_filter_programs(&mut self) {
-        if shaders::psp_depth() {
-            return;
-        }
         let textured = &mut self.textured;
         let program = gxp(&shaders::nativeres_textured_ge_f);
         let fix_program = gxp(&shaders::nativeres_textured_fix_ge_f);
@@ -2726,13 +2286,11 @@ impl Programs {
         let textured = &self.textured;
         let id = match kind {
             Kind::TexturedTest if textured.have_test => textured.fragment_test_id,
-            Kind::TexturedTestMask if textured.have_test_mask => textured.fragment_test_mask_id,
             Kind::TexturedFix if textured.have_fix => textured.fragment_fix_id,
             Kind::TexturedTestFix if textured.have_test && textured.have_fix => textured.fragment_test_fix_id,
             Kind::Textured => textured.fragment_id,
             Kind::TexturedFlat if textured.have_flat => textured.fragment_flat_id,
             Kind::TexturedDouble if textured.have_double => textured.fragment_double_id,
-            Kind::TexturedNoSpec if textured.have_nospec => textured.fragment_nospec_id,
             Kind::TexturedConst if textured.have_const => textured.fragment_const_id,
             Kind::TexturedGe if textured.have_ge => textured.fragment_ge_id,
             Kind::TexturedFixGe if textured.have_ge => textured.fragment_fix_ge_id,
@@ -2761,7 +2319,7 @@ impl Programs {
         // uniform (draw.rs textured_fragment_uniforms), not part of the program.
         if blend & BLEND_ENABLED != 0 && blend & BLEND_FIX_B_ALPHA != 0 {
             kind = match kind {
-                Kind::Textured | Kind::TexturedFlat | Kind::TexturedNoSpec => Kind::TexturedFix,
+                Kind::Textured | Kind::TexturedFlat => Kind::TexturedFix,
                 Kind::TexturedTest => Kind::TexturedTestFix,
                 Kind::TexturedGe => Kind::TexturedFixGe,
                 other => other,
@@ -2838,9 +2396,9 @@ impl Programs {
             self.blend[self.blend_count] = BlendProgram { kind, blend, alpha, program };
             self.blend_count += 1;
             if let Some(fragment_gxp) = textured_gxp(kind) {
-                self.note_wide_candidate(program, fragment_gxp, info, gxp(&shaders::nativeres_textured_v));
-                // A SLOPE_LOD sibling for the normal set's textured programs.
-                if let Some(slope_gxp) = slope_gxp(kind).filter(|_| !shaders::psp_depth() && self.slope_count < MAX_SLOPE_SIBLINGS) {
+                self.note_sampled_candidate(program, fragment_gxp, info, gxp(&shaders::nativeres_textured_v));
+                // A SLOPE_LOD sibling.
+                if let Some(slope_gxp) = slope_gxp(kind).filter(|_| self.slope_count < MAX_SLOPE_SIBLINGS) {
                     self.slope[self.slope_count] = SlopeSibling {
                         point: program,
                         fragment_gxp,
@@ -2865,10 +2423,8 @@ fn textured_gxp(kind: Kind) -> Option<*const gxm::Program> {
         Kind::Textured => gxp(&shaders::nativeres_textured_f),
         Kind::TexturedFlat => gxp(&shaders::nativeres_textured_flat_f),
         Kind::TexturedDouble => gxp(&shaders::nativeres_textured_double_f),
-        Kind::TexturedNoSpec => gxp(&shaders::nativeres_textured_nospec_f),
         Kind::TexturedConst => gxp(&shaders::nativeres_textured_const_f),
         Kind::TexturedTest => gxp(&shaders::nativeres_textured_test_f),
-        Kind::TexturedTestMask => gxp(&shaders::nativeres_textured_testmask_f),
         Kind::TexturedFix => gxp(&shaders::nativeres_textured_fix_f),
         Kind::TexturedTestFix => gxp(&shaders::nativeres_textured_test_fix_f),
         Kind::TexturedGe => gxp(&shaders::nativeres_textured_ge_f),

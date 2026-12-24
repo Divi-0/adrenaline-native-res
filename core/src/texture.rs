@@ -1348,22 +1348,6 @@ pub fn palette_rgba(texture: &TextureDescriptor, palette: &[u32], out: &mut [u32
     }
 }
 
-/// Widens `count` RGBA texels (0xAABBGGRR words) stored as u16 pairs in the
-/// second half of `texels` (from index 2 x `count`) into four u16 channels
-/// each from the front, k -> k x 257 (= k / 255 when the GPU reads them:
-/// `texture_cache::gpu::GpuFormat::Wide16`). In place: texel i is read
-/// before its 4 channels are written, and those end at 4 i + 4 <= 2 count +
-/// 2 i + 2, never past a texel not yet read.
-pub fn widen_rgba(texels: &mut [u16], count: usize) {
-    for i in 0..count {
-        let at = 2 * count + 2 * i;
-        let rgba = texels[at] as u32 | (texels[at + 1] as u32) << 16;
-        for channel in 0..4 {
-            texels[4 * i + channel] = ((rgba >> (8 * channel)) & 0xFF) as u16 * 257;
-        }
-    }
-}
-
 /// Gives fully transparent texels the average colour of their visible
 /// neighbours (alpha stays 0), so bilinear filtering doesn't blend a
 /// hidden colour into sprite edges (Final Fantasy's sprites have pink
@@ -1579,23 +1563,7 @@ mod tests {
         assert_eq!(out[4], 3);
     }
 
-    #[test]
-    fn widens_rgba_in_place() {
-        let words: Vec<u32> = (0..37u32).map(|i| i.wrapping_mul(0x9E37_79B9) ^ 0x00FF_0080).collect();
-        let mut texels = vec![0u16; words.len() * 4];
-        for (i, word) in words.iter().enumerate() {
-            texels[2 * words.len() + 2 * i] = *word as u16;
-            texels[2 * words.len() + 2 * i + 1] = (*word >> 16) as u16;
-        }
-        widen_rgba(&mut texels, words.len());
-        for (i, word) in words.iter().enumerate() {
-            for channel in 0..4 {
-                assert_eq!(texels[4 * i + channel], ((word >> (8 * channel)) & 0xFF) as u16 * 257, "texel {i} channel {channel}");
-            }
-        }
-    }
-
-    /// The wide textures' premise: a palette
+    /// A palette
     /// texture decoded to RGBA with its palette has the colours the GPU
     /// shows for its indices through the palette table (`palette_rgba`),
     /// for every CLUT format (entry formats, shift, mask, start) and with

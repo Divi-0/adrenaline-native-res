@@ -25,7 +25,7 @@ fn replay(dump: &Path, picture: &Path, on: &str, texels: &str) -> String {
         .arg(picture)
         // (--no-near-cut: the GE's screen range, core near_cut, throws some of
         // these triangles away before the cull counts them.)
-        .args(["--raw", "--twice", "--ge-filter", "--ge-light", "--ge-depth", "--no-near-cut"])
+        .args(["--raw", "--twice", "--no-near-cut"])
         .env("REPLAY_ZERO_ALPHA", on)
         .env("REPLAY_ZERO_TEXELS", texels)
         .output()
@@ -89,7 +89,7 @@ const LEAST_GAME: u32 = 900; // 970 of 5,789
 const LEAST_TITLE: u32 = 450; // 507 of 1,471
 /// 2026-11-26: by their texels as well (lab count: 426 and 60, frame drawn twice).
 /// 2026-12-23: 926 and 126 with the alpha-tested draws whose test fails alpha
-/// 0, whatever they write (Vita `TESTED_TEXELS`): the shore's two layers that
+/// 0, whatever they write (replay only): the shore's two layers that
 /// write depth and stencil, 99 % of whose fragments fail.
 const LEAST_GAME_TEXELS: u32 = 800;
 const LEAST_TITLE_TEXELS: u32 = 100;

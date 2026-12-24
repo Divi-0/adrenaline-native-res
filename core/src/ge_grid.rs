@@ -919,8 +919,7 @@ mod tests {
         assert!(!applies(true, false, 0) && !applies(false, true, 0) && !applies(false, false, 4));
     }
 
-    /// The GE_WIDE programs have no centre texels: they draw copies of our
-    /// targets only (vita draw.rs), where the rule never applies.
+    /// Draws that read one of our targets never take the centre texels.
     #[test]
     fn textures_from_our_targets_never_take_the_centre() {
         for on_grid in [false, true] {

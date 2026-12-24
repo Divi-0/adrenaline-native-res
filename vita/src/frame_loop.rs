@@ -26,7 +26,6 @@ use nativeres_core::lit_tiles::{Lit, Tiles, LIT_TILES};
 use nativeres_core::frame::{draw_flags, test_flags, texture_flags, Draw, Frame, TextureDescriptor, MAX_TEXTURES};
 use nativeres_core::covered_tiles::{self, Cover, COVERED_TILES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
-use nativeres_core::sky_order;
 use nativeres_core::offscreen::{self, DepthFrom, DepthLink};
 use nativeres_core::stencil_tiles::{self, STENCIL_TILES};
 use nativeres_core::opaque_source::{palette_texture_cutout, palette_texture_lowest_alpha, palette_texture_opaque};
@@ -44,19 +43,13 @@ use crate::gpu_textures::TextureObject;
 use crate::render_stats::stats;
 use crate::targets::{self, Targets, SONY_PICTURE, SONY_PICTURE_STRIDE, TARGET_COUNT, TARGET_HEIGHT, TARGET_WIDTH};
 use crate::textures::{self, FrameInfo};
-use crate::{ext, frame_pool, gxm, movie_memory, options, palettes, render_log, sys, wide_targets, SingleThreaded};
+use crate::{ext, frame_pool, gxm, movie_memory, options, palettes, render_log, sys, SingleThreaded};
 
 /// Menu option "NativeRes Texture Filter" (menu.c points at this byte): 0 =
 /// as the game asks (mostly nearest, so every texel becomes a hard 2x2 block
 /// at 960x544), 1 = always bilinear (softer text and sprites, closer to the
 /// upscaled original).
 pub static SMOOTH_TEXTURES: AtomicU8 = AtomicU8::new(0);
-
-/// Debug "widetex 0|1": with the PSP-depth programs (God of War), U16x4
-/// copies of our targets for their GE_WIDE twins (wide_targets.rs), and of
-/// palette and 8888 textures up to core `WIDE_MAX` texels, none by default
-/// (1, the default), or neither (0).
-pub static WIDE_TEXTURES: AtomicU8 = AtomicU8::new(1);
 
 /// Debug "blacktexels 0|1": draws onto the screen that read only black
 /// texels of an off-screen target's part with a blend that then keeps the
@@ -165,13 +158,6 @@ const MID_FLUSH_MIN_DRAWS: u32 = 64;
 /// 1 = on (default), 2 = depth-only draws drawn in full, 0 = every draw
 /// drawn.
 pub static HIDE_DRAWS: AtomicI32 = AtomicI32::new(1);
-/// PSP-depth set: the sky's draws before the clear of every depth, whose own
-/// depth tests all pass (core `sky_order`), are drawn without depth test and
-/// by their programs without the PSP depth output: the same pixels. God of
-/// War's dome and cloud layer. 1 = on (default), 0 = as any other draw.
-/// Debug `skyorder`.
-pub static SKY_ORDER: AtomicI32 = AtomicI32::new(1);
-
 /// Our targets' alpha holds the PSP's stencil values only while draws keep
 /// it (colour mask RGB, `blend::BLEND_WRITES_ALPHA`), which costs the GPU
 /// (MTX race frame 12.3 -> 14.6 ms): so only while the game reads it
@@ -390,10 +376,6 @@ pub struct FrameLoop {
     /// The draw that covers part of the screen: those before it are kept out
     /// (core `covered_tiles`; in any frame).
     cover: Option<Cover>,
-    /// This frame's sky, drawn without depth (`SKY_ORDER`), and what is
-    /// known of its triangles.
-    sky: sky_order::Run,
-    sky_memo: sky_order::Memo,
     /// The tiles whose stencil a test of this frame reads, where its windows
     /// are drawn by tile (core `stencil_tiles`).
     stencil_tiles: Option<Tiles>,
@@ -403,19 +385,11 @@ pub struct FrameLoop {
     /// framebuffers (core `offscreen::screen_read_only_by_other_runs`):
     /// those draws sample our target of the screen.
     screen_from_target: bool,
-    /// This frame has wide textures (`FrameInfo::wide`).
-    wide_frame: bool,
     /// What draws into the shown framebuffer read for the frame's textures
-    /// from off-screen targets in wide frames (wide_targets.rs; null: as
-    /// the other draws, `textures`): the texture's own part of the target
-    /// (`cut_views`), or its wide copy. Their texture coordinates run over
-    /// it 1:1.
+    /// from off-screen targets (null: as the other draws, `textures`): the
+    /// texture's own part of the target (`cut_views`). Their texture
+    /// coordinates run over it 1:1.
     screen_views: [*const TextureObject; MAX_TEXTURES],
-    /// The wide copy each such texture is (or would be) in, and whether a
-    /// draw into the shown framebuffer read it this frame (told to
-    /// wide_targets.rs: the next frame copies it).
-    screen_keys: [Option<wide_targets::Key>; MAX_TEXTURES],
-    screen_read: [bool; MAX_TEXTURES],
     cut_views: [TextureObject; CUT_VIEWS],
     /// What each off-screen target holds, as far as this frame's draws
     /// drawn so far tell (core black_texels): forgotten at every frame's
@@ -433,7 +407,7 @@ pub struct FrameLoop {
     /// texels through draws from one off-screen target into another.
     read_parts: [ReadPart; MAX_TEXTURES],
     /// The last frame drawn was drawn into the shown framebuffer's target
-    /// alone (no off-screen runs, target textures or wide copies): the next
+    /// alone (no off-screen runs or target textures): the next
     /// may begin early.
     last_simple: bool,
     /// The scene of a frame the capture still records (early.rs), open.
@@ -499,15 +473,10 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     hiding: false,
     depth_only: false,
     cover: None,
-    sky: sky_order::Run { first: 0, end: 0 },
-    sky_memo: sky_order::Memo::new(),
     stencil_tiles: None,
     after_quit: AfterQuit::new(),
     screen_from_target: false,
-    wide_frame: false,
     screen_views: [null(); MAX_TEXTURES],
-    screen_keys: [None; MAX_TEXTURES],
-    screen_read: [false; MAX_TEXTURES],
     cut_views: [const { TextureObject::view(gxm::Texture { control_words: [0; 4] }) }; CUT_VIEWS],
     contents: [TargetContents::UNKNOWN; targets::OFFSCREEN_COUNT],
     scene_offscreen: None,
@@ -816,7 +785,6 @@ impl FrameLoop {
         let mut info = FrameInfo {
             render_count,
             smooth: SMOOTH_TEXTURES.load(Ordering::Relaxed) != 0,
-            wide: WIDE_TEXTURES.load(Ordering::Relaxed) != 0 && crate::shaders::psp_depth() && crate::shaders::has_wide_twins(),
             trace_address: TRACE_TEXTURE.load(Ordering::Relaxed),
             loop_start_us: LOOP_START_US.load(Ordering::Relaxed),
             render_targets: [0; MAX_RENDER_TARGETS],
@@ -829,7 +797,6 @@ impl FrameLoop {
         for (slot, target) in info.render_targets.iter_mut().zip(sampled_targets) {
             *slot = target.psp_address;
         }
-        self.wide_frame = info.wide;
         textures::for_frame(frame, &info, &mut self.textures, &mut self.waiting, false);
         textures::wait_for_copies(frame, &info, &mut self.textures, &mut self.waiting);
         let palette_start = now();
@@ -867,7 +834,6 @@ impl FrameLoop {
         // Right after `waits_for_textures`, which brought the draws into the
         // cache (read cold, they cost MHF's intro ~0.25 ms here).
         self.find_hidden(frame);
-        self.find_sky(frame);
         // Textures the game rewrote after the GE drew this frame (MTX's
         // menus load the next screen's pictures while the old screen's last
         // frame is on its way; decoded now they showed as noise or wrong
@@ -910,8 +876,7 @@ impl FrameLoop {
             self.draw_runs(targets, frame, target)
         } else {
             let begin_start = now();
-            wide_targets::flush(targets, render_count);
-            self.find_screen_lit(targets, frame);
+            self.find_screen_lit(frame);
             let split = self.split_window(frame, target);
             if split.is_some() {
                 targets.targets[target].ensure_scenes(2, render_count);
@@ -930,7 +895,7 @@ impl FrameLoop {
         };
         // Drawn into the shown framebuffer's target alone, which later
         // frames may draw early (early.rs).
-        self.last_simple = !uses_offscreen && !self.screen_from_target && !self.wide_frame && !self.from_targets[..frame.textures().len()].contains(&true);
+        self.last_simple = !uses_offscreen && !self.screen_from_target && !self.from_targets[..frame.textures().len()].contains(&true);
         self.frame_drawn(targets, frame, target, end_result, start, textures_us)
     }
 
@@ -1076,14 +1041,11 @@ impl FrameLoop {
     /// while drawn), unless only other runs read it (`screen_from_target`).
     fn use_targets_as_textures(&mut self, targets: &mut Targets, frame: &Frame, render_count: u32) {
         let mut tile_views = 0;
-        let wide = if self.wide_frame { wide_targets::WIDE_TARGETS.load(Ordering::Relaxed) } else { 0 };
         let mut cuts = 0;
         for (i, wanted) in frame.textures().iter().enumerate() {
             self.uv_scales[i] = [1.0, 1.0];
             self.from_targets[i] = false;
             self.screen_views[i] = null();
-            self.screen_keys[i] = None;
-            self.screen_read[i] = false;
             self.read_parts[i] = ReadPart::NONE;
             let drawn_into = wanted.address == frame.shown_framebuffer && !self.screen_from_target;
             if !self.textures[i].is_null() || wanted.format >= 4 || drawn_into {
@@ -1122,10 +1084,7 @@ impl FrameLoop {
                     continue;
                 };
                 self.read_parts[i] = ReadPart::of(index, x, target);
-                if wide != 0 {
-                    let key = wide_targets::Key { address: base, x, opaque };
-                    self.screen_view(frame, i, target, key, wide, &mut cuts, render_count);
-                }
+                self.screen_view(wanted, i, target, x, opaque, &mut cuts);
                 self.tile_views[tile_views] = TextureObject::view(view);
                 self.textures[i] = &self.tile_views[tile_views];
                 tile_views += 1;
@@ -1135,12 +1094,9 @@ impl FrameLoop {
                 stats().target_textures += 1;
                 continue;
             };
-            if wide != 0 && target.is_offscreen() {
-                let opaque = !blend::samples_target_alpha(wanted.flags) || wanted.format == texture_format::BGR5650;
-                let key = wide_targets::Key { address: wanted.address, x: 0, opaque };
-                self.screen_view(frame, i, target, key, wide, &mut cuts, render_count);
-            }
             if let Some(index) = whole_offscreen.filter(|_| target.is_offscreen()) {
+                let opaque = !blend::samples_target_alpha(wanted.flags) || wanted.format == texture_format::BGR5650;
+                self.screen_view(wanted, i, target, 0, opaque, &mut cuts);
                 self.read_parts[i] = ReadPart::of(index, 0, target);
             }
             // A 16-bit 565 framebuffer has no alpha: read opaque.
@@ -1163,37 +1119,22 @@ impl FrameLoop {
         }
     }
 
-    /// What draws into the shown framebuffer read for frame texture `i`, the
-    /// part `key` of off-screen `target` (`screen_views`; wide frames,
-    /// `mode` = debug "widetargets"): a view of exactly the texture's part,
-    /// so the GE's clamp and wrap happen at its own edges (God of War's
-    /// shadow tiles: a view running on to the end of the strip blurred the
-    /// next tile in at the edges, dark streaks Sony doesn't have),
-    /// and in mode 2 its wide copy instead if one
-    /// was read so last frame (the same pixels, faster). Nothing if the
-    /// texture can't have a copy (`wide_targets::fits`).
-    #[allow(clippy::too_many_arguments)]
-    fn screen_view(&mut self, frame: &Frame, i: usize, target: &targets::Target, key: wide_targets::Key, mode: u8, cuts: &mut usize, render_count: u32) {
-        let wanted = &frame.textures()[i];
+    /// What draws into the shown framebuffer read for frame texture `i`
+    /// (`wanted`), the part of off-screen `target` from PSP x `x` on
+    /// (`screen_views`): a view of exactly the texture's part, so the GE's
+    /// clamp and wrap happen at its own edges (God of War's shadow tiles: a
+    /// view running on to the end of the strip blurred the next tile in at
+    /// the edges, dark streaks Sony doesn't have). None for sizes that are
+    /// no powers of two (the PSP's always are) or a part that lies outside.
+    fn screen_view(&mut self, wanted: &TextureDescriptor, i: usize, target: &targets::Target, x: u32, opaque: bool, cuts: &mut usize) {
         let (width, height) = (wanted.width as u32, wanted.height as u32);
-        let source = (target.width, target.height);
-        if !wide_targets::fits(width, height, key.x, source) {
+        if *cuts >= CUT_VIEWS || !width.is_power_of_two() || !height.is_power_of_two() {
             return;
         }
-        self.screen_keys[i] = Some(key);
-        if mode == 2 {
-            if let Some(copy) = wide_targets::texture_for(key, width, height, source, render_count) {
-                self.screen_views[i] = copy;
-                stats().wide_target_textures += 1;
-                return;
-            }
-        }
-        if *cuts < CUT_VIEWS {
-            if let Some(view) = target.cut_view(key.x, width, height, key.opaque) {
-                self.cut_views[*cuts] = TextureObject::view(view);
-                self.screen_views[i] = &self.cut_views[*cuts];
-                *cuts += 1;
-            }
+        if let Some(view) = target.cut_view(x, width, height, opaque) {
+            self.cut_views[*cuts] = TextureObject::view(view);
+            self.screen_views[i] = &self.cut_views[*cuts];
+            *cuts += 1;
         }
     }
 
@@ -1231,18 +1172,16 @@ impl FrameLoop {
     /// each texture's `screen_views` part that may not be black
     /// (`screen_lit`), from what its target holds now. Off-screen draws
     /// come in scenes of their own, so this holds for the whole scene.
-    fn find_screen_lit(&mut self, targets: &Targets, frame: &Frame) {
+    fn find_screen_lit(&mut self, frame: &Frame) {
         let on = BLACK_TEXELS.load(Ordering::Relaxed) != 0;
         for (i, wanted) in frame.textures().iter().enumerate() {
             self.screen_lit[i] = None;
-            let Some(key) = self.screen_keys[i].filter(|_| on && !self.screen_views[i].is_null()) else {
+            let read = self.read_parts[i];
+            let Some(contents) = self.contents.get(read.target as usize).filter(|_| on && !self.screen_views[i].is_null()) else {
                 continue;
             };
-            let Some(k) = targets.find_offscreen(key.address) else {
-                continue;
-            };
-            let part = black_texels::Rect::new(key.x as i32, 0, (key.x + wanted.width as u32) as i32, wanted.height as i32);
-            self.screen_lit[i] = self.contents[k].lit_box(part);
+            let part = black_texels::Rect::new(read.x as i32, 0, read.x as i32 + wanted.width as i32, wanted.height as i32);
+            self.screen_lit[i] = contents.lit_box(part);
         }
     }
 
@@ -1271,23 +1210,6 @@ impl FrameLoop {
     /// `hidden_draws`, `HIDE_DRAWS`), from the textures' opaque rows.
     fn find_hidden(&mut self, frame: &Frame) {
         self.find_hidden_in(frame, false);
-    }
-
-    /// The frame's sky that needs no depth (`SKY_ORDER`).
-    fn find_sky(&mut self, frame: &Frame) {
-        self.sky = sky_order::Run::default();
-        if SKY_ORDER.load(Ordering::Relaxed) == 0 || !crate::shaders::psp_depth() {
-            return;
-        }
-        let start = draw::draw_clock();
-        // Safe: the arena's bytes from the draw's window on, cached memory;
-        // the frame's own runs in it stay as they are while it is drawn.
-        let bytes = |draw: &Draw| draw::raw_window(frame, draw).map(|(from, end)| unsafe { core::slice::from_raw_parts(from as *const u8, end - from) });
-        let proofs = self.sky_memo.proofs;
-        self.sky = sky_order::find(frame, &bytes, &mut self.sky_memo);
-        let stats = stats();
-        stats.sky_proofs += self.sky_memo.proofs.wrapping_sub(proofs);
-        stats.sky_us += draw::draw_clock().wrapping_sub(start);
     }
 
     /// `find_hidden`; `in_runs`: within the runs of the shown framebuffer.
@@ -1389,8 +1311,7 @@ impl FrameLoop {
         if unsafe { gxm::sceGxmTextureGetFormat(&texture.gxm) } != gxm::TEXTURE_FORMAT_P8_ABGR {
             // Direct colour (and DXT): the cache knows from the source
             // (core texture::opaque_rows: 5650, ignored alpha, DXT1/5
-            // rows without transparent texels); wide palette textures
-            // from their palette (worked out when decoded).
+            // rows without transparent texels).
             self.opaque_rows[i] = textures::opaque_rows(i);
             self.lowest_alpha[i] = if self.opaque_rows[i] == ALL_ROWS_OPAQUE { 0xFF } else { 0 };
             return;
@@ -1570,15 +1491,6 @@ impl FrameLoop {
             // A destination alpha that is one constant (core target_alpha).
             let constant_alpha = nativeres_core::target_alpha::resolved(draw, self.constant_alpha);
             let draw = constant_alpha.as_ref().unwrap_or(draw);
-            // The sky before a clear of every depth (that is drawn): no depth
-            // test, no write, no PSP depth output (core sky_order).
-            let without_depth;
-            let mut draw = draw;
-            if self.sky.frees(i) && cover.is_none() && !(self.hiding && self.hidden.is_hidden(self.sky.end as usize)) {
-                without_depth = Draw { tests: draw.tests & !test_flags::DEPTH_TEST, ..*draw };
-                draw = &without_depth;
-                stats().sky_draws += 1;
-            }
             // The target's alpha read: by the blend, or by a stencil test
             // (core `blend::stencil`; God of War's depth-of-field blur).
             if (draw.blend & BLEND_ENABLED != 0 && blend::reads_destination_alpha(draw.blend))
@@ -1633,20 +1545,14 @@ impl FrameLoop {
                 let t = draw.texture as usize;
                 if t < texture_count {
                     // Off-screen target textures read into the shown
-                    // framebuffer: their own part, or its wide copy
-                    // (`screen_view`), whose texture coordinates run 1:1.
+                    // framebuffer: their own part (`screen_view`), whose
+                    // texture coordinates run 1:1.
                     let screen = if framebuffer == frame.shown_framebuffer { self.screen_views[t] } else { null() };
                     let (texture, uv_scale) = if screen.is_null() { (self.textures[t], self.uv_scales[t]) } else { (screen, [1.0, 1.0]) };
-                    if !screen.is_null() && !self.screen_read[t] {
-                        self.screen_read[t] = true;
-                        if let Some(key) = self.screen_keys[t] {
-                            wide_targets::note_read(key, self.render_count);
-                        }
-                    }
                     // Triangles reading only black texels of that part
                     // that keep the target there: left out (core black_texels).
                     let black = if screen.is_null() { None } else { self.black_outside(frame, draw, t) };
-                    // Safe: textures from the cache, targets or wide copies, alive this frame.
+                    // Safe: textures from the cache or targets, alive this frame.
                     if let Some(texture) = unsafe { texture.as_ref() } {
                         if self.glow_onto == Some(i) && self.from_targets[t] {
                             draw::glow_tiles(self.lit.tiles());
@@ -1878,9 +1784,7 @@ impl FrameLoop {
         let (base, origin_x) = offscreen::placement(frame.textures(), framebuffer);
         let offscreen_target = targets.find_offscreen(base).filter(|_| framebuffer != frame.shown_framebuffer);
         if framebuffer == frame.shown_framebuffer {
-            // Wide copies of targets drawn since, for this scene's draws.
-            wide_targets::flush(targets, self.render_count);
-            self.find_screen_lit(targets, frame);
+            self.find_screen_lit(frame);
         }
         match offscreen_target {
             Some(k) => {

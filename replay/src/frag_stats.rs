@@ -26,8 +26,8 @@
 //!   corners, or one stitched strip where all runs of a raw draw are strips);
 //! - `stencil`: the draw's stencil state, test (function, reference, mask)
 //!   and value written (core `StencilState`), `-` without one;
-//! - `clear`: fragments that pass depth and stencil whose texels are all
-//!   transparent (the texture's core `shown_texels` picture is 0 there),
+//! - `clear`: fragments that pass depth and stencil whose four filtered
+//!   texels are all transparent,
 //!   `four`: whose four filtered texels all have an alpha that fails the
 //!   alpha test by itself, `clear_written` / `four_written`: of them, written
 //!   all the same;

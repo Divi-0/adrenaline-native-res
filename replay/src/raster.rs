@@ -69,14 +69,6 @@ thread_local! {
     // TexelMask), as draw.rs `texel_test`; counted in `ZERO_TEXEL_COUNT`.
     static ZERO_TEXELS: bool = std::env::var("REPLAY_ZERO_TEXELS").is_ok_and(|value| value == "1");
     static ZERO_TEXEL_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    // REPLAY_SKIP_CLEAR=1: fragments whose texels are all transparent end before
-    // the texture is sampled, in draws that keep the target there (core
-    // shown_texels, as the Vita's SKIP_CLEAR programs); the picture must be the
-    // same. `SKIP_CLEAR_COUNTS`: the fragments of those draws shaded and ended.
-    static SKIP_CLEAR: bool = std::env::var("REPLAY_SKIP_CLEAR").is_ok_and(|value| value == "1");
-    static SKIP_CLEAR_COUNTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
-    /// Whether the draw being drawn is such a one.
-    static SKIPS_CLEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // `HOLE`: the 2x pixels [left, right) x [top, bottom) the draw leaves out (core
     // covered_tiles: a later draw covers them), as their depth test does on the Vita.
     static HOLE: std::cell::Cell<Option<[i32; 4]>> = const { std::cell::Cell::new(None) };
@@ -97,9 +89,6 @@ struct Texture {
     /// Where its texels show (core `texture::texel_mask`, as the Vita's
     /// texture cache makes it at decode); None for targets.
     mask: Option<nativeres_core::texture::TexelMask>,
-    /// A byte a texel, 0 where a sample shows nothing (core `shown_texels`),
-    /// where the texture cache makes one worth using; None for targets.
-    shown: Option<Vec<u8>>,
     /// Its mip levels 1.. (draws with `draw_flags::MIPS`), each as a texture.
     levels: Vec<Texture>,
 }
@@ -412,20 +401,6 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             println!("depth-only draws: {}: {list:?}", hidden.depth_only_count());
         }
     }
-    // The sky before the clear of every depth, drawn without depth (core
-    // sky_order), as on the Vita. REPLAY_SKY_ORDER=0: with it; the same picture.
-    let sky = if std::env::var("REPLAY_SKY_ORDER").map_or(true, |value| value != "0") {
-        let mut memo = nativeres_core::sky_order::Memo::new();
-        let bytes = |draw: &Draw| frame.raw_bytes().get(draw.first_vertex as usize..);
-        // (A mesh is looked at once it stayed the same for some frames.)
-        let sky = (0..8).map(|_| nativeres_core::sky_order::find(frame, &bytes, &mut memo)).last().unwrap_or_default();
-        if sky.first < sky.end {
-            println!("sky without depth: draws {}..{} {:?}", sky.first, sky.end, memo.facts());
-        }
-        sky
-    } else {
-        Default::default()
-    };
     // REPLAY_BLACK_TEXELS=1: triangles reading only black texels of an
     // off-screen picture with a blend that keeps the target there are left
     // out (core black_texels, as the Vita's draw loop does); the picture must
@@ -453,8 +428,6 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     for (index, draw) in frame.draws().iter().enumerate().take(max_draws) {
         let resolved = nativeres_core::target_alpha::resolved(draw, constant_alpha);
         let draw = resolved.as_ref().unwrap_or(draw);
-        let without_depth = Draw { tests: draw.tests & !test_flags::DEPTH_TEST, ..*draw };
-        let draw = if sky.frees(index) { &without_depth } else { draw };
         // Debugging: REPLAY_STENCIL_LIST=1 lists the draws with an exact
         // stencil state and the way the Vita does it (core `stencil_way`).
         if std::env::var_os("REPLAY_STENCIL_LIST").is_some() {
@@ -834,10 +807,6 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
         let (kept, culled) = ZERO_ALPHA_COUNTS.with(|counts| counts.replace((0, 0)));
         println!("zero alpha: {kept} triangles kept, {culled} culled ({} by their texels)", ZERO_TEXEL_COUNT.with(|count| count.replace(0)));
     }
-    if SKIP_CLEAR.with(|on| *on) {
-        let (shaded, ended) = SKIP_CLEAR_COUNTS.with(|counts| counts.replace((0, 0)));
-        println!("skip clear: {shaded} fragments shaded, {ended} ended before the texture");
-    }
     // Debugging: REPLAY_RUN_STATS=1: index runs per primitive type (raw draws):
     // runs, vertices, triangles.
     if std::env::var_os("REPLAY_RUN_STATS").is_some() {
@@ -996,7 +965,7 @@ fn target_texture(texture: &TextureDescriptor, picture: &[u32]) -> Texture {
             pixels[y * width + x] = if opaque { pixel | 0xFF00_0000 } else { pixel };
         }
     }
-    Texture { width, height, pixels, mask: None, shown: None, levels: Vec::new() }
+    Texture { width, height, pixels, mask: None, levels: Vec::new() }
 }
 
 /// `--moved=<draw[-draw][:triangle-triangle]=dx,dy[,alpha[,scale]];...>`: those
@@ -1079,8 +1048,6 @@ fn draw_one_black(
     };
     let index = (draw as *const Draw as usize - frame.draws().as_ptr() as usize) / core::mem::size_of::<Draw>();
     let zero_alpha = ZERO_ALPHA.with(|on| *on) && culls_zero_alpha(frame, draw);
-    let skips = SKIP_CLEAR.with(|on| *on) && texture.is_some_and(|texture| texture.shown.is_some()) && zero_alpha::keeps_target(frame, draw);
-    SKIPS_CLEAR.with(|cell| cell.set(skips));
     let texels = if ZERO_ALPHA.with(|on| *on) && ZERO_TEXELS.with(|on| *on) { texel_test(frame, draw, texture) } else { None };
     // A separate specular colour: the corners' primary colour, and the
     // specular as a second corner stream (the same corners, cut alike).
@@ -1309,7 +1276,7 @@ fn culls_zero_alpha(frame: &Frame, draw: &Draw) -> bool {
 }
 
 /// The Vita's texel test for `draw` (draw.rs `texel_test`): a draw that keeps
-/// the target at alpha 0 or whose alpha test fails it (`TESTED_TEXELS`),
+/// the target at alpha 0 or whose alpha test fails it,
 /// textured without mip levels, its texture with a mask, vertices whose texture coordinates the CPU knows (raw ones with
 /// their own: `zero_alpha::RawUv`; the frame's screen-space ones), at most
 /// the Vita's 4,096 indices; 4-bit indices transparent by the frame's palette.
@@ -1378,18 +1345,7 @@ fn framebuffer_texture(texture: &TextureDescriptor, picture: &OriginalPicture) -
             pixels[y * width + x] = (picture.pixels[y * picture.width + x] & 0x00FF_FFFF) | forced_alpha;
         }
     }
-    Texture { width, height, pixels, mask: None, shown: None, levels: Vec::new() }
-}
-
-/// Whether the texel (u, v) lies in is one where a sample of `texture` shows
-/// nothing (`Texture::shown`), wrapped as `draw` wraps the texture.
-fn shows_nothing(texture: &Texture, draw: &Draw, u: f32, v: f32) -> bool {
-    let texel = |at: f32, size: usize, clamp: u32| {
-        let texel = (at * size as f32).floor() as i64;
-        if draw.flags & clamp != 0 { texel.clamp(0, size as i64 - 1) as usize } else { texel.rem_euclid(size as i64) as usize }
-    };
-    let (x, y) = (texel(u, texture.width, draw_flags::CLAMP_U), texel(v, texture.height, draw_flags::CLAMP_V));
-    texture.shown.as_ref().is_some_and(|shown| shown[y * texture.width + x] == 0)
+    Texture { width, height, pixels, mask: None, levels: Vec::new() }
 }
 
 fn decode(texture: &TextureDescriptor, frame: &Frame, memory: &DumpMemory) -> Option<Texture> {
@@ -1400,11 +1356,7 @@ fn decode(texture: &TextureDescriptor, frame: &Frame, memory: &DumpMemory) -> Op
     let mut pixels = vec![0u32; width * height];
     decode_texture(&data, texture, palette, &mut pixels, width).ok()?;
     let mask = nativeres_core::texture::texel_mask(&data, texture);
-    let shown = nativeres_core::shown_texels::suits(texture).then(|| vec![0; width * height]).and_then(|mut shown| {
-        let clear = nativeres_core::shown_texels::write(&data, texture, palette, &mut shown)?;
-        nativeres_core::shown_texels::pays(clear, texture).then_some(shown)
-    });
-    Some(Texture { width, height, pixels, mask, shown, levels: Vec::new() })
+    Some(Texture { width, height, pixels, mask, levels: Vec::new() })
 }
 
 /// The mip levels 1.. of frame texture `index` (`Frame::texture_levels`),
@@ -1778,18 +1730,6 @@ fn draw_triangle(
                         uv_at(center)
                     };
                     let shift = DRAW_SHIFT.with(|cell| cell.get());
-                    if SKIPS_CLEAR.with(|cell| cell.get()) {
-                        // (The coordinate as the vertices give it, not moved.)
-                        let (u, v, _) = uv_at(center);
-                        let clear = shows_nothing(texture, draw, u + shift[0], v + shift[1]);
-                        SKIP_CLEAR_COUNTS.with(|counts| {
-                            let (shaded, ended) = counts.get();
-                            counts.set((shaded + !clear as u64, ended + clear as u64));
-                        });
-                        if clear {
-                            continue;
-                        }
-                    }
                     let (u, v) = (u + shift[0], v + shift[1]);
                     if counting && !texture.pixels.is_empty() {
                         // (The filter's four texels: from half a texel before.)
@@ -1798,11 +1738,11 @@ fn draw_triangle(
                             let wrap = |at: f32, size: usize, clamp: u32| if draw.flags & clamp != 0 { (at as i64).clamp(0, size as i64 - 1) } else { (at as i64).rem_euclid(size as i64) } as usize;
                             texture.pixels[wrap(y, texture.height, draw_flags::CLAMP_V) * texture.width + wrap(x, texture.width, draw_flags::CLAMP_U)]
                         };
-                        let four = alpha_test
-                            && [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
-                                .iter()
-                                .all(|(dx, dy)| !passes(alpha_function, (texel(x.floor() + dx, y.floor() + dy) >> 24) & alpha_mask, alpha_reference & alpha_mask));
-                        seen = (shows_nothing(texture, draw, u, v), four);
+                        let every = |fits: &dyn Fn(u32) -> bool| {
+                            [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].iter().all(|(dx, dy)| fits(texel(x.floor() + dx, y.floor() + dy) >> 24))
+                        };
+                        let fails = |alpha: u32| !passes(alpha_function, alpha & alpha_mask, alpha_reference & alpha_mask);
+                        seen = (every(&|alpha| alpha == 0), alpha_test && every(&fails));
                     }
                     // `total` is the pixel's 1/w, linear on the screen (the GE's q).
                     let texel = slope_sample(texture, draw, u, v, total, draw_filter())
@@ -2360,8 +2300,7 @@ fn draw_filter() -> Filter {
 
 /// `REPLAY_PSP_FILTER`, read once: Some(true) the GE's filter for every
 /// draw, Some(false) the GPU's for every draw, None as the Vita. `--ge-filter`
-/// (the Vita's program set for God of War, core game_quirks.rs
-/// `PSP_DEPTH_GAMES`): Some(true).
+/// likewise: Some(true).
 fn psp_filter_mode() -> Option<bool> {
     static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("REPLAY_PSP_FILTER") {
@@ -2580,7 +2519,7 @@ mod tests {
     /// A 2x1 texture, black then white, bilinear, clamped: half way
     /// between the texel centres the exact mix is 127.5.
     fn black_white() -> (Texture, Draw) {
-        let texture = Texture { width: 2, height: 1, pixels: vec![0xFF00_0000, 0xFFFF_FFFF], mask: None, shown: None, levels: Vec::new() };
+        let texture = Texture { width: 2, height: 1, pixels: vec![0xFF00_0000, 0xFFFF_FFFF], mask: None, levels: Vec::new() };
         let flags = draw_flags::TEXTURED | draw_flags::LINEAR_FILTER | draw_flags::CLAMP_U | draw_flags::CLAMP_V;
         (texture, Draw { flags, ..Draw::default() })
     }
@@ -2683,7 +2622,7 @@ mod tests {
             corner(100.0, 0.0, 8.0, 0xFFFF_FFFF, 1.0),
             corner(0.0, 100.0, 8.0, 0xFFFF_FFFF, 1.0),
         ];
-        let white = Texture { width: 1, height: 1, pixels: vec![0xFFFF_FFFF], mask: None, shown: None, levels: Vec::new() };
+        let white = Texture { width: 1, height: 1, pixels: vec![0xFFFF_FFFF], mask: None, levels: Vec::new() };
         let mut screen = vec![0u32; WIDTH * HEIGHT];
         let mut depth = vec![1.0f32; WIDTH * HEIGHT];
         // Unfogged: the screen-linear colour, 0.505 white (with perspective: 0.11).
@@ -2803,7 +2742,7 @@ mod tests {
         let draw = Draw { blend: packed, flags: draw_flags::TEXTURED, scissor_right: 479, scissor_bottom: 271, ..Draw::default() };
         assert!(wide_variant(draw.flags, draw.blend, true).is_some());
         // A white texel: the source is the vertex colour (modulate).
-        let texture = Texture { width: 1, height: 1, pixels: vec![0xFFFF_FFFF], mask: None, shown: None, levels: Vec::new() };
+        let texture = Texture { width: 1, height: 1, pixels: vec![0xFFFF_FFFF], mask: None, levels: Vec::new() };
         GE_BLEND_FRAME.store(true, std::sync::atomic::Ordering::Relaxed);
         draw_triangle(&mut screen, &mut depth, &draw, Some(&texture), triangle, 0, None);
         GE_BLEND_FRAME.store(false, std::sync::atomic::Ordering::Relaxed);

@@ -168,8 +168,7 @@ pub struct Target {
     /// Of the last frame drawn into it.
     pub frame_number: u32,
     /// Changes whenever its picture may have (a scene drawing into it, made
-    /// or cleared): its wide copies are made again then (wide_targets.rs).
-    /// Never 0, unique across targets (`next_generation`).
+    /// or cleared). Never 0, unique across targets (`next_generation`).
     pub generation: u32,
     /// New: cleared before the first frame.
     pub needs_clear: bool,
@@ -581,7 +580,7 @@ fn with_background(depth: *const gxm::DepthStencilSurface, start: Option<f32>) -
 /// Exact: the GPU tests depth as f32 inside a scene whatever the surface's
 /// format, and an f32 store and load gives every value back (an S8D24 store
 /// keeps 24 bits: exact only for depths from 0.5 up, as ours are except
-/// PSP-depth programs and raw draws past the near plane; a lab on the Vita:
+/// raw draws past the near plane; a lab on the Vita:
 /// one quad drawn twice with depth test EQUAL across the
 /// split). No stencil: the renderer
 /// never sets GXM's stencil test (the PSP's stencil is the target's alpha,

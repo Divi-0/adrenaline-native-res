@@ -1,9 +1,7 @@
 //! God of War's title fence: its rail boxes and planks lie less than one
 //! 16-bit depth unit apart, so the PSP's own depth arithmetic decides which
-//! one shows. The Vita's GoW programs take
-//! raw vertices' depth from the GE's arithmetic (core `ge_math`, the raw
-//! vertex programs' GE_DEPTH twins); the replay models that with
-//! `--ge-depth`. Checked against Sony's own depth buffer of the left fence
+//! one shows. The replay's `--ge-depth` models that arithmetic (core
+//! `ge_math`), a measuring tool: the Vita draws with float depth. Checked against Sony's own depth buffer of the left fence
 //! post (read live on the Vita, `dumps/gow_UCES00842/title-fence-depth.u16`: 70 x 100
 //! little-endian u16, PSP x 0..70, y 130..230). Skipped without the
 //! private test directory's files (see regression.rs).
@@ -32,7 +30,7 @@ fn the_gow_fence_takes_the_ges_own_depth() {
     let output = Command::new(env!("CARGO_BIN_EXE_replay"))
         .arg(&dump)
         .arg(out.join("gow-fence.png"))
-        .args(["--raw", "--twice", "--ge-filter", "--ge-light", "--ge-depth"])
+        .args(["--raw", "--twice", "--ge-depth"])
         .env("REPLAY_SAVE_DEPTH", &depth_file)
         .output()
         .expect("can't run replay");

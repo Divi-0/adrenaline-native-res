@@ -77,7 +77,6 @@ pub fn gxm_format(format: GpuFormat) -> u32 {
         GpuFormat::Bgr565 => gxm::TEXTURE_FORMAT_U5U6U5_BGR,
         GpuFormat::Abgr1555 => gxm::TEXTURE_FORMAT_U1U5U5U5_ABGR,
         GpuFormat::Abgr4444 => gxm::TEXTURE_FORMAT_U4U4U4U4_ABGR,
-        GpuFormat::Wide16 => gxm::TEXTURE_FORMAT_U16U16U16U16_ABGR,
     }
 }
 
@@ -150,8 +149,8 @@ pub fn texture_arena_bytes() -> u32 {
         }
         let mut base: *mut c_void = core::ptr::null_mut();
         sys::sceKernelGetMemBlockBase(block, &mut base);
-        // Writable too: the wide copies of off-screen targets are drawn into
-        // pages the cache gives up for them (wide_targets.rs).
+        // Writable too: the GPU unswizzle's targets live here (core
+        // texture_cache `acquire`).
         if gxm::sceGxmMapMemory(base, TEXTURE_ARENA_BYTES as u32, gxm::MEMORY_ATTRIB_READ | gxm::MEMORY_ATTRIB_WRITE) < 0 {
             log(format_args!("texture arena: not mapped for the GPU\n"));
             sys::free_block(block);
@@ -294,7 +293,7 @@ pub fn create(shape: &TextureShape, arena_offset: Option<u32>) -> *mut TextureOb
         gxm::sceGxmTextureInitLinear(&mut object.gxm, data, format, width, height, if levels > 1 { levels as u32 } else { 0 });
         if shape.format == GpuFormat::Palette8 {
             // The palette in the last page of the texture's own.
-            let end = TextureShape { levels, ..*shape }.shown_offset() as usize;
+            let end = TextureShape { levels, ..*shape }.bytes() as usize;
             gxm::sceGxmTextureSetPalette(&mut object.gxm, (data as *const u8).add(end - 0x1000) as *const c_void);
         }
         texture

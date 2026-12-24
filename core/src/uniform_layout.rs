@@ -88,67 +88,6 @@ pub fn reads_parameters_of<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    extern crate std;
-    use std::{format, fs, path::Path, string::String, vec::Vec};
-
-    /// The parameter table of a compiled program (GXP file).
-    fn parameters(gxp: &[u8]) -> Vec<Option<Parameter<'_>>> {
-        let word = |at: usize| u32::from_le_bytes(gxp[at..at + 4].try_into().unwrap());
-        let table = 40 + word(40) as usize;
-        (0..word(36) as usize)
-            .map(|i| {
-                let at = table + 16 * i;
-                let name = (word(at) != 0).then(|| {
-                    let start = at + word(at) as usize;
-                    let length = gxp[start..].iter().position(|&byte| byte == 0).unwrap();
-                    &gxp[start..start + length]
-                });
-                let f = fields(word(at + 4) as u16);
-                Some(Parameter {
-                    name,
-                    category: f.category as u32,
-                    components: f.components as u32,
-                    container: f.container as u32,
-                    array: word(at + 8),
-                    index: word(at + 12),
-                })
-            })
-            .collect()
-    }
-
-    /// Every twin of God of War's PSP-depth programs is taken: refused, the
-    /// draws fall back to four point samples and to the depth output without
-    /// a wrong pixel to show it (the centre texels' unnamed buffer entry did
-    /// that to all of them).
-    #[test]
-    fn psp_depth_twins_read_their_base_programs_parameters() {
-        let shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vita/shaders");
-        let names: Vec<String> = fs::read_dir(&shaders).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap()).collect();
-        let (mut taken, mut refused) = (0, Vec::new());
-        for base in names.iter().filter(|name| name.ends_with("_f.gxp")) {
-            for (from, to) in [
-                ("_pspdepth_", "_pspwide_"),
-                ("_pspdepth_", "_pspgather_"),
-                ("_pspdepth_", "_nodepth_"),
-                ("_pspdepth_", "_nodepthsnap_"),
-                ("_pspwide_", "_nodepthwide_"),
-                ("_pspgather_", "_nodepthgather_"),
-            ] {
-                let twin = base.replace(from, to);
-                if twin == *base || !names.contains(&twin) {
-                    continue;
-                }
-                let (base_gxp, twin_gxp) = (fs::read(shaders.join(base)).unwrap(), fs::read(shaders.join(&twin)).unwrap());
-                if reads_parameters_of(parameters(&twin_gxp).into_iter(), parameters(&base_gxp).into_iter()) {
-                    taken += 1;
-                } else {
-                    refused.push(format!("{base} -> {twin}"));
-                }
-            }
-        }
-        assert!(refused.is_empty(), "{taken} taken, {} refused: {refused:?}", refused.len());
-        assert!(taken >= 90, "only {taken} twins found");
-    }
 
     #[test]
     fn a_parameter_elsewhere_or_unknown_is_refused() {

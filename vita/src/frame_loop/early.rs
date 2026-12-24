@@ -44,7 +44,7 @@ use nativeres_core::offscreen;
 
 use super::{
     is_ge_framebuffer, now, FrameInfo, FrameLoop, Outcome, ReadPart, ALPHA_MASK, DRAWN_DRAW_COUNT, DRAW_ONLY_COUNT, GPU_DRAW, HIDE_DRAWS,
-    LOOP_START_US, MEASURE_GPU, MID_FLUSH_MIN_DRAWS, MID_FLUSH_PARTS, SCENE_SPLIT, SMOOTH_TEXTURES, TRACE_TEXTURE, WIDE_TEXTURES,
+    LOOP_START_US, MEASURE_GPU, MID_FLUSH_MIN_DRAWS, MID_FLUSH_PARTS, SCENE_SPLIT, SMOOTH_TEXTURES, TRACE_TEXTURE,
 };
 use super::{kick_fragment, scene_kick, KICK_FIRST};
 use crate::draw::{self, DrawIndices, EarlyFrameEnd, REDRAW_SKIP};
@@ -239,7 +239,7 @@ pub fn wait_drawing_early(timeout_us: u32) -> i32 {
 #[inline(never)]
 fn prefetch_listed(board: &EarlyBoard, prefetch: &mut Prefetch, count: u32, info: &FrameInfo, deadline: u64) {
     let (frame, _, _) = board.frame();
-    if frame.is_null() || info.wide {
+    if frame.is_null() {
         return;
     }
     // Safe: the slot the board named for the cursor's frame (it listed
@@ -480,12 +480,6 @@ impl FrameLoop {
                 break;
             }
             let info = info.get_or_insert_with(|| self.prefetch_info(targets, start));
-            // The cache prefetches nothing in the wide mode (God of War's
-            // PSP-depth set).
-            if info.wide {
-                prefetch.stopped = true;
-                break;
-            }
             // Safe: the slot the board named for the cursor's frame (it gave
             // a run of it); only what its checkpoint made final is read, as
             // in `start_early`.
@@ -563,7 +557,6 @@ impl FrameLoop {
         let mut info = FrameInfo {
             render_count: self.render_count.wrapping_add(1),
             smooth: SMOOTH_TEXTURES.load(Ordering::Relaxed) != 0,
-            wide: WIDE_TEXTURES.load(Ordering::Relaxed) != 0 && crate::shaders::psp_depth() && crate::shaders::has_wide_twins(),
             trace_address: TRACE_TEXTURE.load(Ordering::Relaxed),
             loop_start_us: start as u32,
             render_targets: [0; super::MAX_RENDER_TARGETS],
@@ -614,10 +607,8 @@ impl FrameLoop {
     /// Opens an early scene for the frame the board shows, if it qualifies
     /// (module documentation). True if opened.
     fn start_early(&mut self, targets: &mut Targets, board: &EarlyBoard) -> bool {
-        let wide = WIDE_TEXTURES.load(Ordering::Relaxed) != 0 && crate::shaders::psp_depth() && crate::shaders::has_wide_twins();
         if !self.last_simple
             || self.frame_pending
-            || wide
             || options::renderer_enabled() == 0
             || GPU_DRAW.load(Ordering::Relaxed) == 0
             || DRAW_ONLY_COUNT.load(Ordering::Relaxed) != 0
@@ -691,7 +682,6 @@ impl FrameLoop {
         let mut info = FrameInfo {
             render_count,
             smooth: SMOOTH_TEXTURES.load(Ordering::Relaxed) != 0,
-            wide: false,
             trace_address: TRACE_TEXTURE.load(Ordering::Relaxed),
             loop_start_us: start as u32,
             render_targets: [0; super::MAX_RENDER_TARGETS],
@@ -703,7 +693,6 @@ impl FrameLoop {
         if !textures::begin_early(frame_number, &info) {
             return false; // (can't happen: `ready` above)
         }
-        self.wide_frame = false;
         self.screen_from_target = false;
         self.stencil_tiles = None;
         let alpha_mask = ALPHA_MASK.load(Ordering::Relaxed);
@@ -832,8 +821,6 @@ impl FrameLoop {
         self.uv_scales[t] = [1.0, 1.0];
         self.from_targets[t] = false;
         self.screen_views[t] = null();
-        self.screen_keys[t] = None;
-        self.screen_read[t] = false;
         self.screen_lit[t] = None;
         self.read_parts[t] = ReadPart::NONE;
         if self.textures[t].is_null() {
@@ -891,7 +878,6 @@ impl FrameLoop {
         let info = FrameInfo {
             render_count,
             smooth: SMOOTH_TEXTURES.load(Ordering::Relaxed) != 0,
-            wide: false,
             trace_address: TRACE_TEXTURE.load(Ordering::Relaxed),
             // The rest's texture work counts from the publish
             // (`TextureCache::resume_lookups`): the early scene began a wait ago.
@@ -930,7 +916,6 @@ impl FrameLoop {
             return Some(Outcome::NotYet);
         }
         self.find_hidden(frame);
-        self.sky = Default::default(); // (its first draws are drawn already)
         let moved_on = textures::moved_on(frame);
         if moved_on != 0 && self.moved_on_held < super::MAX_MOVED_ON_HELD {
             self.moved_on_held += 1;
@@ -943,7 +928,7 @@ impl FrameLoop {
         let target = early.target;
         targets.targets[target].last_used = render_count;
         super::ext::frame_drawn(frame);
-        self.find_screen_lit(targets, frame);
+        self.find_screen_lit(frame);
         // A first scene still open: the automatic split in the rest (the
         // window as for the whole frame, from the first draw not drawn).
         let window = match early.split {

@@ -2,7 +2,7 @@
 # (nativeres_x_magnified_f: the centre texels, core ge_grid.rs), one per line.
 # scripts/shader-variants.sh makes the twins' sources, scripts/pack-magnified-twins.py
 # packs the compiled ones. Not here: the TEXEL_SNAP, SLOPE_LOD and _ge_ programs, whose
-# draws the rule leaves out, and those of the PSP-depth set, which all have it.
+# draws the rule leaves out.
 nativeres_sprite_add565test_f
 nativeres_textured_const_f
 nativeres_textured_double_f

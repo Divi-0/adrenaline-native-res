@@ -8,9 +8,6 @@ mkdir -p "$OUT"
 
 # The PSP side first: the plugin carries it (vita/src/psp_plugin.rs).
 sh scripts/build-psp-plugin.sh
-# The PSP-depth programs, packed and compressed: the plugin unpacks them only
-# for the games that use them (vita/src/shaders.rs).
-python3 scripts/pack-depth-twins.py
 # Most programs, deflated: the plugin unpacks one when a game first draws with it.
 python3 scripts/pack-programs.py
 

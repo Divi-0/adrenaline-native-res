@@ -21,7 +21,7 @@ fn replay(dump: &Path, picture: &Path, on: &str, parts: &str, tiles: &str) -> St
     let output = Command::new(env!("CARGO_BIN_EXE_replay"))
         .arg(dump)
         .arg(picture)
-        .args(["--raw", "--twice", "--ge-filter", "--ge-light", "--ge-depth"])
+        .args(["--raw", "--twice"])
         .env("REPLAY_BLACK_TEXELS", on)
         .env("REPLAY_BLACK_PARTS", parts)
         .env("REPLAY_BLACK_TILES", tiles)

@@ -3,8 +3,7 @@
 (vita/src/shaders.rs `unpacked`): a game draws with a few dozen of the ~280,
 so most are carried deflated and unpacked when first asked for.
 
-- The programs shaders.rs embeds with `embed_packed!` / `embed_packed_twin!`:
-  each deflated on its own with the one of the plainly embedded programs as
+- The programs shaders.rs embeds with `embed_packed!`: each deflated on its own with the one of the plainly embedded programs as
   the dictionary that saves most (they are variants of each other: ~400
   bytes instead of ~1.3 KB).
 - The twins with the centre texels (GE_MAGNIFIED, nativeres_x_magnified_f:
@@ -71,10 +70,10 @@ def check_uniforms(name, plain, twin, added="uGeGrid"):
 def main():
     names = [line.strip() for line in (shaders / "magnified_twins.txt").read_text().splitlines()]
     names = [name for name in names if name and not name.startswith("#")]
-    found = re.findall(r"^embed_(packed_twin|packed|twin|gxp)!\((\w+)", (root / "src" / "shaders.rs").read_text(encoding="utf-8"), re.M)
-    packed = [name for kind, name in found if kind.startswith("packed")]
-    # Embedded plainly: possible dictionaries (`Twin`: the program is its `base`).
-    embedded = {name: f"{name}.base.0" if kind == "twin" else f"{name}.0" for kind, name in found if not kind.startswith("packed")}
+    found = re.findall(r"^embed_(packed|gxp)!\((\w+)", (root / "src" / "shaders.rs").read_text(encoding="utf-8"), re.M)
+    packed = [name for kind, name in found if kind == "packed"]
+    # Embedded plainly: possible dictionaries.
+    embedded = {name: f"{name}.0" for kind, name in found if kind == "gxp"}
     images = {name: program(name) for name in packed + list(embedded)}
 
     pack = bytearray()

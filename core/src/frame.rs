@@ -417,9 +417,7 @@ pub enum ReadVariant {
     /// `stencil_test`: with `wide` and `keep_alpha`, the normal way only: the
     /// program also does the draw's stencil test on the target's alpha (its
     /// stencil state tests and writes nothing: `wide_stencil_test_variant`),
-    /// as the generic program does. With `wide` and not `keep_alpha`: tested
-    /// and the value written (`wide_stencil_mark_variant`: the normal way, and
-    /// the additive one `fogless`). False everywhere else.
+    /// as the generic program does. False everywhere else.
     Fast { way: ReadWay, keep_alpha: bool, dither: bool, green6: bool, fogless: bool, wide: bool, stencil_test: bool },
 }
 
@@ -702,8 +700,8 @@ pub fn wide_stencil_variant(flags: u32, blend: u32) -> Option<ReadVariant> {
 /// texel x 0x55 + target x FIX B 0x55; GXM's rounded target term left the
 /// bloom brighter (replay: title vs Sony's screen 2.87 -> 2.71, signed red
 /// +1.33 -> +0.91; Vita: signed green / blue -0.35 each).
-/// The generic program costs GoW's title ~+5..10 ms GPU (its
-/// GE-filter twin; two passes into the small 1x targets).
+/// The generic program costs GoW's title ~+5..10 ms GPU (two passes into
+/// the small 1x targets).
 pub fn wide_variant(flags: u32, blend: u32, keep_target_alpha: bool) -> Option<ReadVariant> {
     use crate::blend::{BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
     let format = (flags & draw_flags::TARGET_FORMAT_MASK) >> draw_flags::TARGET_FORMAT_SHIFT;
@@ -765,26 +763,6 @@ pub fn wide_stencil_test_variant(flags: u32, blend: u32, state: Option<crate::bl
     }
 }
 
-/// The fast program for a textured draw into an 8-bit target whose stencil
-/// state (`state`) tests the target's alpha and writes a value where it
-/// passes, while the game reads that alpha: the normal blend (one program,
-/// with fog) or the additive one without fog, both of the PSP-depth set only
-/// (nativeres_textured_read_f.cg READ_STENCIL with READ_STENCIL_TEST), the
-/// same pixels as the generic program. None for anything else.
-/// God of War draws blood, smoke and glow sprites so ("greater, 0x10", 0x10
-/// written: each pixel once), up to ten in a frame of its fights.
-pub fn wide_stencil_mark_variant(flags: u32, blend: u32, state: Option<crate::blend::StencilState>) -> Option<ReadVariant> {
-    if flags & draw_flags::TEXTURED == 0 || !state.is_some_and(|state| state.test().is_some() && state.write().is_some()) {
-        return None;
-    }
-    let (way, fogless) = match wide_variant(flags, blend, false) {
-        Some(ReadVariant::Fast { way: ReadWay::Normal, .. }) => (ReadWay::Normal, false),
-        Some(ReadVariant::Fast { way: ReadWay::Add, fogless: true, .. }) => (ReadWay::Add, true),
-        _ => return None,
-    };
-    Some(ReadVariant::Fast { way, keep_alpha: false, dither: false, green6: false, fogless, wide: true, stencil_test: true })
-}
-
 /// Whether a draw filters its texture as the GE does (the GE_FILTER
 /// programs: four point samples, positions in 1/16 texels, each lerp
 /// truncated), not with the Vita's texture unit, which returns the
@@ -803,9 +781,8 @@ pub fn wide_stencil_mark_variant(flags: u32, blend: u32, state: Option<crate::bl
 /// texture reads); the off-screen ones are 1x and small (GoW +5..7 ms GPU,
 /// ~80 % of the gain), draws onto the 2x screen cost +18 ms (title, its
 /// bloom added) to +71 ms (gameplay, shadow textures). Textures from VRAM
-/// or RAM keep the GPU's filter in most games (cost). The games of
-/// game_quirks.rs `PSP_DEPTH_GAMES` (God of War) filter every texture as the
-/// GE: their program set's textured programs all do (not this function).
+/// or RAM keep the GPU's filter in most games (cost; the others:
+/// game_quirks.rs `GE_TEXTURE_GAMES`).
 /// (2026-11-23 the GE filter everywhere seemed to move other games further
 /// from the PSP; re-measured 2026-11-24 with the current replay it is closer
 /// in 27 of 28 scenes.)
@@ -828,8 +805,7 @@ pub fn ge_filter_read(
             None => true,
             // FIX B (the generic or the FIX B program): frame-read
             // programs only while the game reads its targets' alpha (the
-            // Vita's `BLEND_8888` 1); God of War's program set has their
-            // GE-filter twins.
+            // Vita's `BLEND_8888` 1).
             Some(ReadVariant::Generic | ReadVariant::Fast { way: ReadWay::FixB, .. }) => !keep_target_alpha,
             Some(_) => false,
         }
@@ -4127,8 +4103,7 @@ mod tests {
             assert!(!ge_filter_read(flags, 0x20, blend, none, keep, false, true), "not our target: {flags:x}");
         }
         // 89 while the game reads its targets' alpha: the generic frame-read
-        // program blends it as the GE (`wide_variant`); its GE filter comes
-        // with God of War's program set, not this way.
+        // program blends it as the GE (`wide_variant`), with the GPU's filter.
         assert!(!ge_filter_read(0x41f, 0x20, 0xc005_5041, none, true, true, true));
         // 93: B added onto the screen: the GPU's filter (cost).
         assert!(!ge_filter_read(0x41f, 0x20, 0x8000_0011, none, true, true, false));
@@ -4357,26 +4332,6 @@ mod tests {
         assert_eq!(wide_stencil_test_variant(fogged, add, tested), None);
         assert_eq!(wide_stencil_test_variant(fogged, normal | BLEND_WRITES_ALPHA, tested), None);
         assert_eq!(wide_stencil_test_variant(fogged | 2 << draw_flags::TARGET_FORMAT_SHIFT, normal, tested), None);
-    }
-
-    #[test]
-    fn stencil_tests_with_a_write_take_the_marking_program() {
-        use crate::blend::{StencilState, BLEND_ENABLED, BLEND_WRITES_ALPHA};
-        // God of War's sprites (the fight dump's draws 857 and 867..878).
-        let normal = BLEND_ENABLED | BLEND_WRITES_ALPHA | 4 | 5 << 4;
-        let add = BLEND_ENABLED | BLEND_WRITES_ALPHA | 4 | 1 << 4;
-        let fogged = draw_flags::TEXTURED | draw_flags::FOG;
-        let marks = Some(StencilState::new(Some((6, 0x10, 0xFF)), Some(0x10)));
-        let mark = |way, fogless| Some(ReadVariant::Fast { way, keep_alpha: false, dither: false, green6: false, fogless, wide: true, stencil_test: true });
-        assert_eq!(wide_stencil_mark_variant(fogged, normal, marks), mark(ReadWay::Normal, false));
-        assert_eq!(wide_stencil_mark_variant(draw_flags::TEXTURED, normal, marks), mark(ReadWay::Normal, false), "one program, with fog");
-        assert_eq!(wide_stencil_mark_variant(draw_flags::TEXTURED, add, marks), mark(ReadWay::Add, true));
-        assert_eq!(wide_stencil_mark_variant(fogged, add, marks), None, "no program: the generic one");
-        assert_eq!(wide_stencil_mark_variant(draw_flags::FOG, normal, marks), None);
-        assert_eq!(wide_stencil_mark_variant(fogged, normal, Some(StencilState::new(Some((6, 0x10, 0xFF)), None))), None);
-        assert_eq!(wide_stencil_mark_variant(fogged, normal, Some(StencilState::new(None, Some(0x10)))), None);
-        assert_eq!(wide_stencil_mark_variant(fogged | draw_flags::DITHER, normal, marks), None);
-        assert_eq!(wide_stencil_mark_variant(fogged, BLEND_ENABLED | BLEND_WRITES_ALPHA | 2 | 3 << 4, marks), None);
     }
 
     #[test]

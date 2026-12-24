@@ -24,9 +24,6 @@
 //! whatever route drew it (CPU corners, GPU-transformed, raw, through mode),
 //! and for every pixel, also of triangles the GPU clips. Draws whose
 //! corners lie at several depths keep their depth planes as before.
-//!
-//! God of War's PSP-depth set floors every vertex and pixel in its own
-//! programs (`game_quirks`): its draws keep that way.
 
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};

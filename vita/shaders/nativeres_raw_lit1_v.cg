@@ -100,14 +100,12 @@
 //   `LightingRegisters::raw_ready`). God of War: ~700 draws a frame
 //   (2026-11-22).
 // - RAW_PLAIN + RAW_TEXGEN_NORMAL (nativeres_raw_normaltexgen_v.cg; generic
-//   colour only, no PSP-depth twin): texture coordinates from the vertex's
+//   colour only): texture coordinates from the vertex's
 //   normalized normal n (TEXTURE_MAP_MODE 1, source 2, not projective; core
 //   transform.rs `Texgen::raw_rows`): u = uRawUv . (n, 1), v = uTexgenV . (n, 1).
 //   Need for Speed Underground Rivals adds its cars' reflections over the
 //   paint with an equal-depth test: the positions must be the paint's bit for
 //   bit, so this is the same program but for the texture coordinates.
-// - GE_DEPTH (PSP-depth twins God of War takes, psp_depth_twins.txt): the
-//   PSP depth from the GE's integer vertex arithmetic (see GE_DEPTH below).
 // - RAW_COLOR_NONE, _5650, _5551, _4444, _8888 (nativeres_raw_<variant>_<colour>_v.cg,
 //   with each of the variants above): the vertex colour format fixed
 //   (VERTEX_TYPE bits 2-4; none = the material colour), so the program
@@ -156,10 +154,9 @@
 #define RAW_POINT_LIGHTS 1
 #define RAW_LIGHTS_ONLY 1
 #endif
-// The GE's integer lighting (GE_LIGHT, below) in every program set: in
+// The GE's integer lighting (GE_LIGHT, below) in every program: in
 // float, flat panels of NFS UR's cars came out a level brighter and so a
-// 565 step over the PSP's. Point-light programs outside God of War's set
-// (which defines GE_LIGHT itself) keep PPSSPP's float way.
+// 565 step over the PSP's. The point-light programs keep PPSSPP's float way.
 #if !defined(GE_LIGHT) && !defined(RAW_POINT_LIGHTS)
 #define GE_LIGHT 1
 #endif
@@ -222,8 +219,7 @@ float PspPow(float x, float e)
 
 #ifdef GE_LIGHT
 // GE_LIGHT: the lighting in the GE's integer arithmetic, as nativeres_3d_v.cg
-// (core lighting.rs GpuLights::ge_color); in God of War's set, point lights' ambient and diffuse
-// parts scaled by the attenuation as another factor.
+// (core lighting.rs GpuLights::ge_color).
 float3 GeProduct(float3 l, float3 m)
 {
 	return floor((2.0f * l + 1.0f) * (2.0f * m + 1.0f) * (1.0f / 1024.0f));
@@ -241,130 +237,6 @@ float3 Ge8(float3 c)
 }
 #endif
 
-#ifdef GE_DEPTH
-// GE_DEPTH (with PSP_DEPTH; God of War's twins, psp_depth_twins.txt): the PSP
-// depth from the GE's own vertex arithmetic (float24s: floats with the low 8
-// mantissa bits clear; products cut at a fixed bit weight, a row's terms cut
-// to the largest's weight and summed, a table reciprocal, an adder without
-// guard bits: ppsspp-ref GEMath.h), step for step as core
-// ge_math::float_steps, which the PC tests equal to ge_math::integer::screen_z
-// and ge_math::screen_z. Device test debug "gedepthtest 1000..1005": 4096 of
-// 4096 bit for bit, the depth and five intermediates (2026-11-25).
-//
-// Float32 adds and multiplies and a few bit masks, no mantissa or exponent
-// bookkeeping (the 32-bit integer steps before this took 3.7 times the
-// instructions). Exact whatever way the GPU rounds, as long
-// as an add gives one of the two floats next to the true sum and an exact
-// result as it is (this GPU's adds mostly cut toward zero, its multiplies
-// round: debug "floattest"):
-// - every product is formed in two parts that fit 24 bits (one factor's top 8
-//   bits, and the rest), so no multiply rounds;
-// - GdCut rounds by (x + c) - c, then x - rounded (exact) tells which way;
-// - GdProduct24 takes the sum's rounding error (exact) the same way.
-// uGeZ / uGeW: the combined world-view-projection matrix's clip z and w
-// columns as the GE combines it (ge_math::combined; rows x, y, z,
-// translation), uGeDepth: x the viewport's depth scale, y its centre
-// (float24s); what the program takes from them alone (halves, units) it
-// works out once per draw. uRecip: the GE's reciprocal segments (start, slope;
-// ge_math RECIP), a uniform buffer of its own bound once (draw.rs).
-uniform float2 uRecip[128] : BUFFER[0];
-
-// A float's sign and power of two: its bits without the mantissa (0 for zero).
-float GdUnit(float f) { return intBitsToFloat(floatToRawIntBits(f) & -8388608); }
-float4 GdUnit4(float4 f) { return float4(GdUnit(f.x), GdUnit(f.y), GdUnit(f.z), GdUnit(f.w)); }
-// The top 8 of a float24's 16 significant bits.
-float GdHigh(float f) { return intBitsToFloat(floatToRawIntBits(f) & -65536); }
-float4 GdHigh4(float4 f) { return float4(GdHigh(f.x), GdHigh(f.y), GdHigh(f.z), GdHigh(f.w)); }
-float GdTruncate24(float f) { return intBitsToFloat(floatToRawIntBits(f) & -256); }
-
-// x cut toward zero to a multiple of |grid|. c = 3 x 2^22 grids (floats of its
-// size are one grid apart); c, grid and sgn (+-1) carry x's sign.
-float4 GdCut(float4 x, float4 c, float4 grid, float4 sgn)
-{
-	float4 rounded = (x + c) - c;
-	float4 error = x - rounded;
-	return rounded - (error * sgn < 0.0f ? grid : float4(0.0f, 0.0f, 0.0f, 0.0f));
-}
-
-// A clip coordinate: v = the model position as float24s and 1, vUnit their
-// units, col the matrix column.
-float GdClip(float4 v, float4 vUnit, float4 col)
-{
-	float4 colHigh = GdHigh4(col);
-	float4 colLow = col - colHigh;
-	// sign x 2^(both exponents): the term lies in [1, 4) of it.
-	float4 weight = vUnit * GdUnit4(col);
-	float4 sgn = weight < 0.0f ? float4(-1.0f, -1.0f, -1.0f, -1.0f) : float4(1.0f, 1.0f, 1.0f, 1.0f);
-	// The small part cut to the large part's grid: their sum is exact.
-	float4 low = GdCut(v * colLow, 3.0f * weight, weight * (1.0f / 4194304.0f), sgn);
-	float4 terms = v * colHigh + low;
-	// Every term cut at the largest term's 15th fraction bit, summed exactly.
-	float4 size = abs(weight);
-	float4 grid = sgn * (max(max(size.x, size.y), max(size.z, size.w)) * (1.0f / 32768.0f));
-	float4 cutTerms = GdCut(terms, grid * 12582912.0f, grid, sgn);
-	return GdTruncate24((cutTerms.x + cutTerms.y) + (cutTerms.z + cutTerms.w));
-}
-
-// a x b cut to 16 significant bits toward zero (float24s, none zero).
-float GdProduct24(float a, float b)
-{
-	float bHigh = GdHigh(b);
-	float high = a * bHigh;
-	float low = a * (b - bHigh);
-	float sum = high + low;
-	// Exact: what the sum's rounding left out. Opposite signs: the sum lies
-	// beyond the true product; one float step back (a step of the sum's own
-	// size: still inside the 16-bit cell before it) gives the right top 16 bits.
-	float error = low - (sum - high);
-	float ulp = GdUnit(sum) * (1.0f / 8388608.0f);
-	float back = error * sum < 0.0f ? ulp : 0.0f;
-	return GdTruncate24(sum - back);
-}
-
-// The GE's adder: both terms cut at the larger one's 15th fraction bit, added.
-float GdAdd(float a, float b)
-{
-	float4 x = float4(a, b, 0.0f, 0.0f);
-	float4 sgn = x < 0.0f ? float4(-1.0f, -1.0f, -1.0f, -1.0f) : float4(1.0f, 1.0f, 1.0f, 1.0f);
-	float4 grid = sgn * (max(abs(GdUnit(a)), abs(GdUnit(b))) * (1.0f / 32768.0f));
-	float4 parts = GdCut(x, grid * 12582912.0f, grid, sgn);
-	return parts.x + parts.y;
-}
-
-// x = the GE's screen depth 0..65535, y = 1 if it gives one (0: w zero,
-// denormal or huge; the float depth stands in).
-float2 GdScreenZ(float3 model, float4 geZ, float4 geW, float4 geDepth)
-{
-	float scale = geDepth.x;
-	float4 v = float4(GdTruncate24(model.x), GdTruncate24(model.y), GdTruncate24(model.z), 1.0f);
-	float4 vUnit = float4(GdUnit(v.x), GdUnit(v.y), GdUnit(v.z), 1.0f);
-	float z = GdClip(v, vUnit, geZ);
-	float w = GdClip(v, vUnit, geW);
-	// No GE depth for a w that is zero, denormal or huge. No jump for it (see
-	// "No per-vertex jumps" at main's GE_DEPTH part): the steps below then
-	// run on 1 instead (a normal number keeps the table index inside the
-	// table), and y = 0 has the caller drop their result.
-	int ew = (floatToRawIntBits(w) >> 23) & 255;
-	float has = (ew == 0 || ew >= 253) ? 0.0f : 1.0f;
-	float wUsed = has > 0.5f ? w : 1.0f;
-	int wBits = floatToRawIntBits(wUsed);
-	// sign x 2^-e of w: its exponent mirrored.
-	float inverseUnit = intBitsToFloat((wBits & (1 << 31)) | (2130706432 - (wBits & 2139095040)));
-	// The reciprocal's table step in whole numbers below 2^24: i = w's 15
-	// fraction bits, q = (64 start + 63 + slope (i & 255)) >> 7.
-	float i = (wUsed * inverseUnit - 1.0f) * 32768.0f;
-	float high = floor(i * (1.0f / 256.0f));
-	float2 segment = uRecip[(int)high];
-	float q = floor((64.0f * segment.x + 63.0f + segment.y * (i - 256.0f * high)) * (1.0f / 128.0f));
-	// ndc = z x reciprocal (q x 2^(-16 - e), w's sign), cut; then x scale, cut;
-	// 0 where z or the scale is zero or denormal (the products are worked
-	// out all the same: finite numbers, dropped by the select).
-	float product = GdProduct24(GdProduct24(z, q * (inverseUnit * (1.0f / 65536.0f))), scale);
-	float factors = (((floatToRawIntBits(z) >> 23) & 255) != 0 && ((floatToRawIntBits(scale) >> 23) & 255) != 0) ? 1.0f : 0.0f;
-	float scaled = factors > 0.5f ? product : 0.0f;
-	return float2(clamp(floor(GdAdd(scaled, geDepth.y)), 0.0f, 65535.0f), has);
-}
-#endif
 
 // One bone's part of a skinned position and normal: weight x bone.
 void AddBone(inout float3 position, inout float3 normal, float weight, float4 r0, float4 r1, float4 r2, float4 p, float3 n)
@@ -470,14 +342,6 @@ void main(
 	uniform float4 uProj[4],
 	uniform float4 uFog,
 	uniform float4 uViewport,
-#ifdef PSP_DEPTH
-	uniform float4 uDepth,
-#endif
-#ifdef GE_DEPTH
-	uniform float4 uGeZ,
-	uniform float4 uGeW,
-	uniform float4 uGeDepth,
-#endif
 	uniform float2 uUvScale,
 	uniform float4 uFormat,
 	uniform float4 uRawUv,
@@ -516,9 +380,6 @@ void main(
 	, out float vClip1 : CLP1
 	, out float vClip2 : CLP2
 	, out float vClip3 : CLP3
-#endif
-#ifdef PSP_DEPTH
-	, out float2 vDepth : TEXCOORD4
 #endif
 	)
 {
@@ -588,32 +449,6 @@ void main(
 #endif
 	// Colour, specular and fog times w (screen-linear, see nativeres_3d_v.cg).
 	vFog = float2(GeFogFactor((view.z * uFog.x + uFog.y) * uFog.z), 1.0f) * clipPos.w;
-	// The PSP depth (nativeres_3d_v.cg vDepth; uDepth: RawCamera::depth). Behind the camera
-	// (w <= 0, the GPU clips the triangle there) any finite value.
-#ifdef PSP_DEPTH
-	float farSide = uDepth.y >= 0.0f ? 1.0f : -1.0f;
-	float pspDepth = floor(saturate(uDepth.x + uDepth.y * clipPos.z / max(clipPos.w, 1.0e-6f)) * 65535.0f);
-#ifdef GE_DEPTH
-	// The GE's own depth of the model position (GE_DEPTH above); where the
-	// GE gives none, the float depth stands in.
-	//
-	// No per-vertex jumps: once a vertex program has run a jump whose
-	// condition comes from the vertex (an attribute, or anything worked out
-	// from one), the GPU runs everything after it about 1.46 times slower,
-	// whichever way the jump went (measured 2026-11-26:
-	// 80 rounds of a multiply-add and a frac for a
-	// million vertices 50.4 ms, 69.4 ms behind such a jump, 51.9 ms with a
-	// select instead). So per-vertex choices here are selects of values
-	// worked out either way. (Free, same lab: a jump on a uniform read from
-	// memory, a loop with a counter, a predicated instruction, bit masks, and
-	// GdScreenZ's table read at a per-vertex place, which costs its own ~4 ns
-	// and no more.)
-	float2 geDepth = GdScreenZ(position, uGeZ, uGeW, uGeDepth);
-	pspDepth = geDepth.y > 0.5f ? geDepth.x : pspDepth;
-#endif
-	vDepth = float2(farSide > 0.0f ? 65535.0f - pspDepth : pspDepth, farSide) * clipPos.w;
-#endif
-
 	// The colour: raw_vertex.rs RawColors::color.
 #ifdef RAW_MODE
 	float mode = RAW_MODE;  // constant: VertexColor keeps one branch

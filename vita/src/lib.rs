@@ -104,7 +104,6 @@ pub mod raw_uniforms;
 pub mod uniforms;
 pub mod unswizzle;
 pub mod user_log;
-pub mod wide_targets;
 
 use core::cell::UnsafeCell;
 use core::fmt::Write;

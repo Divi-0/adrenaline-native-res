@@ -115,9 +115,6 @@ pub struct FrameInfo {
     pub render_count: u32,
     /// Menu "NativeRes Texture Filter": always bilinear.
     pub smooth: bool,
-    /// Palette and 8888 textures up to a size as U16x4 (core
-    /// `FrameStart::wide`).
-    pub wide: bool,
     /// The texture address whose lookups are logged (0: none).
     pub trace_address: u32,
     /// When the display loop began (the texture work deadline counts from it).
@@ -217,7 +214,6 @@ fn frame_start(frame_number: u32, info: &FrameInfo) -> FrameStart {
         frame_number,
         render_count: info.render_count,
         smooth: info.smooth,
-        wide: info.wide,
         trace_address: info.trace_address,
         loop_start_us: info.loop_start_us,
         render_targets: info.render_targets,
@@ -357,14 +353,6 @@ pub fn texel_mask(index: usize) -> Option<&'static nativeres_core::texture::Texe
     unsafe { DISPLAY.get() }.cache.texel_mask(index)
 }
 
-/// Display thread, after `for_frame`: where the picture of shown texels of
-/// the frame's texture `index` starts, in bytes from its first texel
-/// (`TextureCache::shown_texels`). None if it has none.
-pub fn shown_texels(index: usize) -> Option<usize> {
-    // Safe: only the display thread calls this.
-    unsafe { DISPLAY.get() }.cache.shown_texels(index)
-}
-
 /// Display thread, after `for_frame`: whether the frame waits for textures
 /// (isn't drawn).
 pub fn frame_done(waited: bool) {
@@ -378,20 +366,6 @@ pub fn frame_done(waited: bool) {
 pub fn moved_on(frame: &Frame) -> u32 {
     // Safe: only the display thread calls this.
     unsafe { DISPLAY.get() }.cache.moved_on(frame)
-}
-
-/// Display thread: `bytes` of the texture arena for good
-/// (`TextureCache::reserve_arena`), GPU-readable and writable; None if the
-/// arena has no free run that long now, or none at all.
-pub fn reserve_arena(bytes: u32) -> Option<*mut u8> {
-    let base = crate::gpu_textures::arena_base();
-    if base.is_null() {
-        return None;
-    }
-    // Safe: only the display thread calls this.
-    let offset = unsafe { DISPLAY.get() }.cache.reserve_arena(bytes)?;
-    // Safe: inside the arena (the cache hands out its pages only).
-    Some(unsafe { base.add(offset as usize) })
 }
 
 /// Display thread: where the last frame's texture time went.
@@ -687,19 +661,6 @@ impl Host for VitaHost {
         match format {
             GpuFormat::Palette8 => texture::decode_palette_indices(data, as_texture, bytes, stride),
             format if format.is_16_bit() => texture::decode_16_bit(data, as_texture, bytes, stride / 2),
-            GpuFormat::Wide16 => {
-                // RGBA into the second half (rows of stride / 8 texels), then
-                // widened in place from the front: texel i's 8 bytes end at
-                // 8 i + 8 <= 4 n + 4 i + 4 (n texels), never past a texel not
-                // yet read. Safe: word-aligned (page-aligned memory).
-                let texel_count = stride / 8 * height;
-                let pixels = unsafe { core::slice::from_raw_parts_mut(texels.add(texel_count * 4) as *mut u32, texel_count) };
-                texture::decode_texture(data, as_texture, palette, pixels, stride / 8)?;
-                // Safe: the whole level, 8 bytes a texel, u16-aligned.
-                let wide = unsafe { core::slice::from_raw_parts_mut(texels as *mut u16, texel_count * 4) };
-                texture::widen_rgba(wide, texel_count);
-                Ok(())
-            }
             _ => {
                 // Safe: GPU texture memory is page-aligned, so word-aligned.
                 let pixels = unsafe { core::slice::from_raw_parts_mut(texels as *mut u32, stride / 4 * height) };
@@ -729,16 +690,6 @@ impl Host for VitaHost {
         // Safe: `size` bytes staged into the texture just now
         // (`stage_into_texture`); nobody writes them while we read.
         unsafe { core::slice::from_raw_parts(gpu_textures::data(as_object(texture)), size as usize) }
-    }
-
-    fn write_shown_texels(&mut self, texture: GpuTexture, shape: &TextureShape, picture: &[u8]) {
-        let (offset, room) = (shape.shown_offset() as usize, shape.bytes() as usize);
-        if offset + picture.len() > room {
-            return; // can't happen: a picture is as big as its texture
-        }
-        // Safe: a texture made with that room at the end (`TextureShape::bytes`),
-        // which nobody else reads or writes now (fresh or retired long enough).
-        unsafe { core::slice::from_raw_parts_mut(gpu_textures::data(as_object(texture)).add(offset), picture.len()) }.copy_from_slice(picture);
     }
 
     fn gpu_unswizzle_ready(&mut self, width: u16, height: u16) -> bool {

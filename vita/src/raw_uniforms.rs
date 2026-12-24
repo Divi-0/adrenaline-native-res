@@ -5,7 +5,6 @@
 //! lights of its own, and with them all of its ~200 floats to write.
 
 use nativeres_core::frame::{GpuLights, RawCamera, RawColors, RawTransform, DIRECTIONAL_LIGHT_FLOATS};
-use nativeres_core::ge_math;
 
 use crate::programs::{RawSet, RawUniforms};
 use crate::uniforms::{Direct, Slot};
@@ -22,7 +21,6 @@ pub struct RawSlots {
     projection: Slot,
     fog: Slot,
     viewport: Slot,
-    depth: Slot,
     uv_scale: Slot,
     format: Slot,
     raw_uv: Slot,
@@ -30,9 +28,6 @@ pub struct RawSlots {
     ambient: Slot,
     emissive: Slot,
     colors: Slot,
-    ge_z: Slot,
-    ge_w: Slot,
-    ge_depth: Slot,
     scale: Slot,
     texgen_v: Slot,
     lights: Slot,
@@ -41,15 +36,12 @@ pub struct RawSlots {
     /// The bones the program takes.
     bone_count: usize,
     point_lights: bool,
-    /// It works out the GE's own depth (`RawUniforms::ge_z`).
-    pub has_ge_depth: bool,
 }
 
 impl RawSlots {
     /// None: a uniform of `set` that only the library writes.
     pub fn of(set: &RawSet) -> Option<RawSlots> {
-        let RawUniforms { wvp, world, view, projection, fog, viewport, uv_scale, format, raw_uv, material, ambient, emissive, colors, depth, ge_z, ge_w, ge_depth } =
-            set.uniforms;
+        let RawUniforms { wvp, world, view, projection, fog, viewport, uv_scale, format, raw_uv, material, ambient, emissive, colors } = set.uniforms;
         Some(RawSlots {
             wvp: Slot::of(wvp)?,
             world: Slot::of(world)?,
@@ -57,7 +49,6 @@ impl RawSlots {
             projection: Slot::of(projection)?,
             fog: Slot::of(fog)?,
             viewport: Slot::of(viewport)?,
-            depth: Slot::of(depth)?,
             uv_scale: Slot::of(uv_scale)?,
             format: Slot::of(format)?,
             raw_uv: Slot::of(raw_uv)?,
@@ -65,9 +56,6 @@ impl RawSlots {
             ambient: Slot::of(ambient)?,
             emissive: Slot::of(emissive)?,
             colors: Slot::of(colors)?,
-            ge_z: Slot::of(ge_z)?,
-            ge_w: Slot::of(ge_w)?,
-            ge_depth: Slot::of(ge_depth)?,
             scale: Slot::of(set.scale)?,
             texgen_v: Slot::of(set.texgen_v)?,
             lights: Slot::of(set.lights)?,
@@ -75,7 +63,6 @@ impl RawSlots {
             bones: Slot::of(set.bones)?,
             bone_count: set.variant.bones() as usize,
             point_lights: set.variant.point_lights(),
-            has_ge_depth: !ge_z.is_null(),
         })
     }
 
@@ -97,8 +84,6 @@ pub struct RawValues<'a> {
     pub texgen_v: [f32; 4],
     /// Of a draw lit by the GPU.
     pub lights: Option<&'a GpuLights>,
-    /// uGeZ, uGeW, uGeDepth (`GeDepth`).
-    pub ge_depth: [[f32; 4]; 3],
     /// The matrices of a skinned draw's bones, at most the program's (empty:
     /// not skinned), and what makes its weights 0..1.
     pub bones: &'a [f32],
@@ -115,7 +100,6 @@ pub fn write(buffer: Direct, slots: &RawSlots, values: &RawValues) {
     slots.projection.put(buffer, flat16(&camera.projection));
     slots.fog.put(buffer, &camera.fog);
     slots.viewport.put(buffer, &camera.viewport);
-    slots.depth.put(buffer, &camera.depth);
     slots.uv_scale.put(buffer, &values.uv_scale);
     slots.format.put(buffer, &values.format);
     slots.raw_uv.put(buffer, &values.raw_uv);
@@ -125,11 +109,6 @@ pub fn write(buffer: Direct, slots: &RawSlots, values: &RawValues) {
     slots.colors.put(buffer, &colors.rules);
     slots.scale.put(buffer, &colors.scale);
     slots.texgen_v.put(buffer, &values.texgen_v);
-    if slots.has_ge_depth {
-        slots.ge_z.put(buffer, &values.ge_depth[0]);
-        slots.ge_w.put(buffer, &values.ge_depth[1]);
-        slots.ge_depth.put(buffer, &values.ge_depth[2]);
-    }
     if let Some(lights) = values.lights {
         // Safe: a struct of `f32`s only.
         let floats = unsafe { &*(lights as *const GpuLights as *const [f32; LIGHT_FLOATS]) };
@@ -164,35 +143,4 @@ fn flat(rows: &[[f32; 4]; 3]) -> &[f32; 12] {
 fn flat16(rows: &[[f32; 4]; 4]) -> &[f32; 16] {
     // Safe: the same sixteen floats.
     unsafe { &*(rows as *const [[f32; 4]; 4] as *const [f32; 16]) }
-}
-
-/// uGeZ, uGeW, uGeDepth of the last object: the clip z and w columns of
-/// world x view x projection as the GE combines them (core
-/// `ge_math::combined_depth`; rows x, y, z, translation), and the viewport's
-/// depth scale and centre as float24s (core raw_vertex `exact_z`).
-pub struct GeDepth {
-    /// The object they are of, by its place in the frame's table, which
-    /// stays as it is while a scene is drawn (`forget` between scenes).
-    object: *const RawTransform,
-    uniforms: [[f32; 4]; 3],
-}
-
-impl GeDepth {
-    pub const NONE: GeDepth = GeDepth { object: core::ptr::null(), uniforms: [[0.0; 4]; 3] };
-
-    pub fn forget(&mut self) {
-        self.object = core::ptr::null();
-    }
-
-    /// For `transform`, seen by its `camera`.
-    #[inline]
-    pub fn of(&mut self, transform: &RawTransform, camera: &RawCamera) -> [[f32; 4]; 3] {
-        if !core::ptr::eq(self.object, transform) {
-            let [z, w] = ge_math::combined_depth(&transform.world, &camera.view, &camera.projection);
-            let float24 = |value: f32| f32::from_bits((value.to_bits() + 0x80) & 0xFFFF_FF00);
-            let (center, scale) = (float24(camera.depth[0] * 65535.0), float24(camera.depth[1] * 65535.0));
-            *self = GeDepth { object: transform, uniforms: [z, w, [scale, center, 0.0, 0.0]] };
-        }
-        self.uniforms
-    }
 }

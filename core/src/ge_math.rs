@@ -537,7 +537,7 @@ pub fn combined_depth(world: &[[f32; 4]; 3], view: &[[f32; 4]; 3], projection: &
 }
 
 /// The GE's screen depth in 32-bit integer steps only, as a vertex program
-/// can do it (nativeres_raw_v.cg GE_DEPTH does it step for step):
+/// can do it:
 /// `column_z` / `column_w` are the combined matrix's (`combined`) clip z
 /// and w columns (rows x, y, z, translation). Same results as `screen_z`
 /// (test `the_integer_way_is_the_ges_way`). Every product stays below 2^31:
@@ -855,7 +855,7 @@ pub mod integer {
 /// `a_float_row_is_the_ges_row`) for inputs that are zero or normal floats
 /// (no denormals: the integer way takes them as zero, here they would
 /// stay tiny numbers) and wherever no product leaves the float range.
-/// Written as the vertex program does it (nativeres_raw_v.cg GE_DEPTH):
+/// Written for a vertex program:
 /// no special cases, most steps four values wide.
 ///
 /// The tools, from numerical analysis (error-free transformations: Dekker,

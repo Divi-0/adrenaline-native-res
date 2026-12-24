@@ -52,7 +52,7 @@ use crate::programs::{AlphaOut, Kind, Programs, RawColor, RawUniforms, RawVarian
 use crate::render_stats::stats;
 use crate::draw_ahead::{self, Ahead};
 use nativeres_core::kept::Kept;
-use crate::raw_uniforms::{self, GeDepth, RawValues};
+use crate::raw_uniforms::{self, RawValues};
 use crate::near_pieces::{self, NearPieces};
 use crate::{basic_programs, render_log, sys, SingleThreaded};
 
@@ -161,11 +161,9 @@ pub mod memos {
     /// The triangles next to the camera of an earlier draw of the scene with
     /// the same triangles and object (`NEAR_FOUND`).
     pub const NEAR_AGAIN: u32 = 32;
-    /// `KINDS` in the PSP-depth set too, for draws whose fog is asked and for
-    /// draws under a scissor with clip distances.
+    /// `KINDS` too for draws whose fog is asked and for draws under a scissor with clip distances.
     pub const MORE_KINDS: u32 = 64;
-    /// The places of the raw programs' uniforms (raw_uniforms.rs), and the
-    /// depth columns of the last object by its number.
+    /// The places of the raw programs' uniforms (raw_uniforms.rs).
     pub const UNIFORMS: u32 = 128;
     /// The raw program of an earlier draw of the scene (`RAW_CHOICES`).
     pub const PROGRAMS: u32 = 256;
@@ -685,17 +683,6 @@ struct LineTiles {
 /// Debug `zerotexels`.
 pub static ZERO_TEXELS: AtomicI32 = AtomicI32::new(1);
 
-/// Alpha-tested draws whose test fails alpha 0 (core `zero_alpha::rejects_zero`)
-/// join that cull by their texels whatever they write: the GE writes no
-/// color, depth or stencil for a fragment that fails. God of War's shore
-/// layers of blend 0x0C0 ("alpha > 0x80", depth and stencil written) sample
-/// a 256x32 texture that is transparent but for a few spots: ~99 % of their
-/// fragments fail the test after the GE's filter, and 9 in 10 lie in
-/// triangles without a visible texel. Only with the PSP-depth set (God of
-/// War), where it was measured. 1 = on (default), 0 = drawn, the test killing
-/// every fragment. Debug `testedtexels`.
-pub static TESTED_TEXELS: AtomicI32 = AtomicI32::new(1);
-
 /// The texel test for textured `draw` (no mip levels, its texture from the
 /// cache with a `TexelMask`): the raw values that are transparent (4-bit
 /// indices: those whose entry in the frame's palette has alpha 0). None if
@@ -781,45 +768,16 @@ fn index_room(room: &mut core::mem::MaybeUninit<[u16; ZERO_ALPHA_MOST_INDICES]>,
 /// flat program. Debug `constcolor`.
 pub static CONST_COLOR: AtomicI32 = AtomicI32::new(1);
 
-/// The constant-colour program in the plain program set too (the games
-/// without the PSP depth): nativeres_textured_const_f.cg without GE_FILTER,
+/// The constant-colour program, nativeres_textured_const_f.cg:
 /// 9 instructions per pixel instead of the plain flat program's 15, the same
 /// texel rounding and the same product (its comment). 1 = on, 0 = the flat
 /// program there, as before (debug `constplain`).
 pub static CONST_PLAIN: AtomicI32 = AtomicI32::new(1);
 
-/// Draws without depth test of the PSP-depth set take their program's
-/// sibling without the PSP depth output where there is one
-/// (`Programs::nodepth_program`: the frame-read programs of God of War's
-/// depth-of-field pass, bright pass and HUD): the same pixels, one pass
-/// instead of two and 16 instructions less. 1 = on (default), 0 = the
-/// depth-writing program. Debug `nodepthtwins`.
-pub static NO_DEPTH_TWINS: AtomicI32 = AtomicI32::new(1);
-
-/// Draws of the PSP-depth set that leave the target as it is where their
-/// alpha is 0 (core zero_alpha `keeps_target`), of a texture with many
-/// transparent texels, take their program's sibling that ends the fragments
-/// there at once (`Programs::skip_program`, core shown_texels): the same
-/// pixels, and God of War's debris and smoke sprites shade about a third of
-/// their fragments. 1 = on (default), 0 = every fragment. Debug `skipclear`.
-pub static SKIP_CLEAR: AtomicI32 = AtomicI32::new(1);
-
 /// Debug `slopeprograms`: slope-mode draws (setting `slopemip`) through
 /// their SLOPE_LOD siblings (1, default) or at level 0 (0: the picture
 /// without the setting), switchable on a paused frame for A/Bs.
 pub static SLOPE_PROGRAMS: AtomicI32 = AtomicI32::new(1);
-
-/// A masked alpha test (`masked_alpha_test_uniform`) of a draw that GXM
-/// blends (no frame-read program chosen for it, no FIX B, no stencil state)
-/// takes the alpha-test program with the mask (`Kind::TexturedTestMask`,
-/// the PSP-depth set) instead of the generic frame-read program: the same
-/// test on (alpha & mask), the same shading, and GXM's blend where the
-/// generic program would blend in its float arithmetic the way GXM does for
-/// such a draw anyway (God of War's bright pass: ONE, ONE into an 8-bit
-/// target, exact in both: the GE's term for factor 255 is the colour
-/// itself). 219 -> 78 instructions a fragment. 1 = on (default), 0 = the
-/// generic program. Debug `maskedtest`.
-pub static MASKED_TEST: AtomicI32 = AtomicI32::new(1);
 
 /// The one vertex colour of textured `draw` if it may take the
 /// constant-colour program in place of the flat one (`flat_shading` holds):
@@ -1671,7 +1629,7 @@ fn read_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool) -> Option<Re
     let mut variant = read_variant(draw.flags, draw.blend, keep_target_alpha, mode != 4);
     // The other fast programs leave the separate specular colour out.
     if separate_specular(frame, draw) {
-        if SPECULAR_PROGRAM.load(Ordering::Relaxed) == 0 || crate::shaders::psp_depth() {
+        if SPECULAR_PROGRAM.load(Ordering::Relaxed) == 0 {
             return Some(ReadVariant::Generic);
         }
         if specular_part(frame, draw) {
@@ -1713,21 +1671,11 @@ fn wide_choice(frame: &Frame, draw: &Draw, keep_target_alpha: bool, exact_blends
         && nativeres_core::frame::wide_stencil_write(draw.flags, draw.blend, frame.stencil_state_of(draw))
     {
         let fast = if WIDE_STENCIL_FAST.load(Ordering::Relaxed) != 0 {
-            let fast = nativeres_core::frame::wide_stencil_variant(draw.flags, draw.blend);
-            // The PSP-depth set has them without the fog step only (`read_gxp`).
-            let fogless = crate::shaders::psp_depth() && draw.flags & draw_flags::FOG == 0;
-            fast.filter(|_| fogless).and_then(ReadVariant::fogless_twin).or(fast)
+            nativeres_core::frame::wide_stencil_variant(draw.flags, draw.blend)
         } else {
             None
         };
         return Some(fast.unwrap_or(ReadVariant::Generic));
-    }
-    // A stencil value written where the test passes (God of War's sprites):
-    // programs in the PSP-depth set only.
-    if keep_target_alpha && crate::shaders::psp_depth() && WIDE_STENCIL_TEST.load(Ordering::Relaxed) != 0 && !separate_specular(frame, draw) {
-        if let Some(variant) = nativeres_core::frame::wide_stencil_mark_variant(draw.flags, draw.blend, frame.stencil_state_of(draw)) {
-            return Some(variant);
-        }
     }
     let mut variant = nativeres_core::frame::wide_variant(draw.flags, draw.blend, keep_target_alpha)?;
     let fix_b = matches!(variant, ReadVariant::Fast { way: ReadWay::FixB, .. });
@@ -1803,10 +1751,9 @@ fn separate_specular(frame: &Frame, draw: &Draw) -> bool {
 /// (`GpuLights::specular` w, DIFFUSE_AND_SPECULAR). Every lit vertex program
 /// adds a light's specular only under that flag (nativeres_raw_v.cg,
 /// nativeres_3d_v.cg), starting from 0, so without one the part is exactly
-/// 0 and the GE's term floor(0 x 255 + 0.5) = 0 adds nothing. Draws without
-/// it take the textured program without the specular part
-/// (`Kind::TexturedNoSpec`, the PSP-depth set) or, unfogged, the flat one
-/// (God of War: every lit draw has LIGHTMODE 1 but no light with specular).
+/// 0 and the GE's term floor(0 x 255 + 0.5) = 0 adds nothing. Unfogged draws
+/// without it take the flat program (God of War: every lit draw has LIGHTMODE
+/// 1 but no light with specular).
 fn specular_part(frame: &Frame, draw: &Draw) -> bool {
     let lights = if draw.flags & draw_flags::RAW_VERTICES != 0 {
         frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform))
@@ -1904,26 +1851,7 @@ const SHADE_TESTS: [ShadeCase; 9] = [
 pub static MIP_TEST_BIAS: AtomicI32 = AtomicI32::new(-1);
 static MIP_TEST_DEFAULT_BIAS: AtomicU32 = AtomicU32::new(0);
 
-/// Debug "wideprograms 0|1": draws of wide textures through the GE_WIDE
-/// siblings (1, the default) or the programs' four point samples (0, the
-/// same pixels: for A/Bs).
-pub static WIDE_PROGRAMS: AtomicU32 = AtomicU32::new(1);
-
-/// Debug "gegather 0|1": GE-filtered draws of the PSP-depth set whose texture
-/// is not a wide copy take the GE_GATHER twin of their program: the four
-/// texels from one gather of the texture as it is (any format; power-of-two
-/// sizes without mip levels; never a view of one of our targets) instead of
-/// four point samples, the same pixels.
-/// 1 is the default; 0: the four point samples.
-pub static GE_GATHER: AtomicU32 = AtomicU32::new(1);
-
-/// Debug "targetgather 0|1": the same for a texture that is a whole
-/// off-screen target of ours (1, the default): a plain linear texture, as a
-/// decoded one; views of a part stay strided and never gathered from.
-/// 0: four point samples.
-pub static TARGET_GATHER: AtomicBool = AtomicBool::new(true);
-
-/// Debug "snapgather 0|1": the TEXEL_SNAP twins of the normal set read their
+/// Debug "snapgather 0|1": the TEXEL_SNAP twins read their
 /// four texels with one gather (SnapTexel, nativeres_textured_test_f.cg),
 /// so their texture is LINEAR-filtered (1, the default). 0: the texture
 /// point-filtered, as the programs before the gather needed (only for
@@ -2006,12 +1934,6 @@ struct GxmState {
     /// The dither matrix whose texture is on texture unit 1
     /// (`use_dither_texture`).
     dither_matrix: Option<u64>,
-    /// The picture of shown texels on texture unit 1 (null: none) and its
-    /// wrap flags (`use_shown_texels`).
-    shown_texels: *const u8,
-    shown_clamps: u32,
-    /// The textured program's uDepthFar as set (0: not yet).
-    textured_far: f32,
     /// The frame-read uniforms in the fragment buffer in use, if a read
     /// draw reserved it (`UNIFORM_REUSE`).
     read_uniforms: Option<KeptReadUniforms>,
@@ -2091,9 +2013,6 @@ const FORGOTTEN: GxmState = GxmState {
     positions: (false, false),
     uv_shift: [0.0; 2],
     dither_matrix: None,
-    shown_texels: null(),
-    shown_clamps: 0,
-    textured_far: 0.0,
     read_uniforms: None,
     clip_slot: None,
     raw_choice: None,
@@ -2126,14 +2045,6 @@ const ALPHA_LOG_KINDS: usize = 32;
 /// last set.
 pub struct Draws {
     pub programs: Programs,
-    /// The other program set (`choose_programs`): null until a game needs
-    /// the other kind; then a memory block, swapped with `programs` whenever
-    /// the game changes kind.
-    other_programs: *mut Programs,
-    /// No memory for `other_programs` (asked once).
-    other_programs_failed: bool,
-    /// `programs` is the PSP-depth set (shaders::psp_depth).
-    programs_psp_depth: bool,
     state: GxmState,
     /// This frame's decision: draws keep the target's alpha (the PSP's
     /// stencil) unless they write it.
@@ -2175,11 +2086,6 @@ pub struct Draws {
     raw_matrix: (f32, [f32; 16]),
     /// The bones of the raw program's uniform (24 rows of 4).
     bones: [f32; 24 * 4],
-    /// The last raw object's depth columns (raw_uniforms.rs).
-    ge_depth: GeDepth,
-    /// The buffer `textured_fragment_uniforms` filled last with a texture's
-    /// size, by its number (`FRAGMENT_IN_USE`), if it is in the frame pool.
-    kept_sized: Option<(u32, *const c_void)>,
     /// The white texture of untextured raw draws in this scene
     /// (`draw_raw_colored`).
     white: Option<gxm::Texture>,
@@ -2221,9 +2127,6 @@ pub struct Draws {
 
 static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     programs: Programs::new(),
-    other_programs: null_mut(),
-    other_programs_failed: false,
-    programs_psp_depth: false,
     state: FORGOTTEN,
     keep_target_alpha: false,
     exact_blends: false,
@@ -2239,8 +2142,6 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     native_matrix: None,
     raw_matrix: (0.0, [0.0; 16]),
     bones: [0.0; 24 * 4],
-    ge_depth: GeDepth::NONE,
-    kept_sized: None,
     white: None,
     test_block: null_mut(),
     test_block_tried: false,
@@ -2428,31 +2329,17 @@ struct DrawKind {
     set: RawSetChoice,
     program: *mut c_void,
     fragment: *const c_void,
-    /// The texture is filtered by the texture unit (its GE_WIDE and GE_GATHER
-    /// programs' too).
+    /// The texture is filtered by the texture unit.
     linear: bool,
     /// The program reads the draw's dither matrix (texture unit 1).
     dither: bool,
-    /// The program reads the texture's picture of shown texels (texture
-    /// unit 1): each draw's own, as its texture.
-    shown: bool,
     /// The program is the generic frame-read one (renderstats `generic_draws`).
     generic: bool,
     uniforms: KindUniforms,
 }
 
-/// Where the picture of shown texels of `draw`'s texture starts, in bytes
-/// from its first texel, for a draw that its transparent texels leave
-/// unchanged (`SKIP_CLEAR`; core shown_texels). None: it has none.
-fn shown_texels_of(frame: &Frame, draw: &Draw) -> Option<usize> {
-    if SKIP_CLEAR.load(Ordering::Relaxed) == 0 || !zero_alpha::keeps_target(frame, draw) {
-        return None;
-    }
-    crate::textures::shown_texels(draw.texture as usize)
-}
-
 /// The words a kind is known by (`Draws::kind_of`).
-type KindWords = [u32; 9];
+type KindWords = [u32; 8];
 
 /// The bits of `KindWords` 7 that say what `fog_proven` answered, once that
 /// is known to matter (`KindUniforms::AsksFog`).
@@ -2464,13 +2351,13 @@ fn fog_answer_bits(proven: bool) -> u32 {
 #[derive(Clone, Copy)]
 enum KindUniforms {
     /// In buffer `reserve` of the frame pool: a frame-read program's
-    /// (`KeptReadUniforms`) or one's with the texture's size (`kept_sized`).
+    /// (`KeptReadUniforms`).
     Kept { reserve: u32, buffer: *const c_void },
     /// None yet: the draw's fog decides (`fog_proven`), and the kind has two
     /// entries, one per answer (`fog_answer_bits`).
     AsksFog,
     /// What `textured_fragment_uniforms` is asked with.
-    Textured { tested: bool, mask: bool, flat: bool, alpha_range: [f32; 4], stencil_value: Option<u8> },
+    Textured { tested: bool, flat: bool, alpha_range: [f32; 4], stencil_value: Option<u8> },
 }
 
 const NO_KIND: DrawKind = DrawKind {
@@ -2479,15 +2366,13 @@ const NO_KIND: DrawKind = DrawKind {
     fragment: null(),
     linear: false,
     dither: false,
-    shown: false,
     generic: false,
     uniforms: KindUniforms::AsksFog,
 };
 
 /// The scene's kinds of raw draws (`Draws::kind_of`; a race frame of Need for
-/// Speed has 26, one of God of War's fights more: the texture's size counts
-/// there). Display thread only.
-static KINDS: SingleThreaded<Kept<9, 128, DrawKind>> = SingleThreaded::new(Kept::new(NO_KIND));
+/// Speed has 26). Display thread only.
+static KINDS: SingleThreaded<Kept<8, 128, DrawKind>> = SingleThreaded::new(Kept::new(NO_KIND));
 
 /// The program's colour scale and fog colour: rgb the fog colour as the
 /// GE's 8-bit values (0..255, as `GeShade` computes with them), a colour
@@ -2538,18 +2423,10 @@ const DEPTH_FUNCTIONS: [u32; 8] = [
     gxm::DEPTH_FUNC_GREATER_EQUAL,
 ];
 
-/// Main memory the second program set takes, made only when a game needs
-/// the PSP-depth programs (`Draws::choose_programs`; memcheck: opt-in).
-#[no_mangle]
-#[used]
-#[allow(non_upper_case_globals)]
-pub static nativeres_plan_optin_psp_depth_programs: u32 = sys::pages(core::mem::size_of::<Programs>());
-
 impl Draws {
     fn forget_state(&mut self) {
         self.state = FORGOTTEN;
         self.near_view.forget();
-        self.ge_depth.forget();
         self.white = None;
         // Safe: display thread only.
         unsafe {
@@ -2557,63 +2434,6 @@ impl Draws {
             NEAR_FOUND.get().forget();
             RAW_CHOICES.get().forget();
         }
-    }
-
-    /// Before anything is drawn in a pass: the program set the running game
-    /// wants (shaders.rs `Twin`, core game_quirks.rs). GXM programs are
-    /// registered once and never released, so each kind keeps its own set:
-    /// the PSP's menu (no title ID yet) draws with the float-depth one, and
-    /// a PSP-depth game gets the second set, made in a memory block the
-    /// first time and swapped in. A set holds one kind only (`set_psp_depth`
-    /// switches with the swap), so vertex and fragment programs always match.
-    fn choose_programs(&mut self) {
-        let (wanted, title) = crate::shaders::game_wants_psp_depth();
-        if wanted == self.programs_psp_depth || self.other_programs_failed {
-            return;
-        }
-        // The PSP-depth twins come from the depth pack: if it can't be unpacked, float depth stays.
-        if wanted && !crate::shaders::load_depth_pack() {
-            self.other_programs_failed = true;
-            return;
-        }
-        if self.other_programs.is_null() {
-            let bytes = core::mem::size_of::<Programs>();
-            // Safe: plain system calls; the block is never freed (the
-            // registered programs live as long as the process).
-            unsafe {
-                let block = sys::alloc_block(
-                    b"NativeResPrograms2\0".as_ptr(),
-                    sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
-                    sys::pages(bytes),
-                    null_mut(),
-                );
-                if block < 0 {
-                    self.other_programs_failed = true;
-                    render_log::line(format_args!("programs: no memory for the second set ({bytes} bytes): float depth stays\n"));
-                    return;
-                }
-                let mut base: *mut c_void = null_mut();
-                sys::sceKernelGetMemBlockBase(block, &mut base);
-                let place = base as *mut Programs;
-                Programs::init_at(place);
-                self.other_programs = place;
-            }
-        }
-        // Safe: two distinct, initialized sets; swapped in chunks (no 20 KB
-        // temporary on the stack).
-        unsafe { core::ptr::swap_nonoverlapping(&mut self.programs as *mut Programs, self.other_programs, 1) };
-        self.programs_psp_depth = wanted;
-        crate::shaders::set_psp_depth(wanted);
-        // The set's point-light vertex programs light as the GE (GE_LIGHT;
-        // every set's directional ones do); the CPU's copy of them follows
-        // (core `GpuLights::color`).
-        nativeres_core::lighting::GE_LIGHTING.store(wanted, Ordering::Relaxed);
-        self.forget_state();
-        render_log::line(format_args!(
-            "programs: {} depth (game {})\n",
-            if wanted { "PSP whole-unit" } else { "float" },
-            crate::shaders::title_text(&title)
-        ));
     }
 
     /// The matrix of our textured program: the projection (ORTHO) with what
@@ -2675,12 +2495,6 @@ impl Draws {
             if reserve || UNIFORM_REUSE.load(Ordering::Relaxed) == 0 {
                 let buffer = reserve_vertex_uniforms();
                 set_uniform(buffer, wvp, 16, matrix);
-                // PSP-depth programs only (the float ones have no uDepthFar).
-                if !self.programs.textured.depth_far.is_null() && vertex == self.programs.textured.vertex as *const c_void {
-                    let far = if self.state.textured_far == 0.0 { 1.0 } else { self.state.textured_far };
-                    self.state.textured_far = far;
-                    set_uniform(buffer, self.programs.textured.depth_far, 1, &far);
-                }
             } else {
                 stats().vertex_reserves_saved += 1;
             }
@@ -2697,28 +2511,6 @@ impl Draws {
             self.state.fragment_program = fragment;
             self.state.tint = None; // its uniforms are set anew for the new program
             self.state.read_uniforms = None;
-        }
-    }
-
-    /// The textured program's far end of the PSP depth (nativeres_textured_v.cg
-    /// uDepthFar) for `draw`: 0 for ">" and ">=" (MTX's cameras), else 65535.
-    /// CPU-made vertices carry no camera; the depth test tells which way the
-    /// game counts. A change needs a new uniform buffer (the matrix again).
-    fn set_textured_depth_far(&mut self, draw: &Draw) {
-        if self.programs.textured.depth_far.is_null() {
-            return; // the float-depth programs (shaders::psp_depth) have no uDepthFar
-        }
-        let function = (draw.tests >> test_flags::DEPTH_FUNCTION_SHIFT) & 0xF;
-        let far = if function == 6 || function == 7 { -1.0f32 } else { 1.0 };
-        if far == self.state.textured_far {
-            return;
-        }
-        self.state.textured_far = far;
-        if self.state.vertex_program == self.programs.textured.vertex as *const c_void {
-            let matrix = self.native_matrix();
-            let buffer = reserve_vertex_uniforms();
-            set_uniform(buffer, self.programs.textured.wvp, 16, matrix);
-            set_uniform(buffer, self.programs.textured.depth_far, 1, &far);
         }
     }
 
@@ -2857,9 +2649,7 @@ impl Draws {
     /// `texture`: `uGeGrid` for the programs that have them, if the rule
     /// applies (`ge_grid::applies`; `on_grid`: on the texel grid), and
     /// whether the draw needs such a program: true if a pixel of it may be
-    /// magnified that far (`ge_grid::magnified`). The PSP-depth set's
-    /// textured programs all have them (but the GE_WIDE ones, for textures
-    /// the rule leaves out): never asked there. Also the draw's
+    /// magnified that far (`ge_grid::magnified`). Also the draw's
     /// `uv_shift`, for a program filtering by the texture unit (it is in the
     /// vertices' uniforms: the same for both programs), and whether the draw
     /// takes the GE's own filter (`ge_filtered`: `uGeGrid` holds the texture's
@@ -2869,13 +2659,11 @@ impl Draws {
         // Safe: a texture description of ours.
         let (width, height, levels) =
             unsafe { (gxm::sceGxmTextureGetWidth(&texture.gxm), gxm::sceGxmTextureGetHeight(&texture.gxm), gxm::sceGxmTextureGetMipmapCount(&texture.gxm)) };
-        let all_have_it = crate::shaders::psp_depth();
         let linear = draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures();
         let applies = ge_grid::applies(on_grid, from_target, levels);
         // Safe: a texture description of ours.
         let strided = || unsafe { gxm::sceGxmTextureGetType(&texture.gxm) } == gxm::TEXTURE_TYPE_LINEAR_STRIDED;
-        self.ge_filtered = !all_have_it
-            && ge_grid::filters(linear, on_grid, true)
+        self.ge_filtered = ge_grid::filters(linear, on_grid, true)
             && nativeres_core::texture_cache::gpu::gather_texture(width, height, levels, strided(), from_target)
             && self.bind_ge_grid(&ge_grid::uniform(width, height, linear));
         self.uv_shift = if applies && ge_grid::TEXEL_SHIFT.load(Ordering::Relaxed) {
@@ -2884,12 +2672,9 @@ impl Draws {
             [0.0; 2]
         };
         if !ge_grid::centre_for(linear) || !applies {
-            if all_have_it {
-                self.bind_ge_grid_off();
-            }
             return false;
         }
-        if !all_have_it && ge_grid::PLAIN_PROGRAMS.load(Ordering::Relaxed) {
+        if ge_grid::PLAIN_PROGRAMS.load(Ordering::Relaxed) {
             let start = draw_clock();
             let raw = draw.flags & draw_flags::RAW_VERTICES != 0;
             // (In the arena a draw's place is another every frame: its texture's.)
@@ -2919,7 +2704,7 @@ impl Draws {
             }
         }
         self.bind_ge_grid(&ge_grid::uniform(width, height, linear));
-        !all_have_it
+        true
     }
 
     /// Fragment program `program` for a draw that may be magnified
@@ -3062,33 +2847,6 @@ impl Draws {
             gxm::sceGxmSetFragmentTexture(context(), 1, &texture);
         }
         self.state.dither_matrix = Some(matrix);
-        self.state.shown_texels = null();
-    }
-
-    /// Puts `texture`'s picture of shown texels (core shown_texels), `offset`
-    /// bytes into its memory, on texture unit 1 for the SKIP_CLEAR programs:
-    /// a byte a texel, the nearest one, wrapped as `draw` wraps the texture.
-    fn use_shown_texels(&mut self, draw: &Draw, texture: &TextureObject, offset: usize) {
-        let clamps = draw.flags & (draw_flags::CLAMP_U | draw_flags::CLAMP_V);
-        let mut shown = gxm::Texture { control_words: [0; 4] };
-        // Safe: the picture is in the texture's own memory (`TextureCache::shown_texels`).
-        let texels = unsafe { (gxm::sceGxmTextureGetData(&texture.gxm) as *const u8).add(offset) };
-        if self.state.shown_texels == texels && self.state.shown_clamps == clamps {
-            return;
-        }
-        let address = |clamp: u32| if clamps & clamp != 0 { gxm::TEXTURE_ADDR_CLAMP } else { gxm::TEXTURE_ADDR_REPEAT };
-        // Safe: our texture struct over that memory; GXM copies the texture state.
-        unsafe {
-            let (width, height) = (gxm::sceGxmTextureGetWidth(&texture.gxm), gxm::sceGxmTextureGetHeight(&texture.gxm));
-            gxm::sceGxmTextureInitLinear(&mut shown, texels as *const c_void, gxm::TEXTURE_FORMAT_U8_R, width, height, 0);
-            gxm::sceGxmTextureSetMinFilter(&mut shown, gxm::TEXTURE_FILTER_POINT);
-            gxm::sceGxmTextureSetMagFilter(&mut shown, gxm::TEXTURE_FILTER_POINT);
-            gxm::sceGxmTextureSetUAddrMode(&mut shown, address(draw_flags::CLAMP_U));
-            gxm::sceGxmTextureSetVAddrMode(&mut shown, address(draw_flags::CLAMP_V));
-            gxm::sceGxmSetFragmentTexture(context(), 1, &shown);
-        }
-        (self.state.shown_texels, self.state.shown_clamps) = (texels, clamps);
-        self.state.dither_matrix = None;
     }
 
     fn note_discard_draw(&mut self, draw: &Draw) {
@@ -3215,24 +2973,20 @@ impl Draws {
     /// Our textured fragment program's uniforms: fog colour and colour
     /// scale, for the alpha-test program its range, for the BLEND_FIX ones
     /// FIX B. Set into a fresh default uniform buffer only when something
-    /// changed. `mask`: the alpha-test program is the one with the mask
-    /// (`Kind::TexturedTestMask`). `flat`: the draw took the flat program (`Kind::TexturedFlat`).
+    /// changed. `flat`: the draw took the flat program (`Kind::TexturedFlat`).
     /// `const_tint`: it took the constant-colour one (`Kind::TexturedConst`):
-    /// its uTint, in place of fog and colour scale (uTexSize too in the
-    /// PSP-depth set).
+    /// its uTint, in place of fog and colour scale.
     ///
     /// `stencil_value`: the draw took a BLEND_FIX program for its stencil
     /// value (`StencilWay::FixProgram`): written as its alpha, the colour
     /// as it is.
     ///
-    /// `ge_size`: the program filters as the GE (`ge_texel_size`): the
-    /// target-read GE_FILTER program (`ge_target_read`, never tested), or
-    /// any of them in the PSP-depth set (`Textured::tex_size`).
+    /// `ge_size`: the draw took the target-read GE_FILTER program (never
+    /// tested): the texture's size (`ge_texel_size`).
     #[allow(clippy::too_many_arguments)]
     fn textured_fragment_uniforms(
         &mut self,
         tested: bool,
-        mask: bool,
         flat: bool,
         const_tint: Option<[f32; 4]>,
         fog_and_scale: [f32; 4],
@@ -3240,7 +2994,6 @@ impl Draws {
         blend: u32,
         stencil_value: Option<u8>,
         ge_size: Option<[f32; 4]>,
-        ge_target_read: bool,
     ) {
         let textured = &self.programs.textured;
         let fix_b = blend & BLEND_ENABLED != 0 && blend & BLEND_FIX_B_ALPHA != 0 && !blend::doubles_source_alpha(blend);
@@ -3273,59 +3026,29 @@ impl Draws {
             return;
         }
         if let Some(tint) = const_tint {
-            // The constant-colour program: its tint, and the texture's size
-            // where it filters as the GE (the PSP-depth set's).
+            // The constant-colour program: its tint.
             let buffer = reserve_fragment_uniforms();
             set_uniform(buffer, textured.tint_const, 4, tint.as_ptr());
-            if let Some(size) = ge_size {
-                set_uniform(buffer, textured.tex_size_const, 4, size.as_ptr());
-            }
             self.state.tint = None; // the cached default buffer is no longer the one in use
             stats().const_draws += 1;
             return;
         }
         if let Some(size) = ge_size {
             // The texture's size too, per draw: no caching.
-            let fixed = (fix_b || stencil_value.is_some()) && (ge_target_read || textured.have_fix);
-            // (uFogAndScale, uAlphaTest, uBlendFix, uTexSize) of the program in use.
-            let parameters = if ge_target_read {
-                if fixed {
-                    (textured.fog_and_scale_fix_ge, null(), textured.blend_fix_ge, textured.tex_size_fix_ge)
-                } else {
-                    (textured.fog_and_scale_ge, null(), null(), textured.tex_size_ge)
-                }
-            } else if fixed && tested {
-                (textured.fog_and_scale_test_fix, textured.alpha_test_fix, textured.blend_fix_test, textured.tex_size_test_fix)
-            } else if fixed {
-                (textured.fog_and_scale_fix, null(), textured.blend_fix, textured.tex_size_fix)
-            } else if tested && mask {
-                (textured.fog_and_scale_test_mask, textured.alpha_test_mask, null(), textured.tex_size_test_mask)
-            } else if tested {
-                (textured.fog_and_scale_test, textured.alpha_test, null(), textured.tex_size_test)
-            } else if flat {
-                (textured.fog_and_scale_flat, null(), null(), textured.tex_size_flat)
+            let fixed = fix_b || stencil_value.is_some();
+            // (uFogAndScale, uBlendFix, uTexSize) of the program in use.
+            let parameters = if fixed {
+                (textured.fog_and_scale_fix_ge, textured.blend_fix_ge, textured.tex_size_fix_ge)
             } else {
-                (textured.fog_and_scale, null(), null(), textured.tex_size)
+                (textured.fog_and_scale_ge, null(), textured.tex_size_ge)
             };
             let kinds = memos::KINDS | memos::MORE_KINDS;
             let pooled = if DRAW_MEMO.load(Ordering::Relaxed) & kinds == kinds { pooled_fragment_uniforms(self.state.fragment_program) } else { null_mut() };
-            self.kept_sized = (!pooled.is_null()).then(|| (FRAGMENT_IN_USE.load(Ordering::Relaxed), pooled as *const c_void));
             let buffer = if pooled.is_null() { reserve_fragment_uniforms() } else { pooled };
             set_uniform(buffer, parameters.0, 4, fog_and_scale.as_ptr());
-            set_uniform(buffer, parameters.1, 4, alpha_range.as_ptr());
-            set_uniform(buffer, parameters.2, 4, fix.as_ptr());
-            set_uniform(buffer, parameters.3, 4, size.as_ptr());
+            set_uniform(buffer, parameters.1, 4, fix.as_ptr());
+            set_uniform(buffer, parameters.2, 4, size.as_ptr());
             self.state.tint = None; // the cached default buffer is no longer the one in use
-            let stats = stats();
-            if fixed && !ge_target_read {
-                if stencil_value.is_some() {
-                    stats.stencil_fix_draws += 1;
-                } else {
-                    stats.fix_b_draws += 1;
-                }
-            } else if flat && !tested {
-                stats.flat_draws += 1;
-            }
             return;
         }
         if (fix_b || stencil_value.is_some()) && textured.have_fix {
@@ -3357,8 +3080,7 @@ impl Draws {
             self.use_fragment_color(parameter, fog_and_scale);
             return;
         }
-        let (parameter, alpha_test) =
-            if mask { (textured.fog_and_scale_test_mask, textured.alpha_test_mask) } else { (textured.fog_and_scale_test, textured.alpha_test) };
+        let (parameter, alpha_test) = (textured.fog_and_scale_test, textured.alpha_test);
         let (fog_bits, range_bits) = (bits(&fog_and_scale), bits(&alpha_range));
         if self.tint_is(parameter, &fog_bits) && same_words(&self.alpha_test_cache, &range_bits) {
             return;
@@ -3379,8 +3101,6 @@ impl Draws {
     ///
     /// `stencil`: the draw's stencil state done by the generic program
     /// (`StencilWay::FrameRead`, which also takes 8-bit targets: no cut).
-    /// `ge_size`: the program filters as the GE (`ReadProgram::tex_size`,
-    /// `ge_texel_size`).
     #[allow(clippy::too_many_arguments)]
     fn read_fragment_uniforms(
         &mut self,
@@ -3390,7 +3110,6 @@ impl Draws {
         tested: bool,
         textured: Option<([f32; 4], [f32; 4])>,
         stencil: Option<StencilState>,
-        ge_size: Option<[f32; 4]>,
     ) {
         let generic = variant == ReadVariant::Generic;
         stats().generic_draws += generic as u32;
@@ -3435,12 +3154,7 @@ impl Draws {
         if !program.stencil_test.is_null() {
             // The FIX B program's stencil test (all pass without a state),
             // or the value of a program that writes it (uStencilWrite).
-            // Or both in one.
-            let uniform = if crate::programs::tests_and_writes_stencil(variant) {
-                blend::stencil_mark_uniform(stencil)
-            } else {
-                blend::stencil_uniforms(stencil)[crate::programs::writes_stencil(variant) as usize]
-            };
+            let uniform = blend::stencil_uniforms(stencil)[crate::programs::writes_stencil(variant) as usize];
             list.push(program.stencil_test, &uniform);
         }
         if generic {
@@ -3489,9 +3203,6 @@ impl Draws {
                 list.push(parameter, &values);
             }
             list.push(program.blend_fix, &fix);
-            if let Some(size) = ge_size {
-                list.push(program.tex_size, &size);
-            }
         }
         self.state.tint = None; // the cached default buffer is no longer the one in use
         let reuse = UNIFORM_REUSE.load(Ordering::Relaxed) != 0;
@@ -3659,14 +3370,6 @@ impl Draws {
                 _ => None,
             };
             if let Some((slots, to)) = slots.zip(crate::uniforms::direct(buffer)) {
-                let mut ge_depth = [[0.0; 4]; 3];
-                if slots.has_ge_depth {
-                    ge_depth = self.ge_depth.of(transform, camera);
-                    if GE_DEPTH_ON.load(Ordering::Relaxed) == 0 {
-                        ge_depth[1] = [0.0; 4]; // w 0: the programs' float depth (debug `gedepth 0`)
-                    }
-                    bind_ge_recip_table();
-                }
                 let bones = if (draw.vertex_format >> 9) & 3 != 0 { frame.bones_of(draw) } else { &[] };
                 let values = RawValues {
                     // Safe: `raw_matrix` points at its 16 floats, untouched since.
@@ -3679,7 +3382,6 @@ impl Draws {
                     raw_uv,
                     texgen_v,
                     lights: skinning.as_ref().filter(|skinning| skinning.variant.lights()).and_then(|_| raw_light_set(frame, transform)),
-                    ge_depth,
                     bones: &bones[..bones.len().min(slots.bone_floats())],
                     weight_scale: WEIGHT_SCALES[((draw.vertex_format >> 9) & 3) as usize],
                 };
@@ -3844,8 +3546,7 @@ impl Draws {
     /// `draw_indices`, drawn as `self.index_primitive`) without the
     /// triangles whose three corners end up with alpha 0, built in the frame
     /// pool, where a fragment of alpha 0 leaves the target as it is (core
-    /// `zero_alpha::keeps_target`; or fails the alpha test, `FADED_LAYERS`,
-    /// `TESTED_TEXELS`):
+    /// `zero_alpha::keeps_target`; or fails the alpha test, `FADED_LAYERS`):
     /// the same picture. Raw vertices by their
     /// own alpha bytes, where the colour rules keep 0 at 0 (God of War's
     /// cloud layer, ~40 short strips), the frame's screen-space vertices as
@@ -3869,19 +3570,11 @@ impl Draws {
         // (Only layers the CPU looked at for their depth already: 3D games
         // draw hundreds of alpha-tested meshes that never fade out.)
         let faded = || FADED_LAYERS.load(Ordering::Relaxed) != 0 && self.plane.is_some() && draw.flags & draw_flags::RAW_VERTICES != 0 && zero_alpha::rejects_zero(draw);
-        let tested = !keeps_target
-            && draw.flags & draw_flags::TEXTURED != 0
-            && TESTED_TEXELS.load(Ordering::Relaxed) != 0
-            && crate::shaders::psp_depth()
-            && zero_alpha::rejects_zero(draw);
-        if !keeps_target && !tested && !faded() {
+        if !keeps_target && !faded() {
             return None;
         }
         let start = draw_clock();
-        let list = self.zero_alpha_list(frame, draw, source, indices, index_count, keeps_target || tested);
-        if tested && list.is_some() {
-            stats().tested0_draws += 1;
-        }
+        let list = self.zero_alpha_list(frame, draw, source, indices, index_count, keeps_target);
         stats().alpha0_us += draw_clock().wrapping_sub(start);
         list
     }
@@ -4297,8 +3990,8 @@ impl Draws {
     #[inline(never)]
     fn line_tiles(&self, frame: &Frame, draw: &Draw, grid: &GridSampling) -> Option<LineTiles> {
         let mask = crate::textures::texel_mask(draw.texture as usize)?;
-        // (The color program has no clip distances and no whole PSP depth.)
-        if self.state.clip_slot.is_some_and(|slot| slot != 0) || crate::shaders::psp_depth() {
+        // (The color program has no clip distances.)
+        if self.state.clip_slot.is_some_and(|slot| slot != 0) {
             return None;
         }
         let split = nativeres_core::texel_grid::line_tiles::split_tiles(frame, draw, grid, mask)?;
@@ -4503,7 +4196,7 @@ impl Draws {
         }
         // A draw in the state of an earlier one: drawn as that was.
         let plain = near.is_none() && grid.is_none() && black.is_none() && lit_tiles.is_none() && !from_target && uv_scale == [1.0, 1.0];
-        let mut kind = if plain { self.kind_of(frame, draw, texture, opaque_rows, lowest_alpha) } else { None };
+        let mut kind = if plain { self.kind_of(frame, draw, opaque_rows, lowest_alpha) } else { None };
         // What `fog_proven` says of the draw, once it was asked.
         let mut fog_answer = None;
         if let Some((hash, words)) = &mut kind {
@@ -4565,8 +4258,7 @@ impl Draws {
         if tested && matches!(choice, Some(ReadVariant::Fast { way: ReadWay::FixB, .. })) {
             choice = Some(ReadVariant::Generic);
         }
-        // Nor have the one, one, add and the MAX program (and the PSP-depth
-        // set has neither).
+        // Nor have the one, one, add and the MAX program.
         let single = match choice {
             Some(ReadVariant::Fast { way: ReadWay::One, .. }) => Some(&ONE_PROGRAM),
             Some(ReadVariant::Fast { way: ReadWay::Max, .. }) => {
@@ -4575,7 +4267,7 @@ impl Draws {
             }
             _ => None,
         };
-        if single.is_some_and(|program| tested || crate::shaders::psp_depth() || program.load(Ordering::Relaxed) == 0) {
+        if single.is_some_and(|program| tested || program.load(Ordering::Relaxed) == 0) {
             choice = Some(ReadVariant::Generic);
         }
         // An opaque texture and vertices of alpha 255: every fragment has
@@ -4585,14 +4277,7 @@ impl Draws {
         // A masked alpha test (`masked_alpha_test_uniform`): the generic
         // frame-read program only, also into 8-bit targets.
         let masked = tested && is_masked(alpha_range);
-        let fix_b_blend = draw.blend & BLEND_ENABLED != 0 && draw.blend & BLEND_FIX_B_ALPHA != 0;
-        let mask_program = masked
-            && choice.is_none()
-            && !fix_b_blend
-            && (!keep || frame.stencil_state_of(draw).is_none())
-            && self.programs.textured.have_test_mask
-            && MASKED_TEST.load(Ordering::Relaxed) != 0;
-        if masked && !mask_program {
+        if masked {
             choice = Some(ReadVariant::Generic);
         }
         // (An 8-bit target's normal blend of an opaque source: GXM's normal
@@ -4698,8 +4383,8 @@ impl Draws {
         let centre = snap.is_some_and(|grid| grid.is_centre());
         let centre_programs = CENTRE_PROGRAMS.load(Ordering::Relaxed);
         let centre_twins = centre && centre_programs & 2 != 0;
-        let snaps = centre_programs & 1 == 0 || (!from_target && uv_scale == [1.0, 1.0] && !mask_program);
-        // (The short twins: without fog, in the normal set.)
+        let snaps = centre_programs & 1 == 0 || (!from_target && uv_scale == [1.0, 1.0]);
+        // (The short twins: without fog.)
         let short_snaps = SHORT_SNAPS.load(Ordering::Relaxed) != 0 && draw.flags & draw_flags::FOG == 0 && snap.is_some_and(|grid| grid.upright || !centre);
         if centre
             && snaps
@@ -4738,7 +4423,6 @@ impl Draws {
             && !self.ge_filtered
             && programs_ready
             && SPRITE_PROGRAM.load(Ordering::Relaxed) != 0
-            && !crate::shaders::psp_depth()
         {
             if let Some(sprites) = choice.and_then(|variant| nativeres_core::frame::sprite_program(draw.flags, variant)) {
                 if self.programs.factor_sprites.ready() && self.programs.read_program(true, tested, sprites).is_some() {
@@ -4750,7 +4434,7 @@ impl Draws {
         // A light laid over the picture: white of one alpha times an opaque
         // texture, added with dither (`ReadWay::AddWhite`).
         let mut read_fog = fog_and_scale(draw);
-        if !tested && snap.is_none() && !self.ge_filtered && programs_ready && opaque_rows == ALL_ROWS_OPAQUE && !crate::shaders::psp_depth() {
+        if !tested && snap.is_none() && !self.ge_filtered && programs_ready && opaque_rows == ALL_ROWS_OPAQUE {
             if let Some((white, alpha)) = choice.and_then(ReadVariant::for_white_add).zip(white_of_one_alpha(frame, draw)) {
                 if self.programs.read_program(true, false, white).is_some() {
                     choice = Some(white);
@@ -4761,39 +4445,25 @@ impl Draws {
             }
         }
         let read_variant = choice.unwrap_or(ReadVariant::Generic);
-        let (read_program, read_tex_size) = match choice {
-            Some(variant) if programs_ready => match self.programs.read_program(true, tested, variant) {
-                Some(program) => (Some(program.program), program.tex_size),
-                None => (None, null()),
-            },
-            _ => (None, null()),
+        let read_program = match choice {
+            Some(variant) if programs_ready => self.programs.read_program(true, tested, variant).map(|program| program.program),
+            _ => None,
         };
         let read = read_program.is_some();
         let read_alpha_range = if tested { alpha_range } else { ALPHA_ALL_PASS };
-        // TEXEL_SNAP twins exist for the alpha-test programs of the normal
-        // set: an untested draw takes them with a range that lets every
-        // alpha pass. Not for masked tests or textures from our targets: the
-        // nearest texel there, as before. The PSP-depth set (its programs
-        // filter as the GE) has them for frame-read draws without depth
-        // test (`Programs::read_snap_program`: God of War's 2D panels); its
-        // other grid draws keep the nearest texel and count as missed.
+        // TEXEL_SNAP twins exist for the alpha-test programs: an untested draw
+        // takes them with a range that lets every alpha pass. Not for textures
+        // from our targets: the nearest texel there, as before.
         // Every grid draw left at the nearest texel this way counts as
         // missed (renderstats `texel_snap_missed`: where twins are lacking).
-        let psp_set = !self.programs.textured.tex_size_test.is_null();
         let snap = snap.filter(|_| SNAP_PROGRAMS.load(Ordering::Relaxed) != 0);
         let snap = snap.filter(|_| {
-            let fits = !mask_program
-                && !from_target
-                && uv_scale == [1.0, 1.0]
-                && (!psp_set || (read && draw.tests & test_flags::DEPTH_TEST == 0));
+            let fits = !from_target && uv_scale == [1.0, 1.0];
             if !fits {
                 stats().texel_snap_missed += 1;
             }
             fits
         });
-        // Snapped in the PSP-depth set: the twin samples the four texels
-        // itself, from the point-filtered texture (no wide / gather sibling).
-        let psp_snap = psp_set && snap.is_some();
         if snap.is_some() && !tested && !read {
             tested = true;
             alpha_range = ALPHA_ALL_PASS;
@@ -4822,9 +4492,6 @@ impl Draws {
         } else if programs_ready {
             let kind = if stencil_value.is_some() {
                 if tested { Kind::TexturedTestFix } else { Kind::TexturedFix }
-            } else if tested && mask_program {
-                stats().mask_test_draws += 1;
-                Kind::TexturedTestMask
             } else if tested {
                 Kind::TexturedTest
             } else if double {
@@ -4833,13 +4500,10 @@ impl Draws {
             } else if self.programs.textured.have_flat && flat_shading(frame, draw) {
                 flat = true;
                 // One vertex colour and no depth: the constant-colour program
-                // (the PSP-depth set's filters as the GE, uTexSize; the plain
-                // one samples as the plain flat one: `CONST_PLAIN`). Not with
+                // (it samples as the flat one: `CONST_PLAIN`). Not with
                 // FIX B, which goes through the BLEND_FIX programs.
                 let fix_b = draw.blend & BLEND_ENABLED != 0 && draw.blend & BLEND_FIX_B_ALPHA != 0;
-                let textured = &self.programs.textured;
-                let have_const = textured.have_const
-                    && (!textured.tex_size_const.is_null() || CONST_PLAIN.load(Ordering::Relaxed) != 0);
+                let have_const = self.programs.textured.have_const && CONST_PLAIN.load(Ordering::Relaxed) != 0;
                 // (Runs of the list as it is: not where triangles are
                 // left out or corners placed anew below.)
                 let mut color = const_color(frame, draw);
@@ -4857,9 +4521,6 @@ impl Draws {
                     }
                     _ => Kind::TexturedFlat,
                 }
-            } else if self.programs.textured.have_nospec && !specular_part(frame, draw) {
-                // Its specular part is 0: the program without it (NO_SPECULAR).
-                Kind::TexturedNoSpec
             } else {
                 Kind::Textured
             };
@@ -4868,12 +4529,7 @@ impl Draws {
                 // No constant-colour program for this blend: the flat one.
                 const_tint = None;
                 self.programs.blend_program_with(Kind::TexturedFlat, draw.blend, keep, alpha_out)
-            } else if kind == Kind::TexturedNoSpec && program.is_null() {
-                self.programs.blend_program_with(Kind::Textured, draw.blend, keep, alpha_out)
             } else {
-                if kind == Kind::TexturedNoSpec {
-                    stats().nospec_draws += 1;
-                }
                 program
             }
         } else {
@@ -4898,7 +4554,6 @@ impl Draws {
         // the textured or BLEND_FIX program (`GE_FILTER`); the texture
         // point-filtered below, its size a uniform.
         let mut ge_size = None;
-        let mut ge_target_read = false;
         if !read
             && !tested
             && !fragment.is_null()
@@ -4920,34 +4575,6 @@ impl Draws {
                 flat = false;
                 const_tint = None;
                 ge_size = Some(ge_texel_size(&texture.gxm, true));
-                ge_target_read = true;
-                stats().ge_filter_draws += 1;
-            }
-        }
-        // The PSP-depth set (core game_quirks.rs `PSP_DEPTH_GAMES`): its textured
-        // programs filter as the GE, bilinear or nearest as the draw says.
-        if ge_size.is_none() && !fragment.is_null() {
-            let fixed = (stencil_value.is_some() || (draw.blend & BLEND_ENABLED != 0 && draw.blend & BLEND_FIX_B_ALPHA != 0))
-                && self.programs.textured.have_fix;
-            let textured = &self.programs.textured;
-            let tex_size = if read {
-                read_tex_size
-            } else if fixed && tested {
-                textured.tex_size_test_fix
-            } else if fixed {
-                textured.tex_size_fix
-            } else if tested {
-                textured.tex_size_test
-            } else if const_tint.is_some() {
-                textured.tex_size_const
-            } else if flat {
-                textured.tex_size_flat
-            } else {
-                textured.tex_size
-            };
-            if !tex_size.is_null() {
-                let linear = draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures();
-                ge_size = Some(ge_texel_size(&texture.gxm, linear));
                 stats().ge_filter_draws += 1;
             }
         }
@@ -4956,99 +4583,12 @@ impl Draws {
         if ge_size.is_some() && (draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) {
             self.uv_shift = [0.0; 2];
         }
-        // Wide textures (core `GpuFormat::Wide16`: U16x4 copies of our
-        // targets, wide_targets.rs): the GE filter by the program's GE_WIDE
-        // sibling, two LINEAR reads instead of four point samples, the same
-        // pixels. Only for those copies: the siblings have no centre texels,
-        // which never apply to our targets (core ge_grid `applies`) but may
-        // to a decoded texture (wide only with debug "widemax" above 0).
-        // Without a sibling the
-        // program's point samples of the wide texture give them too.
-        // Safe: a texture description of ours.
-        let wide_texture = unsafe { gxm::sceGxmTextureGetFormat(&texture.gxm) } == gxm::TEXTURE_FORMAT_U16U16U16U16_ABGR;
-        let mut wide_filter = false;
-        if wide_texture && ge_size.is_some() && !ge_target_read && !psp_snap {
-            match if from_target { self.programs.wide_program(fragment) } else { None } {
-                Some(program) if WIDE_PROGRAMS.load(Ordering::Relaxed) != 0 => {
-                    fragment = program;
-                    wide_filter = true;
-                    stats().ge_wide_draws += 1;
-                }
-                _ => stats().ge_wide_missed += 1,
-            }
-        }
-        // Any other texture of a power-of-two size without mip levels: the
-        // GE filter by the program's GE_GATHER sibling, one gather (the
-        // texture LINEAR-filtered below, so the texture unit takes the four
-        // texels) instead of four point samples, the same pixels.
-        // The twin's grouped size x 16 is the four
-        // point samples' product only for powers of two; with mip levels the
-        // unit would gather from the level it picks. Never a strided texture
-        // or a view of a part of one of our targets (core `gather_texture`): the
-        // texture unit does not apply the stride to a gather, God of War's
-        // target parts gave a wrong picture that way (most of the screen
-        // darker) and a lab scene of that kind crashed the GPU.
-        let mut gather_filter = false;
-        if !wide_texture && ge_size.is_some() && !ge_target_read && !psp_snap && GE_GATHER.load(Ordering::Relaxed) != 0 {
-            // Safe: a texture description of ours.
-            let (width, height, levels, strided) = unsafe {
-                (
-                    gxm::sceGxmTextureGetWidth(&texture.gxm),
-                    gxm::sceGxmTextureGetHeight(&texture.gxm),
-                    gxm::sceGxmTextureGetMipmapCount(&texture.gxm),
-                    gxm::sceGxmTextureGetType(&texture.gxm) == gxm::TEXTURE_TYPE_LINEAR_STRIDED,
-                )
-            };
-            // (A whole target is a plain texture like a decoded one.)
-            let part = from_target && !TARGET_GATHER.load(Ordering::Relaxed);
-            if nativeres_core::texture_cache::gpu::gather_texture(width, height, levels, strided, part) {
-                match self.programs.gather_program(fragment) {
-                    Some(program) => {
-                        fragment = program;
-                        gather_filter = true;
-                        stats().ge_gather_draws += 1;
-                    }
-                    None => stats().ge_gather_missed += 1,
-                }
-            }
-        }
-        // No depth test: the PSP depth the program writes is not used (the
-        // PSP writes depth only with the test on; `use_depth` sets ALWAYS
-        // without depth writes), so its sibling without that output draws
-        // the same pixels (`NO_DEPTH_TWINS`).
-        // The BLEND_FIX program's one is only for a stencil value without fog
-        // and specular (STENCIL_VALUE, nativeres_textured_flat_f.cg).
-        let fix_program = !read && draw.blend & BLEND_ENABLED != 0 && draw.blend & BLEND_FIX_B_ALPHA != 0 || stencil_value.is_some();
-        let sibling_fits = !fix_program || (stencil_value.is_some() && draw.blend & BLEND_ENABLED == 0 && flat_shading(frame, draw));
-        if draw.tests & test_flags::DEPTH_TEST == 0 && sibling_fits && NO_DEPTH_TWINS.load(Ordering::Relaxed) != 0 && crate::shaders::psp_depth() {
-            if let Some(program) = self.programs.nodepth_program(fragment) {
-                fragment = program;
-                stats().nodepth_draws += 1;
-            }
-        }
-        // Many transparent texels, and nothing changes there: the sibling that
-        // ends those fragments at once (`SKIP_CLEAR`), which reads the
-        // texture's picture of shown texels on unit 1 (below).
-        let mut shown_texels = None;
-        if gather_filter && !from_target {
-            shown_texels = shown_texels_of(frame, draw);
-            if shown_texels.is_some() {
-                match self.programs.skip_program(fragment) {
-                    Some(program) => {
-                        fragment = program;
-                        stats().skip_clear_draws += 1;
-                    }
-                    None => shown_texels = None,
-                }
-            }
-        }
         // Setting `slopemip`: a draw in the GE's slope level mode (core
         // `draw_flags::MIP_SLOPE`) takes its program's SLOPE_LOD sibling,
         // which picks the level per pixel as the PSP does (uTexSize: the
         // draw's base, the highest level x 16, 8 for the nearest level).
         // Without a sibling it samples level 0 (below), the picture as
-        // without the setting. The constant-colour program has no 1/w: such
-        // draws are in the PSP-depth set only, which has no siblings.
+        // without the setting. (The constant-colour program has no 1/w.)
         self.slope_uniform = None;
         let mut slope_levels = false;
         if draw.flags & draw_flags::MIP_SLOPE != 0 && !read && ge_size.is_none() && const_tint.is_none() && !fragment.is_null() && SLOPE_PROGRAMS.load(Ordering::Relaxed) != 0 {
@@ -5072,12 +4612,12 @@ impl Draws {
         // run's uTexSize (the texture's size, the offset in 1/16 texels);
         // without one the nearest texel in every triangle.
         let mut snap_first = None;
-        // The normal set's twins take their four texels from one gather
+        // The twins take their four texels from one gather
         // (SnapTexel): only from a texture the texture unit gathers from as
         // the four point samples (core `gather_texture`: power-of-two, no
         // mip levels, no strided view or target texture); else the nearest
         // texel, counted as missed (none seen: KB, MHF, FF1 grid textures).
-        let snap_gather = snap.is_some() && !psp_snap && !wide_texture && {
+        let snap_gather = snap.is_some() && {
             // Safe: a texture description of ours.
             let (width, height, levels, strided) = unsafe {
                 (
@@ -5095,9 +4635,7 @@ impl Draws {
         };
         let snap_uniform = |size: [f32; 2], offset: [i8; 2]| if short_program.is_some() { nativeres_core::texel_grid::short_snap_size(size, offset, centre) } else { snap_size(size, offset) };
         let snap = match snap {
-            // (Wide textures only in the PSP-depth set, point-sampled there:
-            // their k x 257 / 65535 = k / 255 as an 8-bit texel's.)
-            Some(grid) if !fragment.is_null() && (snap_gather || psp_snap) => match if short_program.is_some() {
+            Some(grid) if !fragment.is_null() && snap_gather => match if short_program.is_some() {
                 stats().short_snap_draws += 1;
                 short_program
             } else if read {
@@ -5111,11 +4649,6 @@ impl Draws {
                     // Safe: a texture description of ours.
                     let size = unsafe { [gxm::sceGxmTextureGetWidth(&texture.gxm).max(1) as f32, gxm::sceGxmTextureGetHeight(&texture.gxm).max(1) as f32] };
                     snap_first = Some((parameter, snap_uniform(size, grid.offset(0))));
-                    // The PSP-depth set's twin takes the offset in the GE
-                    // filter's uTexSize: not overwritten with the filter's size.
-                    if psp_snap {
-                        ge_size = None;
-                    }
                     Some((grid, parameter, size))
                 }
                 None => {
@@ -5182,17 +4715,11 @@ impl Draws {
         } else {
             None
         };
-        // GE_FILTER programs filter themselves from point samples; their
-        // GE_WIDE siblings from the texture unit's 16-bit lerps, their
-        // GE_GATHER siblings from the four texels of its footprint, as
-        // the normal set's TEXEL_SNAP twins (`snap_gather`).
-        let snap_linear = snap.is_some() && snap_gather && SNAP_GATHER.load(Ordering::Relaxed) != 0;
-        // (A PSP-depth twin reads point samples: a draw at the centre
-        // keeps LINEAR_FILTER, so not from it.)
-        let linear = wide_filter
-            || gather_filter
-            || snap_linear
-            || ((draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) && ge_size.is_none() && !(psp_snap && snap.is_some()));
+        // GE_FILTER programs filter themselves from point samples; the
+        // TEXEL_SNAP twins from the four texels of the texture unit's
+        // footprint (`snap_gather`).
+        let snap_linear = snap.is_some() && SNAP_GATHER.load(Ordering::Relaxed) != 0;
+        let linear = snap_linear || ((draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures()) && ge_size.is_none());
         let out: *const c_void;
         let mut sprites = false;
         // What the GPU may read stream 0 from: the
@@ -5285,20 +4812,17 @@ impl Draws {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
                     }
-                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
+                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil);
                 } else {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
                     }
-                    self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
+                    self.textured_fragment_uniforms(tested, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size);
                 }
-                let sized = ge_size.is_some();
-                let kept_kind = !by_vertices && !sprites && const_tint.is_none() && !slope_levels && (!sized || (draw_memo(memos::MORE_KINDS) && !ge_target_read));
+                let kept_kind = !by_vertices && !sprites && const_tint.is_none() && !slope_levels && ge_size.is_none();
                 if let Some((mut hash, mut words)) = kind.filter(|_| kept_kind) {
-                    let uniforms = if !read && sized {
-                        self.kept_sized.map(|(reserve, buffer)| KindUniforms::Kept { reserve, buffer })
-                    } else if !read {
-                        Some(KindUniforms::Textured { tested, mask: mask_program, flat, alpha_range, stencil_value })
+                    let uniforms = if !read {
+                        Some(KindUniforms::Textured { tested, flat, alpha_range, stencil_value })
                     } else {
                         let in_use = FRAGMENT_IN_USE.load(Ordering::Relaxed);
                         let kept = self.state.read_uniforms.as_ref().filter(|kept| kept.reserve == in_use && !kept.buffer.is_null());
@@ -5313,7 +4837,7 @@ impl Draws {
                             hash = nativeres_core::kept::hash(words);
                         }
                         let dither = read && matches!(read_variant, ReadVariant::Fast { dither: true, .. });
-                        kinds.keep(hash, words, DrawKind { set, program, fragment: plain_fragment, linear, dither, shown: shown_texels.is_some(), generic: read && read_variant == ReadVariant::Generic, uniforms });
+                        kinds.keep(hash, words, DrawKind { set, program, fragment: plain_fragment, linear, dither, generic: read && read_variant == ReadVariant::Generic, uniforms });
                     }
                 }
             }
@@ -5378,19 +4902,18 @@ impl Draws {
                         let (vertex, wvp) = (self.programs.textured.vertex, self.programs.textured.wvp);
                         let matrix = self.native_matrix();
                         self.use_programs(vertex, wvp, matrix, fragment);
-                        self.set_textured_depth_far(draw);
                     }
                 }
                 if read {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
                     }
-                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
+                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil);
                 } else {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
                     }
-                    self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
+                    self.textured_fragment_uniforms(tested, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size);
                 }
             }
         } else {
@@ -5403,13 +4926,7 @@ impl Draws {
 
         // Filter and wrap mode are per draw on the PSP, so set them on a copy.
         if !skip(4) {
-            if wide_texture && !wide_filter && linear {
-                stats().ge_wide_inexact += 1;
-            }
             self.use_draw_texture(draw, texture, palette, linear, slope_levels);
-            if let Some(offset) = shown_texels {
-                self.use_shown_texels(draw, texture, offset);
-            }
         }
 
         if checks && !check_region.is_null() && check_stride != 0 {
@@ -5471,9 +4988,9 @@ impl Draws {
                     if first != 0 {
                         self.slope_uniform = Some((parameter, snap_uniform(size, offset)));
                         if read {
-                            self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
+                            self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil);
                         } else {
-                            self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
+                            self.textured_fragment_uniforms(tested, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size);
                         }
                         stats().texel_snap_parts += 1;
                     }
@@ -5501,7 +5018,7 @@ impl Draws {
                 for &(end, color) in runs.as_slice() {
                     if first != 0 {
                         let tint = nativeres_core::opaque_source::const_tint(color, fog_and_scale(draw)[3]);
-                        self.textured_fragment_uniforms(tested, mask_program, flat, Some(tint), fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
+                        self.textured_fragment_uniforms(tested, flat, Some(tint), fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size);
                     }
                     issue_draw(primitive, indices.add(first as usize), end - first, draw, out as *const c_void);
                     first = end;
@@ -5536,12 +5053,11 @@ impl Draws {
                 let (vertex, wvp) = (self.programs.textured.vertex, self.programs.textured.wvp);
                 let matrix = self.native_matrix();
                 self.use_programs(vertex, wvp, matrix, fragment);
-                self.set_textured_depth_far(draw);
                 self.slope_uniform = slope_uniform;
                 if read {
-                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
+                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil);
                 } else {
-                    self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
+                    self.textured_fragment_uniforms(tested, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size);
                 }
                 gxm::sceGxmSetVertexStream(context(), 0, corners as *const c_void);
                 note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLES, gxm::INDEX_FORMAT_U16, near.numbers as *const c_void, near.corner_count));
@@ -5613,7 +5129,7 @@ impl Draws {
     /// None: it asks more for this one (the texture's level), or something is
     /// measured.
     #[inline(always)]
-    fn kind_of(&self, frame: &Frame, draw: &Draw, texture: &TextureObject, opaque_rows: u16, lowest_alpha: u8) -> Option<(u32, KindWords)> {
+    fn kind_of(&self, frame: &Frame, draw: &Draw, opaque_rows: u16, lowest_alpha: u8) -> Option<(u32, KindWords)> {
         // What only the indices, the culling and the texture's words depend on.
         const FREE: u32 = draw_flags::INDEX_RUNS
             | draw_flags::CULL
@@ -5630,35 +5146,13 @@ impl Draws {
         let clips = self.state.clip_slot != Some(0);
         if !draw_memo(memos::KINDS)
             || flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES | draw_flags::MIP_SLOPE) != draw_flags::RAW_VERTICES
-            || ((clips || crate::shaders::psp_depth()) && !draw_memo(memos::MORE_KINDS))
+            || (clips && !draw_memo(memos::MORE_KINDS))
             || REDRAW_SKIP.load(Ordering::Relaxed) & 2 != 0
             || (DRAW_CHECKS.load(Ordering::Relaxed) | DRAW_REPEAT.load(Ordering::Relaxed)) != 0
         {
             return None;
         }
         let light_set = frame.raw_transform(draw.transform)?.light_set;
-        // The PSP-depth set's programs get the texture's size, and which of
-        // them (GE_WIDE, GE_GATHER) the texture's form decides. (Not a view
-        // of one of our targets: those draws aren't asked for here.)
-        let (form, size) = if crate::shaders::psp_depth() {
-            // Safe: a texture description of ours.
-            let (format, kind, levels, width, height) = unsafe {
-                (
-                    gxm::sceGxmTextureGetFormat(&texture.gxm),
-                    gxm::sceGxmTextureGetType(&texture.gxm),
-                    gxm::sceGxmTextureGetMipmapCount(&texture.gxm),
-                    gxm::sceGxmTextureGetWidth(&texture.gxm),
-                    gxm::sceGxmTextureGetHeight(&texture.gxm),
-                )
-            };
-            let wide = format == gxm::TEXTURE_FORMAT_U16U16U16U16_ABGR;
-            let gathers = nativeres_core::texture_cache::gpu::gather_texture(width, height, levels, kind == gxm::TEXTURE_TYPE_LINEAR_STRIDED, false);
-            // (With a picture of shown texels the program is another one, `SKIP_CLEAR`.)
-            let shown = gathers && shown_texels_of(frame, draw).is_some();
-            ((wide as u32) << 11 | (gathers as u32) << 12 | (shown as u32) << 14, width | height << 16)
-        } else {
-            (0, 0)
-        };
         let words = [
             flags & !FREE,
             draw.blend,
@@ -5667,8 +5161,7 @@ impl Draws {
             draw.vertex_format,
             draw.raw_colors,
             light_set as u32 | (opaque_rows as u32) << 16,
-            lowest_alpha as u32 | ((draw.framebuffer == shown_framebuffer_of(frame)) as u32) << 8 | form | (clips as u32) << 13,
-            size,
+            lowest_alpha as u32 | ((draw.framebuffer == shown_framebuffer_of(frame)) as u32) << 8 | (clips as u32) << 13,
         ];
         Some((nativeres_core::kept::hash(words), words))
     }
@@ -5706,17 +5199,13 @@ impl Draws {
                 }
                 self.state.tint = None; // the cached default buffer is no longer the one in use
             }
-            KindUniforms::Textured { tested, mask, flat, alpha_range, stencil_value } => {
-                self.textured_fragment_uniforms(tested, mask, flat, None, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, None, false);
+            KindUniforms::Textured { tested, flat, alpha_range, stencil_value } => {
+                self.textured_fragment_uniforms(tested, flat, None, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, None);
             }
         }
         if !skip(4) {
             self.use_draw_texture(draw, texture, palette, kind.linear, false);
-            if let Some(offset) = shown_texels_of(frame, draw).filter(|_| kind.shown) {
-                self.use_shown_texels(draw, texture, offset);
-            }
         }
-        stats().skip_clear_draws += kind.shown as u32;
         stats().generic_draws += kind.generic as u32;
         stats().kind_draws += 1;
         if skip(1) {
@@ -5975,14 +5464,9 @@ impl Draws {
         }
         // Safe: the pool gave room for them.
         let out_slice = unsafe { core::slice::from_raw_parts_mut(out, vertices.len()) };
-        let floor = crate::shaders::psp_depth();
         for (out, vertex) in out_slice.iter_mut().zip(vertices) {
-            // PSP-depth games (shaders::psp_depth): the vertex depth floored to a
-            // whole PSP unit, as the GE does; the basic colour program doesn't
-            // floor the pixel (nativeres_textured_f.cg).
-            let depth = if floor { floored_depth(vertex.z) } else { vertex.z };
             let (x, y) = nativeres_core::ge_math::corner_position(vertex.x, vertex.y, centre, self.positions);
-            *out = basic_programs::ColorVertex { x: x * SCALE, y: y * SCALE, z: gpu_depth(depth), color: vertex.color };
+            *out = basic_programs::ColorVertex { x: x * SCALE, y: y * SCALE, z: gpu_depth(vertex.z), color: vertex.color };
         }
         if let Some((runs, _)) = &runs {
             // The source's term in place of the color (neighbors mostly share it).
@@ -6064,7 +5548,7 @@ impl Draws {
             let fragment = if fragment.is_null() { basic.color_fragment } else { fragment };
             self.use_programs(basic.color_vertex, basic.color_wvp, basic_programs::ORTHO.as_ptr(), fragment);
             if read {
-                self.read_fragment_uniforms(frame, draw, read_variant, false, None, if read { stencil_state } else { None }, None);
+                self.read_fragment_uniforms(frame, draw, read_variant, false, None, if read { stencil_state } else { None });
             }
         }
         if skip(1) {
@@ -6180,16 +5664,13 @@ impl Draws {
         }
         // Safe: the pool gave room for them.
         let out_slice = unsafe { core::slice::from_raw_parts_mut(out, vertices.len()) };
-        let floor = crate::shaders::psp_depth();
         // Where its colour draw puts them (`draw_textured`; a draw on the
         // texel grid takes its own corners there, not drawn depth-only).
         let centre = nativeres_core::texel_grid::viewport_centre(frame, draw);
         self.positions = nativeres_core::ge_math::draw_positions(centre.is_some(), false);
         for (out, vertex) in out_slice.iter_mut().zip(vertices) {
-            // The vertex depth floored as in `draw_colored` (no fragment program here).
-            let depth = if floor { floored_depth(vertex.z) } else { vertex.z };
             let (x, y) = nativeres_core::ge_math::corner_position(vertex.x, vertex.y, centre, self.positions);
-            *out = basic_programs::ColorVertex { x: x * SCALE, y: y * SCALE, z: gpu_depth(depth), color: 0 };
+            *out = basic_programs::ColorVertex { x: x * SCALE, y: y * SCALE, z: gpu_depth(vertex.z), color: 0 };
         }
         self.use_draw_viewport();
         // A fragment program must be set; disabled, it doesn't run.
@@ -6215,7 +5696,7 @@ impl Draws {
             return false;
         };
         // As `draw_depth_only` makes a draw's.
-        let z = gpu_depth(if crate::shaders::psp_depth() { floored_depth(depth) } else { depth });
+        let z = gpu_depth(depth);
         let corner = |x: usize, y: usize| basic_programs::ColorVertex { x: x as f32, y: y as f32, z, color: 0 };
         self.set_depth(gxm::DEPTH_FUNC_ALWAYS, gxm::DEPTH_WRITE_ENABLED);
         self.set_depth_bias([0, 0]);
@@ -6495,15 +5976,9 @@ impl Draws {
         let wvp = self.programs.textured.wvp;
         let matrix = self.native_matrix();
         self.use_programs(vertex, wvp, matrix, fragment as *const c_void);
-        // The PSP-depth set's programs filter as the GE: the one-colour 8x8
-        // test texture as its nearest texel (`ge_texel_size`).
-        let nearest = Some([8.0f32, 8.0, 0.0, 0.0]);
-        let textured = &self.programs.textured;
-        let ge = |tex_size: *const ProgramParameter| if tex_size.is_null() { None } else { nearest };
-        let (eight_bit_ge, flat_ge) = (ge(if tested { textured.tex_size_test } else { textured.tex_size }), ge(textured.tex_size_flat));
         match program {
-            ShadeProgram::EightBit => self.textured_fragment_uniforms(tested, false, false, None, case.fog_and_scale, alpha_test, 0, None, eight_bit_ge, false),
-            ShadeProgram::Flat => self.textured_fragment_uniforms(false, false, true, None, case.fog_and_scale, alpha_test, 0, None, flat_ge, false),
+            ShadeProgram::EightBit => self.textured_fragment_uniforms(tested, false, None, case.fog_and_scale, alpha_test, 0, None, None),
+            ShadeProgram::Flat => self.textured_fragment_uniforms(false, true, None, case.fog_and_scale, alpha_test, 0, None, None),
             ShadeProgram::Cut5551 | ShadeProgram::Wide => {
                 let read = self.programs.made_read_program(true, tested, off);
                 let (fog_and_scale, alpha) = (read.fog_and_scale, read.alpha_test);
@@ -6511,9 +5986,6 @@ impl Draws {
                 set_uniform(buffer, fog_and_scale, 4, case.fog_and_scale.as_ptr());
                 if !alpha.is_null() {
                     set_uniform(buffer, alpha, 4, alpha_test.as_ptr());
-                }
-                if !read.tex_size.is_null() {
-                    set_uniform(buffer, read.tex_size, 4, nearest.unwrap_or_default().as_ptr());
                 }
                 if off == ReadVariant::Generic {
                     // Unblended into 5551, undithered, no BLEND_FIX (as
@@ -6784,7 +6256,6 @@ fn set_raw_uniforms(
     set_uniform(buffer, uniforms.projection, 16, floats(&camera.projection));
     set_uniform(buffer, uniforms.fog, 4, floats(&camera.fog));
     set_uniform(buffer, uniforms.viewport, 4, floats(&camera.viewport));
-    set_uniform(buffer, uniforms.depth, 4, floats(&camera.depth));
     set_uniform(buffer, uniforms.uv_scale, 2, uv_scale.as_ptr());
     set_uniform(buffer, uniforms.format, 4, format.as_ptr());
     set_uniform(buffer, uniforms.raw_uv, 4, raw_uv.as_ptr());
@@ -6792,73 +6263,10 @@ fn set_raw_uniforms(
     set_uniform(buffer, uniforms.ambient, 4, floats(&colors.ambient));
     set_uniform(buffer, uniforms.emissive, 4, floats(&colors.emissive));
     set_uniform(buffer, uniforms.colors, 4, floats(&colors.rules));
-    if !uniforms.ge_z.is_null() {
-        let mut ge = ge_depth_uniforms(transform, camera);
-        if GE_DEPTH_ON.load(Ordering::Relaxed) == 0 {
-            ge[1] = [0.0; 4]; // w 0: the programs' float depth (debug `gedepth 0`)
-        }
-        set_uniform(buffer, uniforms.ge_z, 4, ge[0].as_ptr());
-        set_uniform(buffer, uniforms.ge_w, 4, ge[1].as_ptr());
-        set_uniform(buffer, uniforms.ge_depth, 4, ge[2].as_ptr());
-        bind_ge_recip_table();
-    }
-}
-
-/// The GE's reciprocal segments (uRecip, uniform buffer 0) for a GE_DEPTH program.
-fn bind_ge_recip_table() {
-    // Safe: a plain call; the table lives as long as the basic programs.
-    unsafe { gxm::sceGxmSetVertexUniformBuffer(context(), 0, basic_programs::ge_recip_table()) };
 }
 
 /// What makes a weight of each type (VERTEX_TYPE bits 9-10) 0..1.
 const WEIGHT_SCALES: [f32; 4] = [1.0, 1.0 / 128.0, 1.0 / 32768.0, 1.0];
-
-/// Debug `gedepth 0|1`: 0 gives the GE_DEPTH programs w 0, so they take
-/// their float depth (1, default: the GE's depth).
-pub static GE_DEPTH_ON: AtomicU8 = AtomicU8::new(1);
-
-/// The last transform and camera `ge_depth_uniforms` combined, and the result.
-struct GeDepthCache {
-    world: [[f32; 4]; 3],
-    view: [[f32; 4]; 3],
-    projection: [[f32; 4]; 4],
-    depth: [f32; 4],
-    uniforms: [[f32; 4]; 3],
-    valid: bool,
-}
-
-static GE_DEPTH_CACHE: SingleThreaded<GeDepthCache> = SingleThreaded::new(GeDepthCache {
-    world: [[0.0; 4]; 3],
-    view: [[0.0; 4]; 3],
-    projection: [[0.0; 4]; 4],
-    depth: [0.0; 4],
-    uniforms: [[0.0; 4]; 3],
-    valid: false,
-});
-
-/// uGeZ, uGeW, uGeDepth of a raw draw for the GE_DEPTH programs: the clip z
-/// and w columns of world x view x projection as the GE combines them
-/// (core `ge_math::combined`; rows x, y, z, translation), and the
-/// viewport's depth scale and centre as float24s (as core raw_vertex
-/// `exact_z`, the replay's `--ge-depth`). Remade only when the transform or
-/// the camera changes (compared by value: the tables are reused).
-fn ge_depth_uniforms(transform: &RawTransform, camera: &RawCamera) -> [[f32; 4]; 3] {
-    // Safe: display thread only; the reference ends in this function.
-    let cache = unsafe { GE_DEPTH_CACHE.get() };
-    if cache.valid && cache.world == transform.world && cache.view == camera.view && cache.projection == camera.projection && cache.depth == camera.depth {
-        return cache.uniforms;
-    }
-    let m = nativeres_core::ge_math::combined(&transform.world, &camera.view, &camera.projection);
-    let float24 = |value: f32| f32::from_bits((value.to_bits() + 0x80) & 0xFFFF_FF00);
-    let (center, scale) = (float24(camera.depth[0] * 65535.0), float24(camera.depth[1] * 65535.0));
-    cache.uniforms = [[m[2], m[6], m[10], m[14]], [m[3], m[7], m[11], m[15]], [scale, center, 0.0, 0.0]];
-    cache.world = transform.world;
-    cache.view = camera.view;
-    cache.projection = camera.projection;
-    cache.depth = camera.depth;
-    cache.valid = true;
-    cache.uniforms
-}
 
 /// Floats of one light set (`GpuLights`), the lights uniform's size.
 const LIGHT_FLOATS: u32 = (core::mem::size_of::<GpuLights>() / 4) as u32;
@@ -6885,12 +6293,6 @@ fn light_set_number(frame: &Frame, set: u32) -> Option<&GpuLights> {
 /// z into clip z = 1 - 2z (w = 1), so z = (1 - d) / 2 gives clip z / w = d.
 fn gpu_depth(psp_depth: f32) -> f32 {
     (1.0 - psp_depth) * 0.5
-}
-
-/// A PSP depth d / 65535 (0..1) floored to a whole 16-bit unit, as the GE
-/// floors each vertex's depth (the truncation is a floor: d is never negative).
-fn floored_depth(psp_depth: f32) -> f32 {
-    (psp_depth.clamp(0.0, 1.0) * 65535.0) as u32 as f32 * (1.0 / 65535.0)
 }
 
 /// The triangle corners of a draw's index runs (type, count, first vertex).
@@ -7104,13 +6506,12 @@ pub fn psp_ram_for_gpu(address: u32) -> Option<&'static [u8]> {
 
 /// After `draw_state`: whether `draw` (its indices: `indices`) lies at one
 /// floored depth (core `plane_depth::depths`), which it then takes from the
-/// viewport. Not with the PSP-depth programs (God of War): they floor every
-/// vertex and pixel themselves. A draw of a frame still being recorded gets
+/// viewport. A draw of a frame still being recorded gets
 /// the answer it has in the finished one (`raw_window`, `indices`): one drawn
 /// with its float depth would not tie with the later ones at its depth.
 pub fn draw_plane(frame: &Frame, draw: &Draw, indices: DrawIndices) {
     use nativeres_core::plane_depth::{depths, Burst, Depths, Vertices};
-    if draw.tests & test_flags::DEPTH_TEST == 0 || crate::shaders::psp_depth() {
+    if draw.tests & test_flags::DEPTH_TEST == 0 {
         return; // (`draw_state` said none)
     }
     let vertices = if draw.flags & draw_flags::RAW_VERTICES != 0 {
@@ -7208,7 +6609,6 @@ pub fn draw_colored(frame: &Frame, draw: &Draw, indices: DrawIndices, part: Opti
 /// both programs made, the region clip free.
 pub fn can_draw_part() -> bool {
     let draws = draws();
-    draws.choose_programs();
     GPU_CLIP_ROWS.load(Ordering::Relaxed) <= 0
         && [stencil_tiles::UNTESTED, ReadVariant::Generic].iter().all(|&variant| draws.programs.read_program(false, false, variant).is_some())
 }
@@ -7269,7 +6669,6 @@ pub fn mip_test_default_bias() -> u32 {
 /// out and every frame was dropped as torn, 602 of 602).
 pub fn make_programs() {
     let draws = draws();
-    draws.choose_programs();
     draws.programs.textured_ready();
     // Uniform buffer 1 (the scissor's clip distances) bound before any
     // program reads it; the textured programs' `uGeGrid` likewise.
@@ -7323,8 +6722,8 @@ pub fn make_arenas(phycont: bool) {
             let point = draws.programs.raw_set(RawVariant::Lit1Point, RawColor::Any).ready()
                 && draws.programs.raw_set(RawVariant::Lit4Point, RawColor::Any).ready();
             nativeres_core::lighting::POINT_LIGHTS_GPU.store(point, Ordering::Relaxed);
-            // Texgen from the normal the same (its program writes no PSP depth).
-            let normal_texgen = !crate::shaders::psp_depth() && draws.programs.raw_set(RawVariant::NormalTexgen, RawColor::Any).ready();
+            // Texgen from the normal the same.
+            let normal_texgen = draws.programs.raw_set(RawVariant::NormalTexgen, RawColor::Any).ready();
             nativeres_core::transform::RAW_TEXGEN_NORMAL.store(normal_texgen, Ordering::Relaxed);
             crate::capture::set_zero_copy(arenas::map_psp_ram_for_gpu() as u32);
             // The index memo's corners, read in place (`index_memo`).

@@ -548,15 +548,6 @@ pub fn stencil_uniforms(state: Option<StencilState>) -> [[f32; 4]; 2] {
     [test, write]
 }
 
-/// The one uniform of a program that tests the stencil and writes a value
-/// (uStencilTest of nativeres_textured_read_f.cg READ_STENCIL with
-/// READ_STENCIL_TEST): the test's as above, its sign (z) times the value + 1.
-pub fn stencil_mark_uniform(state: Option<StencilState>) -> [f32; 4] {
-    let [mut test, write] = stencil_uniforms(state);
-    test[2] *= write[0] + 1.0;
-    test
-}
-
 /// Whether a draw sampling one of our render targets (a PSP framebuffer)
 /// sees the target's alpha, the PSP's stencil values. Not with the texture
 /// alpha switched off (texture function "RGB", `texture_flags::IGNORE_ALPHA`):
@@ -1117,12 +1108,6 @@ mod tests {
                     let masked = (stored & test[3] as u8) as f32;
                     let program_passes = (masked - test[0]) * (test[1] - masked) * test[2] >= 0.0;
                     assert_eq!(program_passes, state.passes(stored), "function {function} ref {reference:x} mask {mask:x} stored {stored:x}");
-                    // The programs that write a value too: both in one uniform.
-                    for value in [0u8, 0x10, 0xFF] {
-                        let mark = stencil_mark_uniform(Some(StencilState::new(Some((function, reference, mask)), Some(value))));
-                        assert_eq!((masked - mark[0]) * (mark[1] - masked) * mark[2] >= 0.0, program_passes);
-                        assert_eq!(mark[2].abs() - 1.0, value as f32);
-                    }
                 }
             }
         }

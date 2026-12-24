@@ -98,9 +98,7 @@ pub mod drain {
     pub const TEXTURE_RETIRED: u32 = 8;
     /// Debug unswizzle checks (`unswizzle`).
     pub const UNSWIZZLE_CHECK: u32 = 9;
-    /// A wide-target copy quad rewritten while an earlier scene may read it (`wide_targets`).
-    pub const WIDE_QUAD: u32 = 10;
-    pub const SITES: usize = 11;
+    pub const SITES: usize = 10;
 }
 
 /// `a` of a `span` point at its begin and end.

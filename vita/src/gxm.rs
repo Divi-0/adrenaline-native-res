@@ -29,8 +29,6 @@ pub const TEXTURE_TYPE_LINEAR_STRIDED: u32 = 0xC000_0000;
 pub const TEXTURE_FORMAT_U5U6U5_BGR: u32 = 0x0500_0000;
 pub const TEXTURE_FORMAT_U1U5U5U5_ABGR: u32 = 0x0400_0000;
 pub const TEXTURE_FORMAT_U4U4U4U4_ABGR: u32 = 0x0200_0000;
-/// 16 bits a channel, unsigned normalized (the wide textures, core `GpuFormat::Wide16`).
-pub const TEXTURE_FORMAT_U16U16U16U16_ABGR: u32 = 0x1C00_0000;
 /// One byte per texel, read as r (SCE_GXM_TEXTURE_FORMAT_U8_R).
 pub const TEXTURE_FORMAT_U8_R: u32 = 0;
 /// One 32-bit float per texel, read as r (SCE_GXM_TEXTURE_FORMAT_F32_R).

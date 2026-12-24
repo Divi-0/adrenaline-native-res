@@ -44,8 +44,7 @@ fn plain_programs_draw_the_same_picture() {
     for game in std::fs::read_dir(tests_dir().join("dumps")).into_iter().flatten().flatten() {
         for scene in std::fs::read_dir(game.path()).into_iter().flatten().flatten() {
             let path = scene.path();
-            // (God of War's program set has the centre texels in every program.)
-            if path.extension().is_some_and(|extension| extension == "bin") && !game.file_name().to_string_lossy().starts_with("gow_") {
+            if path.extension().is_some_and(|extension| extension == "bin") {
                 dumps.push((format!("{}/{}", game.file_name().to_string_lossy(), path.file_stem().unwrap().to_string_lossy()), path));
             }
         }
