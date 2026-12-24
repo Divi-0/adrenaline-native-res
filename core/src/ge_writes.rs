@@ -47,7 +47,8 @@ pub const DEFER_FROM_SOURCE: u32 = 2;
 
 /// `UPLOAD_READS`, with `SAMPLES_WHEN_ASKED`: the samples fall on the fields
 /// of the vertices asked for, the position always among them
-/// (`VertexFormat::field_samples`). Without it they are eight words spread
+/// (`VertexFormat::field_samples`), and a source that changed must read the
+/// same for a while (`TRIAL`). Without it the samples are eight words spread
 /// evenly over the source, which can be the same word of a vertex each time:
 /// God of War's loincloth, 128 vertices of 20 bytes, has a sample every 16
 /// vertices, all on the texture coordinates, which stay, while the game
@@ -94,9 +95,24 @@ pub const SOURCE_SAMPLES: usize = 512;
 #[derive(Clone, Copy)]
 struct SourceSample {
     source: u32,
-    bytes: u32,
+    /// Hash of the upload's length and the sampled words.
     sample: u32,
+    /// Uploads that must read the same after its last change before it
+    /// counts as steady again, and how many of them are still to come
+    /// (0: it is steady).
+    trial: u16,
+    left: u16,
 }
+
+/// The first and the longest `SourceSample::trial`: twice as long with every
+/// change that comes before the trial is over. A model loaded to the same
+/// place is drawn from there again after 8 uploads. God of War's loincloth
+/// has new positions at nearly every upload; where the game was late once
+/// and it read the same twice, it was drawn from memory the game wrote 18 ms
+/// later. Its trial soon is the longest (~20 minutes): not drawn in place
+/// when the player stands still either, so the first frame it moves again,
+/// which nobody can know at the capture, is right too.
+const TRIAL: core::ops::RangeInclusive<u16> = 8..=32_768;
 
 /// The blocks written by block transfers in the current frame.
 pub struct GeWrites {
@@ -146,7 +162,7 @@ impl GeWrites {
             redirect_count: 0,
             redirect_low: u32::MAX,
             redirect_high: 0,
-            sources: [SourceSample { source: 0, bytes: 0, sample: 0 }; SOURCE_SAMPLES],
+            sources: [SourceSample { source: 0, sample: 0, trial: 0, left: 0 }; SOURCE_SAMPLES],
             fields: SampledFields::NONE,
             called: [CalledList { address: 0, words: [0; CALLED_WORDS] }; MAX_CALLED_LISTS],
             called_count: 0,
@@ -167,9 +183,10 @@ impl GeWrites {
         }
     }
 
-    /// Notes `sample` for the upload source `source` of `bytes`; true if the
-    /// same source was noted before with the same size and sample.
-    fn note_source(&mut self, source: u32, bytes: u32, sample: u32) -> bool {
+    /// Notes `sample` for the upload source `source`; true if it is steady:
+    /// noted before with the same sample, and through its trial (`TRIAL`,
+    /// with `SAMPLES_FIELDS`) if it ever had another.
+    fn note_source(&mut self, source: u32, sample: u32) -> bool {
         const PROBES: usize = 8;
         let home = ((source >> 4) as usize).wrapping_mul(0x9E37_79B1) >> 7;
         let slot = (0..PROBES)
@@ -177,8 +194,18 @@ impl GeWrites {
             .find(|&slot| self.sources[slot].source == source || self.sources[slot].source == 0)
             .unwrap_or(home % SOURCE_SAMPLES);
         let known = self.sources[slot];
-        self.sources[slot] = SourceSample { source, bytes, sample };
-        known.source == source && known.bytes == bytes && known.sample == sample
+        let seen = known.source == source;
+        let same = seen && known.sample == sample;
+        let (trial, left) = if seen && !same {
+            let trial = known.trial.saturating_mul(2).clamp(*TRIAL.start(), *TRIAL.end());
+            (trial, trial)
+        } else if same && known.left > 1 {
+            (known.trial, known.left - 1)
+        } else {
+            (0, 0) // new, or the trial is over
+        };
+        self.sources[slot] = SourceSample { source, sample, trial, left };
+        same && (left == 0 || UPLOAD_READS.load(Relaxed) & SAMPLES_FIELDS == 0)
     }
 
     /// Forgets all writes and counts (frame end, reset).
@@ -347,8 +374,8 @@ impl<M: PspMemory> Overlaid<'_, M> {
         if !single_loads || self.inner.read_samples(source, &positions, &mut words).is_none() {
             words = positions.map(|position| self.inner.read_u32(source + 4 * position as u32).unwrap_or(0));
         }
-        let sample = words.iter().fold(0x811C_9DC5u32, |sample, &word| (sample ^ word).wrapping_mul(0x0100_0193));
-        self.writes.note_source(source, bytes, sample)
+        let sample = words.iter().fold(0x811C_9DC5 ^ bytes, |sample, &word| (sample ^ word).wrapping_mul(0x0100_0193));
+        self.writes.note_source(source, sample)
     }
 
     /// The written block's slot for `block_address`, taking a new one (a
@@ -889,6 +916,43 @@ mod tests {
             assert!(memory.redirect_write(VRAM, source, 2560));
             assert_eq!(memory.redirect_source(VRAM, 280, CLOTH), None, "frame {frame}");
             memory.writes.clear();
+        }
+    }
+
+    /// Uploads `source` with `value` in every word and asks for its place.
+    fn uploaded(writes: &mut GeWrites, inner: &mut TestMemory, source: u32, value: u32) -> bool {
+        inner.write(source, &[value; 640]);
+        let mut memory = Overlaid { writes, inner };
+        assert!(memory.redirect_write(VRAM, source, 2560));
+        let place = memory.redirect_source(VRAM, 280, CLOTH);
+        memory.writes.clear();
+        assert!(place.is_none() || place == Some(source));
+        place.is_some()
+    }
+
+    #[test]
+    fn a_source_that_keeps_changing_is_not_steady_when_it_pauses() {
+        // The loincloth reads the same twice where the game was late, and
+        // stays the same while the player stands still.
+        let (mut writes, mut inner) = (GeWrites::new(), TestMemory::default());
+        for value in (1..20).chain([20, 20, 21, 21, 21, 22]) {
+            assert!(!uploaded(&mut writes, &mut inner, 0x09E3_D210, value), "{value}");
+        }
+        for upload in 0..2_000 {
+            assert!(!uploaded(&mut writes, &mut inner, 0x09E3_D210, 22), "at rest, {upload}");
+        }
+        assert!(!uploaded(&mut writes, &mut inner, 0x09E3_D210, 23), "the first new frame");
+    }
+
+    #[test]
+    fn a_model_loaded_to_the_same_place_is_steady_again_soon() {
+        let (mut writes, mut inner) = (GeWrites::new(), TestMemory::default());
+        assert!(!uploaded(&mut writes, &mut inner, 0x08F5_0000, 0), "new");
+        for model in 0..50 {
+            for upload in 0..20 {
+                let (first, trial) = (model == 0, if model == 0 { 0 } else { 8 });
+                assert_eq!(uploaded(&mut writes, &mut inner, 0x08F5_0000, model), first || upload >= trial, "model {model}, upload {upload}");
+            }
         }
     }
 
