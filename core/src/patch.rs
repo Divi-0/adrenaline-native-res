@@ -1225,6 +1225,13 @@ impl<M: PspMemory> PspMemory for CurveMemory<'_, M> {
         !Self::is_own(address) && self.inner.defer_exact(address, bytes)
     }
 
+    fn defer_from(&mut self, address: u32, bytes: u32, exact: bool) -> Option<u32> {
+        if Self::is_own(address) {
+            return None;
+        }
+        self.inner.defer_from(address, bytes, exact)
+    }
+
     fn redirect_source(&mut self, address: u32, bytes: u32) -> Option<u32> {
         if Self::is_own(address) {
             return None;

@@ -15,6 +15,8 @@
 //! first. The copies are forgotten at the end of each frame: by then the
 //! real GE has done the transfers too.
 
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
 use crate::block_cache::{BLOCK_SIZE, BLOCK_WORDS};
 use crate::called_lists::{CalledList, CALLED_WORDS};
 use crate::memory::{physical, PspMemory, RAM_END, RAM_START};
@@ -25,6 +27,22 @@ const MAX_CALLED_LISTS: usize = 4;
 /// How many 1 KiB blocks the GE may write per frame before we stop
 /// following its writes. MTX's start gate: 4 transfers of ~1 KiB each.
 pub const MAX_WRITTEN_BLOCKS: usize = 32;
+
+/// How the capture reads what redirects supply (debug `uploadreads`; 0: as
+/// before 2026-12-24). The bytes are the same either way.
+pub static UPLOAD_READS: AtomicU32 = AtomicU32::new(SAMPLES_WHEN_ASKED | DEFER_FROM_SOURCE);
+
+/// `UPLOAD_READS`: a source is sampled (`SourceSample`) when something asks
+/// for it first, with single loads, not at every transfer through the block
+/// cache. God of War's fight: 116 of a frame's 300 uploads are asked for, and
+/// the samples of all of them filled ~1,200 lines of the block cache, a
+/// third of them (138 KiB) read for nothing else.
+pub const SAMPLES_WHEN_ASKED: u32 = 1;
+
+/// `UPLOAD_READS`: uploaded vertices are copied from the transfer's source by
+/// the copier or the recorder, like any others in main RAM
+/// (`PspMemory::defer_from`), not by the walk.
+pub const DEFER_FROM_SOURCE: u32 = 2;
 
 /// How many redirects (`Redirect`) a frame may hold at once. A new one
 /// drops the older ones it covers whole (`redirect_write`), so uploads
@@ -40,15 +58,23 @@ struct Redirect {
     start: u32,
     end: u32,
     source: u32,
-    /// Its source read the same when uploaded in an earlier frame
-    /// (`SourceSample`): model data, not rewritten every frame.
-    steady: bool,
+    steady: Steady,
+}
+
+/// Whether a redirect's source read the same when it was sampled before
+/// (`SourceSample`): model data, not rewritten every frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Steady {
+    /// Not sampled yet (`SAMPLES_WHEN_ASKED`).
+    Unknown,
+    No,
+    Yes,
 }
 
 /// Upload sources remembered across frames (`GeWrites::sources`).
 pub const SOURCE_SAMPLES: usize = 512;
 
-/// An upload's source with a sample of its words when last uploaded. God of
+/// An upload's source with a sample of its words when last asked for. God of
 /// War uploads ~340 sources per frame; over a second all but one read the
 /// same (models), one 2.5 KiB source changed every frame (2026-11-22). Only
 /// a steady source may be drawn from directly (`PspMemory::redirect_source`,
@@ -103,7 +129,7 @@ impl GeWrites {
             high: 0,
             transfers_done: 0,
             transfers_skipped: 0,
-            redirects: [Redirect { start: 0, end: 0, source: 0, steady: false }; MAX_REDIRECTS],
+            redirects: [Redirect { start: 0, end: 0, source: 0, steady: Steady::Unknown }; MAX_REDIRECTS],
             redirect_count: 0,
             redirect_low: u32::MAX,
             redirect_high: 0,
@@ -182,14 +208,13 @@ impl GeWrites {
     /// `redirected_run` with the redirect's index.
     fn redirected_run_at(&self, address: u32, bytes: u32) -> Option<(usize, u32)> {
         let end = address.checked_add(bytes)?;
+        // The newest that holds any of the bytes must hold them all: if it
+        // doesn't, it supplies only some of them.
         let index = self.redirects[..self.redirect_count]
             .iter()
-            .rposition(|redirect| address >= redirect.start && address < redirect.end)?;
-        let redirect = self.redirects[index];
-        let newer_overlap = self.redirects[index + 1..self.redirect_count]
-            .iter()
-            .any(|newer| newer.start < end && newer.end > address);
-        (end <= redirect.end && !newer_overlap && !self.blocks_overlap(address, bytes))
+            .rposition(|redirect| redirect.start < end && redirect.end > address)?;
+        let redirect = &self.redirects[index];
+        (redirect.start <= address && end <= redirect.end && !self.blocks_overlap(address, bytes))
             .then(|| (index, redirect.source + (address - redirect.start)))
     }
 
@@ -256,6 +281,20 @@ pub struct Overlaid<'a, M: PspMemory> {
 }
 
 impl<M: PspMemory> Overlaid<'_, M> {
+    /// Whether `bytes` bytes at `source` (an upload's source) read as when
+    /// they were sampled last (`GeWrites::note_source`), by eight words
+    /// spread over them. `single_loads`: read by themselves instead of
+    /// through the block cache (which reads the whole line of each).
+    fn sample_source(&mut self, source: u32, bytes: u32, single_loads: bool) -> bool {
+        let positions: [usize; 8] = core::array::from_fn(|k| (bytes / 4) as usize * k / 8);
+        let mut words = [0u32; 8];
+        if !single_loads || self.inner.read_samples(source, &positions, &mut words).is_none() {
+            words = positions.map(|position| self.inner.read_u32(source + 4 * position as u32).unwrap_or(0));
+        }
+        let sample = words.iter().fold(0x811C_9DC5u32, |sample, &word| (sample ^ word).wrapping_mul(0x0100_0193));
+        self.writes.note_source(source, bytes, sample)
+    }
+
     /// The written block's slot for `block_address`, taking a new one (a
     /// copy of what `inner` holds there; zeros where it can't be read) on
     /// the first write. `None` when all blocks are taken.
@@ -374,7 +413,31 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
             return None;
         }
         let (index, source) = self.writes.redirected_run_at(physical(address), bytes)?;
-        self.writes.redirects[index].steady.then_some(source)
+        let redirect = self.writes.redirects[index];
+        let steady = match redirect.steady {
+            Steady::Unknown => {
+                let steady = self.sample_source(redirect.source, redirect.end - redirect.start, true);
+                self.writes.redirects[index].steady = if steady { Steady::Yes } else { Steady::No };
+                steady
+            }
+            known => known == Steady::Yes,
+        };
+        steady.then_some(source)
+    }
+
+    /// What a redirect supplies whole: from its source, which PSP memory
+    /// holds. (Copied soon after the walk, like any vertices in main RAM; the
+    /// source need not be steady for that.) Not what lies in written blocks
+    /// or across redirects.
+    fn defer_from(&mut self, address: u32, bytes: u32, exact: bool) -> Option<u32> {
+        if !self.writes.overlaps(physical(address), bytes) {
+            return self.inner.defer_from(address, bytes, exact);
+        }
+        if UPLOAD_READS.load(Relaxed) & DEFER_FROM_SOURCE == 0 {
+            return None;
+        }
+        let source = self.writes.redirected_run(physical(address), bytes)?;
+        self.inner.defer_from(source, bytes, exact)
     }
 
     /// Not where a transfer wrote: PSP memory doesn't hold that yet.
@@ -447,12 +510,13 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
         // Older redirects inside the destination are never read again (the
         // newest covering an address supplies it): their places are freed.
         let covered = |redirect: &Redirect| redirect.start >= destination && redirect.end <= destination_end;
-        let live = &self.writes.redirects[..self.writes.redirect_count];
-        if self.writes.redirect_count - live.iter().filter(|redirect| covered(redirect)).count() >= MAX_REDIRECTS {
+        let count = self.writes.redirect_count;
+        let first_covered = self.writes.redirects[..count].iter().position(covered);
+        if count >= MAX_REDIRECTS && first_covered.is_none() {
             return false;
         }
-        let mut kept = 0;
-        for index in 0..self.writes.redirect_count {
+        let mut kept = first_covered.unwrap_or(count);
+        for index in kept..count {
             let redirect = self.writes.redirects[index];
             if !covered(&redirect) {
                 self.writes.redirects[kept] = redirect;
@@ -473,14 +537,14 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
                 }
             }
         }
-        // Eight words spread over the source, for `note_source`.
-        let mut sample = 0x811C_9DC5u32;
-        for k in 0..8 {
-            let word = self.inner.read_u32(source + ((bytes / 4) * k / 8) * 4).unwrap_or(0);
-            sample = (sample ^ word).wrapping_mul(0x0100_0193);
-        }
+        let steady = if UPLOAD_READS.load(Relaxed) & SAMPLES_WHEN_ASKED != 0 {
+            Steady::Unknown
+        } else if self.sample_source(source, bytes, false) {
+            Steady::Yes
+        } else {
+            Steady::No
+        };
         let writes = &mut *self.writes;
-        let steady = writes.note_source(source, bytes, sample);
         writes.redirects[writes.redirect_count] = Redirect { start: destination, end: destination_end, source, steady };
         writes.redirect_count += 1;
         writes.redirect_low = writes.redirect_low.min(destination);
@@ -605,6 +669,113 @@ mod tests {
         assert_eq!(memory.read_u32(far), Some(0xB000_0000));
         assert_eq!(memory.read_u32(far + 4), Some(99));
         assert_eq!(memory.read_u32(far + 8), Some(0xB000_0002));
+    }
+
+    /// `redirected_run_at` as it was before it looked for the newest redirect
+    /// holding any of the bytes: the newest holding the first one, and none
+    /// newer in the way.
+    fn redirected_run_by_first_byte(writes: &GeWrites, address: u32, bytes: u32) -> Option<(usize, u32)> {
+        let end = address + bytes;
+        let redirects = &writes.redirects[..writes.redirect_count];
+        let index = redirects.iter().rposition(|redirect| address >= redirect.start && address < redirect.end)?;
+        let newer_overlap = redirects[index + 1..].iter().any(|newer| newer.start < end && newer.end > address);
+        (end <= redirects[index].end && !newer_overlap && !writes.blocks_overlap(address, bytes))
+            .then(|| (index, redirects[index].source + (address - redirects[index].start)))
+    }
+
+    #[test]
+    fn a_run_is_found_and_places_are_freed_as_before() {
+        let mut seed = 0x1357_9BDFu32;
+        let mut random = move |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % below
+        };
+        let mut inner = TestMemory::default();
+        let mut writes = GeWrites::new();
+        let mut found = 0;
+        for round in 0..400 {
+            if round % 40 == 0 {
+                writes.clear();
+            }
+            let mut memory = Overlaid { writes: &mut writes, inner: &mut inner };
+            let (start, bytes) = (VRAM + 4 * random(256), 4 + 4 * random(128));
+            let mut kept: Vec<u32> = memory.writes.redirects[..memory.writes.redirect_count]
+                .iter()
+                .filter(|redirect| !(redirect.start >= start && redirect.end <= start + bytes))
+                .map(|redirect| redirect.source)
+                .collect();
+            let source = RAM_A + 0x1000 * round;
+            assert!(memory.redirect_write(start, source, bytes));
+            kept.push(source);
+            assert_eq!(writes.redirects[..writes.redirect_count].iter().map(|redirect| redirect.source).collect::<Vec<_>>(), kept);
+            for _ in 0..50 {
+                let (address, bytes) = (VRAM + 4 * random(400), 4 + 4 * random(40));
+                let run = writes.redirected_run_at(address, bytes);
+                assert_eq!(run, redirected_run_by_first_byte(&writes, address, bytes));
+                found += run.is_some() as u32;
+            }
+        }
+        assert!(found > 2000, "{found}");
+    }
+
+    /// Memory that counts what is read of it, and whose main RAM may be read
+    /// later.
+    #[derive(Default)]
+    struct Counting {
+        words: TestMemory,
+        reads: u32,
+        samples: u32,
+    }
+
+    impl PspMemory for Counting {
+        fn read_u32(&mut self, address: u32) -> Option<u32> {
+            self.reads += 1;
+            self.words.read_u32(address)
+        }
+        fn read_samples(&mut self, address: u32, positions: &[usize], out: &mut [u32]) -> Option<()> {
+            self.samples += 1;
+            self.words.read_samples(address, positions, out)
+        }
+        fn defer(&mut self, address: u32, _bytes: u32) -> bool {
+            address >= RAM_START
+        }
+    }
+
+    #[test]
+    fn a_source_is_sampled_once_and_only_when_asked_for() {
+        let mut inner = Counting::default();
+        inner.words.write(RAM_A, &[7; 256]);
+        inner.words.write(RAM_B, &[8; 256]);
+        let mut writes = GeWrites::new();
+        for frame in 0..2 {
+            let mut memory = Overlaid { writes: &mut writes, inner: &mut inner };
+            assert!(memory.redirect_write(VRAM, RAM_A, 1024));
+            assert!(memory.redirect_write(VRAM + 0x1000, RAM_B, 1024)); // nobody asks
+            assert_eq!(memory.inner.samples, frame);
+            for part in 0..4 {
+                assert_eq!(memory.redirect_source(VRAM + 64 * part, 64), (frame > 0).then_some(RAM_A + 64 * part));
+            }
+            writes.clear();
+        }
+        assert_eq!((inner.samples, inner.reads), (2, 0));
+    }
+
+    #[test]
+    fn uploaded_bytes_are_read_later_from_their_source() {
+        let mut inner = Counting::default();
+        let mut writes = GeWrites::new();
+        let mut memory = Overlaid { writes: &mut writes, inner: &mut inner };
+        assert!(memory.redirect_write(VRAM, RAM_A, 1024));
+        assert!(memory.redirect_write(VRAM + 512, RAM_B, 1024));
+        assert_eq!(memory.defer_from(VRAM + 16, 64, false), Some(RAM_A + 16));
+        assert_eq!(memory.defer_from(0x4000_0000 | (VRAM + 520), 64, true), Some(RAM_B + 8), "the newer one, any mirror");
+        assert_eq!(memory.defer_from(VRAM + 500, 64, false), None, "across both");
+        assert_eq!(memory.defer_from(RAM_B + 4, 64, false), Some(RAM_B + 4), "no upload there");
+        assert_eq!(memory.defer_from(VRAM + 0x4000, 64, false), None, "VRAM this memory can't defer");
+        assert!(memory.write_u32(VRAM + 32, 1));
+        assert_eq!(memory.defer_from(VRAM + 16, 64, false), None, "a copied word among them");
     }
 
     #[test]
