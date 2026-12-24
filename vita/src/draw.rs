@@ -36,6 +36,7 @@ use nativeres_core::frame::{
     write_strip_list,
 };
 use nativeres_core::texture;
+use nativeres_core::light_kind::{self, LightKinds};
 use nativeres_core::opaque_source::{
     alpha_test_is_one_sided, alpha_test_lets_255_pass, for_opaque_source, lowest_vertex_alpha, raw_vertex_span, samples_only_rows, used_alphas_reach, used_alphas_reach_batched,
 
@@ -183,6 +184,9 @@ pub mod memos {
     /// No texture asked for its size where no setting needs it (core
     /// `ge_grid::asks_textures`).
     pub const NO_FILTER: u32 = 1024;
+    /// A draw's kind by what is asked of its light set and texture (core
+    /// `light_kind`), not by which they are.
+    pub const FEWER_KINDS: u32 = 2048;
 }
 
 pub(crate) fn draw_memo(bit: u32) -> bool {
@@ -350,7 +354,7 @@ pub static RAW_PLAIN: AtomicI32 = AtomicI32::new(1);
 /// the plain and the full program, as before. 1 = on (default).
 pub static RAW_VARIANTS: AtomicI32 = AtomicI32::new(1);
 
-/// Lit one- and four-bone draws whose light set is flat (`flat_lights`) get
+/// Lit one- and four-bone draws whose light set is flat (core `light_kind::is_flat`) get
 /// the flat programs (`RawVariant::Lit1Flat` / `Lit4Flat`: no pow, three
 /// lights; the same picture). 1 = on (default), 0 = the general ones.
 pub static RAW_FLAT_LIGHTS: AtomicI32 = AtomicI32::new(1);
@@ -1810,7 +1814,7 @@ fn separate_specular(frame: &Frame, draw: &Draw) -> bool {
     } else {
         None
     };
-    lights.is_some_and(|lights| lights.material_specular[3] > 0.5)
+    lights.is_some_and(light_kind::separates_specular)
 }
 
 /// Whether `draw`'s fragments can get a specular part (vSpecular other than
@@ -1829,7 +1833,7 @@ fn specular_part(frame: &Frame, draw: &Draw) -> bool {
     } else {
         None
     };
-    lights.is_some_and(|lights| lights.material_specular[3] > 0.5 && lights.specular.iter().any(|light| light[3] > 0.5))
+    lights.is_some_and(light_kind::has_specular_part)
 }
 
 /// Measuring only (0 = off): our scene draws only
@@ -2506,6 +2510,9 @@ const NO_KIND: DrawKind = DrawKind {
 /// Speed has 26). Display thread only.
 static KINDS: SingleThreaded<Kept<8, 128, DrawKind>> = SingleThreaded::new(Kept::new(NO_KIND));
 
+/// The kinds of the scene's light sets, for `KINDS`. Display thread only.
+static LIGHT_KINDS: SingleThreaded<LightKinds> = SingleThreaded::new(LightKinds::new());
+
 /// The program's colour scale and fog colour: rgb the fog colour as the
 /// GE's 8-bit values (0..255, as `GeShade` computes with them), a colour
 /// scale 2 with colour doubling (the shader clamps the result, like the PSP).
@@ -2565,6 +2572,7 @@ impl Draws {
             KINDS.get().forget();
             NEAR_FOUND.get().forget();
             RAW_CHOICES.get().forget();
+            LIGHT_KINDS.get().forget();
         }
     }
 
@@ -3667,11 +3675,11 @@ impl Draws {
         // `LightingRegisters::raw_ready`: at most four bones; recorded
         // so only while they exist, `make_arenas`).
         let point = lit_with_lights
-            && frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(has_point_lights);
+            && frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(light_kind::has_point_lights);
         if point {
             variant = variant.point();
         } else if variant != variant.flat() && RAW_FLAT_LIGHTS.load(Ordering::Relaxed) != 0 {
-            let flat = frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(flat_lights);
+            let flat = frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(light_kind::is_flat);
             if flat && self.programs.raw_set(variant.flat(), RawColor::Any).ready() {
                 variant = variant.flat();
             }
@@ -5439,6 +5447,16 @@ impl Draws {
             return None;
         }
         let light_set = frame.raw_transform(draw.transform)?.light_set;
+        let (lights, opaque_rows, lowest_alpha) = if draw_memo(memos::FEWER_KINDS) {
+            // Safe: display thread only.
+            let lights = unsafe { LIGHT_KINDS.get() }.of(light_set, || light_set_number(frame, light_set as u32));
+            // (Of a raw draw only textures opaque in every row count,
+            // `samples_opaque_rows`; the lowest alpha is an alpha test's.)
+            let all_opaque = if opaque_rows == ALL_ROWS_OPAQUE { ALL_ROWS_OPAQUE } else { 0 };
+            (lights as u32, all_opaque, if draw.tests & test_flags::ALPHA_TEST != 0 { lowest_alpha } else { 0 })
+        } else {
+            (light_set as u32, opaque_rows, lowest_alpha)
+        };
         let words = [
             flags & !FREE,
             draw.blend,
@@ -5446,7 +5464,7 @@ impl Draws {
             if flags & draw_flags::FOG != 0 { draw.fog_color } else { 0 },
             draw.vertex_format,
             draw.raw_colors,
-            light_set as u32 | (opaque_rows as u32) << 16,
+            lights | (opaque_rows as u32) << 16,
             lowest_alpha as u32 | ((draw.framebuffer == shown_framebuffer_of(frame)) as u32) << 8 | (clips as u32) << 13,
         ];
         Some((nativeres_core::kept::hash(words), words))
@@ -6506,23 +6524,6 @@ fn raw_variant(weights: u32, lit_with_lights: bool, plain: bool, variants: bool)
             _ => RawVariant::Full,
         }
     }
-}
-
-/// Whether the flat programs (`RawVariant::Lit1Flat` / `Lit4Flat`,
-/// nativeres_raw_v.cg RAW_FLAT_LIGHTS) light with `lights` exactly as the
-/// general ones: the specular coefficient is 0 or less (the GE's pow is 1
-/// for every light) and the fourth light is all zeros (direction, colours,
-/// flags: it adds exactly 0; unused lights are zeros, `Lights::gpu`).
-fn flat_lights(lights: &GpuLights) -> bool {
-    let coefficient = lights.emissive[3];
-    let zeros = |values: &[f32; 4]| values.iter().all(|value| value.to_bits() == 0);
-    coefficient <= 0.0 && zeros(&lights.to_light[3]) && zeros(&lights.diffuse[3]) && zeros(&lights.specular[3])
-}
-
-/// Whether a light set has point lights (`GpuLights::to_light` w 1): only
-/// the point-light programs light with it.
-fn has_point_lights(lights: &GpuLights) -> bool {
-    lights.to_light.iter().any(|light| light[3] > 0.5)
 }
 
 /// The raw programs' uniforms beyond the ones the sprite program shares

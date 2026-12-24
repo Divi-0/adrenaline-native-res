@@ -70,6 +70,7 @@ pub mod hidden_draws;
 pub mod index_memo;
 pub mod kept;
 pub mod late_sky;
+pub mod light_kind;
 pub mod lighting;
 pub mod line;
 pub mod list_memo;
