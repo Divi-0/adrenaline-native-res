@@ -121,9 +121,8 @@ impl Lanes {
 /// line of the A9).
 const AHEAD: usize = 8;
 
-/// All of `corners`, placed, into `out` (as long). `ahead`: the lines
-/// written are asked for ahead too (`out` in cached memory).
-pub fn place_all(corners: &[FrameVertex], out: &mut [FrameVertex], placing: &Placing, ahead: bool) {
+/// All of `corners`, placed, into `out` (as long).
+pub fn place_all(corners: &[FrameVertex], out: &mut [FrameVertex], placing: &Placing) {
     let lanes = placing.lanes();
     let count = corners.len().min(out.len());
     let (from, to) = (corners.as_ptr(), out.as_mut_ptr());
@@ -133,10 +132,6 @@ pub fn place_all(corners: &[FrameVertex], out: &mut [FrameVertex], placing: &Pla
         let next = (n + 1).min(count - 1);
         crate::texture::prefetch_line(from.wrapping_add(n + AHEAD) as *const u8);
         crate::texture::prefetch_line(from.wrapping_add(n + AHEAD + 1) as *const u8);
-        if ahead {
-            crate::texture::prefetch_line(to.wrapping_add(n + AHEAD) as *const u8);
-            crate::texture::prefetch_line(to.wrapping_add(n + AHEAD + 1) as *const u8);
-        }
         // Safe: both below `count`, in both slices.
         unsafe { lanes.pair(from.add(n), from.add(next), to.add(n), to.add(next)) };
         n += 2;
@@ -145,17 +140,14 @@ pub fn place_all(corners: &[FrameVertex], out: &mut [FrameVertex], placing: &Pla
 
 /// The corners `indices` name, placed, into their places in `out`; the
 /// others' places stay as they are (nothing may read them). Indices past
-/// either slice are left out. (`ahead` as in `place_all`.)
-pub fn place_used(corners: &[FrameVertex], indices: &[u16], out: &mut [FrameVertex], placing: &Placing, ahead: bool) {
+/// either slice are left out.
+pub fn place_used(corners: &[FrameVertex], indices: &[u16], out: &mut [FrameVertex], placing: &Placing) {
     let lanes = placing.lanes();
     let count = corners.len().min(out.len());
     let (from, to) = (corners.as_ptr(), out.as_mut_ptr());
     for (n, pair) in indices.chunks(2).enumerate() {
-        if let Some(&next) = indices.get(2 * n + AHEAD) {
-            crate::texture::prefetch_line(from.wrapping_add(next as usize) as *const u8);
-            if ahead {
-                crate::texture::prefetch_line(to.wrapping_add(next as usize) as *const u8);
-            }
+        if let Some(&ahead) = indices.get(2 * n + AHEAD) {
+            crate::texture::prefetch_line(from.wrapping_add(ahead as usize) as *const u8);
         }
         let (a, b) = (pair[0] as usize, pair[pair.len() - 1] as usize);
         if a < count && b < count {
@@ -255,7 +247,7 @@ mod tests {
         for placing in placings() {
             for part in [&corners[..], &corners[..2], &corners[..1], &corners[..0]] {
                 let mut out = vec![FrameVertex::default(); part.len()];
-                place_all(part, &mut out, &placing, part.len() % 2 == 0);
+                place_all(part, &mut out, &placing);
                 for (k, (out, corner)) in out.iter().zip(part).enumerate() {
                     assert_eq!(bits(out), bits(&placing.corner(corner)), "{placing:?} corner {k} {corner:?}");
                 }
@@ -271,7 +263,7 @@ mod tests {
         let indices = [5u16, 6, 7, 5, 100, 101, 102, 60_000, 9];
         for placing in placings() {
             let mut out = vec![untouched; corners.len()];
-            place_used(&corners, &indices, &mut out, &placing, true);
+            place_used(&corners, &indices, &mut out, &placing);
             for (k, (out, corner)) in out.iter().zip(&corners).enumerate() {
                 let expected = if indices.contains(&(k as u16)) { placing.corner(corner) } else { untouched };
                 assert_eq!(bits(out), bits(&expected), "{placing:?} corner {k}");

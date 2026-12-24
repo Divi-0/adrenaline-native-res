@@ -538,13 +538,6 @@ pub static ZERO_ALPHA: AtomicI32 = AtomicI32::new(1);
 /// either way.
 pub static BLACK_CODES: AtomicBool = AtomicBool::new(true);
 
-/// Debug "cornersonce 0|1": the cull of `ZERO_ALPHA` reads a corner of a
-/// triangle list again for the next triangle that has it, and works its
-/// texture coordinates out one at a time (0), or keeps the last triangle's
-/// corners and does both at once (1, the default; core
-/// `TexelTest::raw_corner`). The same triangles either way.
-pub static CORNERS_ONCE: AtomicBool = AtomicBool::new(true);
-
 /// Debug "blacktiles 0|1": where the triangles `cull_black_triangles` keeps
 /// are large, they are drawn only in the tiles of GXM's region clip in which they
 /// can sample non-black texels (1, the default; core
@@ -784,7 +777,7 @@ fn texel_test(frame: &Frame, draw: &Draw) -> Option<zero_alpha::TexelTest<'stati
 /// The cull of index runs `runs` written out as a triangle list of
 /// `length` indices into `room` (as `draw_indices` does without strips),
 /// into `out`; None where the list doesn't fit the room.
-fn runs_as_list<C: Copy>(
+fn runs_as_list<C>(
     runs: &[u16],
     room: &mut core::mem::MaybeUninit<[u16; ZERO_ALPHA_MOST_INDICES]>,
     length: usize,
@@ -797,12 +790,12 @@ fn runs_as_list<C: Copy>(
     }
     let list = index_room(room, length);
     write_runs(runs, list);
-    zero_alpha::cull_list_by(list, CORNERS_ONCE.load(Ordering::Relaxed), corner, gone, out)
+    zero_alpha::cull_list_by(list, corner, gone, out)
 }
 
 /// `runs_as_list` for a memo strip (`MEMO_STRIP`): its triangles written
 /// out (core `strip_list`, `length` corners), then culled as a list.
-fn strip_as_list<C: Copy>(
+fn strip_as_list<C>(
     strip: &[u16],
     room: &mut core::mem::MaybeUninit<[u16; ZERO_ALPHA_MOST_INDICES]>,
     length: usize,
@@ -815,7 +808,7 @@ fn strip_as_list<C: Copy>(
     }
     let list = index_room(room, length);
     write_strip_list(strip, list);
-    zero_alpha::cull_list_by(list, CORNERS_ONCE.load(Ordering::Relaxed), corner, gone, out)
+    zero_alpha::cull_list_by(list, corner, gone, out)
 }
 
 /// The first `count` indices of `room` (at most its length), set to 0 and
@@ -3826,26 +3819,16 @@ impl Draws {
             Some(texels) => texels.corner(zero, uv),
             None => zero_alpha::Corner::alpha_only(zero),
         };
-        let once = CORNERS_ONCE.load(Ordering::Relaxed);
-        let make_raw = |zero: bool, uvs: &Option<zero_alpha::RawUv>, bytes: &[u8], vertex: u16| match (&texels, uvs) {
-            (Some(texels), Some(uvs)) if once => texels.raw_corner(zero, uvs, bytes, vertex),
-            (Some(texels), Some(uvs)) => texels.corner(zero, uvs.uv(bytes, vertex)),
-            _ => zero_alpha::Corner::alpha_only(zero),
-        };
-        let asked = core::cell::Cell::new(0u32);
-        let corner = |vertex: u16| {
-            asked.set(asked.get() + 1);
-            match (&mut window, &raw) {
-                (Some(window), Some((alphas, uvs, _, _))) => match window.at(vertex) {
-                    Some(bytes) => make_raw(alphas.is_some_and(|alphas| alphas.over(bytes).is_zero(0)), uvs, bytes, 0),
-                    None => zero_alpha::Corner::alpha_only(false),
-                },
-                (_, Some((alphas, uvs, bytes, _))) => make_raw(alphas.is_some_and(|alphas| alphas.is_zero(vertex)), uvs, bytes, vertex),
-                (_, None) => match own.get(vertex as usize) {
-                    Some(vertex) => make(vertex.color >> 24 == 0, Some([vertex.u, vertex.v])),
-                    None => zero_alpha::Corner::alpha_only(false),
-                },
-            }
+        let corner = |vertex: u16| match (&mut window, &raw) {
+            (Some(window), Some((alphas, uvs, _, _))) => match window.at(vertex) {
+                Some(bytes) => make(alphas.is_some_and(|alphas| alphas.over(bytes).is_zero(0)), uvs.and_then(|uvs| uvs.uv(bytes, 0))),
+                None => zero_alpha::Corner::alpha_only(false),
+            },
+            (_, Some((alphas, uvs, bytes, _))) => make(alphas.is_some_and(|alphas| alphas.is_zero(vertex)), uvs.and_then(|uvs| uvs.uv(bytes, vertex))),
+            (_, None) => match own.get(vertex as usize) {
+                Some(vertex) => make(vertex.color >> 24 == 0, Some([vertex.u, vertex.v])),
+                None => zero_alpha::Corner::alpha_only(false),
+            },
         };
         // Three corners of alpha 0, or only transparent texels between them.
         let (by_texels, any_gone) = (core::cell::Cell::new(0u32), core::cell::Cell::new(false));
@@ -3914,13 +3897,12 @@ impl Draws {
             runs_as_list(stored, &mut written_out, list_length, &mut corner, &mut gone, local)
         } else {
             // The frame's own triangle list.
-            zero_alpha::cull_list_by(stored, once, &mut corner, &mut gone, local)
+            zero_alpha::cull_list_by(stored, &mut corner, &mut gone, local)
         };
         if let Some(window) = &window {
             stats().alpha0_fills += window.fills;
             stats().alpha0_fill_bytes += window.fill_bytes;
         }
-        stats().alpha0_corners += asked.get();
         if texels.is_some() {
             stats().texel0_draws += 1;
             stats().texel0_culled += by_texels.get();
@@ -4096,13 +4078,12 @@ impl Draws {
         if CORNER_RUNS.load(Ordering::Relaxed) != 0 {
             let (centre, ways) = positions.unwrap_or((None, (false, false)));
             let placing = Placing { centre, ways, uv_scale, uv_shift };
-            let ahead = CORNER_RUNS.load(Ordering::Relaxed) & 4 != 0;
             match used {
                 Some(used) if used.len() < vertices.len() => {
-                    corner_run::place_used(vertices, used, out, &placing, ahead);
+                    corner_run::place_used(vertices, used, out, &placing);
                     stats().corners_left += (vertices.len() - used.len()) as u32;
                 }
-                _ => corner_run::place_all(vertices, out, &placing, ahead),
+                _ => corner_run::place_all(vertices, out, &placing),
             }
             stats().corners_placed += vertices.len() as u32;
             return Some(out);
