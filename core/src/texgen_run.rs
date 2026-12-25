@@ -208,7 +208,7 @@ impl TexgenKernel {
 /// Four f32 lanes: NEON on the Vita.
 #[cfg(target_arch = "arm")]
 #[derive(Clone, Copy)]
-pub(crate) struct F4(core::arch::arm::float32x4_t);
+pub(crate) struct F4(pub(crate) core::arch::arm::float32x4_t);
 
 // Safe throughout: the Vita's Cortex-A9 has NEON (the target enables it);
 // loads and stores touch exactly the lanes' memory.
@@ -299,7 +299,7 @@ impl F4 {
 
     /// The lanes as VFP values (the same registers: no memory).
     #[inline(always)]
-    fn lanes(self) -> [f32; 4] {
+    pub(crate) fn lanes(self) -> [f32; 4] {
         use core::arch::arm::vgetq_lane_f32;
         unsafe { [vgetq_lane_f32::<0>(self.0), vgetq_lane_f32::<1>(self.0), vgetq_lane_f32::<2>(self.0), vgetq_lane_f32::<3>(self.0)] }
     }
@@ -318,7 +318,7 @@ impl F4 {
     /// The three floats at each of `at` (4-byte aligned): the first of each,
     /// the second, the third.
     #[inline(always)]
-    unsafe fn gather_xyz(at: [*const f32; 4]) -> [F4; 3] {
+    pub(crate) unsafe fn gather_xyz(at: [*const f32; 4]) -> [F4; 3] {
         use core::arch::arm::{float32x4x3_t, vdupq_n_f32, vld3q_lane_f32};
         let zero = vdupq_n_f32(0.0);
         let v = vld3q_lane_f32::<0>(at[0], float32x4x3_t(zero, zero, zero));
@@ -330,7 +330,7 @@ impl F4 {
 
     /// The u16s at `at` (2-byte aligned), each `as f32`.
     #[inline(always)]
-    unsafe fn gather_u16(at: [*const u16; 4]) -> F4 {
+    pub(crate) unsafe fn gather_u16(at: [*const u16; 4]) -> F4 {
         use core::arch::arm::{vcvtq_f32_u32, vdup_n_u16, vld1_lane_u16, vmovl_u16};
         let v = vld1_lane_u16::<0>(at[0], vdup_n_u16(0));
         let v = vld1_lane_u16::<1>(at[1], v);
@@ -355,9 +355,36 @@ impl F4 {
         unsafe { F4(core::arch::arm::vminq_f32(self.0, other.0)) }
     }
 
+    /// The larger one per lane (NaN: NaN).
+    #[inline(always)]
+    pub(crate) fn max(self, other: F4) -> F4 {
+        unsafe { F4(core::arch::arm::vmaxq_f32(self.0, other.0)) }
+    }
+
     #[inline(always)]
     pub(crate) fn mul(self, other: F4) -> F4 {
         unsafe { F4(core::arch::arm::vmulq_f32(self.0, other.0)) }
+    }
+
+    /// 1 / self to ~22 bits.
+    #[inline(always)]
+    pub(crate) fn inverse_estimate(self) -> F4 {
+        use core::arch::arm::{vmulq_f32, vrecpeq_f32, vrecpsq_f32};
+        unsafe {
+            let guess = vrecpeq_f32(self.0);
+            let guess = vmulq_f32(guess, vrecpsq_f32(guess, self.0));
+            F4(vmulq_f32(guess, vrecpsq_f32(guess, self.0)))
+        }
+    }
+
+    /// The floats at `at` (4-byte aligned).
+    #[inline(always)]
+    pub(crate) unsafe fn gather(at: [*const f32; 4]) -> F4 {
+        use core::arch::arm::{vdupq_n_f32, vld1q_lane_f32};
+        let v = vld1q_lane_f32::<0>(at[0], vdupq_n_f32(0.0));
+        let v = vld1q_lane_f32::<1>(at[1], v);
+        let v = vld1q_lane_f32::<2>(at[2], v);
+        F4(vld1q_lane_f32::<3>(at[3], v))
     }
 
     /// self x n.
@@ -565,7 +592,7 @@ impl F4 {
     }
 
     #[inline(always)]
-    fn lanes(self) -> [f32; 4] {
+    pub(crate) fn lanes(self) -> [f32; 4] {
         self.0
     }
 
@@ -575,12 +602,12 @@ impl F4 {
     }
 
     #[inline(always)]
-    unsafe fn gather_xyz(at: [*const f32; 4]) -> [F4; 3] {
+    pub(crate) unsafe fn gather_xyz(at: [*const f32; 4]) -> [F4; 3] {
         [0, 1, 2].map(|row| F4(at.map(|at| at.add(row).read_unaligned())))
     }
 
     #[inline(always)]
-    unsafe fn gather_u16(at: [*const u16; 4]) -> F4 {
+    pub(crate) unsafe fn gather_u16(at: [*const u16; 4]) -> F4 {
         F4(at.map(|at| at.read_unaligned() as f32))
     }
 
@@ -605,8 +632,23 @@ impl F4 {
     }
 
     #[inline(always)]
+    pub(crate) fn max(self, other: F4) -> F4 {
+        self.zip(other, |a, b| if a > b || a.is_nan() { a } else { b })
+    }
+
+    #[inline(always)]
     pub(crate) fn mul(self, other: F4) -> F4 {
         self.zip(other, |a, b| a * b)
+    }
+
+    #[inline(always)]
+    pub(crate) fn inverse_estimate(self) -> F4 {
+        F4(self.0.map(|a| 1.0 / a))
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn gather(at: [*const f32; 4]) -> F4 {
+        F4(at.map(|at| at.read_unaligned()))
     }
 
     #[inline(always)]

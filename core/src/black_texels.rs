@@ -140,6 +140,10 @@ impl Rect {
 /// (`COPY_MARGIN`). Off: as before 2026-12-23, to compare; the pictures are the same.
 pub static CLOSE_PARTS: AtomicBool = AtomicBool::new(true);
 
+/// A raw draw's box from four corners at a time (`corner_box`; debug
+/// `blackbox`, on), or one after another.
+pub static BOX_BY_FOUR: AtomicBool = AtomicBool::new(true);
+
 /// How many painted parts `TargetContents` keeps apart; more are merged.
 /// (God of War: nine blob draws into seven tiles a frame.)
 pub const PAINTED_PARTS: usize = 16;
@@ -383,7 +387,7 @@ fn finite_bits(bits: u32) -> bool {
 /// A finite float's bits as an i32 that orders as the float does (-0
 /// just below +0): integer compares instead of float ones.
 #[inline]
-fn order_key(bits: u32) -> i32 {
+pub(crate) fn order_key(bits: u32) -> i32 {
     let signed = bits as i32;
     if signed < 0 {
         signed ^ 0x7FFF_FFFF
@@ -393,7 +397,7 @@ fn order_key(bits: u32) -> i32 {
 }
 
 /// The float of an `order_key`.
-fn from_order_key(key: i32) -> f32 {
+pub(crate) fn from_order_key(key: i32) -> f32 {
     f32::from_bits(order_key(key as u32) as u32)
 }
 
@@ -456,6 +460,15 @@ fn raw_box(frame: &Frame, draw: &Draw, in_place: Option<InPlace>) -> Option<[f32
     if end - first > MOST_RAW_VERTICES {
         return None;
     }
+    let layout = format.layout();
+    let stride = layout.size as usize;
+    // (A vertex's last field is its position.)
+    let at = layout.position_offset as usize;
+    let mut vertices = Reader::new(bytes, burst, (end as usize - 1) * stride + at + 12);
+    if BOX_BY_FOUR.load(Ordering::Relaxed) {
+        let bones = if skinned { bones } else { &[] };
+        return crate::corner_box::edges(&mut vertices, crate::corner_box::Fields { stride, position: at }, (first, end), bones, transform, camera);
+    }
     // Model space to clip x, y and w: projection x view x world, then the bones.
     let rows = |rows: [&[f32; 4]; 3], by: &[[f32; 4]; 3], w: [f32; 3]| {
         let mut out = [[0.0f32; 4]; 3];
@@ -478,11 +491,6 @@ fn raw_box(frame: &Frame, draw: &Draw, in_place: Option<InPlace>) -> Option<[f32
             *matrix = rows([&world[0], &world[1], &world[2]], &[row(0), row(1), row(2)], world.map(|row| row[3]));
         }
     }
-    let layout = format.layout();
-    let stride = layout.size as usize;
-    // (A vertex's last field is its position.)
-    let at = layout.position_offset as usize;
-    let mut vertices = Reader::new(bytes, burst, (end as usize - 1) * stride + at + 12);
     let mut corners = Corners::new(&matrices[..count], camera.viewport);
     for vertex in first as usize..end as usize {
         let vertex = vertices.get(vertex * stride, at + 12)?;
