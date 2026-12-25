@@ -190,6 +190,9 @@ pub mod memos {
     /// A draw's kind by what is asked of its light set and texture (core
     /// `light_kind`), not by which they are.
     pub const FEWER_KINDS: u32 = 2048;
+    /// A raw draw in the state of an earlier one goes straight to its
+    /// programs (`Draws::draw_straight`).
+    pub const STRAIGHT: u32 = 4096;
 }
 
 pub(crate) fn draw_memo(bit: u32) -> bool {
@@ -2491,6 +2494,8 @@ struct DrawKind {
     dither: bool,
     /// The program is the generic frame-read one (renderstats `generic_draws`).
     generic: bool,
+    /// `Draws::goes_straight`.
+    straight: bool,
     uniforms: KindUniforms,
 }
 
@@ -2523,6 +2528,7 @@ const NO_KIND: DrawKind = DrawKind {
     linear: false,
     dither: false,
     generic: false,
+    straight: false,
     uniforms: KindUniforms::AsksFog,
 };
 
@@ -5182,13 +5188,14 @@ impl Draws {
                     if let Some(uniforms) = uniforms {
                         // Safe: display thread only.
                         let kinds = unsafe { KINDS.get() };
+                        let straight = self.goes_straight(frame, draw);
                         if let Some(proven) = fog_answer.filter(|_| fog_asked_first) {
-                            kinds.keep(hash, words, NO_KIND);
+                            kinds.keep(hash, words, DrawKind { straight, ..NO_KIND });
                             words[7] |= fog_answer_bits(proven);
                             hash = nativeres_core::kept::hash(words);
                         }
                         let dither = read && matches!(read_variant, ReadVariant::Fast { dither: true, .. });
-                        kinds.keep(hash, words, DrawKind { set, program, fragment: plain_fragment, linear, dither, generic: read && read_variant == ReadVariant::Generic, uniforms });
+                        kinds.keep(hash, words, DrawKind { set, program, fragment: plain_fragment, linear, dither, generic: read && read_variant == ReadVariant::Generic, straight, uniforms });
                     }
                 }
             }
@@ -5523,7 +5530,37 @@ impl Draws {
             | draw_flags::MIPS
             | draw_flags::MIP_LINEAR
             | draw_flags::MIP_BIAS_MASK;
-        let flags = draw.flags;
+        // Taken apart whole: a field added to `Draw` doesn't compile until it
+        // has its place here, in the words below or among those that
+        // `draw_known_kind` and `draw_straight` take from each draw anew. (A new
+        // flag is part of the words unless it is put into `FREE`.)
+        let Draw {
+            flags,
+            blend,
+            tests,
+            fog_color,
+            vertex_format,
+            raw_colors,
+            // Whether it is the shown one.
+            framebuffer,
+            // What its lights ask of the program; the object itself anew
+            // (`look`, `near_pieces`, `use_raw_transform`), as its bones.
+            transform,
+            bones: _,
+            // Its opaque rows and lowest alpha; the texture itself anew
+            // (`use_draw_texture`).
+            texture: _,
+            // Whether it clips inside a tile (`set_scissor`, before this).
+            scissor_left: _,
+            scissor_top: _,
+            scissor_right: _,
+            scissor_bottom: _,
+            // Anew (`draw_indices`, `draw_known_kind`, `near_pieces`).
+            first_vertex: _,
+            vertex_count: _,
+            first_index: _,
+            index_count: _,
+        } = *draw;
         // (Under a scissor inside a tile the vertex program is another one,
         // `raw_program`; the slot itself is bound for each draw.)
         let clips = self.state.clip_slot != Some(0);
@@ -5535,28 +5572,124 @@ impl Draws {
         {
             return None;
         }
-        let light_set = frame.raw_transform(draw.transform)?.light_set;
+        let light_set = frame.raw_transform(transform)?.light_set;
         let (lights, opaque_rows, lowest_alpha) = if draw_memo(memos::FEWER_KINDS) {
             // Safe: display thread only.
             let lights = unsafe { LIGHT_KINDS.get() }.of(light_set, || light_set_number(frame, light_set as u32));
             // (Of a raw draw only textures opaque in every row count,
             // `samples_opaque_rows`; the lowest alpha is an alpha test's.)
             let all_opaque = if opaque_rows == ALL_ROWS_OPAQUE { ALL_ROWS_OPAQUE } else { 0 };
-            (lights as u32, all_opaque, if draw.tests & test_flags::ALPHA_TEST != 0 { lowest_alpha } else { 0 })
+            (lights as u32, all_opaque, if tests & test_flags::ALPHA_TEST != 0 { lowest_alpha } else { 0 })
         } else {
             (light_set as u32, opaque_rows, lowest_alpha)
         };
         let words = [
             flags & !FREE,
-            draw.blend,
-            draw.tests,
-            if flags & draw_flags::FOG != 0 { draw.fog_color } else { 0 },
-            draw.vertex_format,
-            draw.raw_colors,
+            blend,
+            tests,
+            if flags & draw_flags::FOG != 0 { fog_color } else { 0 },
+            vertex_format,
+            raw_colors,
             lights | (opaque_rows as u32) << 16,
-            lowest_alpha as u32 | ((draw.framebuffer == shown_framebuffer_of(frame)) as u32) << 8 | (clips as u32) << 13,
+            lowest_alpha as u32 | ((framebuffer == shown_framebuffer_of(frame)) as u32) << 8 | (clips as u32) << 13,
         ];
         Some((nativeres_core::kept::hash(words), words))
+    }
+
+    /// Whether a draw in the state of raw `draw` may be drawn by
+    /// `draw_straight`: nothing between the draw loop and `draw_known_kind`
+    /// that asks its state alone has anything to do for it.
+    ///
+    /// Asked once for a kind, so only of what the kind fixes, `kind_of`'s
+    /// words, within one scene (`forget_state`):
+    /// - flags but `FREE`: raw vertices, textured, blended, lit, fogged,
+    ///   filtered, the target's format, its dither;
+    /// - `blend` with its stencil state, `tests` (alpha, color, depth, logic
+    ///   op), the fog's color, the vertex format, the color rules;
+    /// - what its lights ask of the program, whether its texture is opaque
+    ///   and its lowest alpha, whether it goes to the screen, whether its
+    ///   scissor clips inside a tile.
+    ///
+    /// The settings too: a scene starts without kinds, so one changed while
+    /// the game runs (2D Graphics, a filter, a debug switch) holds from the
+    /// next scene on.
+    ///
+    /// Not fixed, and never to be asked here: the texture, the object, its
+    /// bones, the vertices and indices, the scissor's place, culling, mip
+    /// levels and clamping (`FREE`).
+    ///
+    /// A step added to the long way (frame_loop.rs `draw_asked`, `draw_state`,
+    /// `draw_plane`, `draw_textured` up to its known kind) that does something
+    /// for some raw draws needs its question here, if the words answer it, else
+    /// in `draw_straight`. So far: no blend with the target's alpha (core
+    /// `target_alpha`), no stencil test (the marks' passes), no triangles of
+    /// alpha 0 to leave out (`cull_zero_alpha`), no filter of ours
+    /// (`use_ge_grid`).
+    fn goes_straight(&self, frame: &Frame, draw: &Draw) -> bool {
+        let culled = || zero_alpha::keeps_target(frame, draw) || TESTED_TEXELS.load(Ordering::Relaxed) != 0 && zero_alpha::rejects_zero(draw);
+        [memos::STRAIGHT, memos::LOOK, memos::NO_FILTER, memos::NEAR_AGAIN].into_iter().all(draw_memo)
+            && !nativeres_core::ge_grid::asks_textures()
+            && !blend::reads_destination_alpha(draw.blend)
+            && !frame.tests_stencil_in(draw)
+            && !(ZERO_ALPHA.load(Ordering::Relaxed) != 0 && culled())
+    }
+
+    /// The whole way of raw `draw` from the draw loop to its sceGxmDraw,
+    /// where an earlier draw of the scene in the same state took the long one
+    /// (`draw_state`, `draw_plane`, `draw_textured`): most draws of a 3D
+    /// scene. False, nothing drawn: this one has to take the long way.
+    ///
+    /// The long way asks each draw a dozen questions, nearly always for the same
+    /// answer. Some ask only the state (`goes_straight`, kept with the kind);
+    /// the texel grid, the one depth and the layers next to the camera ask how
+    /// the object lies on the screen, and an object in perspective that
+    /// doesn't face it has none of them (`is_off_grid`, core `plane_depth::is_several`,
+    /// `near_cut::asks_facing`). What is left is asked here.
+    /// `texture` and what follows it: as `draw_textured`'s, for a texture that isn't
+    /// a target's, drawn at its own size.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_straight(&mut self, frame: &Frame, draw: &Draw, source: DrawIndices, texture: &TextureObject, palette: *const c_void, opaque_rows: u16, lowest_alpha: u8) -> bool {
+        step(steps::STATE, 0);
+        let Some(look) = self.look(frame, draw) else { return false };
+        if !nativeres_core::texel_grid::is_off_grid(draw, look) {
+            return false;
+        }
+        self.set_scissor(draw); // (its clip slot is part of the kind)
+        step(steps::KIND, 0);
+        let Some((hash, mut words)) = self.kind_of(frame, draw, opaque_rows, lowest_alpha) else { return false };
+        // Safe: display thread only.
+        let kinds = unsafe { KINDS.get() };
+        let Some(mut known) = kinds.find(hash, &words).copied().filter(|known| known.straight) else { return false };
+        if matches!(known.uniforms, KindUniforms::AsksFog) {
+            step(steps::FOG, 0);
+            words[7] |= fog_answer_bits(fog_proven(frame, draw, source));
+            let Some(answered) = kinds.find(nativeres_core::kept::hash(words), &words) else { return false };
+            known = *answered;
+        }
+        // Triangles next to the camera: for positions with a range only (the
+        // others are told apart by the format, or by facing the screen).
+        let ahead = draw_ahead::of_draw(draw);
+        if nativeres_core::near_cut::ranged_positions(VertexFormat(draw.vertex_format)) != 0 && !matches!(ahead, Ahead::Nothing) {
+            step(steps::NEAR, 0);
+            // (Kept for the long way: `NEAR_FOUND`.)
+            if self.near_pieces(frame, draw, source, [1.0, 1.0], ahead.entry()).is_some() {
+                return false;
+            }
+        }
+        step(steps::STATE, 0);
+        self.use_depth(&[], draw, None); // (corners are asked of CPU-made ones only)
+        self.use_cull(draw);
+        (self.plane, self.layered) = (None, false);
+        nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
+        self.positions = nativeres_core::ge_math::draw_positions(true, false);
+        (self.ge_filtered, self.uv_shift) = (false, [0.0; 2]);
+        step(steps::INDICES, 0);
+        if let Some((indices, index_count)) = self.draw_indices(frame, draw, source, true) {
+            self.draw_known_kind(frame, draw, &known, texture, palette, indices, index_count, false);
+        } // (else the frame pool is full)
+        stats().straight_draws += 1;
+        true
     }
 
     /// The rest of `draw_textured` for a draw of a `kind` seen before.
@@ -7068,15 +7201,31 @@ fn white_texture() -> Option<gxm::Texture> {
 /// frame is asked); the texels are 8 white ones in the frame pool, the same
 /// for the whole scene.
 pub fn draw_raw_colored(frame: &Frame, draw: &Draw, indices: DrawIndices) {
-    let known = draws().white;
-    let Some(gxm_texture) = known.or_else(white_texture) else {
+    let Some((textured, white)) = on_white(draw) else {
         return; // the frame pool is full
     };
-    draws().white = Some(gxm_texture);
-    let white = TextureObject::view(gxm_texture);
-    let textured = Draw { flags: draw.flags | draw_flags::TEXTURED, texture: u32::MAX, ..*draw };
     stats().raw_colored_draws += 1;
     draws().draw_textured(frame, &textured, indices, &white, null(), [1.0, 1.0], ALL_ROWS_OPAQUE, 0xFF, false, false, None);
+}
+
+/// `draw` with a white texture, and that. None: no room.
+fn on_white(draw: &Draw) -> Option<(Draw, TextureObject)> {
+    let white = draws().white.or_else(white_texture)?;
+    draws().white = Some(white);
+    Some((Draw { flags: draw.flags | draw_flags::TEXTURED, texture: u32::MAX, ..*draw }, TextureObject::view(white)))
+}
+
+/// Raw `draw`, with none of its state set yet, the short way
+/// (`Draws::draw_straight`). `texture`: its texture, color table, opaque rows
+/// and lowest alpha (as `draw_textured`'s); None: untextured. False: nothing
+/// drawn, it has to go the long way.
+pub fn draw_straight(frame: &Frame, draw: &Draw, indices: DrawIndices, texture: Option<(&TextureObject, *const c_void, u16, u8)>) -> bool {
+    if let Some((texture, palette, opaque_rows, lowest_alpha)) = texture {
+        return draws().draw_straight(frame, draw, indices, texture, palette, opaque_rows, lowest_alpha);
+    }
+    let drawn = on_white(draw).is_some_and(|(textured, white)| draws().draw_straight(frame, &textured, indices, &white, null(), ALL_ROWS_OPAQUE, 0xFF));
+    stats().raw_colored_draws += drawn as u32;
+    drawn
 }
 
 /// The next `draw_textured` adds a glow buffer onto the screen that may hold

@@ -223,6 +223,8 @@ pub struct RenderStats {
     /// `memos::KINDS`; the counts of programs and tests have a kind's first
     /// draw only).
     pub kind_draws: u32,
+    /// Those of them `Draws::draw_straight` drew.
+    pub straight_draws: u32,
     /// Objects asked how they lie on the screen (`memos::LOOK`).
     pub looks: u32,
     /// Draws that got an earlier draw's triangles next to the camera
@@ -565,6 +567,7 @@ impl RenderStats {
         fragment_kept: 0,
         vertex_reserves_saved: 0,
         kind_draws: 0,
+        straight_draws: 0,
         looks: 0,
         near_again: 0,
         reserve_failures: 0,
@@ -970,12 +973,13 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        " vertex_reserves={} fragment_reserves={} fragment_kept={} vertex_reserves_saved={} kind_draws={} looks={} reserve_failures={}",
+        " vertex_reserves={} fragment_reserves={} fragment_kept={} vertex_reserves_saved={} kind_draws={} straight_draws={} looks={} reserve_failures={}",
         s.vertex_reserves / frames,
         s.fragment_reserves / frames,
         s.fragment_kept / frames,
         s.vertex_reserves_saved / frames,
         s.kind_draws / frames,
+        s.straight_draws / frames,
         s.looks / frames,
         s.reserve_failures
     );

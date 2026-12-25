@@ -1450,6 +1450,96 @@ impl FrameLoop {
         }
     }
 
+    /// Draw `i` of `frame`, asked everything that can make it one drawn in its
+    /// own way. False: there is nothing left to do for it (drawn for its
+    /// depth alone, what it paints noted; or nothing drawn).
+    /// (What a raw draw is asked here, `draw_straight` has to ask too, or know
+    /// from its kind: draw.rs `goes_straight`.)
+    #[inline(never)]
+    fn draw_asked(&mut self, frame: &Frame, draw: &nativeres_core::frame::Draw, i: usize, framebuffer: u32) -> bool {
+        step(steps::STATE, 0);
+        let indices = draw::DrawIndices::of_frame(frame, draw, i);
+        draw::draw_state(frame.vertices(), draw, indices); // scissor, depth, cull
+        step(steps::PLANE, 0);
+        draw::draw_plane(frame, draw, indices);
+        if REDRAW_SKIP.load(Ordering::Relaxed) & 16 != 0 {
+            return false;
+        }
+        let depth_only = self.depth_only && ((self.hiding && self.hidden.is_depth_only(i)) || hidden_draws::colourless_depth_only(draw));
+        if depth_only {
+            stats().depth_only_draws += 1;
+            draw::draw_depth_only(frame, draw, draw::DrawIndices::of_frame(frame, draw, i));
+            self.note_contents(frame, draw, true);
+            return false;
+        }
+        if draw.flags & draw_flags::TEXTURED != 0 {
+            let t = draw.texture as usize;
+            if t < frame.textures().len() {
+                // Off-screen target textures read into the shown
+                // framebuffer: their own part (`screen_view`), whose
+                // texture coordinates run 1:1.
+                let screen = if framebuffer == frame.shown_framebuffer { self.screen_views[t] } else { null() };
+                let (texture, uv_scale) = if screen.is_null() { (self.textures[t], self.uv_scales[t]) } else { (screen, [1.0, 1.0]) };
+                // Triangles reading only black texels of that part
+                // that keep the target there: left out (core black_texels).
+                step(steps::BLACK, 0);
+                let black = if screen.is_null() { None } else { self.black_outside(frame, draw, t) };
+                // Safe: textures from the cache or targets, alive this frame.
+                if let Some(texture) = unsafe { texture.as_ref() } {
+                    if self.glow_onto == Some(i) && self.from_targets[t] {
+                        draw::glow_tiles(self.lit.tiles());
+                    }
+                    // A pass over what a stencil mark covers: in the tiles
+                    // that can hold one.
+                    let marked = if framebuffer == frame.shown_framebuffer && self.marks.is_active() { self.marks.pass(frame, draw) } else { None };
+                    if let Some(pass) = marked {
+                        draw::draw_marked(pass);
+                    }
+                    draw::draw_textured(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), texture, self.palettes[t], uv_scale, self.opaque_rows[t], self.lowest_alpha[t], self.cutout[t], self.from_targets[t], black);
+                    if let Some(pass) = marked.filter(|_| draw::drawn_marked()) {
+                        self.marks.drawn(&pass, self.render_count);
+                    }
+                }
+            }
+        } else if draw.flags & draw_flags::RAW_VERTICES != 0 {
+            // Raw untextured: as textured raw draws, of a white texture.
+            step(steps::COLORED, 0);
+            draw::draw_raw_colored(frame, draw, draw::DrawIndices::of_frame(frame, draw, i));
+        } else {
+            step(steps::COLORED, 0);
+            // The glow buffer's fade, by its light (as of before it).
+            if i == frame.feedback.fade as usize && framebuffer == frame.feedback.framebuffer && LIT_TILES.load(Ordering::Relaxed) {
+                draw::glow_tiles(self.lit.tiles());
+            }
+            let needed = self.stencil_tiles.as_ref().filter(|_| framebuffer == frame.shown_framebuffer);
+            let part = needed.and_then(|needed| stencil_tiles::part(frame, i, needed));
+            draw::draw_colored(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), part);
+        }
+        true
+    }
+
+    /// Draw `i` of `frame`, a raw one, if its state was asked before
+    /// (`draw::draw_straight`) and nothing here is special about it: not a target's
+    /// texture (its size, its black texels, the glow), not drawn for its depth
+    /// alone. False: not drawn.
+    #[inline]
+    fn draw_straight(&self, frame: &Frame, draw: &nativeres_core::frame::Draw, i: usize, framebuffer: u32) -> bool {
+        if self.depth_only && self.hiding && self.hidden.is_depth_only(i) {
+            return false;
+        }
+        let indices = draw::DrawIndices::of_frame(frame, draw, i);
+        if draw.flags & draw_flags::TEXTURED == 0 {
+            return draw::draw_straight(frame, draw, indices, None);
+        }
+        let t = draw.texture as usize;
+        if t >= frame.textures().len() || self.from_targets[t] || self.uv_scales[t] != [1.0, 1.0] || framebuffer == frame.shown_framebuffer && !self.screen_views[t].is_null() {
+            return false;
+        }
+        // Safe: textures from the cache, alive this frame.
+        let Some(texture) = (unsafe { self.textures[t].as_ref() }) else { return false };
+        draw::draw_straight(frame, draw, indices, Some((texture, self.palettes[t], self.opaque_rows[t], self.lowest_alpha[t])))
+    }
+
     /// The draw loop. Consecutive PSP draws that differ only in their
     /// vertices are already one draw here (the core merges them,
     /// Frame::finish_draw; Final Fantasy's menu: ~1200 glyph draws per
@@ -1463,7 +1553,7 @@ impl FrameLoop {
         let skip = REDRAW_SKIP.load(Ordering::Relaxed);
         let only_first = DRAW_ONLY_FIRST.load(Ordering::Relaxed);
         let only_count = DRAW_ONLY_COUNT.load(Ordering::Relaxed);
-        let texture_count = frame.textures().len();
+        let by_kind = skip == 0 && draw::draw_memo(draw::memos::STRAIGHT);
         let mut alpha_read = false;
         // `MID_FLUSH_PARTS`: the part's size from the range (draws of other
         // framebuffers in it make the parts a little shorter); u32::MAX: none.
@@ -1588,63 +1678,10 @@ impl FrameLoop {
                 stats().late_sky_draws += (i < late_sky.clear as usize) as u32;
                 stats().late_sky_again += (i > late_sky.clear as usize) as u32;
             }
-            step(steps::STATE, 0);
-            let indices = draw::DrawIndices::of_frame(frame, draw, i);
-            draw::draw_state(frame.vertices(), draw, indices); // scissor, depth, cull
-            step(steps::PLANE, 0);
-            draw::draw_plane(frame, draw, indices);
-            if skip & 16 != 0 {
+            // Raw draws in a state seen before: past all that is asked below.
+            let straight = by_kind && draw.flags & draw_flags::RAW_VERTICES != 0 && self.draw_straight(frame, draw, i, framebuffer);
+            if !straight && !self.draw_asked(frame, draw, i, framebuffer) {
                 continue;
-            }
-            let depth_only = self.depth_only && ((self.hiding && self.hidden.is_depth_only(i)) || hidden_draws::colourless_depth_only(draw));
-            if depth_only {
-                stats().depth_only_draws += 1;
-                draw::draw_depth_only(frame, draw, draw::DrawIndices::of_frame(frame, draw, i));
-                self.note_contents(frame, draw, true);
-                continue;
-            }
-            if draw.flags & draw_flags::TEXTURED != 0 {
-                let t = draw.texture as usize;
-                if t < texture_count {
-                    // Off-screen target textures read into the shown
-                    // framebuffer: their own part (`screen_view`), whose
-                    // texture coordinates run 1:1.
-                    let screen = if framebuffer == frame.shown_framebuffer { self.screen_views[t] } else { null() };
-                    let (texture, uv_scale) = if screen.is_null() { (self.textures[t], self.uv_scales[t]) } else { (screen, [1.0, 1.0]) };
-                    // Triangles reading only black texels of that part
-                    // that keep the target there: left out (core black_texels).
-                    step(steps::BLACK, 0);
-                    let black = if screen.is_null() { None } else { self.black_outside(frame, draw, t) };
-                    // Safe: textures from the cache or targets, alive this frame.
-                    if let Some(texture) = unsafe { texture.as_ref() } {
-                        if self.glow_onto == Some(i) && self.from_targets[t] {
-                            draw::glow_tiles(self.lit.tiles());
-                        }
-                        // A pass over what a stencil mark covers: in the tiles
-                        // that can hold one.
-                        let marked = if framebuffer == frame.shown_framebuffer && self.marks.is_active() { self.marks.pass(frame, draw) } else { None };
-                        if let Some(pass) = marked {
-                            draw::draw_marked(pass);
-                        }
-                        draw::draw_textured(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), texture, self.palettes[t], uv_scale, self.opaque_rows[t], self.lowest_alpha[t], self.cutout[t], self.from_targets[t], black);
-                        if let Some(pass) = marked.filter(|_| draw::drawn_marked()) {
-                            self.marks.drawn(&pass, self.render_count);
-                        }
-                    }
-                }
-            } else if draw.flags & draw_flags::RAW_VERTICES != 0 {
-                // Raw untextured: as textured raw draws, of a white texture.
-                step(steps::COLORED, 0);
-                draw::draw_raw_colored(frame, draw, draw::DrawIndices::of_frame(frame, draw, i));
-            } else {
-                step(steps::COLORED, 0);
-                // The glow buffer's fade, by its light (as of before it).
-                if i == frame.feedback.fade as usize && framebuffer == frame.feedback.framebuffer && LIT_TILES.load(Ordering::Relaxed) {
-                    draw::glow_tiles(self.lit.tiles());
-                }
-                let needed = self.stencil_tiles.as_ref().filter(|_| framebuffer == frame.shown_framebuffer);
-                let part = needed.and_then(|needed| stencil_tiles::part(frame, i, needed));
-                draw::draw_colored(frame, draw, draw::DrawIndices::of_frame(frame, draw, i), part);
             }
             if coat && draw::vertex_program() != program_before {
                 self.coats_fit = false; // its corners may lie elsewhere
