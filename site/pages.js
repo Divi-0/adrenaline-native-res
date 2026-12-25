@@ -19,19 +19,33 @@
   }
 
   /* ---------------------------------------------------------------- games */
-  // a card per game: its state and title ID, its name, the two frame-rate figures, where it stands
+  // a wide card per game: on the left its name, what was tested, notes on what goes wrong; on the right
+  // its state, the two frame-rate figures and its title ID
   function games() {
     const box = document.getElementById("gt"), q = document.getElementById("q"), empty = document.getElementById("gt-empty");
+    const fact = (label, text) => text ? `<div><dt>${label}</dt><dd>${esc(text)}</dd></div>` : "";
+    const figs = g => g.fps == null
+      ? `<p class="gcard__none">${g.id ? "" : "Reported by players. "}No frame rate measured yet.</p>`
+      : `<dl class="gcard__figs">
+              <div><dt>Avg FPS</dt><dd>${esc(g.fps)}${g.of == null ? "" : ` <span>of ${esc(g.of)}</span>`}</dd></div>
+              <div><dt>1% low</dt><dd>${g.low == null ? dash : esc(g.low)}</dd></div>
+            </dl>`;
+    const card = g => `<article class="card m-nolift gcard">
+          <div>
+            <h2 class="gcard__name">${esc(g.title)}</h2>
+            <dl class="gcard__facts">${fact("What was tested", g.tested)}${fact("Notes", g.note)}</dl>
+          </div>
+          <div class="gcard__side">
+            <span class="state" data-state="${esc(g.status)}">${LABEL[g.status]}</span>
+            ${figs(g)}
+            ${g.id ? `<span class="id">${esc(g.id)}</span>` : ""}
+          </div>
+        </article>`;
     function render() {
       const terms = q.value.toLowerCase().split(/\s+/).filter(Boolean);
-      const rows = NR.games.filter(g => terms.every(t => `${g.title} ${g.id} ${g.region} ${LABEL[g.status]} ${g.note}`.toLowerCase().includes(t)))
-        .sort((x, y) => RANK[x.status] - RANK[y.status] || x.title.localeCompare(y.title));
-      box.innerHTML = `<div class="grid">${rows.map(g => `<article class="card m-nolift span-4 gcard">
-          <p class="gcard__top"><span class="state" data-state="${esc(g.status)}">${LABEL[g.status]}</span><span class="id">${esc(g.id)}</span></p>
-          <h2 class="gcard__name">${esc(g.title)}</h2>
-          <p class="fpsrow"><span>Avg FPS <b>${g.fps == null ? dash : esc(g.fps)}</b>${g.of == null ? "" : ` of ${esc(g.of)}`}</span><span>1% low ${g.low == null ? dash : `<b>${esc(g.low)}</b>`}</span></p>
-          <p class="gcard__note">${esc(g.note)}</p>
-        </article>`).join("")}</div>`;
+      const rows = NR.games.filter(g => terms.every(t => `${g.title} ${g.id} ${g.region} ${LABEL[g.status]} ${g.tested || ""} ${g.note}`.toLowerCase().includes(t)))
+        .sort((x, y) => RANK[x.status] - RANK[y.status] || (x.fps == null) - (y.fps == null) || x.title.localeCompare(y.title));
+      box.innerHTML = `<div class="gcards">${rows.map(card).join("")}</div>`;
       empty.hidden = rows.length > 0;
     }
     q.addEventListener("input", render);

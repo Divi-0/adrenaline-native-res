@@ -31,24 +31,35 @@
 .state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--st, var(--muted)); }
 .state[data-state=optimized] { --st: #5ab4ff; } .state[data-state=tested] { --st: #4cc673; } .state[data-state=partial] { --st: #e0ae3a; } .state[data-state=broken] { --st: #f07070; }
 
-/* a release card's frame-rate bar, filled to the average; the figures under it are on the games page too */
+/* a release card's frame-rate bar, filled to the average, and the figures under it */
 .fpsbar { height: 8px; border-radius: 4px; background: var(--line); margin-top: var(--s-3); }
 .fpsbar > i { display: block; height: 100%; min-width: 4px; border-radius: 4px; background: var(--st, var(--ink)); }
 .fpsrow { display: flex; justify-content: space-between; gap: var(--s-4); margin-top: var(--s-2); font-size: var(--t-small); color: var(--muted); font-variant-numeric: tabular-nums; }
 .fpsrow b { color: var(--ink); font-weight: 500; }
 .id { font: 400 var(--t-small)/1.4 var(--font-mono); color: var(--muted); }
 
-/* the games page: the search field, then a card per game (state and title ID, the name,
-   the two frame-rate figures, where it stands) */
-.gt-find { max-width: 420px; margin-bottom: var(--s-7); }
-.gt-find input { width: 100%; height: 48px; padding: 0 var(--s-4); border-radius: var(--r-sm); border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); font: 400 var(--t-body)/1 var(--font-text); }
+/* the games page: the search field beside the title, then two wide cards in a row: the name, what was
+   tested and the notes on the left; state, figures and title ID in a column on the right. */
+.page-head > .gt-find { position: relative; display: block; width: 400px; max-width: 100%; }
+.gt-find svg { position: absolute; left: var(--s-4); top: 15px; color: var(--muted); pointer-events: none; }
+.gt-find input { width: 100%; height: 48px; padding: 0 var(--s-4) 0 44px; color-scheme: dark; caret-color: var(--accent); border-radius: var(--r-sm); border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); font: 400 var(--t-body)/1 var(--font-text); }
 .gt-find input::placeholder { color: var(--muted); opacity: 1; }
+.gt-find input:placeholder-shown { text-overflow: ellipsis; }
 .gt-find input:focus-visible { outline: 2px solid var(--action); outline-offset: 2px; }
 .gt-empty { padding-block: var(--s-6); color: var(--muted); }
-.gcard { gap: var(--s-1); }
-.gcard__top { display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--s-3); font-size: var(--t-small); }
-.gcard__name { font: 500 var(--t-card)/1.3 var(--font-text); letter-spacing: -0.01em; margin-bottom: var(--s-2); }
-.gcard__note { margin-top: var(--s-3); font-size: var(--t-small); color: var(--muted); }
+.gcards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gutter); }
+.gcard { --c-pad: var(--s-5); display: grid; grid-template-columns: minmax(0, 1fr) 216px; gap: var(--s-5); }
+.gcard__name { font: 500 var(--t-card)/1.3 var(--font-text); letter-spacing: -0.01em; text-wrap: balance; }
+.gcard__facts { display: grid; gap: var(--s-3); margin: var(--s-4) 0 0; }
+.gcard :is(dt, .state, .gcard__none) { font-size: var(--t-small); line-height: 1.5; }
+.gcard :is(dt, .gcard__none) { color: var(--muted); }
+.gcard__facts dd { margin: 2px 0 0; line-height: 1.45; text-wrap: pretty; }
+.gcard__side { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-4); padding-left: var(--s-5); border-left: 1px solid var(--line); }
+.gcard__side .state { min-height: 26px; }
+.gcard__side .id { margin-top: auto; }
+.gcard__figs { display: grid; grid-template-columns: 1.3fr 1fr; gap: var(--s-3); width: 100%; margin: 0; }
+.gcard__figs dd { margin: 0; font: var(--display-weight) var(--t-h3)/1.3 var(--font-display); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.gcard__figs dd span { font: 400 var(--t-body)/1 var(--font-text); letter-spacing: 0; color: var(--muted); }
 
 /* the releases page, a timeline: version, date and download in a rail on the left; beside it the
    release's title, the games it changed (picture, state, frame rate) and its changes as points */
@@ -99,14 +110,17 @@ footer.closing.plain { height: auto; min-height: 0; padding-top: var(--s-9); }
 .codebox b { font-weight: 500; color: var(--accent); }
 
 /* narrower screens */
+@media (min-width: 1024px) and (max-width: 1199px) { .gcard { grid-template-columns: minmax(0, 1fr) 132px; } .gcard__figs { grid-template-columns: 1fr; } }
+@media (max-width: 1023px) { .gcards { grid-template-columns: minmax(0, 1fr); gap: var(--s-4); } }
 @media (min-width: 1024px) and (max-width: 1279px), (max-width: 639px) { .step { grid-template-columns: minmax(0, 1fr); align-items: start; } }
 @media (min-width: 640px) and (max-width: 1023px) {
-  .gcard.span-4 { grid-column: span 6; }
   .rel .span-3, .rel .span-9 { grid-column: 1 / -1; } .tl-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mo-lt__type { font-size: 22vw; } #renderer .grid { margin-top: var(--s-10) !important; }
   #install .grid > .span-6 { grid-column: 1 / -1; }
 }
 @media (max-width: 639px) {
+  .page-head > .gt-find { width: 100%; } .gt-find svg { left: var(--s-3); } .gt-find input { padding: 0 var(--s-2) 0 38px; }
+  .gcard { grid-template-columns: minmax(0, 1fr) 116px; gap: var(--s-4); } .gcard__side { padding-left: var(--s-4); } .gcard__figs { grid-template-columns: 1fr; }
   .tl-cards { grid-template-columns: 1fr; }
   .rel .card > .panel--top { aspect-ratio: 960 / 400; }
   .codebox { padding: var(--s-3); font-size: 12px; }

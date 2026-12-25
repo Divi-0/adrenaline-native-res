@@ -66,12 +66,15 @@
 <main id="top" data-page="games">
   <section class="section flow" id="games" aria-labelledby="games-h">
     <div class="wrap">
-      <div class="section-head page-head">
-        <h1 id="games-h">Tested games</h1>
-        <p>Frame rates with the renderer on, against each game's own rate. A dash is a figure nobody has read yet.</p>
-      </div>
-      <div class="gt-find">
-        <input id="q" type="search" autocomplete="off" placeholder="Find a game by name, title ID or status" aria-label="Find a game by name, title ID or status">
+      <div class="section-head section-head--split page-head">
+        <div>
+          <h1 id="games-h">Tested games</h1>
+          <p>Frame rates with the renderer on, against each game's own rate. The 1% low is the speed in the slowest moments.</p>
+        </div>
+        <div class="gt-find">
+          <svg viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="M12 12l4 4"/></svg>
+          <input id="q" type="search" autocomplete="off" placeholder="Find a game by name, title ID or status" aria-label="Find a game by name, title ID or status">
+        </div>
       </div>
       <div id="gt"></div>
       <p class="gt-empty" id="gt-empty" hidden>No game matches. Other games can work too: they are untested.</p>
