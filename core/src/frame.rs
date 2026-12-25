@@ -4937,6 +4937,73 @@ mod tests {
             }
         }
 
+        /// The programs of 8-bit targets that GXM blends or nobody does
+        /// (nativeres_textured_flat_f.cg, nativeres_textured_const_f.cg) and the
+        /// additive ones that read the frame (WIDE_CUT): the same bytes as the
+        /// GE's whole numbers, for every input.
+        mod one_cut_wide {
+            use super::*;
+
+            /// The conversion to bytes: nearest, ties to even, saturating.
+            fn byte(value: f32) -> u32 {
+                value.round_ties_even().clamp(0.0, 255.0) as u32
+            }
+
+            /// (p + 1) t scale >> 8 before the clamp.
+            fn modulated(plus_one: u32, texel: u32, scale: u32) -> u32 {
+                (plus_one * texel * scale) >> 8
+            }
+
+            #[test]
+            fn an_unrounded_texel_gives_the_whole_product() {
+                for scale in [1u32, 2] {
+                    for plus_one in 1..=256u32 {
+                        for texel in 0..=255u32 {
+                            let wanted = modulated(plus_one, texel, scale);
+                            for error in ULPS {
+                                let share = texel as f32 / 255.0 * error;
+                                let x = -(plus_one as f32) * share * (scale as f32 * (255.0 / 256.0 * BIAS));
+                                assert_eq!(x.abs().floor() as u32, wanted, "{plus_one} x {texel} x {scale}");
+                                // The flat program: no floor, the conversion rounds.
+                                let flat = plus_one as f32 * (share * (255.0 / 256.0)) * scale as f32 - 127.5 / 256.0;
+                                assert_eq!(byte(flat), wanted.min(255), "flat {plus_one} x {texel} x {scale}");
+                                // The one of one color: uTint = (p + 1) scale / 256.
+                                let tint = (plus_one * scale) as f32 / 256.0;
+                                assert_eq!(byte(share * (tint * 255.0) - 127.5 / 256.0), wanted.min(255), "const {plus_one} x {texel} x {scale}");
+                                assert!(flat > -0.5);
+                            }
+                        }
+                    }
+                }
+            }
+
+            /// Colour plus specular, clamped, fogged, half a level down.
+            #[test]
+            fn the_conversion_is_the_fogs_floor() {
+                for fog in 0..=255u32 {
+                    for factor in 0..=255u32 {
+                        for color in (0..=256u32).chain([400, 510, 1020]) {
+                            let below = (fog as f32 - color as f32).max(fog as f32 - 255.0);
+                            let y = below * (-(factor as f32) * (1.0 / 256.0)) + (fog as f32 * 255.0 + (255.0 - 127.5)) * (1.0 / 256.0);
+                            assert_eq!(byte(y), fogged(color.min(255), fog, factor), "{color} fog {fog} x {factor}");
+                            assert!(y > -0.5);
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn an_added_term_rounds_to_its_floor() {
+                for alpha in 0..=255u32 {
+                    for color in 0..=255u32 {
+                        let term = (color as f32 + 0.5) * ((-0.5 - alpha as f32) * (-1.0 / 256.0)) - 0.5;
+                        assert_eq!(byte(term), ge_blend_term(color, alpha), "{color} x {alpha}");
+                        assert!(term > -0.5);
+                    }
+                }
+            }
+        }
+
         /// nativeres_textured_double_f.cg: the source's term for the factor 2 x
         /// source alpha, ((2c + 1)(4a + 1)) >> 10, from -(c + 1/2) and -a.
         #[test]

@@ -254,12 +254,16 @@
 #define ONE_CUT 1
 #endif
 
-// WIDE_CUT: the 8-bit targets' normal blend without fog (with and without the
-// alpha test) in ONE_CUT's steps. The target isn't cut: its term lies half a
-// level further down (k.z) and the conversion to bytes rounds the sum. The same
-// results for every input (core frame.rs tests `one_cut`,
-// `wide_blends_round_to_the_ges`). Persona 2's windows and text.
-#if defined(READ_WIDE) && defined(READ_NORMAL) && defined(READ_KEEP_ALPHA) && defined(NO_FOG) && !defined(UNTEXTURED) && !defined(READ_STENCIL_TEST) && !defined(TEXEL_SNAP)
+// WIDE_CUT: the 8-bit targets' textured normal and additive blends in ONE_CUT's
+// steps, with and without fog, alpha test, stencil test and stencil value (the
+// normal one without fog 2026-12-18, Persona 2's windows and text; all of them
+// 2026-12-25, God of War's clouds, smoke and glow, Kenka Bancho's world). The
+// target isn't cut: its term lies half a level further down (k.z) and the
+// conversion to bytes rounds the sum. The same results for every input (core
+// frame.rs tests `one_cut`, `one_cut_5551`, `wide_blends_round_to_the_ges`,
+// `one_cut_wide`). No specular: draws with a separate one don't take these
+// (draw.rs `wide_choice`).
+#if defined(READ_WIDE) && (defined(READ_NORMAL) || defined(READ_ADD)) && !defined(UNTEXTURED)
 #define WIDE_CUT 1
 #endif
 
@@ -602,25 +606,73 @@ __nativecolor __regformat unsigned char4 main(
 	blended.a = target.a;
 	return blended;
 #elif defined(WIDE_CUT)
-	// WIDE_CUT above. Colour came times w (screen-linear).
+	// WIDE_CUT above. Colour and fog came times w (screen-linear).
 #define WHOLE(x) (abs(x) - frac(abs(x)))
+#if defined(TEXEL_SNAP) || defined(GE_SHORT)
+#define SHARE (1.0f / 256.0f) // SnapTexel's whole values
+#else
+#define SHARE (255.0f / 256.0f)
+#endif
+#ifdef READ_STENCIL_TEST
+	// The stencil test (uStencilTest above).
+	float stored = (float)(target.a & (unsigned char)uStencilTest.w);
+	float stencilPasses = (stored - uStencilTest.x) * (uStencilTest.y - stored) * uStencilTest.z;
+#if !(defined(READ_TEST) && !defined(READ_STENCIL))
+	// Before the texture is read: a failing fragment costs this alone.
+	if (stencilPasses < 0.0f)
+		discard;
+#endif
+#endif
 	float overW = 1.0f / vFog.y;
 	float4 q = 0.0f - WHOLE(vColor * overW * 255.0f + 1.01f); // -(p + 1)
-	float4 x = q * SAMPLE(tex, uv) * (float4(uFogAndScale.aaa, 1.0f) * (255.0f / 256.0f * (1.0f + 1.0f / 524288.0f)));
+	float4 x = q * SAMPLE(tex, uv) * (float4(uFogAndScale.aaa, 1.0f) * (SHARE * (1.0f + 1.0f / 524288.0f)));
+#ifdef NO_FOG
 	float4 m = -0.5f - WHOLE(x); // -(c + 1/2), c the GE's whole colour
+#else
+	float4 m = float4(uFogAndScale.rgb, -0.5f) - WHOLE(x); // fog colour - c, -(a + 1/2)
+#endif
 #ifdef READ_TEST
 	// alpha < lo (uAlphaTest.x = lo - 0.5): -alpha - 1/2 above -lo.
+#if defined(READ_STENCIL_TEST) && !defined(READ_STENCIL)
+	// Both tests, one discard.
+	if (min(-uAlphaTest.x - 0.5f - m.a, stencilPasses) < 0.0f)
+		discard;
+#else
 	if (m.a > -uAlphaTest.x - 0.5f)
 		discard;
 #endif
-	float3 c = min(-m.rgb, 255.5f); // c + 1/2
+#endif
+	// c + 1/2
+#ifdef NO_FOG
+	float3 c = min(-m.rgb, 255.5f);
+#else
+	// f (c - fog) + 255 fog + 255, over 256.
+	float nf = 0.0f - WHOLE(clamp(vFog.x * overW * 256.0f + 0.01f, 0.0f, 255.5f));
+	float3 fogged = max(m.rgb, uFogAndScale.rgb - 255.0f) * (nf * (1.0f / 256.0f)) + (uFogAndScale.rgb * 255.0f + 255.0f) * (1.0f / 256.0f);
+	float3 c = abs(-0.5f - WHOLE(fogged));
+#endif
+#ifdef READ_ADD
+	// The source's term (c + 1/2)(a + 1/2) / 256 is never whole: half a level
+	// down, the conversion rounds it to its floor (never below -1/2), and the
+	// GPU's saturating 8-bit add puts it onto the target. An alpha of 0 added
+	// keeps the target's.
+	float3 term = c * (m.a * (-1.0f / 256.0f)) - 0.5f;
+	unsigned char4 blended = __add_sat(target, (unsigned char4)float4(term, 0.0f));
+#else
 	// As the 565 programs' normal blend below, k.z 1/2 less.
 	float4 k = m.a * float4(1.0f / 256.0f, 255.0f / 256.0f, 1.0f / 512.0f, 1.0f / 1048576.0f) + float4(0.0f, 255.0f, -1.0f, 0.0f);
 	float4 d = (float4)target * (1.0f / 255.0f);
 	float3 negated = c * k.x + k.w;
 	float3 value = (d.rgb * k.y + k.z) - floor(negated);
 	unsigned char4 blended = (unsigned char4)value.rgbb;
+#ifndef READ_STENCIL
 	blended.a = target.a;
+#endif
+#endif
+#ifdef READ_STENCIL
+	// The stencil value as the alpha (whole: the conversion leaves it).
+	blended.a = (unsigned char)STENCIL_VALUE;
+#endif
 	return blended;
 #elif defined(READ_ADD_WHITE)
 	// A white source of one alpha A, an opaque texture: c is the texel t,

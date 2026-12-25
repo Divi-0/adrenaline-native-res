@@ -32,11 +32,9 @@
 // GE_MAGNIFIED (below): the level given (these textures have only one, `ge_grid::applies`).
 // Without it the compiler works out the centre's coordinates for undrawn pixels too.
 #ifdef GE_MAGNIFIED
-#define SAMPLE(tex, uv) tex2Dlod<half4>(tex, float4(uv, 0.0f, 0.0f))
-#define SAMPLE32(tex, uv) tex2Dlod<float4>(tex, float4(uv, 0.0f, 0.0f))
+#define SAMPLE(tex, uv) tex2Dlod<float4>(tex, float4(uv, 0.0f, 0.0f))
 #else
-#define SAMPLE(tex, uv) tex2D<half4>(tex, uv)
-#define SAMPLE32(tex, uv) tex2D<float4>(tex, uv)
+#define SAMPLE(tex, uv) tex2D<float4>(tex, uv)
 #endif
 #ifdef SLOPE_LOD
 // SLOPE_LOD (nativeres_textured[_fix|_test|_test_fix|_flat]_slope_f.cg, setting
@@ -69,7 +67,7 @@ float SlopeLod(float q, float4 slope)
 	return slope.z > 0.0f ? floor(level16 * (1.0f / 16.0f)) : level16 * (1.0f / 16.0f);
 }
 #undef SAMPLE
-#define SAMPLE(tex, uv) tex2Dlod<half4>(tex, float4(uv, 0.0f, SlopeLod(overW, uTexSize)))
+#define SAMPLE(tex, uv) tex2Dlod<float4>(tex, float4(uv, 0.0f, SlopeLod(overW, uTexSize)))
 #endif
 
 #ifdef GE_SHORT
@@ -185,16 +183,21 @@ __regformat unsigned char4 main(
 #ifdef GE_SHORT
 	float4 x = q * SAMPLE(tex, uv) * (float4(uFogAndScale.aaa, 1.0f) * (1.0f / 256.0f * (1.0f + 1.0f / 524288.0f))); // whole texels
 #else
-	float4 x = q * SAMPLE32(tex, uv) * (float4(uFogAndScale.aaa, 1.0f) * (255.0f / 256.0f * (1.0f + 1.0f / 524288.0f)));
+	float4 x = q * SAMPLE(tex, uv) * (float4(uFogAndScale.aaa, 1.0f) * (255.0f / 256.0f * (1.0f + 1.0f / 524288.0f)));
 #endif
 	float4 m = float4(-0.5f, -0.5f, -0.5f, 0.0f) - WHOLE(x);
 	float k = m.a * (1.0f / 128.0f) - (1.0f / 512.0f);
 	return (unsigned char4)float4(max(m.rgb, -255.5f) * k - 0.5f, -m.a);
 #else
+	// The texel in fp32 is k / 255 within an ulp or two and not rounded: the
+	// product lies within 1/1700 of its multiple of 1/256 (core frame.rs test
+	// `one_cut_wide`).
 #ifdef GE_FILTER
 	float4 t = SAMPLE(tex, uv); // GeTexel's whole values
+#define SCALE (float4(uFogAndScale.aaa, 1.0f) * (1.0f / 256.0f))
 #else
-	float4 t = FLOOR(SAMPLE(tex, uv) * 255.0f + 0.5f); // rounded: GeShade's comment
+	float4 t = SAMPLE(tex, uv) * (255.0f / 256.0f);
+#define SCALE float4(uFogAndScale.aaa, 1.0f)
 #endif
 	float4 p1 = FLOOR(vColor * overW * 255.0f + 1.01f); // p + 1
 	// The 8-bit values written by the program itself (2026-11-26;
@@ -202,6 +205,6 @@ __regformat unsigned char4 main(
 	// / 256 half a level down, at least 1/512 from a tie, goes through the
 	// conversion to bytes as its floor, saturated at 255 (the colour
 	// doubling's clamp): no floor, no min, no c / 255 for GXM to convert.
-	return (unsigned char4)(p1 * t * (float4(uFogAndScale.aaa, 1.0f) * (1.0f / 256.0f)) - (127.5f / 256.0f));
+	return (unsigned char4)(p1 * t * SCALE - (127.5f / 256.0f));
 #endif
 }

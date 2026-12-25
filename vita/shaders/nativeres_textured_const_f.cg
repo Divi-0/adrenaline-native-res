@@ -15,8 +15,7 @@
 // (p + 1) t scale / 256 is the same number when p + 1 comes as a uniform:
 // uTint = (p + 1) scale / 256 per channel (alpha: scale 1), worked out by
 // the renderer (draw.rs `const_tint`), exact in fp32 (p + 1 <= 256, the scale
-// 1 or 2), and t uTint exact too (t <= 255: at most 17 bits). The texel t
-// comes from the same rounding as there.
+// 1 or 2); the texel and the product as there (core frame.rs `one_cut_wide`).
 //
 // uTint: (p + 1) x colour scale / 256 per channel.
 //
@@ -26,9 +25,9 @@
 // GE_MAGNIFIED (below): the level given (these textures have only one, `ge_grid::applies`).
 // Without it the compiler works out the centre's coordinates for undrawn pixels too.
 #ifdef GE_MAGNIFIED
-#define SAMPLE(tex, uv) tex2Dlod<half4>(tex, float4(uv, 0.0f, 0.0f))
+#define SAMPLE(tex, uv) tex2Dlod<float4>(tex, float4(uv, 0.0f, 0.0f))
 #else
-#define SAMPLE(tex, uv) tex2D<half4>(tex, uv)
+#define SAMPLE(tex, uv) tex2D<float4>(tex, uv)
 #endif
 
 #ifdef GE_SHORT
@@ -111,13 +110,16 @@ __regformat unsigned char4 main(
 	uniform float4 uTint) : COLOR
 {
 	float2 uv = GRID_UV(vTexcoord, vPosition.xy);
+	// (Not rounded, as in the flat program.)
 #ifdef GE_FILTER
 	float4 t = SAMPLE(tex, uv); // GeTexel's whole values
+#define TINTED(t) ((t) * uTint)
 #else
-	float4 t = FLOOR(SAMPLE(tex, uv) * 255.0f + 0.5f); // rounded: GeShade's comment
+	float4 t = SAMPLE(tex, uv) * (uTint * 255.0f);
+#define TINTED(t) (t)
 #endif
 	// The 8-bit values written by the program itself, as the flat program
 	// (nativeres_textured_f.cg OUT_BYTES): the product half a level down goes
 	// through the conversion to bytes as its floor, saturated at 255.
-	return (unsigned char4)(t * uTint - (127.5f / 256.0f));
+	return (unsigned char4)(TINTED(t) - (127.5f / 256.0f));
 }
