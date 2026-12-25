@@ -43,11 +43,32 @@ pub const MAX_FRAME_BYTES: u32 = 128 * 1024;
 /// Textures watched; the next one takes the oldest one's place.
 const WATCHED: usize = 8;
 
-/// PSP addresses of the textures watched (0: none). Written by the display,
-/// read by the capture.
-static ADDRESSES: [AtomicU32; WATCHED] = [const { AtomicU32::new(0) }; WATCHED];
-/// The place the next one gets (display thread only).
-static NEXT: AtomicU32 = AtomicU32::new(0);
+/// The textures watched.
+struct List {
+    /// Their PSP addresses (0: none). Written by the display, read by the capture.
+    addresses: [AtomicU32; WATCHED],
+    /// The place the next one gets (display thread only).
+    next: AtomicU32,
+}
+
+impl List {
+    const NONE: List = List { addresses: [const { AtomicU32::new(0) }; WATCHED], next: AtomicU32::new(0) };
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn list() -> &'static List {
+    static LIST: List = List::NONE;
+    &LIST
+}
+
+/// Each test has its own: every texture lookup may watch its texture, and
+/// tests running side by side use the same addresses.
+#[cfg(test)]
+fn list() -> &'static List {
+    thread_local!(static LIST: &'static List = Box::leak(Box::new(List::NONE)));
+    LIST.with(|list| *list)
+}
 
 /// A copy a frame holds (`Frame::texture_copies`).
 #[repr(C)]
@@ -95,22 +116,24 @@ pub fn watch(texture: &TextureDescriptor) {
     let Some((address, _)) = source(texture).filter(|_| ENABLED.load(Relaxed)) else {
         return;
     };
-    if ADDRESSES.iter().any(|watched| watched.load(Relaxed) == address) {
+    let List { addresses, next } = list();
+    if addresses.iter().any(|watched| watched.load(Relaxed) == address) {
         return;
     }
-    let place = NEXT.load(Relaxed);
-    NEXT.store((place + 1) % WATCHED as u32, Relaxed);
-    ADDRESSES[place as usize].store(address, Relaxed);
+    let place = next.load(Relaxed);
+    next.store((place + 1) % WATCHED as u32, Relaxed);
+    addresses[place as usize].store(address, Relaxed);
 }
 
 /// The place of the watched texture at physical `address`, if it is one.
 #[inline]
 pub fn watched(address: u32) -> Option<usize> {
     // The places fill from the first on: most games watch nothing.
-    if ADDRESSES[0].load(Relaxed) == 0 || !ENABLED.load(Relaxed) {
+    let addresses = &list().addresses;
+    if addresses[0].load(Relaxed) == 0 || !ENABLED.load(Relaxed) {
         return None;
     }
-    ADDRESSES.iter().position(|watched| watched.load(Relaxed) == address)
+    addresses.iter().position(|watched| watched.load(Relaxed) == address)
 }
 
 /// What the watched textures held in the last frame that drew them (capture
@@ -171,15 +194,15 @@ pub fn sample(texture: &TextureDescriptor, read: &mut dyn FnMut(&[usize], &mut [
     Some(texture::quick_sample(&folded))
 }
 
-/// Tests share `ADDRESSES`: each one that watches holds this.
+/// Tests share `ENABLED`: the one that switches it and those that need it on hold this.
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Forgets every watched texture.
 #[cfg(test)]
 pub(crate) fn watch_none() {
-    NEXT.store(0, Relaxed);
-    ADDRESSES.iter().for_each(|watched| watched.store(0, Relaxed));
+    list().next.store(0, Relaxed);
+    list().addresses.iter().for_each(|watched| watched.store(0, Relaxed));
 }
 
 #[cfg(test)]
@@ -218,7 +241,7 @@ mod tests {
         watch(&at(0));
         watch(&at(0));
         let place = watched(0x0900_0000).expect("watched");
-        assert_eq!(ADDRESSES.iter().filter(|watched| watched.load(Relaxed) != 0).count(), 1, "once");
+        assert_eq!(list().addresses.iter().filter(|watched| watched.load(Relaxed) != 0).count(), 1, "once");
         for n in 1..=WATCHED as u32 {
             watch(&at(n));
         }
