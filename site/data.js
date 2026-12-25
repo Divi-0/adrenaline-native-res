@@ -1,6 +1,6 @@
 // The site's data: the tested games (games.html) and the releases (releases.html).
 //
-// GAMES: one line per game. status: "optimized" | "tested" | "partial" | "broken".
+// GAMES: one line per game. status: "tested" | "partial" | "broken".
 //   fps / of: average frames a second shown with the renderer on, against the game's own rate.
 //   low: the 1% low. Both are read from the plugin's diagnostics (DRAWN and LOW) in a named
 //   scene; null while nobody has read them (the page shows a dash). img: the 640x363 tile in img/;
@@ -10,7 +10,8 @@
 //
 // RELEASES: newest first. title: two to five words. summary: one sentence.
 //   games: the games the release changed. id: a title ID from GAMES. was / now: a status,
-//          "" = not listed before. fps / of / scene: as above, for the release's build.
+//          or "optimized" (only here; the game's line in GAMES stays "tested"); was "" = not listed
+//          before. fps / of / scene: as above, for the release's build.
 //   changes: one short line each, six words at most (the bullet points under the pictures). How to update is said in the GitHub
 //          release notes, not here.
 window.NR = {
@@ -19,7 +20,7 @@ window.NR = {
     { title: "Final Fantasy", id: "ULES00986", region: "Europe", status: "tested", fps: 58, of: 60, low: 34, img: "img/ff1.jpg", note: "Title, field, battles" },
     { title: "MTX Mototrax", id: "ULES00581", region: "Europe", status: "tested", fps: 30, of: 30, low: 23, img: "img/mtx.jpg", note: "Menus and races" },
     { title: "Kenka Bancho: Badass Rumble", id: "ULUS10442", region: "USA", status: "partial", fps: 30, of: 30, low: 14, img: "img/kb.jpg", note: "First day: town and fights" },
-    { title: "Monster Hunter Freedom", id: "ULES00318", region: "Europe", status: "optimized", fps: 30, of: 30, low: 22, img: "img/mhf.jpg", note: "Village and first quests" },
+    { title: "Monster Hunter Freedom", id: "ULES00318", region: "Europe", status: "tested", fps: 30, of: 30, low: 22, img: "img/mhf.jpg", note: "Village and first quests" },
     { title: "God of War: Chains of Olympus", id: "UCES00842", region: "Europe", status: "broken", fps: 6, of: 30, low: 3, img: "img/gow.jpg", note: "Too slow to play" },
     { title: "Need for Speed: Underground Rivals", id: "ULES00025", region: "Europe", status: "tested", fps: 30, of: 30, low: 18, img: "img/nfs.jpg", note: "Races on all ten tracks" },
     { title: "Persona 2", id: "", region: "", status: "broken", fps: null, of: null, low: null, note: "Cutscenes flicker" },

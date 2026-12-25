@@ -3,23 +3,23 @@
 (function () {
   const NR = window.NR, main = document.querySelector("main[data-page]");
   if (!NR || !main) return;
-  const LABEL = { optimized: "Optimized", tested: "Tested", partial: "Partial", broken: "Broken" }, RANK = { optimized: 0, tested: 1, partial: 2, broken: 3 };
+  // "optimized" is a word of the releases only: on the games page such a game is "tested"
+  const LABEL = { optimized: "Optimized", tested: "Tested", partial: "Partial", broken: "Broken" }, RANK = { tested: 0, partial: 1, broken: 2 };
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const dash = '<span aria-hidden="true">–</span><span class="sr-only">not measured</span>';
   const share = (v, of) => v == null ? 0 : Math.min(1, v / of);
   const color = s => s >= .97 ? "#4cc673" : s >= .6 ? "#e0ae3a" : "#f07070";
   const day = d => new Date(d + "T00:00:00").toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
 
-  // a frame-rate bar: filled to the average, a tick at the 1% low
+  // a release card's frame-rate bar, filled to the average
   function bar(g, where) {
-    if (g.fps == null) return `<div class="fpsbar" role="img" aria-label="Frame rate not measured"></div>`;
     const s = share(g.fps, g.of);
     return `<div class="fpsbar" role="img" aria-label="${esc(g.fps)} of ${esc(g.of)} frames a second${where ? ", " + esc(where) : ""}" style="--st: ${color(s)}">
-      <i style="width: ${100 * s}%"></i>${g.low != null ? `<span class="low" style="left: ${100 * share(g.low, g.of)}%"></span>` : ""}</div>`;
+      <i style="width: ${100 * s}%"></i></div>`;
   }
 
   /* ---------------------------------------------------------------- games */
-  // a card per game: its state and title ID, its name, the frame-rate bar, the two figures, where it stands
+  // a card per game: its state and title ID, its name, the two frame-rate figures, where it stands
   function games() {
     const box = document.getElementById("gt"), q = document.getElementById("q"), empty = document.getElementById("gt-empty");
     function render() {
@@ -29,7 +29,6 @@
       box.innerHTML = `<div class="grid">${rows.map(g => `<article class="card m-nolift span-4 gcard">
           <p class="gcard__top"><span class="state" data-state="${esc(g.status)}">${LABEL[g.status]}</span><span class="id">${esc(g.id)}</span></p>
           <h2 class="gcard__name">${esc(g.title)}</h2>
-          ${bar(g)}
           <p class="fpsrow"><span>Avg FPS <b>${g.fps == null ? dash : esc(g.fps)}</b>${g.of == null ? "" : ` of ${esc(g.of)}`}</span><span>1% low ${g.low == null ? dash : `<b>${esc(g.low)}</b>`}</span></p>
           <p class="gcard__note">${esc(g.note)}</p>
         </article>`).join("")}</div>`;
