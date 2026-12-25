@@ -32,6 +32,19 @@ NativeRes lets it do that and draws every frame on the Vita's GPU:
 
 Movies and other frames the game's CPU draws are Sony's own picture, scaled up.
 
+### Compared with GePatch
+
+[GePatch](https://github.com/TheOfficialFloW/GePatch) by TheFloW was the first plugin to show PSP games at a
+higher resolution in Adrenaline. NativeRes hooks the GE functions the same way, but draws differently:
+
+| | GePatch | NativeRes |
+|---|---|---|
+| Who draws the picture | Sony's emulator, into a bigger framebuffer | The Vita's GPU |
+| Cost | Four times the pixels for the emulated GE: a big frame-rate loss | Work for the Vita's GPU and spare CPU time, beside the emulation |
+| Color | 16-bit | 32-bit |
+| The game's display lists | Rewritten in place | Only read |
+| Movies | Missing in some games | Sony's picture, scaled up |
+
 ## Installation
 
 You need a PS Vita with HENkaku/taiHEN (tested on firmware 3.65 with Enso) and a working
@@ -73,19 +86,6 @@ Each time Adrenaline starts, the plugin writes `ux0:data/nativeres/log.txt`. Its
 
 Still stuck, or a game looks wrong? [Open an issue](https://github.com/Divi-0/adrenaline-native-res/issues)
 with the game's title ID and your `log.txt`.
-
-### Compared with GePatch
-
-[GePatch](https://github.com/TheOfficialFloW/GePatch) by TheFloW was the first plugin to show PSP games at a
-higher resolution in Adrenaline. NativeRes hooks the GE functions the same way, but draws differently:
-
-| | GePatch | NativeRes |
-|---|---|---|
-| Who draws the picture | Sony's emulator, into a bigger framebuffer | The Vita's GPU |
-| Cost | Four times the pixels for the emulated GE: a big frame-rate loss | Work for the Vita's GPU and spare CPU time, beside the emulation |
-| Color | 16-bit | 32-bit |
-| The game's display lists | Rewritten in place | Only read |
-| Movies | Missing in some games | Sony's picture, scaled up |
 
 ## Building
 
