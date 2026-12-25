@@ -803,8 +803,8 @@ pub fn wide_stencil_mark_variant(flags: u32, blend: u32, state: Option<crate::bl
 /// texture reads); the off-screen ones are 1x and small (GoW +5..7 ms GPU,
 /// ~80 % of the gain), draws onto the 2x screen cost +18 ms (title, its
 /// bloom added) to +71 ms (gameplay, shadow textures). Textures from VRAM
-/// or RAM keep the GPU's filter in most games (cost; the others:
-/// game_quirks.rs `GE_TEXTURE_GAMES`).
+/// or RAM keep the GPU's filter (cost: Phantasy Star Portable's menu 30 -> 25
+/// fps with the GE's).
 /// (2026-11-23 the GE filter everywhere seemed to move other games further
 /// from the PSP; re-measured 2026-11-24 with the current replay it is closer
 /// in 27 of 28 scenes.)

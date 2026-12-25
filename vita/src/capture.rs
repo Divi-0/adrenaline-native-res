@@ -89,10 +89,9 @@ pub fn vram_probe(out: *mut u32) {
 /// (`targets::NARROW_TARGETS`), lists called again taken from their first
 /// call (`list_memo::WANTED`), the game's palette pool (`GAME_POOL`), 8-bit
 /// blends as the GE's in every frame (`draw::BLEND_8888`), the GE's corner
-/// positions (`ge_math::GE_POSITIONS`), the texel cut's mean (`ge_grid::TEXEL_SHIFT`),
-/// the GE's bilinear filter (`ge_grid::GE_TEXTURES`). A debug `vramdirect`,
-/// `nearcut 2`, `target565`, `screencdram`, `blend8888`, `gepositions`,
-/// `texelshift` or `getextures` holds until the next game.
+/// positions (`ge_math::GE_POSITIONS`), the texel cut's mean (`ge_grid::TEXEL_SHIFT`).
+/// A debug `vramdirect`, `nearcut 2`, `target565`, `screencdram`, `blend8888`,
+/// `gepositions` or `texelshift` holds until the next game.
 fn apply_game_quirks(title_words: [u32; 2]) {
     let Some(title) = event_ring::unpack_title_id(title_words) else {
         return;
@@ -107,7 +106,6 @@ fn apply_game_quirks(title_words: [u32; 2]) {
     let positions = nativeres_core::ge_math::positions::GRID | nativeres_core::ge_math::positions::SAMPLE_LINES;
     nativeres_core::ge_math::GE_POSITIONS.store(if ge_positions { positions } else { 0 }, Ordering::Relaxed);
     nativeres_core::ge_grid::TEXEL_SHIFT.store(nativeres_core::game_quirks::texel_shift(&title), Ordering::Relaxed);
-    nativeres_core::ge_grid::GE_TEXTURES.store(nativeres_core::game_quirks::ge_textures(&title), Ordering::Relaxed);
     let pool = nativeres_core::game_quirks::palette_pool(&title).unwrap_or_default();
     GAME_POOL[0].store(pool.offset, Ordering::Relaxed);
     GAME_POOL[1].store(pool.size, Ordering::Relaxed);

@@ -81,11 +81,9 @@
 // nativeres_textured_read_f.cg.
 // OUT_BYTES: see nativeres_textured_f.cg. With it the values are worked out in
 // the steps of the STENCIL_OUT program there, not by GeShade (2026-12-25), the
-// alpha and a separate specular colour too. ONE_CUT: ShortTexel (GE_SHORT)
-// leaves its result negated.
+// alpha and a separate specular colour too.
 #ifndef BLEND_FIX
 #define OUT_BYTES 1
-#define ONE_CUT 1
 #define TEXEL float4 // not rounded: k / 255 has to be within an ulp or two
 #else
 #define TEXEL half4
@@ -207,43 +205,6 @@ float SlopeLod(float q, float4 slope)
 #define SAMPLE(tex, uv) tex2Dlod<TEXEL>(tex, float4(uv, 0.0f, SlopeLod(overW, uTexSize)))
 #endif
 
-#ifdef GE_SHORT
-// GE_SHORT (the nativeres_x_getexel_f twins, getexel_twins.txt; games of core
-// game_quirks.rs `GE_TEXTURE_GAMES`): the GE's bilinear filter for the normal
-// set's 16-bit targets, one gather, in SNAP_SHORT's steps (nativeres_textured_read_f.cg;
-// core ge_grid.rs tests `the_short_filter`): P = floor(uv x size x 16) is half
-// a texel ahead of the GE's sample, its texel (P - 8) >> 4, the fraction
-// (P - 8) & 15, and the gather at P + 1/2 takes that texel and the next. The
-// size (x 16) and 1 / that come from uGeGrid's buffer, which all of a texture's
-// draws share: the program's own uniforms stay as without it. ~23 instructions
-// a pixel more than the texture unit's filter. Keep it the same in
-// nativeres_textured_f.cg, nativeres_textured_test_f.cg, nativeres_textured_flat_f.cg,
-// nativeres_textured_const_f.cg and nativeres_textured_read_f.cg.
-uniform float4 uGeTexel[2] : BUFFER[0];
-#define uGeGrid uGeTexel[0]
-float4 ShortTexel(sampler2D tex, float2 uv)
-{
-	float2 at = uv * uGeTexel[0].xy;
-	float2 p = at - frac(at);
-	float2 fraction = frac(p * (1.0f / 16.0f) + 0.5f);
-	float4 weights = float4(1.0f - fraction, fraction) * float4(255.0f, 1.0f, 255.0f, 1.0f);
-	float4 t[4];
-	tex2D_gather4(tex, p * uGeTexel[1].xy + 0.5f * uGeTexel[1].xy, float2(0.0f, 0.0f), float2(0.0f, 0.0f), t);
-	float4 top = t[1] * weights.z + (t[0] * weights.x + (1.0f / 32.0f));
-	float4 bottom = t[3] * weights.z + (t[2] * weights.x + (1.0f / 32.0f));
-	top = 0.0f - (abs(top) - frac(abs(top)));
-	bottom = 0.0f - (abs(bottom) - frac(abs(bottom)));
-	float4 mixed = bottom * weights.w + top * weights.y;
-#ifdef ONE_CUT
-	return 0.0f - (abs(mixed) - frac(abs(mixed))); // its sign costs nothing there
-#else
-	return abs(mixed) - frac(abs(mixed));
-#endif
-}
-#undef SAMPLE
-#define SAMPLE(tex, uv) ShortTexel(tex, uv)
-#endif
-
 // GE_MAGNIFIED (the nativeres_x_magnified_f twins): the centre texels (core
 // ge_math `psp_centre_axes`):
 // along each screen axis where the coordinates change by at most the limit
@@ -259,9 +220,7 @@ float4 ShortTexel(sampler2D tex, float2 uv)
 // nativeres_textured_flat_f.cg, nativeres_textured_const_f.cg,
 // nativeres_textured_read_f.cg and nativeres_sprite_add565test_f.cg.
 #ifdef GE_MAGNIFIED
-#ifndef GE_SHORT
 uniform float4 uGeGrid : BUFFER[0];
-#endif
 float2 MagnifiedUv(float2 uv, float2 position)
 {
 	float2 dx = ddx(uv);

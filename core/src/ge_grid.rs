@@ -90,42 +90,24 @@ pub static PLAIN_PROGRAMS: AtomicBool = AtomicBool::new(true);
 /// - Nearest, transformed: the texel before an edge for a sample on it
 ///   (`NEAREST_TIE`). floor(x) is the same with and without the cut, so the
 ///   shift is the whole rule there.
-/// - The GE's own filter (`GE_TEXTURES`): its program cuts; through mode, a
-///   sample on a whole sixteenth is the one before (`FILTER_TIE`).
 pub static TEXEL_SHIFT: AtomicBool = AtomicBool::new(false);
 /// The mean of the GE's cut to 1/16 texel, in texels.
 pub const LINEAR_SHIFT: f32 = 1.0 / 32.0;
-/// How far below a whole sixteenth of a texel the GE's bilinear sample lands
-/// (its floored texture planes: `NEAREST_TIE`), in texels: more than what the
-/// GPU's interpolation is off at a 512 texel texture's end, less than any
-/// other sample's way to its sixteenth. Phantasy Star Portable's letters, 1.25
-/// texels per pixel, lie on whole sixteenths: with it 97 % of their pixels are
-/// Sony's, without 74 % (the hub, 2026-12-23). Transformed layers go without:
-/// at the PSP's pixels they take the one before too, but of a layer at one
-/// texel per pixel our samples lie a quarter texel beside those, all on whole
-/// sixteenths, and a frame's one pixel lines came out further from the PSP's.
-/// They move up by as much: the Vita's interpolation left such samples a hair
-/// below their sixteenth by itself (the hub's bottom panel).
-pub const FILTER_TIE: f32 = 1.0 / 1024.0;
-
 /// The offset (u, v; 0..1 across the texture) of a draw that `applies`, its
-/// texture `width` x `height` texels: `TEXEL_SHIFT`. `linear`: its filter;
-/// `ge_filter`: its program filters as the GE, the cut included, so only the
-/// ties are left to do. None with the per-pixel cut on.
-pub fn shift(width: u32, height: u32, linear: bool, ge_filter: bool, transformed: bool) -> [f32; 2] {
+/// texture `width` x `height` texels: `TEXEL_SHIFT`. `linear`: its filter.
+/// None with the per-pixel cut on.
+pub fn shift(width: u32, height: u32, linear: bool, transformed: bool) -> [f32; 2] {
     if !TEXEL_SHIFT.load(Ordering::Relaxed) || cut_for(rules(), linear) {
         return [0.0; 2];
     }
-    shift_of(width, height, linear, ge_filter, transformed)
+    shift_of(width, height, linear, transformed)
 }
 
 /// `shift` with the rule on.
-pub fn shift_of(width: u32, height: u32, linear: bool, ge_filter: bool, transformed: bool) -> [f32; 2] {
-    let texels = match (linear, ge_filter, transformed) {
-        (true, false, _) => LINEAR_SHIFT,
-        (true, true, false) => FILTER_TIE,
-        (true, true, true) => -FILTER_TIE,
-        (false, _, true) => NEAREST_TIE,
+pub fn shift_of(width: u32, height: u32, linear: bool, transformed: bool) -> [f32; 2] {
+    let texels = match (linear, transformed) {
+        (true, _) => LINEAR_SHIFT,
+        (false, true) => NEAREST_TIE,
         _ => return [0.0; 2],
     };
     [-texels / width.max(1) as f32, -texels / height.max(1) as f32]
@@ -148,30 +130,17 @@ pub fn shifted_raw_uv(raw_uv: [f32; 4], texgen_v: [f32; 4], from_normal: bool, s
     (u, v)
 }
 
-/// Bilinear textured draws filter as the GE (`filters`; the GE_SHORT programs,
-/// nativeres_textured_f.cg `ShortTexel`). Per game (game_quirks
-/// `ge_textures`); debug `getextures`, replay `--ge-textures`.
-pub static GE_TEXTURES: AtomicBool = AtomicBool::new(false);
-
-/// Whether a draw takes the GE's filter (`GE_TEXTURES`): a bilinear one
-/// (`linear`), not on the texel grid (`on_grid`: those have their own exact
-/// programs), whose texture one gather can read (`gathers`: texture_cache
-/// `gather_texture`; not the views of our targets).
-pub fn filters(linear: bool, on_grid: bool, gathers: bool) -> bool {
-    GE_TEXTURES.load(Ordering::Relaxed) && linear && !on_grid && gathers
-}
-
 /// Whether any of the settings a draw's texture is asked for is on: else it
-/// has no filter of the GE's (`filters`), no shift (`TEXEL_SHIFT`) and no
-/// centre (`centre_for`), whatever the texture.
+/// has no shift (`TEXEL_SHIFT`) and no centre (`centre_for`), whatever the
+/// texture.
 pub fn asks_textures() -> bool {
-    GE_TEXTURES.load(Ordering::Relaxed) || TEXEL_SHIFT.load(Ordering::Relaxed) || CENTRE_TEXELS.load(Ordering::Relaxed)
+    TEXEL_SHIFT.load(Ordering::Relaxed) || CENTRE_TEXELS.load(Ordering::Relaxed)
 }
 
 /// Whether draws may take a twin of their program for how they read their
-/// texture (the GE's filter, the centre texels).
+/// texture (the centre texels).
 pub fn takes_twins() -> bool {
-    GE_TEXTURES.load(Ordering::Relaxed) || CENTRE_TEXELS.load(Ordering::Relaxed)
+    CENTRE_TEXELS.load(Ordering::Relaxed)
 }
 
 /// The fragment uniform buffer the programs read `uGeGrid` from
@@ -224,7 +193,8 @@ pub fn transformed(frame: &Frame, draw: &Draw) -> bool {
 /// 16, limit, 0): 16ths of a texel per unit of the coordinate, and the
 /// coordinates' largest change across our pixel in 16ths at which the
 /// centre is taken (per PSP pixel, two of ours, in texels: x 16 / 2). Behind
-/// it 1 / (width x 16), 1 / (height x 16) for the GE's filter (`uGeTexel`).
+/// it 1 / (width x 16), 1 / (height x 16) for the GE's filter of our targets
+/// (`uGeTexel`; texture_cache `gather_target`).
 pub fn uniform(width: u32, height: u32, linear: bool) -> [f32; 8] {
     let (width, height) = (width.max(1) as f32 * 16.0, height.max(1) as f32 * 16.0);
     [width, height, limit(linear) * 8.0, 0.0, 1.0 / width, 1.0 / height, 0.0, 0.0]
@@ -798,7 +768,7 @@ mod tests {
     /// shifted one never more than 1/32 from the cut one.
     #[test]
     fn the_shift_is_the_mean_of_the_cut() {
-        let shift = shift_of(1, 1, true, false, true)[0];
+        let shift = shift_of(1, 1, true, true)[0];
         for step in [0.013f32, 0.11, 0.371, 0.93, 1.7, 3.33] {
             let (mut plain, mut shifted, mut count) = (0.0f64, 0.0f64, 0);
             for i in 0..4096 {
@@ -825,7 +795,7 @@ mod tests {
     #[test]
     fn the_nearest_shift_is_the_whole_rule() {
         for size in [16u32, 64, 512] {
-            let shift = shift_of(size, size, false, false, true)[0];
+            let shift = shift_of(size, size, false, true)[0];
             for i in 16..size * 16 {
                 let uv = i as f32 / (16 * size) as f32;
                 assert_eq!(point(uv + shift, size as f32), nearest_texel(uv * size as f32) as i64, "{i} of {size}");
@@ -835,13 +805,12 @@ mod tests {
 
     #[test]
     fn who_takes_which_shift() {
-        assert_eq!(shift_of(32, 64, true, false, false), [-1.0 / 1024.0, -1.0 / 2048.0]);
-        // The GE's filter cuts itself; through mode's tie stays.
-        assert_eq!(shift_of(32, 64, true, true, true), [FILTER_TIE / 32.0, FILTER_TIE / 64.0]);
-        assert_eq!(shift_of(32, 64, true, true, false), [-FILTER_TIE / 32.0, -FILTER_TIE / 64.0]);
-        assert_eq!(shift_of(32, 64, false, true, true), [-NEAREST_TIE / 32.0, -NEAREST_TIE / 64.0]);
+        for transformed in [false, true] {
+            assert_eq!(shift_of(32, 64, true, transformed), [-1.0 / 1024.0, -1.0 / 2048.0]);
+        }
+        assert_eq!(shift_of(32, 64, false, true), [-NEAREST_TIE / 32.0, -NEAREST_TIE / 64.0]);
         // Through mode takes the texel after an edge.
-        assert_eq!(shift_of(32, 64, false, false, false), [0.0; 2]);
+        assert_eq!(shift_of(32, 64, false, false), [0.0; 2]);
     }
 
     #[test]
@@ -909,41 +878,6 @@ mod tests {
                 assert!(from > texel + 1.0 / 33.0 && from < texel + 1.0 - 1.0 / 33.0, "{part} of {size}: {from}, not in {texel}");
             }
         }
-    }
-
-    /// Phantasy Star Portable's letters (through mode, 1.25 x 1.58 texels per
-    /// pixel): at the hub's (271, 213) the sample is on whole sixteenths, u
-    /// 2630 and 2570, and the GE takes the ones before (Sony's 66, 82, 99;
-    /// ours 82, 99, 115). Every other sample stays in its sixteenth.
-    #[test]
-    fn the_filters_sample_on_a_sixteenth_is_the_one_before() {
-        let [u, v] = shift_of(512, 256, true, true, false);
-        let sixteenth = |uv: f32, shift: f32, size: f32| ((uv + shift) * (size * 16.0)).floor() as i32;
-        for whole in [2630, 2570, 868, 892, 16, 8191] {
-            let at = whole as f32 / 8192.0;
-            assert_eq!(sixteenth(at, u, 512.0), whole - 1);
-            for off in [0.05f32, 1.0 / 3.0, 2.0 / 3.0, 0.95] {
-                assert_eq!(sixteenth(at + off / 8192.0, u, 512.0), whole);
-            }
-        }
-        // A transformed layer's stays, a hair below it (the Vita's rounding) too.
-        let up = shift_of(512, 256, true, true, true)[0];
-        for whole in [2630, 4186, 16, 8191] {
-            for noise in [0.0f32, -0.01] {
-                assert_eq!(sixteenth((whole as f32 + noise) / 8192.0, up, 512.0), whole);
-            }
-        }
-        assert_eq!(sixteenth(998.0 / 4096.0, v, 256.0), 997);
-        assert_eq!(sixteenth(1343.3334 / 4096.0, v, 256.0), 1343);
-    }
-
-    #[test]
-    fn only_bilinear_draws_off_the_grid_filter_as_the_ge() {
-        assert!(!filters(true, false, true), "off by default");
-        GE_TEXTURES.store(true, Ordering::Relaxed);
-        let taken = [filters(true, false, true), filters(false, false, true), filters(true, true, true), filters(true, false, false)];
-        GE_TEXTURES.store(false, Ordering::Relaxed);
-        assert_eq!(taken, [true, false, false, false]);
     }
 
     #[test]

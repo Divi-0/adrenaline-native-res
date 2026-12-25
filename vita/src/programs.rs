@@ -86,9 +86,9 @@ const RAW_PROGRAMS: usize = 32;
 /// Blend programs kept.
 const MAX_BLEND_PROGRAMS: usize = 96;
 
-/// Textured programs that may get siblings with the centre texels and the
-/// GE's filter (`Programs::magnified_program`, `getexel_program`): blend and
-/// frame-read programs.
+/// Textured programs that may get siblings with the centre texels or, for
+/// draws reading our targets, the GE's filter (`Programs::magnified_program`,
+/// `getexel_program`): blend and frame-read programs.
 const MAX_SAMPLED_SIBLINGS: usize = 96;
 
 /// Entries of `Programs::magnified_last` (a power of two).
@@ -96,8 +96,8 @@ const MAGNIFIED_LAST: usize = 16;
 
 /// A textured fragment program and, made on first use, the same from its
 /// GE_MAGNIFIED twin (nativeres_x_magnified_f: core ge_grid's centre texels)
-/// and its GE_SHORT ones (nativeres_x_getexel_f, _getexelmagnified_f: the
-/// GE's bilinear filter), with the same blending and vertex program and its
+/// and its GE_SHORT one (nativeres_x_getexel_f: the GE's bilinear filter,
+/// draw.rs `target_gather`), with the same blending and vertex program and its
 /// uniforms where it has them (`extends_uniforms`), so draws set them as before.
 #[derive(Clone, Copy)]
 struct SampledSibling {
@@ -105,10 +105,10 @@ struct SampledSibling {
     /// Null: not made (yet, or it couldn't be: `tried`).
     magnified: *mut gxm::FragmentProgram,
     tried: bool,
-    /// The same with the GE's bilinear filter, without and with the centre
-    /// texels (`Programs::getexel_program`; null: not made).
-    getexel: [*mut gxm::FragmentProgram; 2],
-    getexel_tried: [bool; 2],
+    /// The same with the GE's bilinear filter (`Programs::getexel_program`;
+    /// null: not made).
+    getexel: *mut gxm::FragmentProgram,
+    getexel_tried: bool,
     fragment_gxp: *const gxm::Program,
     vertex_gxp: *const gxm::Program,
     info: Option<gxm::BlendInfo>,
@@ -118,8 +118,8 @@ const NO_SAMPLED_SIBLING: SampledSibling = SampledSibling {
     point: null_mut(),
     magnified: null_mut(),
     tried: false,
-    getexel: [null_mut(); 2],
-    getexel_tried: [false; 2],
+    getexel: null_mut(),
+    getexel_tried: false,
     fragment_gxp: null(),
     vertex_gxp: null(),
     info: None,
@@ -1440,8 +1440,8 @@ pub struct Programs {
     /// The programs `magnified_program` found last, by their address (a
     /// frame's draws take turns with a few of them, and the list is long).
     magnified_last: [(*mut gxm::FragmentProgram, *mut gxm::FragmentProgram); MAGNIFIED_LAST],
-    /// The same for `getexel_program`, per form.
-    getexel_last: [[(*mut gxm::FragmentProgram, *mut gxm::FragmentProgram); MAGNIFIED_LAST]; 2],
+    /// The same for `getexel_program`.
+    getexel_last: [(*mut gxm::FragmentProgram, *mut gxm::FragmentProgram); MAGNIFIED_LAST],
     /// Textured programs and their SLOPE_LOD siblings (`slope_program`).
     slope: [SlopeSibling; MAX_SLOPE_SIBLINGS],
     slope_count: usize,
@@ -1821,7 +1821,7 @@ impl Programs {
             sampled: [NO_SAMPLED_SIBLING; MAX_SAMPLED_SIBLINGS],
             sampled_count: 0,
             magnified_last: [(null_mut(), null_mut()); MAGNIFIED_LAST],
-            getexel_last: [[(null_mut(), null_mut()); MAGNIFIED_LAST]; 2],
+            getexel_last: [(null_mut(), null_mut()); MAGNIFIED_LAST],
             slope: [NO_SLOPE_SIBLING; MAX_SLOPE_SIBLINGS],
             slope_count: 0,
             short_snaps: [NO_SHORT_SNAP; SHORT_SNAPS],
@@ -1878,36 +1878,34 @@ impl Programs {
     }
 
     /// The sibling of fragment program `point` with the GE's
-    /// bilinear filter (core ge_grid `GE_TEXTURES`), `magnified`: with the centre
-    /// texels too; made on first use: the same uniforms and `uGeTexel` in the
-    /// centre texels' buffer. None as `magnified_program`.
-    pub fn getexel_program(&mut self, point: *mut gxm::FragmentProgram, magnified: bool) -> Option<*mut gxm::FragmentProgram> {
-        let form = magnified as usize;
+    /// bilinear filter (draw.rs `target_gather`), made on first use: the same
+    /// uniforms and `uGeTexel` in the centre texels' buffer. None as
+    /// `magnified_program`.
+    pub fn getexel_program(&mut self, point: *mut gxm::FragmentProgram) -> Option<*mut gxm::FragmentProgram> {
         let last = (point as usize >> 5 ^ point as usize >> 9) & (MAGNIFIED_LAST - 1);
-        if self.getexel_last[form][last].0 == point && !point.is_null() {
-            return (!self.getexel_last[form][last].1.is_null()).then_some(self.getexel_last[form][last].1);
+        if self.getexel_last[last].0 == point && !point.is_null() {
+            return (!self.getexel_last[last].1.is_null()).then_some(self.getexel_last[last].1);
         }
         let index = (0..self.sampled_count).find(|&i| self.sampled[i].point == point)?;
         let sibling = &mut self.sampled[index];
-        if !sibling.getexel_tried[form] {
-            sibling.getexel_tried[form] = true;
-            let twin_gxp = shaders::getexel_twin(sibling.fragment_gxp, magnified).unwrap_or(null());
+        if !sibling.getexel_tried {
+            sibling.getexel_tried = true;
+            let twin_gxp = shaders::getexel_twin(sibling.fragment_gxp).unwrap_or(null());
             let fits = !twin_gxp.is_null() && extends_uniforms(sibling.fragment_gxp, twin_gxp, b"uGeTexel\0");
             if fits {
                 if let Some(id) = register(twin_gxp) {
                     let info = sibling.info.as_ref().map_or(null(), |info| info as *const gxm::BlendInfo);
-                    sibling.getexel[form] = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
+                    sibling.getexel = basic_programs::fragment_program(id, info, sibling.vertex_gxp);
                 }
             }
             render_log::line(format_args!(
-                "getexel program {} (magnified {}): {}\n",
+                "getexel program {}: {}\n",
                 index,
-                magnified,
-                if twin_gxp.is_null() { "none" } else if !fits { "other uniforms (not used)" } else if sibling.getexel[form].is_null() { "failed" } else { "ready" }
+                if twin_gxp.is_null() { "none" } else if !fits { "other uniforms (not used)" } else if sibling.getexel.is_null() { "failed" } else { "ready" }
             ));
         }
-        self.getexel_last[form][last] = (point, sibling.getexel[form]);
-        (!sibling.getexel[form].is_null()).then_some(sibling.getexel[form])
+        self.getexel_last[last] = (point, sibling.getexel);
+        (!sibling.getexel.is_null()).then_some(sibling.getexel)
     }
 
     /// The SLOPE_LOD sibling of textured blend program `point` and its

@@ -2278,8 +2278,6 @@ pub struct Draws {
     index_primitive: u32,
     /// Which zero-copy draws `cull_zero_alpha` reads (core `zero_alpha::Memo`).
     zero_alpha_memo: zero_alpha::Memo,
-    /// Whether the draw filters its texture as the GE (core ge_grid `filters`; `use_ge_grid`).
-    ge_filtered: bool,
     /// Draws taken for magnified without a look (`use_ge_grid`).
     magnified_memo: nativeres_core::ge_grid::MagnifiedMemo,
     /// The texel grid results of small draws (HUD quads), by their corners
@@ -2323,7 +2321,6 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     origin_x: 0,
     index_primitive: gxm::PRIMITIVE_TRIANGLES,
     zero_alpha_memo: zero_alpha::Memo::new(),
-    ge_filtered: false,
     magnified_memo: nativeres_core::ge_grid::MagnifiedMemo::new(),
     grid_memo: nativeres_core::texel_grid::GridMemo::new(),
     made_shades: MadeShades::NONE,
@@ -2841,13 +2838,11 @@ impl Draws {
     /// whether the draw needs such a program: true if a pixel of it may be
     /// magnified that far (`ge_grid::magnified`). Also the draw's
     /// `uv_shift`, for a program filtering by the texture unit (it is in the
-    /// vertices' uniforms: the same for both programs), and whether the draw
-    /// takes the GE's own filter (`ge_filtered`: `uGeGrid` holds the texture's
-    /// size for it, magnified or not).
+    /// vertices' uniforms: the same for both programs).
     fn use_ge_grid(&mut self, frame: &Frame, draw: &Draw, texture: &TextureObject, on_grid: bool, from_target: bool) -> bool {
         use nativeres_core::ge_grid;
         if !ge_grid::asks_textures() && draw_memo(memos::NO_FILTER) {
-            (self.ge_filtered, self.uv_shift) = (false, [0.0; 2]);
+            self.uv_shift = [0.0; 2];
             return false;
         }
         // Safe: a texture description of ours.
@@ -2855,13 +2850,8 @@ impl Draws {
             unsafe { (gxm::sceGxmTextureGetWidth(&texture.gxm), gxm::sceGxmTextureGetHeight(&texture.gxm), gxm::sceGxmTextureGetMipmapCount(&texture.gxm)) };
         let linear = draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures();
         let applies = ge_grid::applies(on_grid, from_target, levels);
-        // Safe: a texture description of ours.
-        let strided = || unsafe { gxm::sceGxmTextureGetType(&texture.gxm) } == gxm::TEXTURE_TYPE_LINEAR_STRIDED;
-        self.ge_filtered = ge_grid::filters(linear, on_grid, true)
-            && nativeres_core::texture_cache::gpu::gather_texture(width, height, levels, strided(), from_target)
-            && self.bind_ge_grid(&ge_grid::uniform(width, height, linear));
         self.uv_shift = if applies && ge_grid::TEXEL_SHIFT.load(Ordering::Relaxed) {
-            ge_grid::shift(width, height, linear, self.ge_filtered, ge_grid::transformed(frame, draw))
+            ge_grid::shift(width, height, linear, ge_grid::transformed(frame, draw))
         } else {
             [0.0; 2]
         };
@@ -2917,18 +2907,9 @@ impl Draws {
         }
     }
 
-    /// The program `program`'s twin for the draw as `use_ge_grid` found it:
-    /// with the GE's filter (`ge_filtered`), with the centre texels
-    /// (`magnified`), or `program` itself.
+    /// The program for the draw as `use_ge_grid` found it: `program`'s twin with
+    /// the centre texels (`magnified`), or `program` itself.
     fn sampled_fragment(&mut self, program: *mut gxm::FragmentProgram, magnified: bool) -> *mut gxm::FragmentProgram {
-        if self.ge_filtered {
-            if let Some(twin) = self.programs.getexel_program(program, magnified) {
-                stats().ge_gather_draws += 1;
-                stats().magnified_draws += magnified as u32;
-                return twin;
-            }
-            stats().ge_gather_missed += 1;
-        }
         if magnified { self.magnified_fragment(program) } else { program }
     }
 
@@ -2948,7 +2929,7 @@ impl Draws {
         if !nativeres_core::texture_cache::gpu::gather_target(width, height, levels, strided, TARGET_GATHER.load(Ordering::Relaxed)) {
             return None;
         }
-        let twin = self.programs.getexel_program(program, false)?;
+        let twin = self.programs.getexel_program(program)?;
         self.bind_ge_grid(&nativeres_core::ge_grid::uniform(width, height, true)).then_some(twin)
     }
 
@@ -3161,7 +3142,7 @@ impl Draws {
     /// Whether an unblended, untested draw that writes one stencil value takes
     /// the program that writes it (`Kind::TexturedStencil`): no separate
     /// specular colour, and no texture read that needs a twin of the program
-    /// (slope levels, the GE's filter, the centre texels).
+    /// (slope levels, the centre texels).
     fn takes_stencil_program(&self, frame: &Frame, draw: &Draw) -> bool {
         OPAQUE_STENCIL.load(Ordering::Relaxed) == 1
             && self.programs.textured.have_stencil
@@ -4690,7 +4671,6 @@ impl Draws {
             && (!keep || frame.stencil_state_of(draw).is_none())
             && snap.is_none()
             && !magnified
-            && !self.ge_filtered
             && self.programs.textured.have_test_mask
             && MASKED_TEST.load(Ordering::Relaxed) != 0;
         if masked && !mask_program {
@@ -4848,10 +4828,8 @@ impl Draws {
         }
         // Alpha-tested raw sprites added onto a 565 target: flat, so the program that
         // takes their factors from the vertices (Need for Speed's smoke).
-        // (Not where the draw takes the GE's filter: no such twin.)
         if tested
             && snap.is_none()
-            && !self.ge_filtered
             && programs_ready
             && SPRITE_PROGRAM.load(Ordering::Relaxed) != 0
         {
@@ -4865,7 +4843,7 @@ impl Draws {
         // A light laid over the picture: white of one alpha times an opaque
         // texture, added with dither (`ReadWay::AddWhite`).
         let mut read_fog = fog_and_scale(draw);
-        if !tested && snap.is_none() && !self.ge_filtered && programs_ready && opaque_rows == ALL_ROWS_OPAQUE {
+        if !tested && snap.is_none() && programs_ready && opaque_rows == ALL_ROWS_OPAQUE {
             if let Some((white, alpha)) = choice.and_then(ReadVariant::for_white_add).zip(white_of_one_alpha(frame, draw)) {
                 if self.programs.read_program(true, false, white).is_some() {
                     choice = Some(white);
@@ -5108,8 +5086,6 @@ impl Draws {
         // Its twin with the centre texels, the same uniforms (`magnified`:
         // never with a twin of the kinds above, whose draws the rule leaves out).
         let plain_fragment = fragment;
-        // Or the GE's bilinear filter (`ge_filtered`), whose draws those kinds
-        // leave out too.
         if !fragment.is_null() {
             fragment = self.sampled_fragment(fragment, magnified);
         }
@@ -5768,7 +5744,7 @@ impl Draws {
         (self.plane, self.layered) = (None, false);
         nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
         self.positions = nativeres_core::ge_math::draw_positions(true, false);
-        (self.ge_filtered, self.uv_shift) = (false, [0.0; 2]);
+        self.uv_shift = [0.0; 2];
         step(steps::INDICES, 0);
         if let Some((indices, index_count)) = self.draw_indices(frame, draw, source, true) {
             self.draw_known_kind(frame, draw, &known, texture, palette, indices, index_count, false);

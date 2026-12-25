@@ -171,21 +171,6 @@ pub fn texel_shift(title_id: &[u8]) -> bool {
     SHIFTED_GAMES.contains(&&title_id[..length])
 }
 
-/// Games whose bilinear textures are filtered as the GE filters them (ge_grid
-/// `GE_TEXTURES`): 1/16 texel steps, each mix cut, where the texture unit
-/// rounds. It costs ~23 instructions a pixel (on the Vita, frozen: title 16.2
-/// -> 23.7 ms GPU, menu 22.4 -> 36.7), so only for games it was decided for:
-///
-/// - Phantasy Star Portable (ULES01218): the texture unit's picture is 0.1 ..
-///   0.4 level brighter than Sony's, this one 0.0 .. 0.06 (2026-12-23).
-const GE_TEXTURE_GAMES: &[&[u8]] = &[b"ULES01218"];
-
-/// Whether the game `title_id` (NUL-terminated or not) is one of them.
-pub fn ge_textures(title_id: &[u8]) -> bool {
-    let length = title_id.iter().position(|&byte| byte == 0).unwrap_or(title_id.len());
-    GE_TEXTURE_GAMES.contains(&&title_id[..length])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,14 +179,6 @@ mod tests {
     fn every_game_has_the_ges_positions() {
         for game in [&b"ULUS10442\0"[..], b"ULUS10442", b"ULES00318\0", b"ULES00581", b"ULES00986", b"UCES00842", b"ULES00025", b"ULJM06081", b"ULES01218", b"\0", b""] {
             assert!(ge_positions(game));
-        }
-    }
-
-    #[test]
-    fn only_listed_games_filter_as_the_ge() {
-        assert!(ge_textures(b"ULES01218\0") && ge_textures(b"ULES01218"));
-        for other in [&b"ULUS10442\0"[..], b"ULES00986", b"ULES00318", b"ULES00025", b"ULES00581", b"ULJM06081", b"UCES00842", b"\0", b""] {
-            assert!(!ge_textures(other), "{:?}", other);
         }
     }
 

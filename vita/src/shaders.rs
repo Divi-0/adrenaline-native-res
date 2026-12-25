@@ -119,12 +119,11 @@ pub fn magnified_twin(program: *const crate::gxm::Program) -> Option<*const crat
     unpacked(magnified_place(program)?).map(|start| start as *const crate::gxm::Program)
 }
 
-/// The twin with the GE's bilinear filter (GE_SHORT) of program `program`, `magnified`: with the centre texels too; as
+/// The twin with the GE's bilinear filter (GE_SHORT) of program `program`; as
 /// `magnified_twin`.
-pub fn getexel_twin(program: *const crate::gxm::Program, magnified: bool) -> Option<*const crate::gxm::Program> {
-    const TWINS: usize = (PACKED_COUNT - GETEXEL_START) / 2;
-    let place = (GETEXEL_START..GETEXEL_START + TWINS).find(|&place| words_start(PACKED_PROGRAMS[place].words[1]) == program as *const u8 && !program.is_null())?;
-    unpacked(place + if magnified { TWINS } else { 0 }).map(|start| start as *const crate::gxm::Program)
+pub fn getexel_twin(program: *const crate::gxm::Program) -> Option<*const crate::gxm::Program> {
+    let place = (GETEXEL_START..PACKED_COUNT).find(|&place| words_start(PACKED_PROGRAMS[place].words[1]) == program as *const u8 && !program.is_null())?;
+    unpacked(place).map(|start| start as *const crate::gxm::Program)
 }
 
 /// The packed program at `place` of the table, unpacked on first use (display

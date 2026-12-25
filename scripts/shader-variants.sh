@@ -194,15 +194,11 @@ magnified_twins() {
   done
 }
 getexel_twins() {
-  # The GE's bilinear filter (GE_SHORT) of the normal set: each program named in
-  # getexel_twins.txt, without and with the centre texels. (GE_FILTER beside it where
-  # it means whole texels to the program; the frame-read ones would lose ONE_CUT.)
+  # The GE's bilinear filter (GE_SHORT) for draws reading our targets: each program
+  # named in getexel_twins.txt. (GE_FILTER beside it: whole texels to the program.)
   grep -v '^#' getexel_twins.txt | tr -d '\r' | while read -r stem; do
     [ -n "$stem" ] || continue
-    defines="GE_FILTER GE_SHORT"
-    case $stem in nativeres_textured_read_*) defines=GE_SHORT ;; esac
-    variant "$stem" "$defines" "${stem%_f}_getexel_f"
-    variant "$stem" "$defines GE_MAGNIFIED" "${stem%_f}_getexelmagnified_f"
+    variant "$stem" "GE_FILTER GE_SHORT" "${stem%_f}_getexel_f"
   done
 }
 # 8-bit targets (God of War): the GE's normal / additive blend without a cut
