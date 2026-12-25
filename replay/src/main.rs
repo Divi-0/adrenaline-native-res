@@ -329,6 +329,11 @@ fn main() -> ExitCode {
     if std::env::var("NATIVERES_THROUGH_RUNS").is_ok_and(|value| value == "0") {
         nativeres_core::recorder::THROUGH_RUNS.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // NATIVERES_THROUGH_BATCH=0: a job for every through-mode PRIM
+    // (`recorder::THROUGH_BATCHES`, same frames).
+    if std::env::var("NATIVERES_THROUGH_BATCH").is_ok_and(|value| value == "0") {
+        nativeres_core::recorder::THROUGH_BATCHES.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_TEXGEN_CALLS=0: a job's texgen draws one by one, as before
     // (`recorder::TEXGEN_CALLS`, same frames).
     if std::env::var("NATIVERES_TEXGEN_CALLS").is_ok_and(|value| value == "0") {

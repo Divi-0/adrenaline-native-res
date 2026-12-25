@@ -825,7 +825,7 @@ fn record_prims(
     let calls = unsafe { core::slice::from_raw_parts(calls.as_ptr() as *const PrimCall, len) };
     if calls.len() > 1 && can_batch(ge, calls) {
         queue_batch(frame, catalog, stats, palette, draw_states, ge, memory, Calls::Prims(calls), stream);
-    } else if calls.len() > 1 && can_batch_indexed(ge, calls) {
+    } else if calls.len() > 1 && (can_batch_indexed(ge, calls) || can_batch_through(ge, calls)) {
         queue_draw(frame, catalog, stats, palette, draw_states, ge, memory, calls, stream);
     } else {
         for call in calls {
@@ -922,6 +922,30 @@ fn can_batch_indexed(ge: &GeState, calls: &[PrimCall]) -> bool {
             (primitive::TRIANGLES..=primitive::TRIANGLE_FAN).contains(&call.primitive_type)
                 && call.vertex_address == calls[0].vertex_address
         })
+}
+
+/// Through-mode PRIMs that follow each other are one job (true, default) or
+/// one each (false, before 2026-12-25): the same frames. Debug
+/// `throughbatch`, replay NATIVERES_THROUGH_BATCH.
+pub static THROUGH_BATCHES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The most vertex bytes of a batch of through-mode PRIMs (`can_batch_through`):
+/// far below what the queue takes as one job.
+const THROUGH_BATCH_BYTES: u32 = 16 * 1024;
+
+/// True if a batch of through-mode PRIMs can be one job of `queue_draw`: no
+/// index buffer, so their vertices follow each other as one stretch of
+/// memory, copied once; the recorder records them one by one as before.
+/// God of War lays its blurs over the picture as ~330 strips of 4 to 32
+/// vertices in ~15 states a frame.
+fn can_batch_through(ge: &GeState, calls: &[PrimCall]) -> bool {
+    let format = ge.vertex_format();
+    let vertices = calls.iter().fold(0u32, |sum, call| sum + call.count); // at most 32 x 65,535
+    format.is_through()
+        && format.index_format() == IndexFormat::None
+        && THROUGH_BATCHES.load(core::sync::atomic::Ordering::Relaxed)
+        && vertices * ge.vertex_layout().size <= THROUGH_BATCH_BYTES
+        && calls.iter().all(|call| (primitive::TRIANGLES..=primitive::RECTANGLES).contains(&call.primitive_type))
 }
 
 /// True if a batch of these PRIMs can be one job: 3D lists, strips and
@@ -1058,7 +1082,7 @@ fn queue_draw(
     // they keep the colour (MTX Mototrax: depth-only shapes), and so are
     // marks the target's alpha can take (`blend::stencil_mark`).
     if writes_no_color(ge) && !writes_depth(ge) && !(ge.vertex_format().is_through() && blend::stencil_mark(ge).is_some()) {
-        stats.color_masked_draws += 1;
+        stats.color_masked_draws += if ge.vertex_format().is_through() { calls.len() as u32 } else { 1 };
         return;
     }
     let Some(prepared) = prepare(catalog, stats, palette, draw_states, ge) else {
@@ -1087,7 +1111,10 @@ fn queue_draw(
     let index_format = format.index_format();
     let mut producer_bounds = None;
     let memory_ranges = if index_format == IndexFormat::None {
-        [(call.vertex_address, call.count * vertex_size), (0, 0)]
+        // (Several PRIMs, `can_batch_through`: each one's vertices follow the
+        // last one's.)
+        let count = calls.iter().map(|call| call.count).sum::<u32>();
+        [(call.vertex_address, count * vertex_size), (0, 0)]
     } else {
         let count = calls.iter().map(|call| call.count).sum::<u32>();
         let previous = crate::phase::enter(crate::phase::INDICES);
@@ -7878,7 +7905,7 @@ mod tests {
     /// and indices of the general path, bit by bit, for every colour format,
     /// without texture coordinates too, for lists, strips, fans and rectangles
     /// (too short, longer than a run, with vertices left over, at addresses
-    /// that are no multiple of 4), blended or not, and where the readable
+    /// that are no multiple of 4), one job or a job each, blended or not, and where the readable
     /// memory ends in the middle of a PRIM.
     #[test]
     fn through_mode_prims_written_whole_are_the_same_frame() {
@@ -7914,23 +7941,27 @@ mod tests {
                     .map(|i| if float { ((i * 7 % 300) as f32).to_bits() } else { (i / 5).wrapping_mul(0x9E37_79B1) ^ i.wrapping_mul(0x0003_4567) })
                     .collect();
                 let prims: Vec<Command> = counts.iter().map(|count| cmd(op::PRIM, primitive_type << 16 | count)).collect();
-                let record = |whole: bool| {
+                let record = |whole: bool, batched: bool| {
                     THROUGH_RUNS.store(whole, Relaxed);
+                    THROUGH_BATCHES.store(batched, Relaxed);
                     let mut memory = Lending { base: VERTICES, words: words.clone() };
                     let (mut frame, mut stats) = (new_boxed_frame(), FrameStats::new());
                     record_now(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, &prims);
                     THROUGH_RUNS.store(true, Relaxed);
+                    THROUGH_BATCHES.store(true, Relaxed);
                     let bits = |v: &FrameVertex| [v.x, v.y, v.z, v.w, v.u, v.v, f32::from_bits(v.color), v.fog].map(f32::to_bits);
                     let vertices: Vec<[u32; 8]> = frame.vertices().iter().map(bits).collect();
                     let counted = (stats.fallback_prims, stats.fallback_vertices, stats.unreadable_draws, stats.frame_overflows);
                     (frame.draws().to_vec(), vertices, frame.indices[..frame.index_count as usize].to_vec(), counted)
                 };
-                let each = record(false);
+                let each = record(false, false);
                 let case = format!("format {:x}, primitive {primitive_type}, skew {skew}, blending {blending}, short {short}", format.0);
                 taken += each.1.len();
-                let whole = record(true);
-                assert_eq!(each.3, whole.3, "{case}: counted otherwise");
-                assert!((&each.0, &each.1, &each.2) == (&whole.0, &whole.1, &whole.2), "{case}: recorded otherwise");
+                for (whole, batched) in [(true, false), (false, true), (true, true)] {
+                    let way = record(whole, batched);
+                    assert_eq!(each.3, way.3, "{case}, whole {whole}, batched {batched}: counted otherwise");
+                    assert!((&each.0, &each.1, &each.2) == (&way.0, &way.1, &way.2), "{case}, whole {whole}, batched {batched}: recorded otherwise");
+                }
             }
         }
         assert!(taken > 10_000, "{taken} vertices");
