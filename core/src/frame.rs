@@ -4938,9 +4938,10 @@ mod tests {
         }
 
         /// The programs of 8-bit targets that GXM blends or nobody does
-        /// (nativeres_textured_flat_f.cg, nativeres_textured_const_f.cg) and the
-        /// additive ones that read the frame (WIDE_CUT): the same bytes as the
-        /// GE's whole numbers, for every input.
+        /// (nativeres_textured_f.cg STENCIL_OUT, nativeres_textured_flat_f.cg,
+        /// nativeres_textured_const_f.cg) and the additive ones that read the
+        /// frame (WIDE_CUT): the same bytes as the GE's whole numbers, for every
+        /// input.
         mod one_cut_wide {
             use super::*;
 

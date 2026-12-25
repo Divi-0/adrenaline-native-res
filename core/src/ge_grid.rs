@@ -168,6 +168,12 @@ pub fn asks_textures() -> bool {
     GE_TEXTURES.load(Ordering::Relaxed) || TEXEL_SHIFT.load(Ordering::Relaxed) || CENTRE_TEXELS.load(Ordering::Relaxed)
 }
 
+/// Whether draws may take a twin of their program for how they read their
+/// texture (the GE's filter, the centre texels).
+pub fn takes_twins() -> bool {
+    GE_TEXTURES.load(Ordering::Relaxed) || CENTRE_TEXELS.load(Ordering::Relaxed)
+}
+
 /// The fragment uniform buffer the programs read `uGeGrid` from
 /// (`BUFFER[0]`).
 pub const BUFFER: u32 = 0;

@@ -70,6 +70,10 @@ pub enum Kind {
     TexturedTestMask,
     TexturedFix,
     TexturedTestFix,
+    /// `Textured` for unblended draws without a separate specular colour that
+    /// write one stencil value (nativeres_textured_stencil_f.cg): the value as
+    /// the alpha, no GXM blending, opaque to the GPU.
+    TexturedStencil,
     /// `Textured` / `TexturedFix` with the GE's bilinear filter
     /// (nativeres_textured_(fix_)ge_f.cg, GE_FILTER): draws reading one of
     /// our targets (core `ge_filter_read`), the texture point-filtered.
@@ -330,6 +334,11 @@ pub struct Textured {
     pub fog_and_scale_test_fix: *const ProgramParameter,
     pub alpha_test_fix: *const ProgramParameter,
     pub blend_fix_test: *const ProgramParameter,
+    /// nativeres_textured_stencil_f.cg: one stencil value as the alpha.
+    pub have_stencil: bool,
+    fragment_stencil_id: PatcherId,
+    pub fog_and_scale_stencil: *const ProgramParameter,
+    pub stencil_out: *const ProgramParameter,
     /// nativeres_textured_(fix_)ge_f.cg: the GE's bilinear filter (uTexSize:
     /// the texture's size and the filter, draw.rs `ge_texel_size`).
     pub have_ge: bool,
@@ -1762,6 +1771,10 @@ impl Textured {
             blend_fix: null(),
             fog_and_scale_test_fix: null(),
             alpha_test_fix: null(),
+            have_stencil: false,
+            fragment_stencil_id: null_mut(),
+            fog_and_scale_stencil: null(),
+            stencil_out: null(),
             have_ge: false,
             fragment_ge_id: null_mut(),
             fragment_fix_ge_id: null_mut(),
@@ -2121,6 +2134,7 @@ impl Programs {
         self.make_alpha_test_program();
         self.make_alpha_mask_program();
         self.make_blend_fix_programs();
+        self.make_stencil_program();
         self.make_ge_filter_programs();
         self.make_3d_program();
         true
@@ -2236,6 +2250,22 @@ impl Programs {
         render_log::line(format_args!("blend fix programs ready\n"));
     }
 
+    /// The variant that writes one stencil value as the alpha
+    /// (nativeres_textured_stencil_f.cg); without it GXM's alpha factors or
+    /// the BLEND_FIX program do.
+    fn make_stencil_program(&mut self) {
+        let textured = &mut self.textured;
+        let program = gxp(&shaders::nativeres_textured_stencil_f);
+        let Some(id) = register(program) else {
+            render_log::line(format_args!("stencil program: invalid GXP\n"));
+            return;
+        };
+        textured.fragment_stencil_id = id;
+        textured.fog_and_scale_stencil = parameter(program, b"uFogAndScale\0");
+        textured.stencil_out = parameter(program, b"uStencil\0");
+        textured.have_stencil = !textured.fog_and_scale_stencil.is_null() && !textured.stencil_out.is_null();
+    }
+
     /// The GE_FILTER variants (the GE's bilinear filter for draws reading
     /// our targets). Failing leaves those draws with the GPU's filter.
     fn make_ge_filter_programs(&mut self) {
@@ -2337,6 +2367,7 @@ impl Programs {
             Kind::TexturedFix if textured.have_fix => textured.fragment_fix_id,
             Kind::TexturedTestFix if textured.have_test && textured.have_fix => textured.fragment_test_fix_id,
             Kind::Textured => textured.fragment_id,
+            Kind::TexturedStencil if textured.have_stencil => textured.fragment_stencil_id,
             Kind::TexturedFlat if textured.have_flat => textured.fragment_flat_id,
             Kind::TexturedDouble if textured.have_double => textured.fragment_double_id,
             Kind::TexturedConst if textured.have_const => textured.fragment_const_id,
@@ -2476,6 +2507,7 @@ fn textured_gxp(kind: Kind) -> Option<*const gxm::Program> {
         Kind::TexturedTestMask => gxp(&shaders::nativeres_textured_testmask_f),
         Kind::TexturedFix => gxp(&shaders::nativeres_textured_fix_f),
         Kind::TexturedTestFix => gxp(&shaders::nativeres_textured_test_fix_f),
+        Kind::TexturedStencil => gxp(&shaders::nativeres_textured_stencil_f),
         Kind::TexturedGe => gxp(&shaders::nativeres_textured_ge_f),
         Kind::TexturedFixGe => gxp(&shaders::nativeres_textured_fix_ge_f),
         Kind::Color | Kind::ColorPlain | Kind::TextureTint => return None,

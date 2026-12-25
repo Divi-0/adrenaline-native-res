@@ -91,6 +91,9 @@ pub struct RenderStats {
     /// left approximated for want of that program.
     pub stencil_fix_draws: u32,
     pub stencil_zero_draws: u32,
+    /// Unblended draws whose value the program of its own wrote
+    /// (`OPAQUE_STENCIL`; the value 0 counts above too).
+    pub stencil_own_draws: u32,
     pub stencil_read_draws: u32,
     pub stencil_fast_draws: u32,
     pub stencil_missing_draws: u32,
@@ -508,6 +511,7 @@ impl RenderStats {
         raw_no_program: 0,
         fix_b_draws: 0,
         stencil_fix_draws: 0,
+        stencil_own_draws: 0,
         stencil_zero_draws: 0,
         stencil_read_draws: 0,
         stencil_fast_draws: 0,
@@ -947,9 +951,10 @@ pub unsafe fn report(out: *mut u8, size: i32) -> i32 {
     );
     let _ = write!(
         text,
-        " stencil_fix_draws={} stencil_zero_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} generic_draws={} stencil_tile_draws={} stencil_tiles={}/{} mark_passes={} mark_tiles={}/{} mark_left={}/{} mark_missed={}/{} masked_alpha_tests={} mask_test_draws={} plain_program_draws={} magnified_draws={} magnified_missed={} magnified={}us unpacked={}/{}/{}/{}/{}us",
+        " stencil_fix_draws={} stencil_zero_draws={} stencil_own_draws={} stencil_read_draws={} stencil_fast_draws={} stencil_missing_draws={} generic_draws={} stencil_tile_draws={} stencil_tiles={}/{} mark_passes={} mark_tiles={}/{} mark_left={}/{} mark_missed={}/{} masked_alpha_tests={} mask_test_draws={} plain_program_draws={} magnified_draws={} magnified_missed={} magnified={}us unpacked={}/{}/{}/{}/{}us",
         s.stencil_fix_draws / frames,
         s.stencil_zero_draws / frames,
+        s.stencil_own_draws / frames,
         s.stencil_read_draws / frames,
         s.stencil_fast_draws / frames,
         s.stencil_missing_draws / frames,

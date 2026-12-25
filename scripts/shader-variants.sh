@@ -14,6 +14,7 @@
 #   nativeres_raw_<variant>_<colour>_v.cg  each of these six + RAW_COLOR_<colour> (none, 5650,
 #                                   5551, 4444, 8888: the vertex colour format fixed)
 #   nativeres_textured_fix_f.cg     nativeres_textured_f.cg + BLEND_FIX (grey FIX B blending)
+#   nativeres_textured_stencil_f.cg nativeres_textured_f.cg + STENCIL_OUT (unblended draws of one stencil value)
 #   nativeres_raw_sprite_factors_v.cg  nativeres_raw_sprite_v.cg + SPRITE_FACTORS
 #   nativeres_textured_test_fix_f.cg nativeres_textured_test_f.cg + BLEND_FIX
 #   nativeres_textured_testmask_f.cg nativeres_textured_test_f.cg + ALPHA_MASK (the GE's alpha-test mask)
@@ -108,6 +109,7 @@ done
 variant nativeres_raw_sprite_v SPRITE_FACTORS nativeres_raw_sprite_factors_v
 variant nativeres_textured_f BLEND_FIX nativeres_textured_fix_f
 variant nativeres_textured_f GE_FILTER nativeres_textured_ge_f
+variant nativeres_textured_f STENCIL_OUT nativeres_textured_stencil_f
 variant nativeres_textured_f "BLEND_FIX GE_FILTER" nativeres_textured_fix_ge_f
 variant nativeres_textured_test_f BLEND_FIX nativeres_textured_test_fix_f
 variant nativeres_textured_test_f ALPHA_MASK nativeres_textured_testmask_f

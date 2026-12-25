@@ -271,6 +271,8 @@ embed_packed!(nativeres_textured_testmask_f);
 // Grey FIX B blending through the alpha, without and with the alpha test.
 embed_gxp!(nativeres_textured_fix_f);
 embed_gxp!(nativeres_textured_test_fix_f);
+// One stencil value as the alpha, without blending.
+embed_packed!(nativeres_textured_stencil_f);
 // Both with the GE's bilinear filter, for draws reading our targets.
 embed_packed!(nativeres_textured_ge_f);
 embed_packed!(nativeres_textured_fix_ge_f);

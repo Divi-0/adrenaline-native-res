@@ -405,6 +405,15 @@ pub static TARGET_CUT: AtomicI32 = AtomicI32::new(1);
 /// small gain: hence not everywhere (2026-11-23).
 pub static BLEND_8888: AtomicI32 = AtomicI32::new(1);
 
+/// Unblended textured draws that write one stencil value (God of War's whole
+/// world: 0) by a program that writes it as the alpha itself, without GXM
+/// blending (1, `Kind::TexturedStencil`): opaque to the GPU, which then shades
+/// only what stays visible. Or as before (0): the value 0 by GXM's alpha
+/// factors ZERO, ZERO, others by the BLEND_FIX program; 2: every value by that
+/// one (measuring). The same pixels. renderstats `stencil_own_draws`.
+/// Debug `opaquestencil`.
+pub static OPAQUE_STENCIL: AtomicU32 = AtomicU32::new(1);
+
 /// FIX B onto 8-bit targets (core `ReadWay::FixB`) by its own program (1,
 /// default) or, as before, the generic one (0; for A/Bs: the same pixels).
 pub static FIX_B_PROGRAM: AtomicI32 = AtomicI32::new(1);
@@ -2515,6 +2524,14 @@ fn fog_answer_bits(proven: bool) -> u32 {
     1 << 9 | (proven as u32) << 10
 }
 
+/// The stencil value a textured fragment program writes as the alpha: the
+/// BLEND_FIX one, or the one of its own (`Kind::TexturedStencil`).
+#[derive(Clone, Copy)]
+struct StencilValue {
+    value: u8,
+    own_program: bool,
+}
+
 /// The fragment uniforms of a `DrawKind`.
 #[derive(Clone, Copy)]
 enum KindUniforms {
@@ -2525,7 +2542,7 @@ enum KindUniforms {
     /// entries, one per answer (`fog_answer_bits`).
     AsksFog,
     /// What `textured_fragment_uniforms` is asked with.
-    Textured { tested: bool, flat: bool, alpha_range: [f32; 4], stencil_value: Option<u8> },
+    Textured { tested: bool, flat: bool, alpha_range: [f32; 4], stencil_value: Option<StencilValue> },
 }
 
 const NO_KIND: DrawKind = DrawKind {
@@ -3133,10 +3150,25 @@ impl Draws {
             }
             *choice = Some(ReadVariant::Generic);
             stats().stencil_read_draws += 1;
+        } else if way == StencilWay::Zero && textured && draw.blend & BLEND_ENABLED == 0 && OPAQUE_STENCIL.load(Ordering::Relaxed) == 2 {
+            way = StencilWay::FixProgram(0);
         } else if way == StencilWay::Zero {
             stats().stencil_zero_draws += 1;
         }
         (state, way)
+    }
+
+    /// Whether an unblended, untested draw that writes one stencil value takes
+    /// the program that writes it (`Kind::TexturedStencil`): no separate
+    /// specular colour, and no texture read that needs a twin of the program
+    /// (slope levels, the GE's filter, the centre texels).
+    fn takes_stencil_program(&self, frame: &Frame, draw: &Draw) -> bool {
+        OPAQUE_STENCIL.load(Ordering::Relaxed) == 1
+            && self.programs.textured.have_stencil
+            && draw.blend & (BLEND_ENABLED | BLEND_ALPHA_ONLY) == 0
+            && draw.flags & draw_flags::MIP_SLOPE == 0
+            && !nativeres_core::ge_grid::takes_twins()
+            && !specular_part(frame, draw)
     }
 
     /// The PSP's alpha test of a textured draw as the fragment programs'
@@ -3179,9 +3211,9 @@ impl Draws {
     /// `const_tint`: it took the constant-colour one (`Kind::TexturedConst`):
     /// its uTint, in place of fog and colour scale.
     ///
-    /// `stencil_value`: the draw took a BLEND_FIX program for its stencil
-    /// value (`StencilWay::FixProgram`): written as its alpha, the colour
-    /// as it is.
+    /// `stencil_value`: the draw took a BLEND_FIX program or the one of its own
+    /// for its stencil value (`StencilWay::FixProgram`): written as its alpha,
+    /// the colour as it is.
     ///
     /// `ge_size`: the draw took the target-read GE_FILTER program (never
     /// tested): the texture's size (`ge_texel_size`).
@@ -3194,13 +3226,13 @@ impl Draws {
         fog_and_scale: [f32; 4],
         alpha_range: [f32; 4],
         blend: u32,
-        stencil_value: Option<u8>,
+        stencil_value: Option<StencilValue>,
         ge_size: Option<[f32; 4]>,
     ) {
         let textured = &self.programs.textured;
         let fix_b = blend & BLEND_ENABLED != 0 && blend & BLEND_FIX_B_ALPHA != 0 && !blend::doubles_source_alpha(blend);
         let fix = match stencil_value {
-            Some(value) => [value as f32 / 255.0, 0.0, 0.0, 0.0],
+            Some(StencilValue { value, .. }) => [value as f32 / 255.0, 0.0, 0.0, 0.0],
             None => [((blend >> 12) & 0xFF) as f32 / 255.0, ((blend >> 20) & 3) as f32, 0.0, 0.0],
         };
         if let Some((slope_parameter, slope)) = self.slope_uniform.take() {
@@ -3251,6 +3283,21 @@ impl Draws {
             set_uniform(buffer, parameters.1, 4, fix.as_ptr());
             set_uniform(buffer, parameters.2, 4, size.as_ptr());
             self.state.tint = None; // the cached default buffer is no longer the one in use
+            return;
+        }
+        if let Some(StencilValue { value, own_program: true }) = stencil_value {
+            stats().stencil_own_draws += 1;
+            let (parameter, stencil_out) = (textured.fog_and_scale_stencil, textured.stencil_out);
+            let (fog_bits, value) = (bits(&fog_and_scale), [value as f32, 0.0, 0.0, 0.0]);
+            let value_bits = bits(&value);
+            if self.tint_is(parameter, &fog_bits) && same_words(&self.alpha_test_cache, &value_bits) {
+                return;
+            }
+            let buffer = reserve_fragment_uniforms();
+            set_uniform(buffer, parameter, 4, fog_and_scale.as_ptr());
+            set_uniform(buffer, stencil_out, 1, value.as_ptr());
+            self.state.tint = Some((parameter, fog_bits));
+            self.alpha_test_cache = value_bits;
             return;
         }
         if (fix_b || stencil_value.is_some()) && textured.have_fix {
@@ -4768,7 +4815,18 @@ impl Draws {
         }
         // The draw's stencil test and value, exactly (core
         // `blend::stencil_way`), while the game reads the target's alpha.
-        let (stencil_state, stencil_way) = self.stencil_way(frame, draw, true, tested, &mut choice, programs_ready);
+        let (stencil_state, mut stencil_way) = self.stencil_way(frame, draw, true, tested, &mut choice, programs_ready);
+        // One value for all of an unblended draw's fragments: the program that
+        // writes it (`OPAQUE_STENCIL`).
+        let own_stencil = matches!(stencil_way, StencilWay::Zero | StencilWay::FixProgram(_))
+            && choice.is_none()
+            && !tested
+            && snap.is_none()
+            && !from_target
+            && self.takes_stencil_program(frame, draw);
+        if own_stencil && stencil_way == StencilWay::Zero {
+            stencil_way = StencilWay::FixProgram(0);
+        }
         // Fog that changes nothing (every used vertex's factor cut to 255,
         // `fog_proven`): the program's twin without the fog step, the same
         // pixels.
@@ -4851,7 +4909,7 @@ impl Draws {
         // alpha factors (`StencilWay`).
         let mut stencil_value = match stencil_way {
             StencilWay::FixProgram(value) if !read && self.programs.textured.have_fix && (!tested || self.programs.textured.have_test) => {
-                Some(value)
+                Some(StencilValue { value, own_program: own_stencil })
             }
             _ => None,
         };
@@ -4863,7 +4921,9 @@ impl Draws {
         let mut fragment = if let Some(program) = read_program {
             program
         } else if programs_ready {
-            let kind = if stencil_value.is_some() {
+            let kind = if own_stencil {
+                Kind::TexturedStencil
+            } else if stencil_value.is_some() {
                 if tested { Kind::TexturedTestFix } else { Kind::TexturedFix }
             } else if tested && mask_program {
                 stats().mask_test_draws += 1;
