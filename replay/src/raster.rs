@@ -161,6 +161,27 @@ pub fn textures_from_memory() -> Vec<usize> {
     FROM_MEMORY.with(|textures| textures.borrow().iter().copied().collect())
 }
 
+/// `--poison-left-out`: what the Vita doesn't ask the PSP plugin to copy, as
+/// its display has a render target for it (core `texture_cache::is_render_target`),
+/// is noise here: no draw may show it.
+pub static POISON_LEFT_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The textures of `frame` left out so, with the targets the Vita makes for it.
+fn left_out(frame: &Frame) -> Vec<usize> {
+    let (draws, textures, shown) = (frame.draws(), frame.textures(), frame.shown_framebuffer);
+    let mut targets = offscreen::sampled(draws, textures, shown).to_vec();
+    if offscreen::screen_read_only_by_other_runs(draws, textures, shown) {
+        targets.push(shown);
+    }
+    (0..textures.len()).filter(|&index| nativeres_core::texture_cache::is_render_target(&targets, textures, &textures[index])).collect()
+}
+
+fn noise(texture: &TextureDescriptor) -> Texture {
+    let (width, height) = (texture.width as usize, texture.height as usize);
+    let pixels = (0..(width * height) as u32).map(|i| i.wrapping_mul(0x9E37_79B1) | 0x8000_0000).collect();
+    Texture { width, height, pixels, mask: None, levels: Vec::new() }
+}
+
 /// Renders `frame` and returns 960x544 RGBA pixels. `previous`: the
 /// picture of the other framebuffer, if the dump has one (its original
 /// picture, see `other_framebuffer`).
@@ -179,11 +200,16 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
         },
         std::sync::atomic::Ordering::Relaxed,
     );
+    let poisoned = if POISON_LEFT_OUT.load(std::sync::atomic::Ordering::Relaxed) { left_out(frame) } else { Vec::new() };
+    if !poisoned.is_empty() {
+        println!("left out: {} textures are noise", poisoned.len());
+    }
     let textures: Vec<Option<Texture>> = frame
         .textures()
         .iter()
         .enumerate()
         .map(|(index, texture)| match previous {
+            _ if poisoned.contains(&index) => Some(noise(texture)),
             Some(picture) if other_framebuffer(texture, frame) => Some(framebuffer_texture(texture, picture)),
             _ => decode(texture, frame, memory).map(|mut decoded| {
                 decoded.levels = decode_levels(texture, index, frame, memory);

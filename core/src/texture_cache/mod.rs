@@ -254,6 +254,9 @@ pub trait Host {
     /// Whether the plugin's copy holds all of a VRAM texture already, even
     /// with a newer request on its way (`opaque_memo::AddedBlocks::is_copied`).
     fn vram_texture_copied(&self, texture: &TextureDescriptor) -> bool;
+    /// Whether the last request left out some of a VRAM texture's bytes, as
+    /// the display had a render target for them (`vram_requests::LeftOut`).
+    fn vram_left_out(&self, texture: &TextureDescriptor) -> bool;
     /// The frame number of the last frame the capture completed.
     fn captured_frame_number(&self) -> u32;
 
@@ -332,15 +335,9 @@ pub const MAX_RENDER_TARGETS: usize = 8;
 /// tile inside one (`offscreen::placement`: the display reads its part of
 /// that target). Index formats aren't: a framebuffer read as palette
 /// indices means something else than its colours.
-fn is_render_target(start: &FrameStart, textures: &[TextureDescriptor], texture: &TextureDescriptor) -> bool {
-    if texture.address == 0 || texture::is_palette_format(texture.format) {
-        return false;
-    }
-    if start.render_targets.contains(&texture.address) {
-        return true;
-    }
-    let (base, x) = crate::offscreen::placement(textures, texture.address);
-    x > 0 && start.render_targets.contains(&base)
+pub fn is_render_target(render_targets: &[u32], textures: &[TextureDescriptor], texture: &TextureDescriptor) -> bool {
+    !texture::is_palette_format(texture.format)
+        && crate::offscreen::reads_target(textures, texture.address, |framebuffer| render_targets.contains(&framebuffer))
 }
 
 /// Set once per frame by the C side.
@@ -804,7 +801,7 @@ impl TextureCache {
         self.last_opaque_box = OpaqueBox::NONE;
         self.last_opaque_with = 0;
         self.last_mask = NO_MASK;
-        let lookup = if is_render_target(start, textures, texture) {
+        let lookup = if is_render_target(&start.render_targets, textures, texture) {
             Lookup::RenderTarget
         } else {
             // A texture with mip levels: their table for the lookup.
@@ -890,7 +887,7 @@ impl TextureCache {
         if !self.arena_asked
             || start.smooth != self.smooth
             || is_in_vram(texture)
-            || is_render_target(start, textures, texture)
+            || is_render_target(&start.render_targets, textures, texture)
         {
             return Prefetched::Skipped;
         }
@@ -2265,10 +2262,12 @@ fn largest_sampled_v_of_quads<'a>(mut corners: impl Iterator<Item = &'a crate::f
 
 /// True while a VRAM texture waits for the plugin's copy of its blocks. Its
 /// own blocks only: where the game asks for new ones all the time (NFS's
-/// race) some request is nearly always on its way.
+/// race) some request is nearly always on its way. Also one whose copy was
+/// left out for a render target that isn't there (any more): nobody asked
+/// for its bytes, the next request does.
 pub fn misses_vram_copy<H: Host>(host: &H, texture: &TextureDescriptor) -> bool {
     is_in_vram(texture)
-        && host.vram().copy_pending()
+        && (host.vram().copy_pending() || host.vram_left_out(texture))
         && !(OWN_VRAM_COPY.load(Ordering::Relaxed) && host.vram_texture_copied(texture))
 }
 

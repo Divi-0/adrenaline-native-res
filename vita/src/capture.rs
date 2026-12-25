@@ -770,10 +770,23 @@ pub fn set_raw_sprites(on: u32) {
 
 /// The framebuffers the display has render targets for (PSP addresses, 0 =
 /// none; targets.rs, updated every drawn frame).
-fn display_targets() -> [u32; 4] {
-    let published = &crate::targets::DISPLAY_TARGETS;
-    [0, 1, 2, 3].map(|k| published[k].load(Ordering::Relaxed))
+fn display_targets() -> [u32; crate::targets::ALL_TARGETS] {
+    crate::targets::DISPLAY_TARGETS.each_ref().map(|target| target.load(Ordering::Relaxed))
 }
+
+/// Debug `displaytargets`: no copy is asked for of any texture the display
+/// takes from a render target, as its texture cache decides it (1); 0: of
+/// whole framebuffers only, and only the first four targets count.
+static ALL_TARGETS_COUNT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_all_targets_count(on: bool) {
+    ALL_TARGETS_COUNT.store(on, Ordering::Relaxed);
+}
+
+/// What the last plan left out so (the display's fallback, `LeftOut`), and
+/// how many textures and KiB (capture log `leftout=`).
+pub static LEFT_OUT: nativeres_core::vram_requests::LeftOut = nativeres_core::vram_requests::LeftOut::new();
+static LEFT_OUT_COUNTS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 /// Debug `screentarget`: the shown framebuffer read as a texture only by
 /// draws into other framebuffers is not requested from the plugin, as the
@@ -1830,13 +1843,33 @@ impl CaptureState {
                 let shown = frame.shown_framebuffer;
                 let screen_from_target = SCREEN_FROM_TARGET.load(Ordering::Relaxed)
                     && nativeres_core::offscreen::screen_read_only_by_other_runs(frame.draws(), frame.textures(), shown);
+                let all = ALL_TARGETS_COUNT.load(Ordering::Relaxed);
+                // The list the frame loop gives the texture cache.
+                let sampled = targets.map(|target| if target == shown && !screen_from_target { 0 } else { target });
+                let from_target = |texture: &nativeres_core::frame::TextureDescriptor| {
+                    all && nativeres_core::texture_cache::is_in_vram(texture)
+                        && nativeres_core::texture_cache::is_render_target(&sampled, frame.textures(), texture)
+                };
+                let ranges_of = |texture: &nativeres_core::frame::TextureDescriptor| {
+                    nativeres_core::vram_requests::texture_ranges(texture.address, texture::data_size(texture).unwrap_or(0))
+                };
+                let left_out = LEFT_OUT.publish(frame.textures().iter().filter(|texture| from_target(texture)).flat_map(ranges_of));
+                LEFT_OUT_COUNTS[0].store(frame.textures().iter().filter(|texture| from_target(texture)).count() as u32, Ordering::Relaxed);
+                LEFT_OUT_COUNTS[1].store(left_out, Ordering::Relaxed);
+                let needs_copy = |texture: &&nativeres_core::frame::TextureDescriptor| {
+                    if all {
+                        !from_target(texture)
+                    } else {
+                        nativeres_core::vram_requests::texture_needs_copy(texture, &targets[..4], shown, screen_from_target)
+                    }
+                };
                 let mut textures = frame
                     .textures()
                     .iter()
-                    .filter(|texture| nativeres_core::vram_requests::texture_needs_copy(texture, &targets, shown, screen_from_target))
+                    .filter(needs_copy)
                     // Textures in a VRAM mirror need the VRAM itself copied,
                     // data past VRAM's end its start too.
-                    .flat_map(|texture| nativeres_core::vram_requests::texture_ranges(texture.address, texture::data_size(texture).unwrap_or(0)))
+                    .flat_map(ranges_of)
                     .filter(|range| range.size != 0);
                 self.vram.plan(Some(&mut textures), copied)
             }
@@ -2375,6 +2408,12 @@ fn log_frame(state: &mut CaptureState, timing: &mut FrameTiming, flip: &RawEvent
             let _ = write!(text, "keepdiff={:08x}/{}/{}/{}/{}/{}/{}/{}/{} ", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8]);
         }
         (stamps.kept_hits, stamps.kept_stale, stamps.kept_differed) = (0, 0, 0);
+    }
+    // Textures not asked for, as the display has targets for them, and
+    // their VRAM (`displaytargets`).
+    let [left_textures, left_kib] = LEFT_OUT_COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed));
+    if left_textures > 0 {
+        let _ = write!(text, "leftout={left_textures}/{left_kib}k ");
     }
     // The game's GE syncs this frame: count / ms waiting for the GE / ms
     // waiting for us / ms from the first enqueue to the last sync's start /

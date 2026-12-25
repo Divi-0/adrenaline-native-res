@@ -138,8 +138,12 @@ pub static SHOWN_FRAME_NUMBER: AtomicU32 = AtomicU32::new(0);
 
 /// The framebuffers we have targets for, for the capture (capture.rs
 /// `display_targets`): textures drawn from a target need no VRAM copy from
-/// the PSP plugin. Updated every drawn frame.
-pub static DISPLAY_TARGETS: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/// the PSP plugin. Updated every drawn frame. Room for every target: one left
+/// out is asked for as a texture, and as the GE draws it anew every frame, the
+/// plugin copies it in the game's thread each time.
+pub static DISPLAY_TARGETS: [AtomicU32; ALL_TARGETS] = [const { AtomicU32::new(0) }; ALL_TARGETS];
+/// The screen's targets and the off-screen ones.
+pub const ALL_TARGETS: usize = TARGET_COUNT + OFFSCREEN_COUNT;
 
 /// Sony's picture of the PSP screen (SCE_PSPEMU_FRAMEBUFFER, as dump_file.rs
 /// ORIGINAL_PICTURE): 512 pixels per row, 272 rows, RGBA.
@@ -1403,8 +1407,8 @@ impl Targets {
     /// (`DISPLAY_TARGETS`).
     pub fn publish_addresses(&self) {
         let all = self.targets.iter().chain(self.offscreen.iter());
-        for (published, target) in DISPLAY_TARGETS.iter().zip(all.map(Some).chain(core::iter::repeat(None))) {
-            let address = target.filter(|target| target.exists()).map_or(0, |target| target.psp_address);
+        for (published, target) in DISPLAY_TARGETS.iter().zip(all) {
+            let address = if target.exists() { target.psp_address } else { 0 };
             published.store(address, Ordering::Relaxed);
         }
     }

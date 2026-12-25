@@ -26,6 +26,8 @@ struct FakeHost {
     vram: VramState,
     /// VRAM addresses whose blocks are copied while a request is pending.
     vram_copied: Vec<u32>,
+    /// VRAM addresses the last request left out (`Host::vram_left_out`).
+    vram_left_out: Vec<u32>,
     next_texture: usize,
     /// Textures made and not freed, with their shape.
     live: HashMap<usize, TextureShape>,
@@ -72,6 +74,7 @@ impl FakeHost {
             vram_words: vec![0; (VRAM_SIZE / 4) as usize],
             vram: VramState::default(),
             vram_copied: Vec::new(),
+            vram_left_out: Vec::new(),
             next_texture: 1,
             live: HashMap::new(),
             in_arena: HashMap::new(),
@@ -295,6 +298,10 @@ impl Host for FakeHost {
 
     fn vram_texture_copied(&self, texture: &TextureDescriptor) -> bool {
         self.vram_copied.contains(&texture.address)
+    }
+
+    fn vram_left_out(&self, texture: &TextureDescriptor) -> bool {
+        self.vram_left_out.contains(&texture.address)
     }
 
     fn captured_frame_number(&self) -> u32 {
@@ -1662,6 +1669,55 @@ fn tiles_of_a_target_come_from_its_render_target() {
     test.cache.textures_for_frame(&mut test.host, &mut test.staging, &frame, start, &mut out);
     assert_eq!(out[..7], [Lookup::RenderTarget; 7]);
     assert_eq!(test.host.decodes, 0, "no tile is decoded from VRAM");
+}
+
+/// Whatever is written into a target's VRAM, by the CPU or by the GE's own
+/// later draws and transfers (God of War's bloom over its strip of shadow
+/// tiles), is never read: the textures come from the target. So its copy
+/// needs no request.
+#[test]
+fn writes_into_a_targets_vram_are_never_read() {
+    let mut test = Test::new();
+    let mut frame = crate::frame::new_boxed_frame();
+    let strip = VRAM_START + 0x16_1800;
+    let wide = |address: u32, width: u16| TextureDescriptor { buffer_width: 1024, ..texture(address, width, 64, format::BGR5650) };
+    frame.add_texture(wide(strip, 512));
+    frame.add_texture(wide(strip + 128, 64));
+    let mut out = [Lookup::Unavailable; MAX_TEXTURES];
+    for number in 1..6u32 {
+        let words = (0x16_1800 / 4)..(0x18_1800 / 4);
+        test.host.vram_words[words].iter_mut().enumerate().for_each(|(i, word)| *word = i as u32 * number);
+        test.host.vram.changes += 128;
+        let mut start = FrameStart { frame_number: number, render_count: number, loop_start_us: test.host.now as u32, ..Default::default() };
+        start.render_targets[1] = strip;
+        test.cache.textures_for_frame(&mut test.host, &mut test.staging, &frame, start, &mut out);
+        assert_eq!(out[..2], [Lookup::RenderTarget; 2]);
+    }
+    assert_eq!((test.host.decodes, test.cache.take_stats().hashed_bytes), (0, 0), "not decoded, not even looked at");
+}
+
+/// A texture left out of the requests for a target the display has given up
+/// since: its copy was asked for by nobody, so it waits, though no copy is
+/// on its way, until the next request brought it.
+#[test]
+fn a_left_out_texture_whose_target_is_gone_waits_for_its_copy() {
+    let mut test = Test::new();
+    let glow = small_texture(VRAM_START + 0x16_2000);
+    test.host.vram_left_out.push(glow.address);
+    assert!(!test.host.vram().copy_pending());
+    assert_eq!(test.use_texture(&glow), Lookup::Waiting, "nobody asked for its bytes");
+    assert_eq!(test.host.decodes, 0);
+    // The next plan asks for it: no longer left out, its copy on its way.
+    test.host.vram_left_out.clear();
+    test.host.vram.generation += 1;
+    assert_eq!(test.use_texture(&glow), Lookup::Waiting, "not copied yet");
+    test.host.vram.copied_generation += 1;
+    assert!(matches!(test.use_texture(&glow), Lookup::Ready(_)));
+    // Left out, but in a range someone else asked for (the walk's): there.
+    let mut test = Test::new();
+    test.host.vram_left_out.push(glow.address);
+    test.host.vram_copied.push(glow.address);
+    assert!(matches!(test.use_texture(&glow), Lookup::Ready(_)));
 }
 
 /// Respawn stutter (2026-11-10): with ~3 MiB of main memory free in MTX's

@@ -304,6 +304,11 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--plane-flat-depth") {
         raster::FLAT_DEPTH.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // `--poison-left-out`: textures the Vita doesn't ask the PSP plugin to
+    // copy (it has render targets for them) are noise.
+    if args.iter().any(|arg| arg == "--poison-left-out") {
+        raster::POISON_LEFT_OUT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // `--no-sprite-loss`: added sprites keep the texture unit's alpha, as before
     // 2026-12-18 (core `SPRITE_FILTER_LOSS`, debug `spriteprogram 0`).
     if args.iter().any(|arg| arg == "--no-sprite-loss") {

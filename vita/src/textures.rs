@@ -763,6 +763,12 @@ impl Host for VitaHost {
         }
     }
 
+    #[inline(never)]
+    fn vram_left_out(&self, texture: &TextureDescriptor) -> bool {
+        let size = nativeres_core::texture::data_size(texture).unwrap_or(0);
+        nativeres_core::vram_requests::texture_ranges(texture.address, size).into_iter().any(|range| capture::LEFT_OUT.touches(range))
+    }
+
     fn captured_frame_number(&self) -> u32 {
         CAPTURED_FRAME_NUMBER.load(Ordering::Acquire)
     }

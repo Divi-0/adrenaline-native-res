@@ -166,6 +166,22 @@ pub fn placement(textures: &[TextureDescriptor], framebuffer: u32) -> (u32, u32)
         .unwrap_or((framebuffer, 0))
 }
 
+/// Whether a texture at `address` is read from a render target of the
+/// display's, not from VRAM: `has_target` says which framebuffers have one,
+/// and a tile of a wider framebuffer (`placement`) is read from that one's.
+/// One rule for the texture cache, which doesn't decode such a texture, and
+/// for the VRAM requests, which don't ask the PSP plugin to copy it.
+pub fn reads_target(textures: &[TextureDescriptor], address: u32, has_target: impl Fn(u32) -> bool) -> bool {
+    if address == 0 {
+        return false;
+    }
+    if has_target(address) {
+        return true;
+    }
+    let (base, x) = placement(textures, address);
+    x > 0 && has_target(base)
+}
+
 /// How much of off-screen framebuffer `framebuffer` the frame's textures
 /// read, in PSP pixels: the widest and the highest of them (0 x 0 if none),
 /// counting reads of its tiles (`placement`) from their x. Its target needs

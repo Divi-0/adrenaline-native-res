@@ -1296,6 +1296,61 @@ pub fn texture_needs_copy(
     !from_target
 }
 
+/// The VRAM blocks of the textures the last plan left out because the display
+/// has render targets for them (`texture_cache::is_render_target`): the
+/// plugin copies and checks none of them in the game's thread.
+///
+/// Exact, as the display's texture cache decides by the same function over
+/// the same list of targets: what is left out here it doesn't decode, so the
+/// copy would not have been read, whatever the game's CPU or the GE wrote
+/// there meanwhile. The list can only be older than the frame drawn: a target
+/// given up since (no memory, its place taken, a new session). Then the
+/// cache does want the bytes, finds their blocks here and in no requested
+/// range, and waits as for any new texture (`misses_vram_copy`); the next
+/// plan has the new list and asks for them.
+///
+/// Written by the capture with each plan, read by the display.
+pub struct LeftOut {
+    blocks: [core::sync::atomic::AtomicU32; BLOCKS / 32],
+}
+
+impl Default for LeftOut {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LeftOut {
+    pub const fn new() -> Self {
+        LeftOut { blocks: [const { core::sync::atomic::AtomicU32::new(0) }; BLOCKS / 32] }
+    }
+
+    fn blocks_of(range: VramRange) -> core::ops::Range<usize> {
+        if range.size == 0 || range.offset >= VRAM_SIZE {
+            return 0..0;
+        }
+        let end = range.offset.saturating_add(range.size).min(VRAM_SIZE);
+        (range.offset / BLOCK_SIZE) as usize..end.div_ceil(BLOCK_SIZE) as usize
+    }
+
+    /// The blocks of `ranges`, instead of the last plan's; returns how many.
+    pub fn publish(&self, ranges: impl Iterator<Item = VramRange>) -> u32 {
+        let mut bits = [0u32; BLOCKS / 32];
+        for block in ranges.flat_map(Self::blocks_of) {
+            bits[block / 32] |= 1 << (block % 32);
+        }
+        for (shared, &bits) in self.blocks.iter().zip(&bits) {
+            shared.store(bits, core::sync::atomic::Ordering::Release);
+        }
+        bits.iter().map(|bits| bits.count_ones()).sum()
+    }
+
+    /// Whether some block of `range` was left out.
+    pub fn touches(&self, range: VramRange) -> bool {
+        Self::blocks_of(range).any(|block| self.blocks[block / 32].load(core::sync::atomic::Ordering::Acquire) >> (block % 32) & 1 != 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2352,6 +2407,41 @@ mod tests {
         assert!(texture_needs_copy(&picture(0x0411_0000), &targets, 0x0400_0000, false), "a buffer without a target");
         let clut8 = TextureDescriptor { format: 5, ..picture(0x0408_8000) };
         assert!(texture_needs_copy(&clut8, &targets, 0x0400_0000, false), "palette formats are never targets");
+    }
+
+    /// The left-out blocks are those of the ranges given, byte for byte, and
+    /// only the last plan's.
+    #[test]
+    fn left_out_blocks_are_those_of_the_last_plan() {
+        let left_out = LeftOut::new();
+        let mut seed = 0x1234_5678u32;
+        let mut random = move |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % below
+        };
+        for _ in 0..200 {
+            let ranges: Vec<VramRange> = (0..random(5)).map(|_| VramRange { offset: random(VRAM_SIZE + 4096), size: random(200_000) }).collect();
+            let mut expected = [false; BLOCKS];
+            for range in &ranges {
+                for byte in (range.offset..range.offset + range.size).step_by(16).chain((range.offset + range.size).checked_sub(1).filter(|_| range.size > 0)) {
+                    if byte < VRAM_SIZE {
+                        expected[(byte / BLOCK_SIZE) as usize] = true;
+                    }
+                }
+            }
+            let count = left_out.publish(ranges.iter().copied());
+            assert_eq!(count as usize, expected.iter().filter(|&&block| block).count());
+            for (block, &expected) in expected.iter().enumerate() {
+                assert_eq!(left_out.touches(VramRange { offset: block as u32 * BLOCK_SIZE + 5, size: 9 }), expected, "block {block}");
+            }
+            let (first, blocks) = (random(BLOCKS as u32) as usize, random(20) as usize);
+            let span = VramRange { offset: first as u32 * BLOCK_SIZE, size: blocks as u32 * BLOCK_SIZE };
+            assert_eq!(left_out.touches(span), expected.iter().skip(first).take(blocks).any(|&block| block));
+        }
+        assert_eq!(left_out.publish(core::iter::empty()), 0);
+        assert!(!left_out.touches(VramRange { offset: 0, size: VRAM_SIZE }), "nothing left out any more");
     }
 
     /// Kenka Bancho draws a 256x256 copy of every 3D frame (0x04154000)
