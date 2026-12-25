@@ -123,6 +123,45 @@ pub fn after_sync(since_sync_us: u64, late_steps: u32) -> AfterSync {
     }
 }
 
+/// A period longer than this is a pause or a load, not the game's pace.
+pub const LONGEST_PERIOD_US: u32 = 100_000;
+/// How long past its expected time the next frame is still waited for
+/// (publishes come within ~3 ms of their average in God of War's fight).
+pub const FRESHER_SLACK_US: u32 = 3_000;
+
+/// The running average of a frame period or render time: an eighth of each
+/// new `sample`; starts anew after a pause (0: none yet).
+pub fn average_period(average: u32, sample: u32) -> u32 {
+    match (average, sample) {
+        (_, 0) | (_, LONGEST_PERIOD_US..) => 0,
+        (0, _) => sample,
+        _ => average - average / 8 + sample / 8,
+    }
+}
+
+/// A published frame waits to be drawn, `age_us` old: how long to wait for
+/// the next one and draw that instead, or None to draw this one now.
+///
+/// Where a render takes longer than the game's frame the display thread
+/// draws without a break, each frame a little older than the last (God of
+/// War's fight: 43 against 40 ms), until one is left out and it starts
+/// afresh. Just before that it would draw a frame nearly a whole period old
+/// with the next due in a moment. That next one is up to `within_us` away:
+/// waiting so long shows a picture almost a period newer, and leaves out the
+/// frame that was about to be left out anyway. Where renders keep up
+/// (`frame_us` under `period_us`) every frame is shown, and none is waited
+/// for: it would cost one.
+///
+/// `period_us`: the average time between two publishes, 0 = not known.
+/// `frame_us`: how long the loop takes a frame (`loop_time`).
+pub fn wait_for_fresher(age_us: u32, period_us: u32, frame_us: u32, within_us: u32) -> Option<u32> {
+    if within_us == 0 || period_us == 0 || frame_us < period_us || age_us > period_us + FRESHER_SLACK_US {
+        return None;
+    }
+    let due = period_us.saturating_sub(age_us);
+    (due <= within_us).then(|| period_us + FRESHER_SLACK_US - age_us)
+}
+
 /// What Adrenaline's shared words say about the PSP screen, read every pass
 /// of the display loop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -332,6 +371,142 @@ mod sony_hand_back_tests {
         for _ in 0..5 {
             assert!(!hand_back.poll(0, true));
         }
+    }
+}
+
+/// How long the display loop takes a frame, for `wait_for_fresher`: a render,
+/// or, with the GPU a whole frame behind (`fresher_within`), the time from
+/// one drawn frame to the next. Phantasy Star Portable's fight: renders of
+/// 20 ms, but a frame drawn every 85, the GPU's pace, of a game that
+/// publishes every 33.
+///
+/// The latter only well over the game's period (a quarter): a game that
+/// holds its frame rate is drawn once a period, and a moment's wait for the
+/// GPU must not cost it a frame.
+pub fn loop_time(render_us: u32, drawn_every_us: u32, period_us: u32, gpu_behind: bool) -> u32 {
+    if gpu_behind && drawn_every_us > period_us + period_us / 4 {
+        render_us.max(drawn_every_us)
+    } else {
+        render_us
+    }
+}
+
+/// How far off the next frame may be (`wait_for_fresher`'s `within_us`): with
+/// the GPU a whole frame behind (`gpu_behind`: this render had to wait for
+/// the GPU's frame before last) as far as `behind_us`. The GPU has the last
+/// frame still to draw then, so it loses no time to the wait, and what is
+/// drawn now is shown a frame's GPU time later than usual.
+pub fn fresher_within(usual_us: u32, behind_us: u32, gpu_behind: bool) -> u32 {
+    if gpu_behind && usual_us != 0 {
+        usual_us.max(behind_us)
+    } else {
+        usual_us
+    }
+}
+
+#[cfg(test)]
+mod fresher_tests {
+    use super::*;
+
+    const PERIOD: u32 = 40_500;
+    const RENDER: u32 = 43_000;
+
+    #[test]
+    fn a_frame_about_to_be_replaced_waits_for_the_next() {
+        assert_eq!(wait_for_fresher(35_000, PERIOD, RENDER, 8_000), Some(5_500 + FRESHER_SLACK_US));
+        assert_eq!(wait_for_fresher(32_500, PERIOD, RENDER, 8_000), Some(8_000 + FRESHER_SLACK_US));
+        assert_eq!(wait_for_fresher(32_499, PERIOD, RENDER, 8_000), None, "too far off");
+        assert_eq!(wait_for_fresher(500, PERIOD, RENDER, 8_000), None, "fresh");
+    }
+
+    #[test]
+    fn a_late_publish_is_waited_for_no_longer_than_the_slack() {
+        assert_eq!(wait_for_fresher(PERIOD + 1_000, PERIOD, RENDER, 8_000), Some(2_000));
+        assert_eq!(wait_for_fresher(PERIOD + FRESHER_SLACK_US + 1, PERIOD, RENDER, 8_000), None);
+        assert_eq!(wait_for_fresher(u32::MAX, PERIOD, RENDER, 8_000), None, "a game that stands still");
+    }
+
+    /// 60 and 30 fps games whose renders keep up show every frame.
+    #[test]
+    fn a_game_that_keeps_up_never_waits() {
+        for (period, render) in [(16_683, 15_000), (33_367, 18_000), (33_367, 33_366)] {
+            for age in (0..period + 5_000).step_by(97) {
+                assert_eq!(wait_for_fresher(age, period, render, 8_000), None);
+            }
+        }
+        assert_eq!(wait_for_fresher(35_000, 0, RENDER, 8_000), None, "no period yet");
+        assert_eq!(wait_for_fresher(35_000, PERIOD, RENDER, 0), None, "switched off");
+    }
+
+    #[test]
+    fn a_gpu_a_frame_behind_leaves_more_time_to_wait() {
+        assert_eq!(fresher_within(8_000, 20_000, false), 8_000);
+        assert_eq!(fresher_within(8_000, 20_000, true), 20_000);
+        assert_eq!(fresher_within(8_000, 0, true), 8_000, "never less than usual");
+        assert_eq!(fresher_within(0, 20_000, true), 0, "switched off");
+        let within = fresher_within(8_000, 20_000, true);
+        assert_eq!(wait_for_fresher(25_000, PERIOD, RENDER, within), Some(15_500 + FRESHER_SLACK_US));
+        assert_eq!(wait_for_fresher(25_000, PERIOD, RENDER, 8_000), None);
+        assert_eq!(wait_for_fresher(25_000, PERIOD, PERIOD - 1, within), None, "renders keep up: every frame is shown");
+    }
+
+    /// Phantasy Star Portable's fight: short renders, a frame every 85 ms
+    /// because of the GPU, a publish every 33.
+    #[test]
+    fn a_loop_held_by_the_gpu_leaves_frames_out_too() {
+        let (period, render) = (33_400, 20_000);
+        let within = fresher_within(8_000, 20_000, true);
+        assert_eq!(loop_time(render, 85_000, period, true), 85_000);
+        assert_eq!(wait_for_fresher(20_000, period, loop_time(render, 85_000, period, true), within), Some(13_400 + FRESHER_SLACK_US));
+        // The GPU has caught up, or was behind for a moment only: every frame is shown.
+        assert_eq!(loop_time(render, 85_000, period, false), render);
+        assert_eq!(loop_time(render, period, period, true), render);
+        assert_eq!(loop_time(render, 38_000, period, true), render);
+        assert_eq!(wait_for_fresher(20_000, period, loop_time(render, period, period, true), within), None);
+        // Renders longer than that stay what counts.
+        assert_eq!(loop_time(43_000, 42_000, 33_000, true), 43_000);
+    }
+
+    #[test]
+    fn the_average_follows_the_pace_and_forgets_a_pause() {
+        let mut average = average_period(0, 40_000);
+        assert_eq!(average, 40_000);
+        for _ in 0..60 {
+            average = average_period(average, 33_000);
+        }
+        assert!((33_000..33_100).contains(&average), "{average}");
+        assert_eq!(average_period(average, LONGEST_PERIOD_US), 0);
+        assert_eq!(average_period(average, 0), 0);
+    }
+
+    /// God of War's fight: a frame every 40.5 ms, 43 ms a render, one after
+    /// another. The frames drawn get newer by more than the time it costs.
+    #[test]
+    fn frames_get_newer_for_little_time() {
+        let run = |within: u32| {
+            let (mut now, mut last, mut drawn, mut ages) = (0u64, u64::MAX, 0u64, 0u64);
+            while drawn < 1_000 {
+                let mut frame = now / PERIOD as u64;
+                if frame == last {
+                    now = (frame + 1) * PERIOD as u64;
+                    frame += 1;
+                }
+                if let Some(_wait) = wait_for_fresher((now - frame * PERIOD as u64) as u32, PERIOD, RENDER, within) {
+                    frame += 1;
+                    now = frame * PERIOD as u64;
+                }
+                ages += now - frame * PERIOD as u64;
+                last = frame;
+                now += RENDER as u64;
+                drawn += 1;
+            }
+            (now / drawn, ages / drawn)
+        };
+        let ((time_off, age_off), (time_on, age_on)) = (run(0), run(8_000));
+        // A frame gets 2.5 ms older each time: at least 13 renders from a
+        // fresh one to the next wait, which takes 8 ms at most.
+        assert!(time_on - time_off <= 8_000 / 13, "{time_off} {time_on} us a frame");
+        assert!(age_off - age_on > 3_000, "{age_off} {age_on} us old");
     }
 }
 

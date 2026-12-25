@@ -217,13 +217,13 @@ pub static FENCE_FRAMES: AtomicU32 = AtomicU32::new(2);
 /// (`FrameFence`). So the frame's zero-copy vertices are read soon after
 /// it was recorded, and memory the texture cache and palette tables retired
 /// `RETIRE_FRAMES` frames ago is no longer read. Nothing to wait for while
-/// the GPU keeps up.
-pub fn fence_frame(now: u32) {
+/// the GPU keeps up. True if it had to wait: the GPU is a whole frame behind.
+pub fn fence_frame(now: u32) -> bool {
     let state = state();
     let back = FENCE_FRAMES.load(Ordering::Relaxed).min(nativeres_core::texture_cache::RETIRE_FRAMES);
-    let Some(segment) = state.gpu.must_finish_back(now, back) else { return };
+    let Some(segment) = state.gpu.must_finish_back(now, back) else { return false };
     if segment_done(state.done(), segment) {
-        return;
+        return false;
     }
     let _hook = nativeres_core::debug_hooks::span(nativeres_core::debug_hooks::Point::PoolWait);
     let start = sys::now_us();
@@ -240,6 +240,7 @@ pub fn fence_frame(now: u32) {
         log(format_args!("frame {}: waited {} us for the GPU to finish frame segment {}
 ", now, sys::now_us() - start, segment));
     }
+    true
 }
 
 /// The newest display frame (`render_count`) the GPU has finished, if it

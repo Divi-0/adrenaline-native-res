@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use nativeres_core::black_texels::{self, BlackOutside, TargetContents};
 use nativeres_core::debug_hooks::{drain, step, steps};
 use nativeres_core::blend::{self, BLEND_ENABLED};
-use nativeres_core::display_loop::AfterQuit;
+use nativeres_core::display_loop::{self, AfterQuit};
 use nativeres_core::copy_back;
 use nativeres_core::feedback::Plan;
 use nativeres_core::lit_tiles::{Lit, Tiles, LIT_TILES};
@@ -192,6 +192,10 @@ pub(crate) fn finish_scene_if_wanted() {
 /// started / ended, and when `NativeResRenderFrame` was entered.
 pub static RENDER_START_US: AtomicU32 = AtomicU32::new(0);
 pub static RENDER_END_US: AtomicU32 = AtomicU32::new(0);
+/// The running averages of a render's length and of the time from one
+/// render's start to the next's (`frames::let_go_for_fresher`).
+pub static RENDER_AVERAGE_US: AtomicU32 = AtomicU32::new(0);
+pub static DRAWN_EVERY_US: AtomicU32 = AtomicU32::new(0);
 pub static LOOP_START_US: AtomicU32 = AtomicU32::new(0);
 /// Draws of the last frame drawn.
 pub static DRAWN_DRAW_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -514,6 +518,18 @@ fn is_ge_framebuffer(psp_address: u32) -> bool {
 
 fn now() -> u64 {
     sys::now_us()
+}
+
+/// Before a frame is drawn early: `frames::let_go_for_fresher`. (Not with a
+/// frame begun while it was recorded: that one is as new as can be.)
+pub fn let_go_for_fresher() {
+    // Safe: display thread; the reference ends with this call.
+    let state = unsafe { FRAME_LOOP.get() };
+    if state.early.is_none() {
+        let next = state.render_count.wrapping_add(1);
+        let (render, drawn_every) = (RENDER_AVERAGE_US.load(Ordering::Relaxed), DRAWN_EVERY_US.load(Ordering::Relaxed));
+        crate::frames::let_go_for_fresher(render, drawn_every, || frame_pool::fence_frame(next));
+    }
 }
 
 /// Display thread, after vita2d_pool_reset and before the display's scene
@@ -972,8 +988,14 @@ impl FrameLoop {
         }
 
         let end = now();
+        // (A pause counts as one long frame, not as an unknown pace: a frame
+        // every 100 ms and more is where the average is wanted most.)
+        let since_last = (start as u32).wrapping_sub(RENDER_START_US.load(Ordering::Relaxed)).min(display_loop::LONGEST_PERIOD_US - 1);
         RENDER_START_US.store(start as u32, Ordering::Relaxed);
         RENDER_END_US.store(end as u32, Ordering::Relaxed);
+        for (average, sample) in [(&RENDER_AVERAGE_US, (end - start) as u32), (&DRAWN_EVERY_US, since_last)] {
+            average.store(display_loop::average_period(average.load(Ordering::Relaxed), sample), Ordering::Relaxed);
+        }
         nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Render, start as u32, end as u32);
         let total_us = end - start;
         {

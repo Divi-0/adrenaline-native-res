@@ -5,6 +5,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
+use nativeres_core::display_loop::{average_period, fresher_within, loop_time, wait_for_fresher};
 use nativeres_core::frame::Frame;
 use nativeres_core::triple_buffer::{Consumer, Producer, TripleBuffer, SLOTS};
 
@@ -33,6 +34,25 @@ pub static LAST_PUBLISHED_US: AtomicU32 = AtomicU32::new(0);
 /// The time between the last two publishes (us; the game's frame period
 /// while it runs steadily).
 pub static PUBLISH_PERIOD_US: AtomicU32 = AtomicU32::new(0);
+/// Its running average (`display_loop::average_period`).
+static AVERAGE_PERIOD_US: AtomicU32 = AtomicU32::new(0);
+/// Frames published so far, counted once the display thread can take them.
+static PUBLISHES: AtomicU32 = AtomicU32::new(0);
+/// A published frame isn't drawn when the next is due within this many us
+/// (`display_loop::wait_for_fresher`); 0: always drawn at once. Debug
+/// `fresherwait <us>`.
+///
+/// God of War's fight, publish to screen (mean) and ms a new frame, 2 boots
+/// (2026-12-25): 0 105.7 / 43.7, 8 ms 98.5 / 43.6, 12 ms 97.0 / 44.4, 16 ms
+/// 95.3 / 44.9.
+pub static FRESHER_WITHIN_US: AtomicU32 = AtomicU32::new(8_000);
+/// The same while the GPU is a whole frame behind (`fresher_within`): with
+/// the 8 ms alone frames were ~110 ms old in such stretches, with 20 ms
+/// ~104, as many frames. Both against drawing late passes only up to 4
+/// refreshes (`display_hooks::LATE_PASS_STEPS`), 2 boots: 46.9 -> 43.2 ms a
+/// new frame, 103.7 -> 99.4 ms from publish to screen. Debug
+/// `fresherbehind <us>`; 0: as usual.
+pub static FRESHER_BEHIND_US: AtomicU32 = AtomicU32::new(20_000);
 
 fn frame(slot: usize) -> *mut Frame {
     // Safe: only called once FRAMES points to SLOTS frames.
@@ -82,13 +102,16 @@ pub unsafe fn building() -> &'static mut Frame {
 /// Capture thread: the building frame is complete.
 pub fn publish() {
     let now = sys::now_us() as u32;
-    PUBLISH_PERIOD_US.store(now.wrapping_sub(LAST_PUBLISHED_US.load(Ordering::Relaxed)), Ordering::Relaxed);
+    let period = now.wrapping_sub(LAST_PUBLISHED_US.load(Ordering::Relaxed));
+    PUBLISH_PERIOD_US.store(period, Ordering::Relaxed);
+    AVERAGE_PERIOD_US.store(average_period(AVERAGE_PERIOD_US.load(Ordering::Relaxed), period), Ordering::Relaxed);
     LAST_PUBLISHED_US.store(now, Ordering::Relaxed);
     // Safe: capture thread only.
     let producer = unsafe { PRODUCER.get() };
     let published = frame(producer.building());
     // (The helper may be at the frame we get back: out of it first.)
     let next = crate::draw_ahead::publish(published, || frame(BUFFER.publish(producer, now)));
+    PUBLISHES.fetch_add(1, Ordering::Release);
     // Fails harmlessly if already signalled.
     unsafe {
         sys::sceKernelSignalSema(PUBLISHED.load(Ordering::Acquire), 1);
@@ -127,6 +150,43 @@ pub fn wait_for_frame(timeout_us: u32) -> i32 {
         unsafe { sys::sceKernelWaitSema(PUBLISHED.load(Ordering::Acquire), 1, &mut left) };
     }
     1
+}
+
+/// Display thread, before it draws: with a frame waiting that the next one
+/// is about to replace, waits for that one (`wait_for_fresher`).
+/// `render_us`, `drawn_every_us`: how long a render takes, and the time from
+/// one to the next, on average. `catch_up`: waits until the GPU is ready for
+/// the next frame, as the render would first thing; true if it was a frame
+/// behind.
+pub fn let_go_for_fresher(render_us: u32, drawn_every_us: u32, catch_up: impl FnOnce() -> bool) {
+    let usual = FRESHER_WITHIN_US.load(Ordering::Relaxed);
+    if usual == 0 || !has_new_frame() {
+        return;
+    }
+    let gpu_behind = catch_up();
+    let within = fresher_within(usual, FRESHER_BEHIND_US.load(Ordering::Relaxed), gpu_behind);
+    let count = PUBLISHES.load(Ordering::Acquire);
+    let start = sys::now_us();
+    let age = (start as u32).wrapping_sub(LAST_PUBLISHED_US.load(Ordering::Relaxed));
+    let period = AVERAGE_PERIOD_US.load(Ordering::Relaxed);
+    let Some(wait) = wait_for_fresher(age, period, loop_time(render_us, drawn_every_us, period, gpu_behind), within) else {
+        return;
+    };
+    let deadline = start + wait as u64;
+    let stats = crate::render_stats::stats();
+    stats.fresher_waits += 1;
+    stats.fresher_behind += gpu_behind as u32;
+    while PUBLISHES.load(Ordering::Acquire) == count {
+        let now = sys::now_us();
+        if now >= deadline {
+            stats.fresher_missed += 1;
+            break;
+        }
+        let mut left = (deadline - now) as u32;
+        // (Signalled already for the frame that waits: loops once more.)
+        unsafe { sys::sceKernelWaitSema(PUBLISHED.load(Ordering::Acquire), 1, &mut left) };
+    }
+    stats.fresher_us += sys::now_us() - start;
 }
 
 /// Display thread: the newest complete frame, or null if there is none

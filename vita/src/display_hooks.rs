@@ -467,14 +467,15 @@ pub static LCD_SYNC_MARGIN_US: AtomicU32 = AtomicU32::new(1_500);
 /// published frame at once (`display_loop::after_sync`; debug `latesteps
 /// 1-60`).
 ///
-/// A render of ~54 ms (God of War's fight) can end past them; that pass then
-/// sleeps, or lets the stock sync poll, up to a whole refresh with the next
-/// frame published. More steps won no measured time and what they do to the
-/// frames' order and age is not measured yet: 4 until it is.
-pub static LATE_PASS_STEPS: AtomicU32 = AtomicU32::new(4);
-/// A pass past `LATE_PASS_STEPS` but within this many refreshes of the last
-/// sync sleeps toward the next refresh too, without drawing early; later (a
-/// pause) the stock sync waits.
+/// With 4 (until 2026-12-25) every second render of ~43 ms (God of War's
+/// fight) ended past them, and that pass slept up to a whole refresh with
+/// the next frame published: 47.6 ms a new frame. Without the bound 43.7,
+/// but the GPU, about as busy, no longer caught up in those sleeps: frames
+/// were shown up to 10 ms older. `frames::FRESHER_WITHIN_US` takes that back.
+pub static LATE_PASS_STEPS: AtomicU32 = AtomicU32::new(LONG_PASS_STEPS as u32);
+/// A pass past `LATE_PASS_STEPS` (if set lower) but within this many
+/// refreshes of the last sync sleeps toward the next refresh too, without
+/// drawing early; later (a pause) the stock sync waits.
 const LONG_PASS_STEPS: u64 = display_loop::LONG_PASS_STEPS;
 
 /// `display_loop::after_sync` with the bound set now.
@@ -597,6 +598,9 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
     if last != 0 && due > before + margin {
         let wake = due - margin;
         let mut drawn_now = false;
+        if at_publish && !long_pass && !not_ours_to_draw() {
+            frame_loop::let_go_for_fresher();
+        }
         // Our frame drawn as soon as it is published (`RENDER_AT_PUBLISH`):
         // in a scene of its own, before the display's, as at BeginScene.
         if at_publish
