@@ -71,6 +71,7 @@ pub mod ge_writes;
 pub mod heap;
 pub mod hidden_draws;
 pub mod index_memo;
+pub mod join_strips;
 pub(crate) mod int_lanes;
 pub mod kept;
 pub mod late_sky;

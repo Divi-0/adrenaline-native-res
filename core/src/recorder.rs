@@ -3224,6 +3224,7 @@ fn record_through_calls<M: PspMemory>(
         texel_scale: prepared.texel_scale,
         plain: prepared.frame_color(prepared.base_color(None, material_color)),
         color: &|color| prepared.frame_color(prepared.base_color(Some(color), material_color)),
+        textured: prepared.draw.flags & draw_flags::TEXTURED != 0,
     };
     let mut whole = 0;
     for &call in calls {
@@ -7910,6 +7911,7 @@ mod tests {
     #[test]
     fn through_mode_prims_written_whole_are_the_same_frame() {
         use core::sync::atomic::Ordering::Relaxed;
+        let _switch = THROUGH_SWITCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let counts = [4u32, 3, 7, 34, 2, 1, 64, 65, 5, 6];
         let mut taken = 0;
         // u16 texture coordinates or none, colours none and 5650 to 8888; and
@@ -7966,6 +7968,57 @@ mod tests {
         }
         assert!(taken > 10_000, "{taken} vertices");
         assert!(WRITTEN_WHOLE.load(Relaxed) > 300, "few written whole");
+    }
+
+    /// Held by the tests that switch how 2D PRIMs are recorded.
+    static THROUGH_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Untextured 2D strips that only cut a rectangle into pieces
+    /// (`JOIN_STRIPS`): God of War's depth clear, nine strips of 30 pieces, is
+    /// nine rectangles in one draw, whose corners are the strips' own; a
+    /// textured one stays in pieces.
+    #[test]
+    fn strips_of_a_rectangles_pieces_are_the_rectangle() {
+        use crate::join_strips::JOIN_STRIPS;
+        use core::sync::atomic::Ordering::Relaxed;
+        const PIECES: usize = 30;
+        let _switch = THROUGH_SWITCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A vertex: u, v, x, y, z (u16 each).
+        let shorts: Vec<u16> = (0..9)
+            .flat_map(|row| (0..=PIECES as i32).flat_map(move |k| [(k, row), (k, row + 1)]))
+            .flat_map(|(k, row)| [32 * k, 32 * row, 16 * k, 16 * row, 0xFFFF].map(|value| value as u16))
+            .collect();
+        let words: Vec<u32> = shorts.chunks(2).map(|two| two[0] as u32 | (*two.get(1).unwrap_or(&0) as u32) << 16).collect();
+        let record = |textured: bool, join: bool| {
+            let mut ge = ge_for_3d();
+            ge.set_register(cmd(op::VERTEX_TYPE, 0x80_0102));
+            ge.set_register(cmd(op::TEXTURE_MAP_ENABLE, textured as u32));
+            ge.set_register(cmd(op::TEXTURE_SIZE_0, 9 | 9 << 8));
+            ge.set_register(cmd(op::TEXTURE_ADDRESS_0, 0x95_0000));
+            ge.set_register(cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x08_0200));
+            ge.vertex_address = VERTICES;
+            let mut memory = Lending { base: VERTICES, words: words.clone() };
+            let prims = [cmd(op::PRIM, primitive::TRIANGLE_STRIP << 16 | 2 * (PIECES as u32 + 1)); 9];
+            let (mut frame, mut stats) = (new_boxed_frame(), FrameStats::new());
+            JOIN_STRIPS.store(join, Relaxed);
+            record_now(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, &prims);
+            JOIN_STRIPS.store(true, Relaxed);
+            assert_eq!(frame.draws().len(), 1, "textured {textured}, joined {join}");
+            let draw = frame.draws()[0];
+            frame.screen_corners(&draw).collect::<Vec<_>>()
+        };
+        let whole = record(false, false);
+        assert_eq!(whole.len(), 9 * 6 * PIECES);
+        // Six corners a piece: the first piece's left ones, the last one's right ones.
+        let rectangles: Vec<_> = whole
+            .chunks(6 * PIECES)
+            .flat_map(|row| {
+                let (first, last) = (&row[..6], &row[6 * PIECES - 6..]);
+                [first[0], first[1], last[2], last[3], first[4], last[5]]
+            })
+            .collect();
+        assert_eq!(record(false, true), rectangles);
+        assert_eq!(record(true, true), record(true, false));
     }
 
     /// A job's PRIMs of texgen from the position at once (`TEXGEN_CALLS`): the

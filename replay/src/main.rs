@@ -329,6 +329,11 @@ fn main() -> ExitCode {
     if std::env::var("NATIVERES_THROUGH_RUNS").is_ok_and(|value| value == "0") {
         nativeres_core::recorder::THROUGH_RUNS.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+    // NATIVERES_JOIN_STRIPS=0: untextured 2D strips that only cut a rectangle
+    // into pieces stay in pieces (core `join_strips`, same picture).
+    if std::env::var("NATIVERES_JOIN_STRIPS").is_ok_and(|value| value == "0") {
+        nativeres_core::join_strips::JOIN_STRIPS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // NATIVERES_THROUGH_BATCH=0: a job for every through-mode PRIM
     // (`recorder::THROUGH_BATCHES`, same frames).
     if std::env::var("NATIVERES_THROUGH_BATCH").is_ok_and(|value| value == "0") {

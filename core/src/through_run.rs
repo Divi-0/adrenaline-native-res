@@ -10,12 +10,15 @@
 //! are converted in one pass over its bytes and the corners copied from them.
 //!
 //! The same vertices bit by bit: the same integer fields turned into floats
-//! (exact), the same single multiplication and division per field.
+//! (exact), the same single multiplication and division per field. (Fewer
+//! where an untextured strip only cuts a rectangle into pieces: `join_strips`.)
 
 use core::mem::MaybeUninit;
+use core::sync::atomic::Ordering;
 
 use crate::command::primitive;
 use crate::frame::{strip_triangle, FrameVertex, Geometry};
+use crate::join_strips::{self, Corner, Kept, JOIN_STRIPS};
 use crate::vertex::{IndexFormat, VertexFormat, VertexLayout};
 
 /// The longest PRIM taken (its vertices are converted on the stack).
@@ -41,6 +44,8 @@ pub struct ThroughLook<'a> {
     pub texel_scale: (f32, f32),
     pub plain: u32,
     pub color: &'a dyn Fn(u32) -> u32,
+    /// Whether the texture coordinates are used.
+    pub textured: bool,
 }
 
 impl ThroughFields {
@@ -75,11 +80,42 @@ impl ThroughFields {
         kind && aligned && corner_count(primitive_type, count) > 0 && count as usize <= MOST_VERTICES
     }
 
+    /// The vertices of a PRIM of `count` in `bytes` that are needed
+    /// (`join_strips`); None: all.
+    #[inline(never)]
+    fn joined(&self, primitive_type: u32, count: usize, bytes: &[u8], textured: bool) -> Option<Kept<MOST_VERTICES>> {
+        if textured || !JOIN_STRIPS.load(Ordering::Relaxed) || bytes.len() < self.bytes(count as u32) {
+            return None;
+        }
+        // Safe: as in `convert`; `join_strips` asks for vertices below `count`.
+        let short = |at: usize| {
+            debug_assert!(at + 2 <= bytes.len());
+            unsafe { bytes.as_ptr().add(at).cast::<u16>().read_unaligned() }
+        };
+        let at = |k: usize| {
+            let vertex = k * self.stride;
+            let place = vertex + self.position;
+            Corner {
+                place: [short(place) as i16, short(place + 2) as i16],
+                depth: short(place + 4),
+                color: self.color.map_or(0, |at| short(vertex + at) as u32 | if self.color_format == 7 { (short(vertex + at + 2) as u32) << 16 } else { 0 }),
+            }
+        };
+        match primitive_type {
+            primitive::TRIANGLE_STRIP => join_strips::strip(count, at),
+            primitive::RECTANGLES => join_strips::sprites(count, at),
+            _ => None,
+        }
+    }
+
     /// Converts vertices from `bytes` (vertex 0 at the start) into every
-    /// place of `out`. `None` if `bytes` ends too early.
-    fn convert<'o>(&self, bytes: &[u8], look: &ThroughLook, out: &'o mut [MaybeUninit<FrameVertex>]) -> Option<&'o [FrameVertex]> {
-        // (The last vertex may end before its stride does.)
-        if bytes.len() < self.bytes(out.len() as u32) {
+    /// place of `out`: the first ones, or those `numbers` names, in order.
+    /// `None` if `bytes` ends too early.
+    #[inline(always)]
+    fn convert<'o>(&self, bytes: &[u8], numbers: Option<&[u8]>, look: &ThroughLook, out: &'o mut [MaybeUninit<FrameVertex>]) -> Option<&'o [FrameVertex]> {
+        let count = numbers.map_or(Some(out.len()), |numbers| numbers.last().map(|&last| last as usize + 1).filter(|_| numbers.len() == out.len()))?;
+        // (The last vertex may end before its stride does. `numbers` rise.)
+        if bytes.len() < self.bytes(count as u32) {
             return None;
         }
         // Safe: every field ends within its vertex's `used` bytes
@@ -89,7 +125,10 @@ impl ThroughFields {
         let mut colored = (None, look.plain);
         let mut deep = (0u16, 0.0f32);
         let mut vertex = bytes.as_ptr();
-        for slot in out.iter_mut() {
+        for (k, slot) in out.iter_mut().enumerate() {
+            if let Some(numbers) = numbers {
+                vertex = bytes.as_ptr().wrapping_add(numbers[k] as usize * self.stride);
+            }
             let (x, y, z) = (short(vertex, self.position), short(vertex, self.position + 2), short(vertex, self.position + 4));
             if z != deep.0 {
                 deep = (z, z as f32 / 65535.0);
@@ -126,11 +165,20 @@ impl ThroughFields {
     /// frame's last vertex and index, for the draw that starts there. False:
     /// nothing added (no room, or `bytes` ends too early).
     pub fn record(&self, geometry: &mut Geometry, primitive_type: u32, count: u32, bytes: &[u8], look: &ThroughLook) -> bool {
-        let corners = corner_count(primitive_type, count);
         let mut made = [const { MaybeUninit::uninit() }; MOST_VERTICES];
-        let Some(made) = made.get_mut(..count as usize).and_then(|made| self.convert(bytes, look, made)) else {
+        let joined = self.joined(primitive_type, count as usize, bytes, look.textured);
+        let (count, made) = match &joined {
+            Some(kept) => {
+                let kept = kept.as_slice();
+                join_strips::LEFT_OUT.fetch_add(count - kept.len() as u32, Ordering::Relaxed);
+                (kept.len() as u32, made.get_mut(..kept.len()).and_then(|made| self.convert(bytes, Some(kept), look, made)))
+            }
+            None => (count, made.get_mut(..count as usize).and_then(|made| self.convert(bytes, None, look, made))),
+        };
+        let Some(made) = made else {
             return false;
         };
+        let corners = corner_count(primitive_type, count);
         let Some(out) = geometry.spare_vertices(geometry.vertex_count(), corners) else {
             return false;
         };
