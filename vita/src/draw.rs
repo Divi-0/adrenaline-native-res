@@ -3004,8 +3004,13 @@ impl Draws {
         if self.state.texture.as_ref().is_some_and(|known| same_words(&known.control_words, &texture.control_words)) {
             return;
         }
+        // A debugging tool may draw with another texture in its place.
+        let set = match nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::TextureSet, texture as *const gxm::Texture as u32, 0) {
+            0 => texture as *const gxm::Texture,
+            other => other as _,
+        };
         // Safe: GXM copies the texture state.
-        unsafe { gxm::sceGxmSetFragmentTexture(context(), 0, texture) };
+        unsafe { gxm::sceGxmSetFragmentTexture(context(), 0, set) };
         self.state.texture = Some(*texture);
     }
 

@@ -38,6 +38,7 @@
 //! | `DrawIssue` | display thread, a textured frame draw about to be issued (`draw.rs`, before its `sceGxmDraw`) | address of six words: the index address, the index count, the primitive type, `Draw::first_index`, the vertex stream (stream 0, set), `Draw::vertex_format` | 0 | 0, or not 0 if the tool issued the draw itself (the renderer then doesn't) |
 //! | `GpuLab` | display thread, a frame's draws done, its target scene still open (`draw::draw_tests`): a tool may draw test geometry with GXM itself (then `draw::forget_gxm_state`) | the target's width | its height | - |
 //! | `PoolBlock` | display thread, the frame pool's memory block is about to be made (`frame_pool`; again every `BLOCK_RETRY_SEGMENTS` until it is) | its bytes | 0 | 0, or not 0: this try fails |
+//! | `TextureSet` | display thread, a frame draw is about to set its texture (`draw.rs`, its programs set) | address of the `gxm::Texture` | 0 | 0, or the address of another one to set in its place |
 //! | `DrawStep` | display thread, a step of drawing a frame begins and the one before it ends ([`step`]) | the step, a [`steps`] value | for `steps::DRAW` the draw's index, else 0 | - |
 //!
 //! Times are the process time in us (low 32 bits). A hook on `PartStart` /
@@ -75,9 +76,10 @@ pub enum Point {
     GpuLab,
     PoolBlock,
     DrawStep,
+    TextureSet,
 }
 
-pub const POINTS: usize = 27;
+pub const POINTS: usize = 28;
 
 /// The steps of drawing a frame, `a` of [`Point::DrawStep`]: each lasts until
 /// the next one begins, on the display thread.
