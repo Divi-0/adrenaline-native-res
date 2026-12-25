@@ -1516,6 +1516,11 @@ pub struct Frame {
     /// indices), or `NO_RING_INDICES` (no runs, or the ring was full: the
     /// display builds the list as before). Only meaningful with a ring.
     pub draw_ring_index: [u32; MAX_DRAWS],
+    /// Per draw whose entry there is a strip of its own (`RING_STRIP` without
+    /// `RING_MEMO`): the strip's length, 0 if it is longer than this holds.
+    /// The display needs nothing else of the draw's index runs then, which
+    /// lie in memory it hasn't touched yet.
+    pub draw_ring_count: [u16; MAX_DRAWS],
     /// The index memo's corners (`index_memo`, kept from frame to frame):
     /// draws whose `first_index` has `MEMO_INDICES` have their triangle list
     /// there, at `first_index & !MEMO_INDICES`, and nothing in `indices`.
@@ -2188,6 +2193,7 @@ impl Frame {
             if strip.is_some() {
                 write_stitched_strip(stored, out);
                 self.draw_ring_index[i] = placed.offset / 2 | RING_STRIP;
+                self.draw_ring_count[i] = corners.try_into().unwrap_or(0);
                 continue;
             }
             if runs {
@@ -5645,7 +5651,15 @@ mod tests {
         let at = (marked & !RING_STRIP) as usize;
         let written: Vec<u16> = ring.bytes()[2 * at..2 * (at + 9)].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
         assert_eq!(written, [0, 1, 2, 3, 3, 10, 10, 11, 12]);
+        assert_eq!(frame.draw_ring_count[2], 9, "the display doesn't count the runs");
         assert_eq!(frame.draw_ring_index[0] & RING_STRIP, 0, "not raw: a list");
+        // The longest strip whose length is kept, and one longer.
+        for (extra, kept) in [(0, u16::MAX), (1, 0)] {
+            frame.indices[15..21].copy_from_slice(&[strip, 32000, 0, strip, 33533 + extra, 10]);
+            assert_eq!(frame.write_ring_indices(&mut ring), 0);
+            assert_eq!(frame.draw_ring_count[2], kept);
+            assert_eq!(stitched_strip_count(&frame.indices[15..21]), Some(65535 + extra as u32));
+        }
     }
 
     #[test]

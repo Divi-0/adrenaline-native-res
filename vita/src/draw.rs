@@ -193,6 +193,9 @@ pub mod memos {
     /// A raw draw in the state of an earlier one goes straight to its
     /// programs (`Draws::draw_straight`).
     pub const STRAIGHT: u32 = 4096;
+    /// The length of a strip in the index ring from the frame (core
+    /// `Frame::draw_ring_count`), not counted from the draw's index runs.
+    pub const RING_COUNT: u32 = 8192;
 }
 
 pub(crate) fn draw_memo(bit: u32) -> bool {
@@ -1060,6 +1063,9 @@ pub struct DrawIndices<'a> {
     stored: Option<&'a [u16]>,
     /// `Frame::draw_ring_index` of the draw, `NO_RING_INDICES` if none.
     ring_entry: u32,
+    /// `Frame::draw_ring_count` of the draw, if `ring_entry` is such a strip;
+    /// else 0.
+    ring_count: u16,
 }
 
 impl<'a> DrawIndices<'a> {
@@ -1069,21 +1075,22 @@ impl<'a> DrawIndices<'a> {
         let stored = frame.stored_indices(draw);
         // (The table has an entry for each of the `MAX_DRAWS` draws.)
         let ring_entry = if frame.ring_indices.is_null() { NO_RING_INDICES } else { frame.draw_ring_index.get(draw_index).copied().unwrap_or(NO_RING_INDICES) };
-        Self { stored, ring_entry }
+        let ring_count = if ring_entry & (RING_STRIP | RING_MEMO) == RING_STRIP { frame.draw_ring_count[draw_index] } else { 0 };
+        Self { stored, ring_entry, ring_count }
     }
 
     /// A draw whose `index_count` stored indices are `stored`, without a
     /// ring entry.
     #[inline]
     pub fn new(stored: &'a [u16]) -> Self {
-        Self { stored: Some(stored), ring_entry: NO_RING_INDICES }
+        Self { stored: Some(stored), ring_entry: NO_RING_INDICES, ring_count: 0 }
     }
 
     /// A draw whose `index_count` stored indices are `stored`, with the
     /// `Frame::draw_ring_index` entry the frame's end gives it.
     #[inline]
     pub fn with_ring_entry(stored: &'a [u16], ring_entry: u32) -> Self {
-        Self { stored: Some(stored), ring_entry }
+        Self { stored: Some(stored), ring_entry, ring_count: 0 }
     }
 }
 
@@ -4054,6 +4061,20 @@ impl Draws {
             return self.memo_strip_indices(frame, stored, source.ring_entry, strips, start);
         }
         let stats = stats();
+        // The ring's strip, its length known.
+        if source.ring_count != 0 && strips && draw_memo(memos::RING_COUNT) && STRIP_RUNS.load(Ordering::Relaxed) {
+            let (at, count) = (source.ring_entry & !RING_STRIP, source.ring_count as u32);
+            if at as u64 + count as u64 <= frame.ring_indices_len as u64 {
+                self.index_primitive = gxm::PRIMITIVE_TRIANGLE_STRIP;
+                stats.strip_draws += 1;
+                stats.strip_indices += count;
+                stats.ring_draws += 1;
+                stats.ring_counted += 1;
+                stats.indices_us += draw_clock().wrapping_sub(start);
+                // Safe: inside the ring (its entry says there is one).
+                return Some((unsafe { frame.ring_indices.add(at as usize) }, count));
+            }
+        }
         let runs = draw.flags & draw_flags::INDEX_RUNS != 0;
         // Raw draws of strips only: one GPU triangle strip (core
         // `stitched_strip`, `STRIP_RUNS`), only where the caller draws with
