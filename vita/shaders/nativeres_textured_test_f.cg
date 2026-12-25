@@ -77,10 +77,16 @@
 // (~13 of a textured program's ~27); the specular 4. Keep this function the
 // same in nativeres_textured_f.cg, nativeres_textured_test_f.cg and
 // nativeres_textured_read_f.cg.
-// OUT_BYTES, FOG_TO_BYTES: see nativeres_textured_f.cg.
+// OUT_BYTES: see nativeres_textured_f.cg. With it the values are worked out in
+// the steps of the STENCIL_OUT program there, not by GeShade (2026-12-25), the
+// alpha and a separate specular colour too. ONE_CUT: ShortTexel (GE_SHORT)
+// leaves its result negated.
 #ifndef BLEND_FIX
 #define OUT_BYTES 1
-#define FOG_TO_BYTES 1
+#define ONE_CUT 1
+#define TEXEL float4 // not rounded: k / 255 has to be within an ulp or two
+#else
+#define TEXEL half4
 #endif
 #define FLOOR(x) ((x) - frac(x))
 float4 GeShade(float4 texel, float4 vertexColor, float3 specular, float fog, float4 fogAndScale)
@@ -118,9 +124,9 @@ float4 GeShade(float4 texel, float4 vertexColor, float3 specular, float fog, flo
 // GE_MAGNIFIED (below): the level given (these textures have only one, `ge_grid::applies`).
 // Without it the compiler works out the centre's coordinates for undrawn pixels too.
 #ifdef GE_MAGNIFIED
-#define SAMPLE(tex, uv) tex2Dlod<half4>(tex, float4(uv, 0.0f, 0.0f))
+#define SAMPLE(tex, uv) tex2Dlod<TEXEL>(tex, float4(uv, 0.0f, 0.0f))
 #else
-#define SAMPLE(tex, uv) tex2D<half4>(tex, uv)
+#define SAMPLE(tex, uv) tex2D<TEXEL>(tex, uv)
 #endif
 #ifdef TEXEL_SNAP
 // The PSP pixel's sample (TEXEL_SNAP above): the texel the nearest texel
@@ -196,7 +202,7 @@ float SlopeLod(float q, float4 slope)
 	return slope.z > 0.0f ? floor(level16 * (1.0f / 16.0f)) : level16 * (1.0f / 16.0f);
 }
 #undef SAMPLE
-#define SAMPLE(tex, uv) tex2Dlod<half4>(tex, float4(uv, 0.0f, SlopeLod(overW, uTexSize)))
+#define SAMPLE(tex, uv) tex2Dlod<TEXEL>(tex, float4(uv, 0.0f, SlopeLod(overW, uTexSize)))
 #endif
 
 #ifdef GE_SHORT
@@ -300,7 +306,26 @@ float4 main(
 	// The separate specular colour after texturing, then the doubling (PPSSPP:
 	// v = p * t + s, then the colour doubling, clamped), then fog.
 	float2 uv = GRID_UV(vTexcoord, vPosition.xy);
+#ifdef OUT_BYTES
+#define WHOLE(x) (abs(x) - frac(abs(x)))
+#if defined(GE_FILTER) || defined(TEXEL_SNAP)
+#define SHARE (1.0f / 256.0f) // GeTexel's whole values
+#else
+#define SHARE (255.0f / 256.0f)
+#endif
+#define BIASED (1.0f + 1.0f / 524288.0f)
+	float4 q = 0.0f - WHOLE(vColor * overW * 255.0f + 1.01f); // -(p + 1)
+	float4 x = q * SAMPLE(tex, uv) * (float4(uFogAndScale.aaa, 1.0f) * (SHARE * BIASED));
+	float4 whole = float4(uFogAndScale.rgb, 0.0f) - WHOLE(x); // fog colour - c, -alpha
+	// The specular floored like the vertex colour (GeShade).
+	float3 m = whole.rgb + (0.0f - WHOLE(vSpecular * overW * 255.0f + 0.01f)) * uFogAndScale.aaa;
+	float nf = 0.0f - WHOLE(clamp(vFog.x * overW * 256.0f + 0.01f, 0.0f, 255.5f));
+	float4 c;
+	c.rgb = max(m, uFogAndScale.rgb - 255.0f) * (nf * (1.0f / 256.0f)) + (uFogAndScale.rgb * 255.0f + (255.0f - 127.5f)) * (1.0f / 256.0f);
+	c.a = abs(whole.a);
+#else
 	float4 c = GeShade(SAMPLE(tex, uv), vColor * overW, vSpecular * overW, vFog.x * overW, uFogAndScale);
+#endif
 	// The test on the GE's whole alpha (uAlphaTest above).
 #ifdef ALPHA_MASK
 	float tested = (float)((unsigned char)c.a & (unsigned char)uAlphaTest.w);
