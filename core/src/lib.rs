@@ -26,6 +26,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod ahead_job;
+pub mod alpha_codes;
 pub mod bench;
 pub mod black_texels;
 pub mod blend;
@@ -70,6 +71,7 @@ pub mod ge_writes;
 pub mod heap;
 pub mod hidden_draws;
 pub mod index_memo;
+pub(crate) mod int_lanes;
 pub mod kept;
 pub mod late_sky;
 pub mod light_kind;

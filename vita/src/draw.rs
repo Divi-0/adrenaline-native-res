@@ -46,6 +46,7 @@ use nativeres_core::opaque_source::{
 use nativeres_core::texture::ALL_ROWS_OPAQUE;
 use nativeres_core::vertex::VertexFormat;
 use nativeres_core::side_codes;
+use nativeres_core::alpha_codes::{self, AlphaCodes, Code, Gone};
 use nativeres_core::zero_alpha;
 
 use crate::arenas;
@@ -546,7 +547,9 @@ fn flat_shading(frame: &Frame, draw: &Draw) -> bool {
 /// to measure what the memo saves. 3: as 1 with the reading as it was
 /// before (the memo asked after the draw's texel test, colour rules and
 /// window are made; every copy out of PSP RAM a whole window), to measure
-/// what asking first and `VertexWindow::wanted` save.
+/// what asking first and `VertexWindow::wanted` save. 4: as 1, each
+/// triangle's corners read and compared as they come (as before 2026-12-25)
+/// instead of coded ahead (core `alpha_codes`; renderstats `alpha0_coded`).
 pub static ZERO_ALPHA: AtomicI32 = AtomicI32::new(1);
 
 /// Debug "blackcodes 0|1": `cull_black_triangles` asks each vertex once on
@@ -791,6 +794,26 @@ fn texel_test(frame: &Frame, draw: &Draw) -> Option<zero_alpha::TexelTest<'stati
     test.any_transparent().then_some(test)
 }
 
+/// How a draw's triangles are stored, for `Draws::cull_shape`.
+#[derive(Clone, Copy)]
+struct CullShape<'a> {
+    stored: &'a [u16],
+    /// Index runs, drawn as one strip or (not `strip`) written out.
+    runs: bool,
+    strip: bool,
+    /// The index memo's strip (`MEMO_STRIP`).
+    memo_strip: bool,
+    index_count: u32,
+}
+
+/// What `Draws::cull_shape` came across: triangles gone by their texels, and
+/// whether any went.
+#[derive(Default)]
+struct Found {
+    texels: core::cell::Cell<u32>,
+    any: core::cell::Cell<bool>,
+}
+
 /// The cull of index runs `runs` written out as a triangle list of
 /// `length` indices into `room` (as `draw_indices` does without strips),
 /// into `out`; None where the list doesn't fit the room.
@@ -807,24 +830,6 @@ fn runs_as_list<C>(
     }
     let list = index_room(room, length);
     write_runs(runs, list);
-    zero_alpha::cull_list_by(list, corner, gone, out)
-}
-
-/// `runs_as_list` for a memo strip (`MEMO_STRIP`): its triangles written
-/// out (core `strip_list`, `length` corners), then culled as a list.
-fn strip_as_list<C>(
-    strip: &[u16],
-    room: &mut core::mem::MaybeUninit<[u16; ZERO_ALPHA_MOST_INDICES]>,
-    length: usize,
-    corner: impl FnMut(u16) -> C,
-    gone: impl FnMut(&C, &C, &C) -> bool,
-    out: &mut [u16],
-) -> Option<zero_alpha::Culled> {
-    if length > ZERO_ALPHA_MOST_INDICES {
-        return None;
-    }
-    let list = index_room(room, length);
-    write_strip_list(strip, list);
     zero_alpha::cull_list_by(list, corner, gone, out)
 }
 
@@ -3810,6 +3815,64 @@ impl Draws {
         list
     }
 
+    /// The triangles of `shape` without those that are `gone` (counted in
+    /// `found`), put into `room`; how they are drawn is `index_primitive`.
+    #[inline(always)]
+    fn cull_shape<'r, C: Copy>(
+        &mut self,
+        shape: CullShape,
+        mut corner: impl FnMut(u16) -> C,
+        mut gone: impl FnMut(&C, &C, &C) -> bool,
+        found: &Found,
+        room: &'r mut core::mem::MaybeUninit<[u16; ZERO_ALPHA_MOST_INDICES]>,
+    ) -> (Option<zero_alpha::Culled>, &'r [u16]) {
+        let CullShape { stored, runs, strip, memo_strip, index_count } = shape;
+        // Strips written out as a list take 3 indices a triangle (the room for both).
+        let list_length = if runs {
+            run_corners(stored) as usize
+        } else if memo_strip {
+            3 * stored.len().saturating_sub(2)
+        } else {
+            index_count as usize
+        };
+        let local = index_room(room, (index_count as usize).max(list_length));
+        let mut written_out = core::mem::MaybeUninit::uninit();
+        let culled = if memo_strip {
+            let culled = zero_alpha::cull_strip_list_by(stored, corner, gone, local);
+            if culled.is_some() {
+                self.index_primitive = gxm::PRIMITIVE_TRIANGLES;
+                stats().alpha0_as_list += 1;
+            }
+            culled
+        } else if strip {
+            // One strip of the draw's runs (`draw_indices`): made again from
+            // them. Where the kept triangles lie scattered (God of War's light
+            // streaks), the joins make that longer than the strip was, or
+            // than a list of the kept ones: then that list, drawn as a list.
+            let strip_room = &mut local[..index_count as usize];
+            match zero_alpha::cull_strip_runs_by(stored, &mut corner, &mut gone, strip_room) {
+                Some(culled) if culled.indices <= 3 * culled.kept as usize => Some(culled),
+                // (None also where nothing went: then no list either.)
+                _ if found.any.get() && list_length <= ZERO_ALPHA_MOST_INDICES => {
+                    found.texels.set(0); // counted again
+                    let culled = runs_as_list(stored, &mut written_out, list_length, &mut corner, &mut gone, local);
+                    if culled.is_some() {
+                        self.index_primitive = gxm::PRIMITIVE_TRIANGLES;
+                        stats().alpha0_as_list += 1;
+                    }
+                    culled
+                }
+                _ => None,
+            }
+        } else if runs {
+            runs_as_list(stored, &mut written_out, list_length, &mut corner, &mut gone, local)
+        } else {
+            // The frame's own triangle list.
+            zero_alpha::cull_list_by(stored, &mut corner, &mut gone, local)
+        };
+        (culled, local)
+    }
+
     /// `cull_zero_alpha` for a draw that writes nothing where its alpha is 0
     /// (`texel_cull`: whether that of its texels counts).
     /// Not inlined: its two index lists (16 KiB of stack) exist only while it runs.
@@ -3871,101 +3934,84 @@ impl Draws {
         let texels = texels.filter(|_| raw.is_none_or(|(_, uvs, _, _)| uvs.is_some()));
         let first_vertex = draw.first_vertex as usize;
         let own = if raw.is_none() { frame.vertices.get(first_vertex..first_vertex.checked_add(draw.vertex_count as usize)?)? } else { &[] };
-        // (In PSP RAM: through a window copied in bursts.)
-        let mut window = raw.filter(|_| draw.flags & draw_flags::RAW_PSP_RAM != 0).map(|(_, _, bytes, stride)| VertexWindow::new(stride, bytes, if runs { stored } else { &[] }));
-        // A corner as the texel test reads it (coordinates in 1/16 texels);
-        // one without coordinates keeps its triangle.
-        let make = |zero: bool, uv: Option<[f32; 2]>| match &texels {
-            Some(texels) => texels.corner(zero, uv),
-            None => zero_alpha::Corner::alpha_only(zero),
-        };
-        let corner = |vertex: u16| match (&mut window, &raw) {
-            (Some(window), Some((alphas, uvs, _, _))) => match window.at(vertex) {
-                Some(bytes) => make(alphas.is_some_and(|alphas| alphas.over(bytes).is_zero(0)), uvs.and_then(|uvs| uvs.uv(bytes, 0))),
-                None => zero_alpha::Corner::alpha_only(false),
-            },
-            (_, Some((alphas, uvs, bytes, _))) => make(alphas.is_some_and(|alphas| alphas.is_zero(vertex)), uvs.and_then(|uvs| uvs.uv(bytes, vertex))),
-            (_, None) => match own.get(vertex as usize) {
-                Some(vertex) => make(vertex.color >> 24 == 0, Some([vertex.u, vertex.v])),
-                None => zero_alpha::Corner::alpha_only(false),
-            },
-        };
-        // Three corners of alpha 0, or only transparent texels between them.
-        let (by_texels, any_gone) = (core::cell::Cell::new(0u32), core::cell::Cell::new(false));
-        let mut gone = |a: &zero_alpha::Corner, b: &zero_alpha::Corner, c: &zero_alpha::Corner| {
-            if a.zero && b.zero && c.zero {
-                any_gone.set(true);
-                return true;
-            }
-            let goes = texels.as_ref().is_some_and(|texels| texels.gone(a, b, c));
-            by_texels.set(by_texels.get() + goes as u32);
-            any_gone.set(any_gone.get() | goes);
-            goes
-        };
-        let mut corner = corner;
         if mode == 3 && remembered && !self.zero_alpha_memo.due(key, draw.index_count) {
             return None;
         }
         // The new list is put together on the stack and copied into the
         // frame pool in one go: the pool (and the index ring) is slow to
         // write and read index by index (as `cull_black_triangles` found).
-        // Two lists of 8 KiB: the display thread (64 KiB) used at most 18.3
-        // KiB of its stack in God of War's gameplay (debug "stackfree
-        // paint", 2026-11-26), this function is not inlined into the draw
-        // path, so they are there only while it runs.
+        // Two lists and the codes, 8 KiB each: the display thread (64 KiB) used
+        // at most 18.3 KiB of its stack in God of War's gameplay with the lists
+        // (debug "stackfree paint", 2026-11-26); this function is not inlined into
+        // the draw path, so they are there only while it runs.
         stats().alpha0_read += 1;
-        // Strips written out as a list take 3 indices a triangle (the room for both).
-        let list_length = if runs {
-            run_corners(stored) as usize
-        } else if memo_strip {
-            3 * strip_list_triangles(stored) as usize
-        } else {
-            index_count as usize
-        };
-        let room = (index_count as usize).max(list_length);
+        // Three corners of alpha 0, or only transparent texels between them.
+        let found = Found::default();
         let mut new_list = core::mem::MaybeUninit::uninit();
-        let local = index_room(&mut new_list, room);
-        let mut written_out = core::mem::MaybeUninit::uninit();
-        let culled = if memo_strip {
-            let culled = strip_as_list(stored, &mut written_out, list_length, &mut corner, &mut gone, local);
-            if culled.is_some() {
-                self.index_primitive = gxm::PRIMITIVE_TRIANGLES;
-                stats().alpha0_as_list += 1;
-            }
-            culled
-        } else if strip {
-            // One strip of the draw's runs (`draw_indices`): made again from
-            // them. Where the kept triangles lie scattered (God of War's light
-            // streaks), the joins make that longer than the strip was, or
-            // than a list of the kept ones: then that list, drawn as a list.
-            let strip_room = &mut local[..index_count as usize];
-            match zero_alpha::cull_strip_runs_by(stored, &mut corner, &mut gone, strip_room) {
-                Some(culled) if culled.indices <= 3 * culled.kept as usize => Some(culled),
-                // (None also where nothing went: then no list either.)
-                _ if any_gone.get() && list_length <= ZERO_ALPHA_MOST_INDICES => {
-                    by_texels.set(0); // counted again
-                    let culled = runs_as_list(stored, &mut written_out, list_length, &mut corner, &mut gone, local);
-                    if culled.is_some() {
-                        self.index_primitive = gxm::PRIMITIVE_TRIANGLES;
-                        stats().alpha0_as_list += 1;
-                    }
-                    culled
-                }
-                _ => None,
-            }
-        } else if runs {
-            runs_as_list(stored, &mut written_out, list_length, &mut corner, &mut gone, local)
+        let mut code_room = [const { core::mem::MaybeUninit::uninit() }; alpha_codes::MOST_VERTICES];
+        let coded = if mode == 4 {
+            None
+        } else if let Some((alphas, uvs, bytes, _)) = &raw {
+            let burst = (draw.flags & draw_flags::RAW_PSP_RAM != 0).then_some(crate::platform::psp_copy as nativeres_core::plane_depth::Burst);
+            // (Not where the draw takes a few vertices here and there.)
+            let span = raw_vertex_span(frame, draw).filter(|(first, end)| end - first <= 2 * index_count);
+            let codes = AlphaCodes::new(alphas.as_ref(), uvs.zip(texels.as_ref()));
+            codes.zip(span).and_then(|(codes, span)| Some((codes.of_vertices(bytes, burst, span, &mut code_room)?, codes, span.0)))
         } else {
-            // The frame's own triangle list.
-            zero_alpha::cull_list_by(stored, &mut corner, &mut gone, local)
+            let codes = AlphaCodes::of_corners(texels.as_ref());
+            codes.of_vertices(alpha_codes::corner_bytes(own), None, (0, own.len() as u32), &mut code_room).map(|made| (made, codes, 0))
         };
-        if let Some(window) = &window {
-            stats().alpha0_fills += window.fills;
-            stats().alpha0_fill_bytes += window.fill_bytes;
-        }
+        let shape = CullShape { stored, runs, strip, memo_strip, index_count };
+        let (culled, local) = if let Some((made, codes, first)) = coded {
+            stats().alpha0_coded += 1;
+            let corner = |vertex: u16| made.get((vertex as usize).wrapping_sub(first as usize)).copied().unwrap_or(Code::NOTHING);
+            let gone = |a: &Code, b: &Code, c: &Code| {
+                let gone = codes.gone(*a, *b, *c);
+                found.texels.set(found.texels.get() + (gone == Gone::Texels) as u32);
+                found.any.set(found.any.get() | (gone != Gone::No));
+                gone != Gone::No
+            };
+            self.cull_shape(shape, corner, gone, &found, &mut new_list)
+        } else {
+            // (In PSP RAM: through a window copied in bursts.)
+            let mut window = raw.filter(|_| draw.flags & draw_flags::RAW_PSP_RAM != 0).map(|(_, _, bytes, stride)| VertexWindow::new(stride, bytes, if runs { stored } else { &[] }));
+            // A corner as the texel test reads it (coordinates in 1/16 texels);
+            // one without coordinates keeps its triangle.
+            let make = |zero: bool, uv: Option<[f32; 2]>| match &texels {
+                Some(texels) => texels.corner(zero, uv),
+                None => zero_alpha::Corner::alpha_only(zero),
+            };
+            let corner = |vertex: u16| match (&mut window, &raw) {
+                (Some(window), Some((alphas, uvs, _, _))) => match window.at(vertex) {
+                    Some(bytes) => make(alphas.is_some_and(|alphas| alphas.over(bytes).is_zero(0)), uvs.and_then(|uvs| uvs.uv(bytes, 0))),
+                    None => zero_alpha::Corner::alpha_only(false),
+                },
+                (_, Some((alphas, uvs, bytes, _))) => make(alphas.is_some_and(|alphas| alphas.is_zero(vertex)), uvs.and_then(|uvs| uvs.uv(bytes, vertex))),
+                (_, None) => match own.get(vertex as usize) {
+                    Some(vertex) => make(vertex.color >> 24 == 0, Some([vertex.u, vertex.v])),
+                    None => zero_alpha::Corner::alpha_only(false),
+                },
+            };
+            let gone = |a: &zero_alpha::Corner, b: &zero_alpha::Corner, c: &zero_alpha::Corner| {
+                if a.zero && b.zero && c.zero {
+                    found.any.set(true);
+                    return true;
+                }
+                let goes = texels.as_ref().is_some_and(|texels| texels.gone(a, b, c));
+                found.texels.set(found.texels.get() + goes as u32);
+                found.any.set(found.any.get() | goes);
+                goes
+            };
+            let result = self.cull_shape(shape, corner, gone, &found, &mut new_list);
+            if let Some(window) = &window {
+                stats().alpha0_fills += window.fills;
+                stats().alpha0_fill_bytes += window.fill_bytes;
+            }
+            result
+        };
         if texels.is_some() {
             stats().texel0_draws += 1;
-            stats().texel0_culled += by_texels.get();
+            stats().texel0_culled += found.texels.get();
         }
         if remembered {
             // (No cull made: as if none of its triangles went.)

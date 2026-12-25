@@ -30,8 +30,10 @@
 //! - `cull_list`, `cull_strip_runs`: the draw's triangles without those.
 //! - `Memo`: which draws in PSP RAM (not cached) are worth reading at all.
 
+use core::mem::{offset_of, size_of};
+
 use crate::blend::{Equation, Factor, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
-use crate::frame::{draw_flags, test_flags, Draw, Frame, RawColors};
+use crate::frame::{draw_flags, test_flags, Draw, Frame, FrameVertex, RawColors};
 use crate::raw_vertex::lighting;
 use crate::vertex::VertexFormat;
 
@@ -179,9 +181,19 @@ impl<'a> RawAlphas<'a> {
         (stride > at).then_some(Self { bytes, stride, at, mask })
     }
 
+    /// Those of the frame's own vertices (no bytes yet).
+    pub(crate) fn of_corners() -> RawAlphas<'static> {
+        RawAlphas { bytes: &[], stride: size_of::<FrameVertex>(), at: offset_of!(FrameVertex, color) + 3, mask: 0xFF }
+    }
+
     /// One vertex's size in bytes.
     pub fn stride(&self) -> usize {
         self.stride
+    }
+
+    /// The byte of a vertex that holds the alpha's bits, and those bits.
+    pub(crate) fn place(&self) -> (usize, u8) {
+        (self.at, self.mask)
     }
 
     /// The same vertices' alphas in `bytes` (a copy of some of them: vertex
@@ -228,6 +240,30 @@ pub fn cull_list_by<C>(list: &[u16], mut corner: impl FnMut(u16) -> C, mut gone:
             out[indices..indices + 3].copy_from_slice(triangle);
             indices += 3;
         }
+    }
+    (culled > 0).then_some(Culled { indices, kept: (indices / 3) as u32, culled })
+}
+
+/// `cull_list_by` for the triangles strip `strip` draws
+/// (`frame::strip_list`: without the ones of no area), each index asked
+/// once. None also where the triangles left don't fit `out`.
+pub fn cull_strip_list_by<C: Copy>(strip: &[u16], mut corner: impl FnMut(u16) -> C, mut gone: impl FnMut(&C, &C, &C) -> bool, out: &mut [u16]) -> Option<Culled> {
+    let (&[a, b], rest) = strip.split_first_chunk()?;
+    let (mut a, mut b) = ((a, corner(a)), (b, corner(b)));
+    let (mut indices, mut culled) = (0, 0);
+    for (k, &c) in rest.iter().enumerate() {
+        let c = (c, corner(c));
+        if !crate::frame::degenerate([a.0, b.0, c.0]) {
+            if gone(&a.1, &b.1, &c.1) {
+                culled += 1;
+            } else {
+                // (Every second one's first two corners swapped: `strip_triangle`.)
+                let first = if k % 2 == 0 { [a.0, b.0, c.0] } else { [b.0, a.0, c.0] };
+                out.get_mut(indices..indices + 3)?.copy_from_slice(&first);
+                indices += 3;
+            }
+        }
+        (a, b) = (b, c);
     }
     (culled > 0).then_some(Culled { indices, kept: (indices / 3) as u32, culled })
 }
@@ -336,7 +372,7 @@ impl Corner {
 /// Coordinates beyond this many 1/16 texels (64 times the largest texture
 /// across) count as unknown: the casts stay in range, and the GPU's floats
 /// there are not ours to predict.
-const FIXED_LIMIT: i32 = 64 * 512 * 16;
+pub(crate) const FIXED_LIMIT: i32 = 64 * 512 * 16;
 
 /// `value` (0..1 across the texture) times `scale` (16 x its size) as an
 /// integer, cut toward zero (at most 1/16 texel off); `Corner::UNKNOWN` for
@@ -373,14 +409,14 @@ fn to_fixed(value: f32, scale: f32) -> i32 {
 /// test a few bit operations per row of cells (~1 KiB: not `Copy`).
 #[derive(Clone)]
 pub struct TexelTest<'a> {
-    mask: &'a crate::texture::TexelMask,
+    pub(crate) mask: &'a crate::texture::TexelMask,
     /// The texture's size in texels, log2.
-    size_shift: [u8; 2],
-    linear: bool,
-    clamp: [bool; 2],
+    pub(crate) size_shift: [u8; 2],
+    pub(crate) linear: bool,
+    pub(crate) clamp: [bool; 2],
     /// Per row of cells: bit c set if cell c of it holds a raw value that is
     /// not transparent (the mask has at most 32 columns).
-    visible: [u32; crate::texture::MASK_CELLS],
+    pub(crate) visible: [u32; crate::texture::MASK_CELLS],
 }
 
 impl<'a> TexelTest<'a> {
@@ -477,9 +513,9 @@ fn column_bits(first: i64, last: i64, shift: u8) -> u32 {
 #[derive(Clone, Copy)]
 pub struct RawUv {
     stride: usize,
-    at: usize,
-    kind: u32,
-    uv: [f32; 4],
+    pub(crate) at: usize,
+    pub(crate) kind: u32,
+    pub(crate) uv: [f32; 4],
 }
 
 impl RawUv {
@@ -501,6 +537,16 @@ impl RawUv {
     /// One vertex's size in bytes.
     pub fn stride(&self) -> usize {
         self.stride
+    }
+
+    /// Those of the frame's own vertices, as they are.
+    pub(crate) fn of_corners() -> RawUv {
+        RawUv { stride: size_of::<FrameVertex>(), at: offset_of!(FrameVertex, u), kind: 3, uv: [1.0, 1.0, 0.0, 0.0] }
+    }
+
+    /// The vertex's bytes up to its coordinates' end.
+    pub(crate) fn end(&self) -> usize {
+        self.at + [0, 2, 4, 8][self.kind as usize]
     }
 
     /// The texture coordinates of vertex number `vertex` of `bytes` (vertex 0
@@ -1172,6 +1218,19 @@ mod tests {
         let whole: Vec<u16> = stitched_strip(&runs).collect();
         let wanted: Vec<[u16; 3]> = strip_triangles(&whole).into_iter().enumerate().filter(|(k, _)| *k != 1 && *k != 2).map(|(_, t)| t).collect();
         assert_eq!(strip_triangles(&out[..culled.indices]), wanted);
+        // A strip as the list of its triangles, whatever goes.
+        let strip = [4u16, 5, 6, 7, 7, 1, 1, 2, 3, 8, 3, 9, 10];
+        let list: Vec<u16> = crate::frame::strip_list(&strip).collect();
+        for salt in 0..40 {
+            let gone = |a: &u16, b: &u16, c: &u16| (a * b + c + salt) % 3 == 0;
+            let mut expected = [0u16; 64];
+            let mut out = [0u16; 64];
+            let culled = cull_strip_list_by(&strip, |v| v, |a, b, c| { let mut t = [*a, *b, *c]; t.sort(); gone(&t[0], &t[1], &t[2]) }, &mut out);
+            let whole = cull_list_by(&list, |v| v, |a, b, c| { let mut t = [*a, *b, *c]; t.sort(); gone(&t[0], &t[1], &t[2]) }, &mut expected);
+            assert_eq!(culled, whole);
+            assert_eq!(out[..culled.map_or(0, |culled| culled.indices)], expected[..whole.map_or(0, |culled| culled.indices)]);
+        }
+        assert_eq!(cull_strip_list_by(&strip[..1], |v| v, |_, _, _| true, &mut out), None);
         // A list by triangles.
         let list = [0u16, 1, 2, 3, 4, 5, 6, 7, 8];
         let culled = cull_list_by(&list, |v| v, |a, b, c| a + b + c == 12, &mut out).unwrap();
