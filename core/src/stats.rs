@@ -389,11 +389,13 @@ impl FrameStats {
     /// PRIM it was ~50 instructions, for ~10,500 PRIMs in a race frame of
     /// MTX). The address sets ignore an address they already hold.
     pub fn count_prims(&mut self, prims: &[Command], ge: &GeState) {
-        let draws = prims.len() as u32;
+        self.count_draws(prims.len() as u32, prims.iter().map(|prim| prim.data() & 0xFFFF).sum(), ge);
+    }
+
+    /// `count_prims` with the sums known: `draws` PRIMs, `vertices` in all.
+    pub fn count_draws(&mut self, draws: u32, vertices: u32, ge: &GeState) {
         self.draws += draws;
-        for prim in prims {
-            self.vertices += prim.data() & 0xFFFF;
-        }
+        self.vertices += vertices;
         if ge.is_through_mode() {
             self.through_mode_draws += draws;
         }

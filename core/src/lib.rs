@@ -96,6 +96,7 @@ pub mod palette_tables;
 pub mod patch;
 pub mod phase;
 pub mod plane_depth;
+pub mod prim_batch;
 pub mod psp_copy;
 pub mod psp_link;
 pub mod raw_arena;

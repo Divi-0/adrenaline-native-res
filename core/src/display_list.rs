@@ -13,6 +13,7 @@ use crate::called_lists::{CalledList, CALLED_WORDS};
 use crate::command::{op, Command, SignalBehaviour, TargetKind};
 use crate::ge_state::GeState;
 use crate::memory::{is_valid_address, physical, PspMemory};
+use crate::prim_batch::PrimBatch;
 use crate::snapshot::{Reader, Writer};
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -260,6 +261,12 @@ pub trait CommandVisitor {
         for &prim in prims {
             self.visit(prim, ge, memory);
         }
+    }
+
+    /// `visit_prims` with the batch's sums known (`prim_batch`).
+    #[inline]
+    fn visit_batch<M: PspMemory>(&mut self, batch: &PrimBatch, ge: &GeState, memory: &mut M) {
+        self.visit_prims(batch.prims(), ge, memory);
     }
 
     /// The list at `target` (physical) was just called. True: the visitor
@@ -526,11 +533,18 @@ fn walk_list(
             }
             *commands += len as u32 - 1;
             ge.set_register(batch[len - 1]);
-            visitor.visit_prims(&batch[..len], ge, memory);
-            crate::phase::enter(crate::phase::WALK);
-            for prim in &batch[..len] {
-                ge.advance_after_draw(prim.data() & 0xFFFF);
+            if crate::prim_batch::ONE_PASS.load(core::sync::atomic::Ordering::Relaxed) {
+                let words = batch.map(|prim| prim.0);
+                let batch = PrimBatch::at_start(&words[..len], MAX_PRIM_BATCH);
+                visitor.visit_batch(&batch, ge, memory);
+                ge.advance_after_draw(batch.vertices());
+            } else {
+                visitor.visit_prims(&batch[..len], ge, memory);
+                for prim in &batch[..len] {
+                    ge.advance_after_draw(prim.data() & 0xFFFF);
+                }
             }
+            crate::phase::enter(crate::phase::WALK);
             list.pc = next;
             continue;
         }
@@ -675,6 +689,7 @@ fn run_plain_commands(
 ) -> (u32, Option<u32>) {
     // As before 2026-11-17 (A/B): one piece, up to the line's end.
     let one_line = crate::bench::experiment(crate::bench::NO_CALL_RUNS);
+    let one_pass = crate::prim_batch::ONE_PASS.load(core::sync::atomic::Ordering::Relaxed);
     let mut ran = 0;
     crate::phase::enter(crate::phase::PLAIN);
     // A piece of the list from one window at a time: up to the window's
@@ -752,6 +767,21 @@ fn run_plain_commands(
                     // a batch that may go on past this piece goes there, and
                     // so does one with many vertices (it asks the memory first).
                     let rest = &words[done..];
+                    if one_pass {
+                        let batch = PrimBatch::at_start(rest, MAX_PRIM_BATCH);
+                        let count = batch.prims().len();
+                        if (count == rest.len() && count < MAX_PRIM_BATCH) || batch.vertices() >= HEAVY_PRIM_VERTICES {
+                            stopped_at = Some(command.0);
+                            break;
+                        }
+                        ge.set_register(batch.prims()[count - 1]);
+                        visitor.visit_batch(&batch, ge, memory);
+                        crate::phase::enter(crate::phase::PLAIN);
+                        // One step for all: each moves the same address by its count.
+                        ge.advance_after_draw(batch.vertices());
+                        done += count;
+                        continue;
+                    }
                     let count = rest.iter().take(MAX_PRIM_BATCH).take_while(|&&word| Command(word).opcode() == op::PRIM).count();
                     if count == rest.len() && count < MAX_PRIM_BATCH {
                         stopped_at = Some(command.0);

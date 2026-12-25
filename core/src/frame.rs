@@ -3242,7 +3242,15 @@ impl Geometry<'_> {
     /// one is the same but for an earlier address a whole number of
     /// `stride`s before (the next chunk of a batch, the next PRIM): its runs
     /// are counted from there instead, while the vertex numbers fit 16 bits.
-    pub fn finish_raw_psp_draw(&mut self, mut draw: Draw, address: u32, stride: u32) {
+    pub fn finish_raw_psp_draw(&mut self, draw: Draw, address: u32, stride: u32) {
+        let runs = &self.indices[draw.first_index as usize..*self.index_count as usize];
+        let end = runs.chunks_exact(3).map(|run| run[1] as u32 + run[2] as u32).max().unwrap_or(0);
+        self.finish_raw_psp_draw_to(draw, address, stride, end);
+    }
+
+    /// `finish_raw_psp_draw` where the vertex after the runs' last one is
+    /// known (`end`, counted from `address`).
+    pub fn finish_raw_psp_draw_to(&mut self, mut draw: Draw, address: u32, stride: u32, end: u32) {
         draw.flags |= draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM | draw_flags::INDEX_RUNS;
         draw.flags &= !draw_flags::CACHED_VERTICES;
         draw.first_vertex = address;
@@ -3263,8 +3271,7 @@ impl Geometry<'_> {
                 let skipped = skip / stride;
                 let runs = &mut self.indices[draw.first_index as usize..(draw.first_index + draw.index_count) as usize];
                 // Each run is [primitive type, vertex count, first vertex].
-                let fits = runs.chunks_exact(3).all(|run| skipped + run[1] as u32 + run[2] as u32 <= 65_536);
-                if fits {
+                if skipped + end <= 65_536 {
                     for run in runs.chunks_exact_mut(3) {
                         run[2] += skipped as u16;
                     }

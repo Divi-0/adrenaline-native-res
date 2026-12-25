@@ -15,6 +15,7 @@ use crate::ge_context::ContextTable;
 use crate::ge_state::GeState;
 use crate::ge_writes::{GeWrites, Overlaid};
 use crate::memory::{physical, PspMemory};
+use crate::prim_batch::PrimBatch;
 use crate::recorder::{DrawStateCache, LoadedPalette, Recorder};
 use crate::snapshot::{Reader, Writer, SNAPSHOT_VERSION};
 use crate::stats::{DisplayedFramebuffer, FrameStats};
@@ -938,6 +939,15 @@ impl<A: CommandVisitor, B: CommandVisitor> CommandVisitor for Both<A, B> {
         }
     }
 
+    fn visit_batch<M: PspMemory>(&mut self, batch: &PrimBatch, ge: &GeState, memory: &mut M) {
+        if self.0.wants(op::PRIM) {
+            self.0.visit_batch(batch, ge, memory);
+        }
+        if self.1.wants(op::PRIM) {
+            self.1.visit_batch(batch, ge, memory);
+        }
+    }
+
     /// A list may only be skipped if the second visitor misses nothing.
     #[inline(always)]
     fn enter_list<M: PspMemory>(&mut self, target: u32, ge: &mut GeState, memory: &mut M) -> bool {
@@ -967,6 +977,10 @@ impl<T: CommandVisitor> CommandVisitor for &mut T {
 
     fn visit_prims<M: PspMemory>(&mut self, prims: &[Command], ge: &GeState, memory: &mut M) {
         (**self).visit_prims(prims, ge, memory);
+    }
+
+    fn visit_batch<M: PspMemory>(&mut self, batch: &PrimBatch, ge: &GeState, memory: &mut M) {
+        (**self).visit_batch(batch, ge, memory);
     }
 
     #[inline(always)]

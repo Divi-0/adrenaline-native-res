@@ -9,6 +9,7 @@
 
 /// One display list entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct Command(pub u32);
 
 impl Command {

@@ -41,6 +41,7 @@ use crate::early_frame::{Counts, EarlyBoard};
 use crate::frame::{draw_flags, Draw, Frame, Geometry, ListCounts, RawColors, MAX_DRAWS, MAX_INDICES, MEMO_INDICES};
 use crate::index_memo::IndexMemo;
 use crate::memory::PspMemory;
+use crate::prim_batch::Calls;
 use crate::raw_arena::RawArena;
 use crate::recorder::{fallback, PrimCall, Prepared};
 use crate::transform::TransformInputs;
@@ -569,7 +570,7 @@ impl FrameBuilder {
         prepared: &Prepared,
         material_color: u32,
         inputs: &TransformInputs,
-        calls: &[PrimCall],
+        calls: &Calls,
     ) -> Result<(), Option<usize>> {
         if !self.active || self.order_count + 2 >= MAX_ORDER {
             return Err(None);
@@ -616,12 +617,11 @@ impl FrameBuilder {
             memo: self.memo.as_deref_mut(),
         };
         let draw = Draw { first_vertex: 0, first_index: out.geometry.index_count(), ..prepared.draw };
-        let all_triangles = calls.iter().all(|call| (primitive::TRIANGLES..=primitive::TRIANGLE_FAN).contains(&call.primitive_type));
-        let written = if all_triangles && format.index_format() == IndexFormat::None {
+        let written = if calls.all_triangles() && format.index_format() == IndexFormat::None {
             out.run(format, layout, inputs, calls, &colors, draw)
-        } else if all_triangles {
+        } else if let (true, Calls::Prims(calls)) = (calls.all_triangles(), calls) {
             out.indexed(format, layout, inputs, calls, &colors, draw, index_words)
-        } else if let [call] = calls {
+        } else if let Calls::Prims([call]) = calls {
             if call.primitive_type == primitive::RECTANGLES && draw.flags & draw_flags::TEXTURED != 0 {
                 out.sprites(format, layout, inputs, *call, &colors, draw)
             } else if call.primitive_type == primitive::RECTANGLES {
@@ -673,7 +673,7 @@ impl FrameBuilder {
         format: VertexFormat,
         prepared: &Prepared,
         inputs: &TransformInputs,
-        calls: &[PrimCall],
+        calls: &Calls,
         colors: &RawColors,
     ) -> Option<Result<(), Option<usize>>> {
         if crate::bench::experiment(crate::bench::NO_JOINED_CALLS) {
@@ -684,10 +684,10 @@ impl FrameBuilder {
         // The whole way's choices, cheapest first: a plain run (`run`) whose
         // vertices follow the last call's, with the same state and the same
         // entries (`Writer::entries` would repeat them).
-        let address = calls[0].vertex_address;
+        let address = calls.vertex_address();
         let goes_on = address == last.source_end
             && format.index_format() == IndexFormat::None
-            && calls.iter().all(|call| (primitive::TRIANGLES..=primitive::TRIANGLE_FAN).contains(&call.primitive_type))
+            && calls.all_triangles()
             && entries.format == format.0
             && entries.changes == (base, inputs.bone_change(), lighting)
             && entries.colors.words() == colors.words()
@@ -695,13 +695,13 @@ impl FrameBuilder {
         if !goes_on {
             return None;
         }
-        let (used, whole) = run_vertices(calls)?;
+        let (used, whole) = calls.run_vertices()?;
         let stride = last.stride;
         let length = stride * (used - 1) + last.tail;
         if crate::raw_arena::zero_copy_wanted(address, length, format) {
             return None;
         }
-        let runs = calls.iter().filter(|call| crate::recorder::triangle_count(call.primitive_type, call.count) > 0).count();
+        let runs = calls.runs();
         let (Some(lists), Some(raw)) = (self.lists.as_deref_mut(), self.raw.as_mut()) else {
             return None;
         };
@@ -738,15 +738,7 @@ impl FrameBuilder {
         }
         self.stats.tasks += 1;
         self.stats.task_bytes += length;
-        let mut first = last.next_first;
-        let mut records = lists.indices[index_start..index_start + 3 * runs].chunks_exact_mut(3);
-        for call in calls {
-            if crate::recorder::triangle_count(call.primitive_type, call.count) > 0 {
-                let record = records.next().expect("room for every run");
-                record.copy_from_slice(&[call.primitive_type as u16, call.count as u16, first as u16]);
-            }
-            first += call.count;
-        }
+        let (first, _) = calls.write_runs(&mut lists.indices[index_start..index_start + 3 * runs], last.next_first);
         self.counts.index_count += 3 * runs as u32;
         lists.draws[newest].index_count += 3 * runs as u32;
         raw.stats.lit += (colors.rules[0] == crate::raw_vertex::lighting::LIGHTS) as u32;
@@ -1120,20 +1112,20 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         format: VertexFormat,
         layout: &VertexLayout,
         inputs: &TransformInputs,
-        calls: &[PrimCall],
+        calls: &Calls,
         colors: &RawColors,
         mut draw: Draw,
     ) -> Result<(), usize> {
         // All vertices up to the last PRIM's last whole triangle.
         let state = draw;
-        let (used, whole) = run_vertices(calls).ok_or(fallback::REFUSED)?;
+        let (used, whole) = calls.run_vertices().ok_or(fallback::REFUSED)?;
         let stride = layout.size;
-        let address = calls[0].vertex_address;
+        let address = calls.vertex_address();
         let length = stride * (used - 1) + format.bytes_used(layout);
         let (number, colors_number, bones) = self.entries(format, inputs, colors)?;
         let place = self.zero_copy(address, length, format);
         let in_psp_ram = place.is_some();
-        let (window, offset, mut first, copy) = if let Some(place) = place {
+        let (window, offset, first, copy) = if let Some(place) = place {
             self.raw.stats.psp_ram += 1;
             self.raw.stats.psp_ram_bytes += length;
             (place, 0, 0, None)
@@ -1143,19 +1135,12 @@ impl<M: PspMemory> Writer<'_, '_, M> {
             (placed.window, placed.offset, placed.first_vertex(stride), Some(out.as_mut_ptr()))
         };
         let previous = crate::phase::enter(crate::phase::DIRECT_ARENA);
-        let runs = calls.iter().filter(|call| crate::recorder::triangle_count(call.primitive_type, call.count) > 0).count();
+        let runs = calls.runs();
         let Some(out) = self.geometry.reserve_indices(3 * runs) else {
             crate::phase::leave(previous);
             return Err(fallback::TABLES_FULL);
         };
-        let mut records = out.chunks_exact_mut(3);
-        for call in calls {
-            if crate::recorder::triangle_count(call.primitive_type, call.count) > 0 {
-                let record = records.next().expect("reserved for every run");
-                record.copy_from_slice(&[call.primitive_type as u16, call.count as u16, first as u16]);
-            }
-            first += call.count;
-        }
+        let (first, end) = calls.write_runs(out, first);
         crate::phase::leave(previous);
         if let Some(destination) = copy {
             if let Err(reason) = self.copy(address, length, destination, Layout::Plain) {
@@ -1171,7 +1156,7 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         in_phase(crate::phase::DIRECT_ARENA, || {
             timed(crate::cycles::DIRECT_FINISH, || {
                 if in_psp_ram {
-                    self.geometry.finish_raw_psp_draw(draw, window, stride);
+                    self.geometry.finish_raw_psp_draw_to(draw, window, stride, end);
                 } else {
                     self.geometry.finish_raw_draw(draw, window);
                 }
@@ -1571,20 +1556,6 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         self.geometry.finish_raw_draw(draw, placed.window);
         Ok(())
     }
-}
-
-/// A plain run's vertices (`Writer::run`): all of them up to the last PRIM's
-/// last whole triangle, and whether that is all of the last PRIM's. `None`
-/// if none or more than 16-bit indices reach.
-fn run_vertices(calls: &[PrimCall]) -> Option<(u32, bool)> {
-    let (last, before) = calls.split_last()?;
-    let last_used = match last.primitive_type {
-        primitive::TRIANGLES => last.count / 3 * 3,
-        _ if last.count >= 3 => last.count,
-        _ => 0,
-    };
-    let used = before.iter().map(|call| call.count).sum::<u32>() + last_used;
-    (used > 0 && used <= 65_536).then_some((used, last_used == last.count))
 }
 
 /// The lowest and highest of `indices` (`SIZE` bytes each, little-endian;

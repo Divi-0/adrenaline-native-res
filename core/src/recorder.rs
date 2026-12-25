@@ -19,6 +19,7 @@ use crate::blend::{self, scale_color};
 use crate::color::opaque;
 use crate::command::{op, primitive, Command};
 use crate::display_list::{CommandVisitor, MAX_PRIM_BATCH};
+use crate::prim_batch::{Calls, PrimBatch};
 use crate::draw_stream::{DrawStream, Job, JobKind, QueuedDraw};
 use crate::frame_builder::FrameBuilder;
 use crate::frame::{draw_flags, test_flags, Catalog, Draw, Frame, FrameVertex, Geometry, PalettePlace, TextureDescriptor};
@@ -645,6 +646,17 @@ impl CommandVisitor for Recorder<'_> {
         crate::cycles::add(crate::cycles::PRIMS, started);
     }
 
+    fn visit_batch<M: PspMemory>(&mut self, batch: &PrimBatch, ge: &GeState, memory: &mut M) {
+        // One PRIM: the way of single draws.
+        if batch.prims().len() < 2 {
+            return self.visit_prims(batch.prims(), ge, memory);
+        }
+        crate::cycles::add(crate::cycles::CALIBRATION, crate::cycles::start(crate::cycles::CALIBRATION));
+        let started = crate::cycles::start(crate::cycles::PRIMS);
+        self.visit_batch_now(batch, ge, memory);
+        crate::cycles::add(crate::cycles::PRIMS, started);
+    }
+
     #[inline(always)]
     fn enter_list<M: PspMemory>(&mut self, target: u32, ge: &mut GeState, memory: &mut M) -> bool {
         self.lists.is_some() && self.repeat_list(target, ge, memory)
@@ -716,6 +728,24 @@ impl Recorder<'_> {
         let states = (&mut *self.palette, &mut *self.draw_states);
         let scratch = (scratch, self.curve_memo.as_deref_mut());
         record_curve(frame, &mut catalog, self.stats, states, ge, memory, command, &mut queues, scratch);
+    }
+
+    fn visit_batch_now<M: PspMemory>(&mut self, batch: &PrimBatch, ge: &GeState, memory: &mut M) {
+        crate::phase::enter(crate::phase::RECORD);
+        self.stats.count_draws(batch.prims().len() as u32, batch.vertices(), ge);
+        if let Some(frame) = self.frame.as_deref_mut() {
+            let frame: *mut Frame = frame;
+            // Safe: only the producer (this thread) uses the catalog.
+            let mut catalog = unsafe { Frame::catalog_raw(frame) };
+            let builder = self.builder.as_deref_mut().filter(|builder| builder.is_active());
+            let mut queues = Queues { stream: self.stream, builder };
+            if batch.all_triangles() && can_batch_state(ge) {
+                let calls = Calls::Batch(*batch, ge.vertex_address);
+                queue_batch(frame, &mut catalog, self.stats, self.palette, self.draw_states, ge, memory, calls, &mut queues);
+            } else {
+                record_prims(frame, &mut catalog, self.stats, self.palette, self.draw_states, ge, memory, batch.prims(), &mut queues);
+            }
+        }
     }
 
     fn visit_prims_now<M: PspMemory>(&mut self, prims: &[Command], ge: &GeState, memory: &mut M) {
@@ -794,7 +824,7 @@ fn record_prims(
     // Safe: the loop wrote the first `len` calls.
     let calls = unsafe { core::slice::from_raw_parts(calls.as_ptr() as *const PrimCall, len) };
     if calls.len() > 1 && can_batch(ge, calls) {
-        queue_batch(frame, catalog, stats, palette, draw_states, ge, memory, calls, stream);
+        queue_batch(frame, catalog, stats, palette, draw_states, ge, memory, Calls::Prims(calls), stream);
     } else if calls.len() > 1 && can_batch_indexed(ge, calls) {
         queue_draw(frame, catalog, stats, palette, draw_states, ge, memory, calls, stream);
     } else {
@@ -823,7 +853,7 @@ impl Queues<'_> {
         memory: &mut impl PspMemory,
         palette: &mut LoadedPalette,
         (prepared, ge, inputs): (&Prepared, &GeState, &TransformInputs),
-        calls: &[PrimCall],
+        calls: &Calls,
     ) -> Result<(), Option<usize>> {
         let Some(builder) = self.builder.as_deref_mut() else {
             return Err(None);
@@ -898,10 +928,14 @@ fn can_batch_indexed(ge: &GeState, calls: &[PrimCall]) -> bool {
 /// fans without an index buffer, with a state that is drawn (see
 /// `queue_draw`'s first checks, which the PRIMs one by one would make).
 fn can_batch(ge: &GeState, calls: &[PrimCall]) -> bool {
+    Calls::Prims(calls).all_triangles() && can_batch_state(ge)
+}
+
+/// `can_batch` for lists, strips and fans: what the GE's state says.
+fn can_batch_state(ge: &GeState) -> bool {
     let format = ge.vertex_format();
     !format.is_through()
         && format.index_format() == IndexFormat::None
-        && calls.iter().all(|call| (primitive::TRIANGLES..=primitive::TRIANGLE_FAN).contains(&call.primitive_type))
         && !(ge.is_clear_mode() && !ge.clear_writes_color() && !ge.clear_writes_depth() && !ge.clear_writes_stencil())
         && !(writes_no_color(ge) && !writes_depth(ge))
 }
@@ -918,12 +952,13 @@ fn queue_batch(
     draw_states: &mut DrawStateCache,
     ge: &GeState,
     memory: &mut impl PspMemory,
-    calls: &[PrimCall],
+    calls: Calls,
     queues: &mut Queues,
 ) {
     let Some(prepared) = prepare(catalog, stats, palette, draw_states, ge) else {
         // The frame is full (counted once); the other PRIMs find the same.
-        for &call in &calls[1..] {
+        let mut room = [const { core::mem::MaybeUninit::uninit() }; MAX_PRIM_BATCH];
+        for &call in &one_by_one(&calls, ge, &mut room)[1..] {
             queue_draw(frame, catalog, stats, palette, draw_states, ge, memory, core::slice::from_ref(&call), queues);
         }
         return;
@@ -931,14 +966,16 @@ fn queue_batch(
     count_approximations(stats, prepared.approximations, calls.len() as u32);
     sample_texture(catalog, stats, memory, queues, &prepared);
     let format = ge.vertex_format();
-    let vertices = calls.iter().map(|call| call.count).sum::<u32>() * ge.vertex_layout().size;
     let previous = crate::phase::enter(crate::phase::TRANSFORM);
     let transform = draw_states.transforms.get_with_generation(ge, format);
     crate::phase::leave(previous);
-    let refused = match queues.write_direct(frame, stats, memory, palette, (&prepared, ge, transform.0), calls) {
+    let refused = match queues.write_direct(frame, stats, memory, palette, (&prepared, ge, transform.0), &calls) {
         Ok(()) => return,
         Err(refused) => refused,
     };
+    let mut room = [const { core::mem::MaybeUninit::uninit() }; MAX_PRIM_BATCH];
+    let calls = one_by_one(&calls, ge, &mut room);
+    let vertices = calls.iter().map(|call| call.count).sum::<u32>() * ge.vertex_layout().size;
     let stream = &mut *queues.stream;
     let raw = goes_raw(&prepared, transform.0.lighting(), format);
     let draw = QueuedDraw {
@@ -965,6 +1002,24 @@ fn queue_batch(
     stream.queue(frame, stats, memory, draw);
     crate::cycles::add(crate::cycles::QUEUE, queue_started);
     crate::phase::leave(previous);
+}
+
+/// `calls` as the recorder takes them, each PRIM with its address (a batch's
+/// written into `room`).
+#[inline(never)]
+fn one_by_one<'r>(calls: &Calls<'r>, ge: &GeState, room: &'r mut [core::mem::MaybeUninit<PrimCall>; MAX_PRIM_BATCH]) -> &'r [PrimCall] {
+    match *calls {
+        Calls::Prims(calls) => calls,
+        Calls::Batch(batch, address) => {
+            let mut len = 0;
+            for (slot, call) in room.iter_mut().zip(batch.calls((address, ge.index_address), (ge.vertex_layout().size, 0))) {
+                slot.write(call);
+                len += 1;
+            }
+            // Safe: the loop wrote the first `len`.
+            unsafe { core::slice::from_raw_parts(room.as_ptr() as *const PrimCall, len) }
+        }
+    }
 }
 
 /// Queues one PRIM, or a batch of indexed ones (`can_batch_indexed`): the
@@ -1016,7 +1071,7 @@ fn queue_draw(
         let previous = crate::phase::enter(crate::phase::TRANSFORM);
         let (inputs, _) = draw_states.transforms.get_with_generation(ge, ge.vertex_format());
         crate::phase::leave(previous);
-        match queues.write_direct(frame, stats, memory, palette, (&prepared, ge, inputs), calls) {
+        match queues.write_direct(frame, stats, memory, palette, (&prepared, ge, inputs), &Calls::Prims(calls)) {
             Ok(()) => return,
             Err(reason) => refused = reason,
         }
