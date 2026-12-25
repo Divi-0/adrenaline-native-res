@@ -5713,8 +5713,7 @@ impl Draws {
     /// (`use_ge_grid`).
     fn goes_straight(&self, frame: &Frame, draw: &Draw) -> bool {
         let culled = || zero_alpha::keeps_target(frame, draw) || TESTED_TEXELS.load(Ordering::Relaxed) != 0 && zero_alpha::rejects_zero(draw);
-        [memos::STRAIGHT, memos::LOOK, memos::NO_FILTER, memos::NEAR_AGAIN].into_iter().all(draw_memo)
-            && !nativeres_core::ge_grid::asks_textures()
+        any_goes_straight()
             && !blend::reads_destination_alpha(draw.blend)
             && !frame.tests_stencil_in(draw)
             && !(ZERO_ALPHA.load(Ordering::Relaxed) != 0 && culled())
@@ -7299,6 +7298,14 @@ fn on_white(draw: &Draw) -> Option<(Draw, TextureObject)> {
     let white = draws().white.or_else(white_texture)?;
     draws().white = Some(white);
     Some((Draw { flags: draw.flags | draw_flags::TEXTURED, texture: u32::MAX, ..*draw }, TextureObject::view(white)))
+}
+
+/// Whether the settings let any draw go straight to its programs
+/// (`Draws::goes_straight`). Asked once a scene: where a filter of ours is on
+/// every raw draw would try the short way in vain (Phantasy Star Portable's
+/// fight: 0.5 ms).
+pub fn any_goes_straight() -> bool {
+    [memos::STRAIGHT, memos::LOOK, memos::NO_FILTER, memos::NEAR_AGAIN].into_iter().all(draw_memo) && !nativeres_core::ge_grid::asks_textures()
 }
 
 /// Raw `draw`, with none of its state set yet, the short way

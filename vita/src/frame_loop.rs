@@ -1553,7 +1553,7 @@ impl FrameLoop {
         let skip = REDRAW_SKIP.load(Ordering::Relaxed);
         let only_first = DRAW_ONLY_FIRST.load(Ordering::Relaxed);
         let only_count = DRAW_ONLY_COUNT.load(Ordering::Relaxed);
-        let by_kind = skip == 0 && draw::draw_memo(draw::memos::STRAIGHT);
+        let by_kind = skip == 0 && draw::any_goes_straight();
         let mut alpha_read = false;
         // `MID_FLUSH_PARTS`: the part's size from the range (draws of other
         // framebuffers in it make the parts a little shorter); u32::MAX: none.
