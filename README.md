@@ -1,140 +1,137 @@
-# adrenaline-native-res
+<div align="center">
 
-A renderer for PSP games in [Adrenaline](https://github.com/isage/Adrenaline) on the PS Vita that
-draws them with the Vita's own GPU at the Vita's native resolution, 960x544, instead
-of showing the 480x272 picture of Sony's PSP emulator scaled up.
+<p><img src=".github/images/logo.svg" alt="NativeRes" width="441"></p>
+
+### PSP games at the PS Vita's native resolution
+
+NativeRes is a plugin for Adrenaline.<br>
+The Vita's own GPU draws each PSP game at 960×544, where the emulator shows a 480×272 picture scaled up.
+
+![Works with Adrenaline 8](https://img.shields.io/badge/works%20with-Adrenaline%208-blue)
+![Latest release](https://img.shields.io/github/v/release/Divi-0/adrenaline-native-res?color=blue)
+![Downloads](https://img.shields.io/github/downloads/Divi-0/adrenaline-native-res/total?color=blue)
+![License](https://img.shields.io/github/license/Divi-0/adrenaline-native-res?color=blue)
+
+<p><img src=".github/images/compare.png" alt="The same race in Need for Speed: Underground Rivals twice: jagged cars and a hard-to-read road sign in stock Adrenaline at 480×272, clean edges and a readable sign in NativeRes at 960×544" width="830"></p>
+
+</div>
 
 
-> **Still in Development.** Developed and tested on firmware 3.65 (HENkaku Enso) with Final Fantasy
-> (ULES00986), MTX Mototrax (ULES00581) and Monster Hunter Freedom (ULES00318). Other games may show
-> wrong pictures or run slower than without it; heavy 3D scenes can drop below the game's own frame
-> rate. Back up your saves.
-
-[Supported games](https://divi-0.github.io/adrenaline-native-res/)
+> NativeRes is still in development. Some games show wrong pictures or run slower than without it, and
+> heavy 3D scenes can drop frames. See how yours does on the
+> [tested games](https://divi-0.github.io/adrenaline-native-res/games.html) page, and back up your saves first.
 
 ## How it works
 
-Adrenaline runs PSP games in Sony's PSP emulator (the one inside the Vita's firmware for PS1/PSP
-titles). That emulator renders the PSP's graphics engine (the "GE") at the PSP's resolution, and
-Adrenaline shows the result. NativeRes leaves that emulation untouched and draws every frame a second
-time, natively.
+Adrenaline runs games in Sony's PSP emulator, which draws the PSP's graphics engine (the GE) at 480×272.
+NativeRes lets it do that and draws every frame on the Vita's GPU:
 
-The plugin carries the PSP side and installs it into Adrenaline's `seplugins` when Adrenaline starts.
+1. A small PSP plugin, which NativeRes installs by itself, notes each display list the game sends to the GE.
+2. On the Vita side, a capture thread reads those lists without changing them and turns them into draws.
+3. The Vita's GPU draws them at 960×544, and that picture goes to the screen instead of Sony's.
 
-## How it differs from GePatch
-
-[GePatch](https://github.com/TheOfficialFloW/GePatch) (TheFloW) was the first plugin to show PSP games
-at a higher resolution in Adrenaline. NativeRes's PSP side hooks the GE functions the way GePatch
-does, but everything after that is different:
-
-| | GePatch | NativeRes |
-|---|---|---|
-| Who draws the picture | Sony's PSP emulator: GePatch rewrites the game's display lists in place (scaled viewport and scissor, doubled vertices), so the emulated GE renders a bigger framebuffer | The Vita's GPU (GXM), from our own walk of the display lists |
-| Cost of the higher resolution | 4x the pixels for the emulated GE: a big frame-rate loss | On the Vita's GPU, beside the emulation |
-| Colour | 16-bit (RGB565) | 32-bit |
-| The game's display lists | Modified | Read only: Sony's emulation renders exactly as before |
-| Movies (frames the CPU drew) | Some games don't show them (GePatch's known issues) | Sony's own picture, scaled |
-| What you install | A PSP plugin (`ge_patch.prx` in `seplugins/game.txt`) | One Vita plugin (taiHEN); it installs its PSP side itself |
-| Adrenaline | Adrenaline 7 or higher | Adrenaline 8 (isage), stock |
-
-Because Sony's emulation still runs in full, NativeRes doesn't make a game faster. It makes it look
-better at the same speed, as long as the Vita's spare CPU time is enough to capture each frame.
+Movies and other frames the game's CPU draws are Sony's own picture, scaled up.
 
 ## Installation
 
-You need a PS Vita with HENkaku/taiHEN (tested: firmware 3.65 with Enso) and Adrenaline 8 from
-[isage/Adrenaline](https://github.com/isage/Adrenaline) installed and working.
+You need a PS Vita with HENkaku/taiHEN (tested on firmware 3.65 with Enso) and a working
+[Adrenaline 8](https://github.com/isage/Adrenaline).
 
-1. Download `adrenaline-native-res.suprx` from the [releases](../../releases).
-2. Copy it to `ur0:tai/adrenaline-native-res.suprx` (with VitaShell, for example).
-3. Add it to taiHEN's config, `ur0:tai/config.txt`, under Adrenaline's title id. If a
-   `ux0:tai/config.txt` exists, taiHEN reads that one instead, so edit that one:
+1. Download `adrenaline-native-res.suprx` from the
+   [latest release](https://github.com/Divi-0/adrenaline-native-res/releases/latest).
+2. Copy it to `ur0:tai/` on the Vita, with VitaShell for example.
+3. Add these two lines to `ur0:tai/config.txt`. If you already have a `*PSPEMUCFW` section, add only the
+   second line to it.
+
    ```
    *PSPEMUCFW
    ur0:tai/adrenaline-native-res.suprx
    ```
-   It only loads inside Adrenaline, never at boot. Keep any other `*PSPEMUCFW` lines you already have.
-4. Reboot the Vita, then start Adrenaline. At its first start the plugin writes its PSP side to
-   `<Memory Stick>/seplugins/nativeres.prx` and adds its line to `seplugins/plugins.txt`.
-5. Start a PSP game. The renderer is on by default. The first time, NativeRes pauses the game and
-   asks how 2D graphics (HUDs, menus, text) should look: **Sharp** or **Soft**, shown side by side.
-   Pick one; it is saved for all games.
-6. To change things later, open Adrenaline's menu: **Settings → NativeRes Options**, right below
-   Graphics Filtering. **Enabled** switches the renderer on or off, **2D Graphics** shows the same
-   Sharp / Soft choice again. With the renderer on, the picture is drawn with the GPU whatever filter
-   is selected; your filter setting is kept.
-
-**Savestates:** Adrenaline's savestates contain the PSP side's code. After installing a new version,
-make new savestates; loading an old one runs the old PSP side.
-
-### Settings (optional)
-
-`ux0:data/nativeres/config.txt`, one `name=value` per line, read when Adrenaline starts:
-
-```
-mip=0        # distant textures: 0 sharp (default), 1 blurry like the PSP, 2 mipmapped
-slopemip=0   # 1: games using the PSP's depth-based mip levels ("slope" mode) blur with distance
-             #    exactly as on the PSP (costs GPU time); 0 (default): off
-smooth=0     # texture filter: 0 the game's own (default), 1 always smooth
-gamefps=0    # 0 (default): off, 1: diagnostics (game fps, drawn/held frames, timings) top right
-```
-
-### Troubleshooting
-
-At every start of Adrenaline the plugin writes `ux0:data/nativeres/log.txt`: a few lines, each
-`OK`, `WARNING` or `ERROR`, from loading through finding Adrenaline, setting its hooks and installing
-the PSP side to the PSP side running with a game. The last line shows how far it got.
-
-- **No `log.txt` at all** (delete it, reboot, start Adrenaline): taiHEN never loaded the plugin.
-  Check the `config.txt` line, that the file is `ur0:tai/adrenaline-native-res.suprx`, and whether a
-  `ux0:tai/config.txt` exists (taiHEN then reads only that one).
-- **`ERROR` about AdrenalineUser, settings or hooks**: a different Adrenaline than Adrenaline 8 (isage).
-- **Ends at "waiting for the PSP side"** after a game started: the PSP side didn't start. The
-  `psp plugin` line shows where `nativeres.prx` and `plugins.txt` were written: the `seplugins`
-  folder of the Memory Stick location set in Adrenaline's settings.
+   > If `ux0:tai/config.txt` exists, taiHEN reads that file instead. Add the lines there.
+4. Reboot the Vita, open Adrenaline and start a game. The first game pauses once and asks how 2D graphics
+   should look: **Sharp** or **Soft**.
 
 ### Uninstalling
 
-Remove the line from `ur0:tai/config.txt` (or `ux0:tai/config.txt`) and reboot. Then delete
-`ur0:tai/adrenaline-native-res.suprx`, `ux0:data/nativeres/` (its log, and your settings file),
-`<Memory Stick>/seplugins/nativeres.prx` and its line in `seplugins/plugins.txt`.
+Remove the plugin's line from taiHEN's `config.txt` and reboot. Then delete:
+
+- `ur0:tai/adrenaline-native-res.suprx`
+- `ux0:data/nativeres/`
+- `seplugins/nativeres.prx` on Adrenaline's Memory Stick, and its line in `seplugins/plugins.txt`
+
+## Troubleshooting
+
+Each time Adrenaline starts, the plugin writes `ux0:data/nativeres/log.txt`. Its lines are marked `OK`,
+`WARNING` or `ERROR`, and the last one shows how far the start got.
+
+| What you see | What it means |
+|---|---|
+| No `log.txt` | taiHEN didn't load the plugin. Check the line in `config.txt`, the file's name and place, whether `ux0:tai/config.txt` exists, and that you rebooted. |
+| `ERROR` about AdrenalineUser, settings or hooks | This Adrenaline isn't supported. NativeRes needs Adrenaline 8 from [isage/Adrenaline](https://github.com/isage/Adrenaline). |
+| `ERROR`: the PSP side `is another version` | You loaded a savestate from an older version, or an old `nativeres.prx` is still in `seplugins`. Start the game fresh and make a new savestate. |
+| Ends at `waiting for the PSP side` with a game running | The PSP side didn't start. The `psp plugin` line shows where it was installed; that must be the Memory Stick location set in Adrenaline. |
+
+Still stuck, or a game looks wrong? [Open an issue](https://github.com/Divi-0/adrenaline-native-res/issues)
+with the game's title ID and your `log.txt`.
+
+### Compared with GePatch
+
+[GePatch](https://github.com/TheOfficialFloW/GePatch) by TheFloW was the first plugin to show PSP games at a
+higher resolution in Adrenaline. NativeRes hooks the GE functions the same way, but draws differently:
+
+| | GePatch | NativeRes |
+|---|---|---|
+| Who draws the picture | Sony's emulator, into a bigger framebuffer | The Vita's GPU |
+| Cost | Four times the pixels for the emulated GE: a big frame-rate loss | Work for the Vita's GPU and spare CPU time, beside the emulation |
+| Color | 16-bit | 32-bit |
+| The game's display lists | Rewritten in place | Only read |
+| Movies | Missing in some games | Sony's picture, scaled up |
 
 ## Building
 
-Everything builds in a Docker image with vitasdk, pspdev and Rust (a pinned nightly: the Vita and
-the PSP are tier-3 targets whose `core` is built from source):
+You only need Docker. The image holds vitasdk, pspdev and a pinned Rust nightly:
 
-```
+```sh
 docker build -t nativeres-sdk docker
 docker run --rm -v "$PWD:/src" -w /src nativeres-sdk bash -lc "sh scripts/build.sh"
 ```
 
-This runs the PC tests and writes `target/adrenaline-native-res.suprx`. Pushing a tag `v*` makes the GitHub
-release workflow build and publish it (`.github/workflows/release.yml`).
+This runs the PC tests and writes `target/adrenaline-native-res.suprx`.
+
+
+> The picture regression test needs frame dumps of commercial games, which can't be published. Without
+> them it passes and says so.
+
+| Folder | What's inside |
+|---|---|
+| `core/` | Reads the PSP's display lists and builds the frames. No Vita code, so it is tested on a PC. |
+| `vita/` | The renderer on the Vita: hooks, threads, GPU programs, options menu |
+| `plugin/` | The taiHEN plugin that wraps `vita/` |
+| `psp/` | The PSP side that the plugin carries and installs |
+| `replay/` | Draws a recorded frame on the PC, for the regression tests |
+| `shadercompiler/` | A Vita app that compiles the shaders |
+| `site/` | The project website |
 
 ### Shaders
 
-The compiled `.gxp` files are checked in, so a normal build doesn't compile shaders. Changing one
-takes the shader compiler app. Build it with `sh scripts/build-shadercompiler.sh` and install the
-VPK. It needs Sony's runtime compiler `libshacccg.suprx` in `ur0:data/`, which isn't included. Run
-`scripts/shader-variants.sh` after changing a source that has generated variants. The app switches on the
-compiler's Vita-specific Cg extensions (`__nativecolor`, used by the frame-read programs for the PSP's
-16-bit framebuffers) with a small hook in its own process.
+The compiled shaders are checked in, so you only need this to change one:
+
+1. Edit the `.cg` source in `vita/shaders/`. If it has generated variants, run `scripts/shader-variants.sh`.
+2. Build the compiler app with `sh scripts/build-shadercompiler.sh` in the Docker image and install the VPK.
+   It needs Sony's `libshacccg.suprx` in `ur0:data/`, which isn't included.
+3. Copy the changed `.cg` files to `ux0:data/nativeres/shaders/`, start the app, and copy the `.gxp` files it
+   writes back to `vita/shaders/`.
 
 ## Credits
 
-- [Adrenaline](https://github.com/isage/Adrenaline) (TheFloW, isage and contributors), which this
-  plugin runs in.
-- [GePatch](https://github.com/TheOfficialFloW/GePatch) (TheFloW): how to hook the GE on the PSP side.
-- [PPSSPP](https://github.com/hrydgard/ppsspp): the reference for the GE's behaviour. Many parts of
-  `core/` follow its semantics, and the comments name where.
-- [SceShaccCgExt](https://github.com/bythos14/SceShaccCgExt) (bythos14, Rinnegatamante): how to switch
-  on the Vita-specific Cg extensions of Sony's runtime shader compiler, which the shader compiler
-  app does the same way (its own code).
+- [Adrenaline](https://github.com/isage/Adrenaline) by TheFloW, isage and contributors: what this plugin runs in.
+- [GePatch](https://github.com/TheOfficialFloW/GePatch) by TheFloW: how to hook the GE on the PSP side.
+- [PPSSPP](https://github.com/hrydgard/ppsspp): the reference for how the GE behaves. Many parts of `core/`
+  follow it, and the comments say where.
+- [SceShaccCgExt](https://github.com/bythos14/SceShaccCgExt) by bythos14 and Rinnegatamante: how to switch on
+  the Vita-specific extensions of Sony's shader compiler.
 
-## License
-
-GPL-3.0-or-later, see [LICENSE](LICENSE).
+Game names and pictures belong to their publishers.
 
 ---
 
