@@ -173,11 +173,11 @@ fn align_up(value: u32, alignment: u32) -> u32 {
 }
 
 impl VertexFormat {
-    fn texcoord_format(self) -> usize {
+    pub(crate) fn texcoord_format(self) -> usize {
         (self.0 & 3) as usize
     }
 
-    fn color_format(self) -> usize {
+    pub(crate) fn color_format(self) -> usize {
         ((self.0 >> 2) & 7) as usize
     }
 

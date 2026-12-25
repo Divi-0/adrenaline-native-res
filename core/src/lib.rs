@@ -113,6 +113,7 @@ pub mod stencil_tiles;
 pub mod target_alpha;
 pub mod texel_grid;
 pub mod texel_turns;
+pub mod through_run;
 pub mod tie_levels;
 pub mod texgen_run;
 pub mod texture;

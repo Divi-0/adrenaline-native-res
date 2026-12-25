@@ -1768,6 +1768,9 @@ fn run_job_now(
             return;
         }
     }
+    if transform.is_none() && record_through_calls(geometry, stats, memory, (format, &layout), (&job.prepared, job.material_color), calls) {
+        return;
+    }
     match (job.kind, transform.as_mut()) {
         (JobKind::Batch, Some(transform)) => record_batch_vertices(
             geometry,
@@ -3162,6 +3165,65 @@ fn record_texgen_calls<M: PspMemory>(
             record_vertices(geometry, stats, memory, format, layout, Some(&mut *job_transform), prepared, material_color, call, cache);
         }
     }
+    true
+}
+
+/// Through-mode PRIMs are written whole (`through_run`; true, default) or
+/// vertex by vertex (false, before 2026-12-25): the same frames. Debug
+/// `throughruns`, replay NATIVERES_THROUGH_RUNS.
+pub static THROUGH_RUNS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// PRIMs written whole (`THROUGH_RUNS`) since the session started.
+pub static WRITTEN_WHOLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// A job's through-mode PRIMs, each written whole (`through_run`); those it
+/// doesn't take go through `record_vertices`. False: nothing recorded, the
+/// format is left to the general path.
+fn record_through_calls<M: PspMemory>(
+    geometry: &mut Geometry,
+    stats: &mut FrameStats,
+    memory: &mut M,
+    (format, layout): (VertexFormat, &VertexLayout),
+    (prepared, material_color): (&Prepared, u32),
+    calls: &[PrimCall],
+) -> bool {
+    if !THROUGH_RUNS.load(core::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let Some(fields) = crate::through_run::ThroughFields::of(format, layout) else {
+        return false;
+    };
+    let look = crate::through_run::ThroughLook {
+        texel_scale: prepared.texel_scale,
+        plain: prepared.frame_color(prepared.base_color(None, material_color)),
+        color: &|color| prepared.frame_color(prepared.base_color(Some(color), material_color)),
+    };
+    let mut whole = 0;
+    for &call in calls {
+        let PrimCall { primitive_type, count, vertex_address: address, .. } = call;
+        let mut draw = Draw { first_vertex: geometry.vertex_count(), first_index: geometry.index_count(), ..prepared.draw };
+        if primitive_type == primitive::RECTANGLES {
+            draw.flags = (draw.flags | draw_flags::RECTANGLES) & !(draw_flags::CULL | draw_flags::CULL_CCW); // as `record_vertices_now`
+        }
+        let decoding = crate::phase::recorder::enter(crate::phase::recorder::CPU_DECODE);
+        let recorded = fields.takes(primitive_type, count, address) && {
+            let (skew, length) = (address as usize & 3, fields.bytes(count));
+            memory.borrow_words(address & !3, (skew + length).div_ceil(4)).is_some_and(|words| {
+                // Safe: the words' bytes.
+                let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, 4 * words.len()) };
+                fields.record(geometry, primitive_type, count, &bytes[skew..skew + length], &look)
+            })
+        };
+        crate::phase::recorder::leave(decoding);
+        if recorded {
+            count_fallback(stats, fallback::THROUGH, 1, count);
+            geometry.finish_draw(draw);
+            whole += 1;
+        } else {
+            record_vertices(geometry, stats, memory, format, layout, None, prepared, material_color, call, None);
+        }
+    }
+    WRITTEN_WHOLE.fetch_add(whole, core::sync::atomic::Ordering::Relaxed);
     true
 }
 
@@ -7810,6 +7872,69 @@ mod tests {
                 assert!(each == once, "{case}: recorded otherwise");
             }
         }
+    }
+
+    /// Through-mode PRIMs written whole (`THROUGH_RUNS`): the draws, vertices
+    /// and indices of the general path, bit by bit, for every colour format,
+    /// without texture coordinates too, for lists, strips, fans and rectangles
+    /// (too short, longer than a run, with vertices left over, at addresses
+    /// that are no multiple of 4), blended or not, and where the readable
+    /// memory ends in the middle of a PRIM.
+    #[test]
+    fn through_mode_prims_written_whole_are_the_same_frame() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let counts = [4u32, 3, 7, 34, 2, 1, 64, 65, 5, 6];
+        let mut taken = 0;
+        // u16 texture coordinates or none, colours none and 5650 to 8888; and
+        // float positions, which stay on the general path.
+        for format in [0x80_0102, 0x80_0112, 0x80_0116, 0x80_011A, 0x80_011E, 0x80_0100, 0x80_011C, 0x80_019E].map(VertexFormat) {
+            let size = format.layout().size;
+            for (primitive_type, skew, blending, short) in [
+                (primitive::TRIANGLES, 0, true, false),
+                (primitive::TRIANGLE_STRIP, 0, false, false),
+                (primitive::TRIANGLE_STRIP, 2, true, false),
+                (primitive::TRIANGLE_STRIP, 0, true, true),
+                (primitive::TRIANGLE_FAN, 0, true, false),
+                (primitive::RECTANGLES, 0, false, false),
+                (primitive::RECTANGLES, 2, true, true),
+            ] {
+                let mut ge = ge_for_3d();
+                ge.set_register(cmd(op::VERTEX_TYPE, format.0));
+                ge.set_register(cmd(op::ALPHA_BLEND_ENABLE, blending as u32));
+                ge.set_register(cmd(op::TEXTURE_MAP_ENABLE, 1));
+                ge.set_register(cmd(op::TEXTURE_SIZE_0, 6 | 5 << 8));
+                ge.set_register(cmd(op::TEXTURE_ADDRESS_0, 0x95_0000));
+                ge.set_register(cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x08_0040));
+                ge.vertex_address = VERTICES + skew;
+                // Bytes without a pattern the fields could share. (Floats:
+                // small whole numbers, all finite.)
+                let float = format.position_format() == 3;
+                let vertices = counts.iter().sum::<u32>() / if short { 2 } else { 1 };
+                let words: Vec<u32> = (0..(vertices * size + skew).div_ceil(4))
+                    .map(|i| if float { ((i * 7 % 300) as f32).to_bits() } else { (i / 5).wrapping_mul(0x9E37_79B1) ^ i.wrapping_mul(0x0003_4567) })
+                    .collect();
+                let prims: Vec<Command> = counts.iter().map(|count| cmd(op::PRIM, primitive_type << 16 | count)).collect();
+                let record = |whole: bool| {
+                    THROUGH_RUNS.store(whole, Relaxed);
+                    let mut memory = Lending { base: VERTICES, words: words.clone() };
+                    let (mut frame, mut stats) = (new_boxed_frame(), FrameStats::new());
+                    record_now(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, &prims);
+                    THROUGH_RUNS.store(true, Relaxed);
+                    let bits = |v: &FrameVertex| [v.x, v.y, v.z, v.w, v.u, v.v, f32::from_bits(v.color), v.fog].map(f32::to_bits);
+                    let vertices: Vec<[u32; 8]> = frame.vertices().iter().map(bits).collect();
+                    let counted = (stats.fallback_prims, stats.fallback_vertices, stats.unreadable_draws, stats.frame_overflows);
+                    (frame.draws().to_vec(), vertices, frame.indices[..frame.index_count as usize].to_vec(), counted)
+                };
+                let each = record(false);
+                let case = format!("format {:x}, primitive {primitive_type}, skew {skew}, blending {blending}, short {short}", format.0);
+                taken += each.1.len();
+                let whole = record(true);
+                assert_eq!(each.3, whole.3, "{case}: counted otherwise");
+                assert!((&each.0, &each.1, &each.2) == (&whole.0, &whole.1, &whole.2), "{case}: recorded otherwise");
+            }
+        }
+        assert!(taken > 10_000, "{taken} vertices");
+        assert!(WRITTEN_WHOLE.load(Relaxed) > 300, "few written whole");
     }
 
     /// A job's PRIMs of texgen from the position at once (`TEXGEN_CALLS`): the
