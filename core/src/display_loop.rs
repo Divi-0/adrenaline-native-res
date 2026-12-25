@@ -374,17 +374,22 @@ mod sony_hand_back_tests {
     }
 }
 
+/// `loop_time`'s `over_percent`.
+pub const GPU_PACE_OVER_PERCENT: u32 = 5;
+
 /// How long the display loop takes a frame, for `wait_for_fresher`: a render,
 /// or, with the GPU a whole frame behind (`fresher_within`), the time from
 /// one drawn frame to the next. Phantasy Star Portable's fight: renders of
 /// 20 ms, but a frame drawn every 85, the GPU's pace, of a game that
 /// publishes every 33.
 ///
-/// The latter only well over the game's period (a quarter): a game that
+/// The latter only from `over_percent` over the game's period: a game that
 /// holds its frame rate is drawn once a period, and a moment's wait for the
-/// GPU must not cost it a frame.
-pub fn loop_time(render_us: u32, drawn_every_us: u32, period_us: u32, gpu_behind: bool) -> u32 {
-    if gpu_behind && drawn_every_us > period_us + period_us / 4 {
+/// GPU must not cost it a frame. Not much over: God of War's fight with
+/// renders of 39 ms, a frame drawn every 42.7 and published every 40.6
+/// (5 %) grew old in the GPU's queue at 25.
+pub fn loop_time(render_us: u32, drawn_every_us: u32, period_us: u32, gpu_behind: bool, over_percent: u32) -> u32 {
+    if gpu_behind && drawn_every_us > period_us + period_us / 100 * over_percent {
         render_us.max(drawn_every_us)
     } else {
         render_us
@@ -456,15 +461,73 @@ mod fresher_tests {
     fn a_loop_held_by_the_gpu_leaves_frames_out_too() {
         let (period, render) = (33_400, 20_000);
         let within = fresher_within(8_000, 20_000, true);
+        let loop_time = |render, every, period, behind| loop_time(render, every, period, behind, GPU_PACE_OVER_PERCENT);
         assert_eq!(loop_time(render, 85_000, period, true), 85_000);
         assert_eq!(wait_for_fresher(20_000, period, loop_time(render, 85_000, period, true), within), Some(13_400 + FRESHER_SLACK_US));
         // The GPU has caught up, or was behind for a moment only: every frame is shown.
         assert_eq!(loop_time(render, 85_000, period, false), render);
         assert_eq!(loop_time(render, period, period, true), render);
-        assert_eq!(loop_time(render, 38_000, period, true), render);
+        assert_eq!(loop_time(render, 34_800, period, true), render);
         assert_eq!(wait_for_fresher(20_000, period, loop_time(render, period, period, true), within), None);
         // Renders longer than that stay what counts.
         assert_eq!(loop_time(43_000, 42_000, 33_000, true), 43_000);
+    }
+
+    /// The loop with a GPU behind it: frames of `render` and `gpu(n)` us, a publish every `period`. How many frames were drawn and
+    /// left out by the rule, and the mean time from a publish to the GPU's end, over 300 frames. (The GPU begins a frame up to
+    /// 12 ms before its render ends, with the split's first scene, as measured in God of War's fight.)
+    fn with_a_gpu(period: u64, render: u64, gpu: impl Fn(u64) -> u64) -> (u64, u64, u64) {
+        let (mut now, mut last, mut left_out, mut ages) = (0u64, u64::MAX, 0, 0);
+        let (mut done, mut start_before) = ([0u64; 2], 0u64);
+        let (mut render_average, mut every) = (0u32, 0u32);
+        const FRAMES: u64 = 300;
+        for n in 0..FRAMES {
+            // (`fence_frame`: the GPU has finished the frame before last.)
+            let behind = done[0] > now;
+            now = now.max(done[0]);
+            let mut frame = now / period;
+            if frame == last {
+                frame += 1;
+                now = frame * period;
+            }
+            let loop_us = loop_time(render_average, every, period as u32, behind, GPU_PACE_OVER_PERCENT);
+            if wait_for_fresher((now - frame * period) as u32, period as u32, loop_us, fresher_within(12_000, 24_000, behind)).is_some() {
+                frame += 1;
+                now = frame * period;
+                left_out += 1;
+            }
+            every = average_period(every, (now - start_before) as u32);
+            start_before = now;
+            now += render;
+            render_average = average_period(render_average, render as u32);
+            done = [done[1], done[1].max(now - render.min(12_000)) + gpu(n)];
+            ages += done[1] - frame * period;
+            last = frame;
+        }
+        (now / FRAMES, left_out, ages / FRAMES)
+    }
+
+    /// God of War's fight with a render just under the game's frame and a
+    /// GPU just over it: frames grew old in the GPU's queue, 117 ms from
+    /// publish to screen where 100 were possible.
+    #[test]
+    fn a_gpu_a_little_slower_than_the_game_leaves_frames_out_too() {
+        assert_eq!(loop_time(39_000, 42_700, 40_600, true, GPU_PACE_OVER_PERCENT), 42_700);
+        let (time, left_out, age) = with_a_gpu(40_600, 39_000, |_| 43_500);
+        assert!((43_400..44_200).contains(&time), "{time} us a frame");
+        assert!(left_out > 5, "{left_out} left out");
+        assert!(age < 105_000, "{age} us old");
+    }
+
+    /// A game that holds its frame rate, with one GPU frame twice as long:
+    /// a frame or two go, then every one is shown again.
+    #[test]
+    fn a_hiccup_of_the_gpu_costs_a_frame_or_two() {
+        for (period, render, gpu) in [(33_367, 18_000, 32_000), (33_367, 16_000, 17_000), (16_683, 9_000, 16_000)] {
+            let (time, left_out, _) = with_a_gpu(period, render, |n| if n == 100 { 2 * period } else { gpu });
+            assert!(left_out <= 2, "{left_out} left out, period {period}");
+            assert!(time <= period + 2 * period / 300 + 100, "{time} us a frame, period {period}");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
-use nativeres_core::display_loop::{average_period, fresher_within, loop_time, wait_for_fresher};
+use nativeres_core::display_loop::{average_period, fresher_within, loop_time, wait_for_fresher, GPU_PACE_OVER_PERCENT};
 use nativeres_core::frame::Frame;
 use nativeres_core::triple_buffer::{Consumer, Producer, TripleBuffer, SLOTS};
 
@@ -43,16 +43,23 @@ static PUBLISHES: AtomicU32 = AtomicU32::new(0);
 /// `fresherwait <us>`.
 ///
 /// God of War's fight, publish to screen (mean) and ms a new frame, 2 boots
-/// (2026-12-25): 0 105.7 / 43.7, 8 ms 98.5 / 43.6, 12 ms 97.0 / 44.4, 16 ms
-/// 95.3 / 44.9.
-pub static FRESHER_WITHIN_US: AtomicU32 = AtomicU32::new(8_000);
-/// The same while the GPU is a whole frame behind (`fresher_within`): with
-/// the 8 ms alone frames were ~110 ms old in such stretches, with 20 ms
-/// ~104, as many frames. Both against drawing late passes only up to 4
-/// refreshes (`display_hooks::LATE_PASS_STEPS`), 2 boots: 46.9 -> 43.2 ms a
-/// new frame, 103.7 -> 99.4 ms from publish to screen. Debug
+/// (2026-12-25), renders of 43 ms: 0 105.7 / 43.7, 8 ms 98.5 / 43.6, 12 ms
+/// 97.0 / 44.4, 16 ms 95.3 / 44.9. 8 ms were taken then; with renders of 40
+/// ms (core `join_strips`) 12, see below.
+pub static FRESHER_WITHIN_US: AtomicU32 = AtomicU32::new(12_000);
+/// The same while the GPU is a whole frame behind (`fresher_within`): a wait
+/// costs nothing there, the GPU still has the last frame to draw. Debug
 /// `fresherbehind <us>`; 0: as usual.
-pub static FRESHER_BEHIND_US: AtomicU32 = AtomicU32::new(20_000);
+///
+/// The shorter the renders, the more often the GPU is what holds the loop.
+/// The same fight, 2 boots, 3 windows each in both, publish to screen / ms a
+/// new frame: renders of 43 ms with 8 and 20 ms 97.9 / 44.2; renders of 40 ms
+/// with 8 and 20 ms 100.8 / 43.2, with 12 and 24 ms 94.1 / 42.1, with 8 and
+/// 28 ms 94.4 / 44.1.
+pub static FRESHER_BEHIND_US: AtomicU32 = AtomicU32::new(24_000);
+/// How much longer than the game's period the loop has to take a frame at the
+/// GPU's pace for that (core `loop_time`). Debug `fresherover <percent>`.
+pub static FRESHER_OVER_PERCENT: AtomicU32 = AtomicU32::new(GPU_PACE_OVER_PERCENT);
 
 fn frame(slot: usize) -> *mut Frame {
     // Safe: only called once FRAMES points to SLOTS frames.
@@ -169,7 +176,7 @@ pub fn let_go_for_fresher(render_us: u32, drawn_every_us: u32, catch_up: impl Fn
     let start = sys::now_us();
     let age = (start as u32).wrapping_sub(LAST_PUBLISHED_US.load(Ordering::Relaxed));
     let period = AVERAGE_PERIOD_US.load(Ordering::Relaxed);
-    let Some(wait) = wait_for_fresher(age, period, loop_time(render_us, drawn_every_us, period, gpu_behind), within) else {
+    let Some(wait) = wait_for_fresher(age, period, loop_time(render_us, drawn_every_us, period, gpu_behind, FRESHER_OVER_PERCENT.load(Ordering::Relaxed)), within) else {
         return;
     };
     let deadline = start + wait as u64;
